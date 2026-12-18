@@ -1921,6 +1921,54 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
     assert_eq!(bits("top.B2"), "10101010");
 }
 
+#[test]
+fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [0:3] P = '{1'b1, 1'b0, 1'b0, 1'b0};
+  localparam logic [0:3] K = '{0: 1'b1, default: 1'b0};
+  localparam logic [3:0] G = (('{1'b1, 1'b0, 1'b0, 1'b0}));
+  localparam logic [0:0] V = '{1'b1};
+  localparam int A[2][2] = ('{default: 5});
+  localparam int ROW[4:3] = '{3, 7};
+  localparam int B[2][2] = '{default: ROW};
+  localparam int C[2][2] = '{default: ('{4, 8})};
+  localparam int D[2][2][2] = '{default: 9};
+  localparam logic [7:0] F[2][2] = '{default: '1};
+  localparam int E[1] = '{0: 1, default: ROW[4]};
+  localparam BIT_ORDER = P[0] && !P[3] && K[0] && !K[3];
+  localparam FILLED = A[0][0] == 5 && A[0][1] == 5 && A[1][0] == 5 && A[1][1] == 5;
+  localparam WHOLE_ROWS = B[0][0] == 3 && B[1][1] == 7 && C[0][0] == 4 && C[1][1] == 8;
+  localparam DEEP_ROWS = D[0][0][0] == 9 && D[1][1][1] == 9;
+  localparam FILLED_BITS = F[0][0] == 8'hff && F[1][1] == 8'hff;
+  localparam EXPLICIT = E[0] == 1;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, expected) in [
+        ("top.P", "1000"),
+        ("top.K", "1000"),
+        ("top.G", "1000"),
+        ("top.V", "1"),
+        ("top.BIT_ORDER", "1"),
+        ("top.FILLED", "1"),
+        ("top.WHOLE_ROWS", "1"),
+        ("top.DEEP_ROWS", "1"),
+        ("top.FILLED_BITS", "1"),
+        ("top.EXPLICIT", "1"),
+    ] {
+        let ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` has no integer value");
+        };
+        assert_eq!(value.to_string(), expected, "{path}");
+    }
+}
+
 /// A select of a two-state constant reads `0` where one of a four-state
 /// constant reads `x`: a bit past the declared range, a part of it, inside
 /// or beyond either end of it, an index with an `x` or a `z`, and an

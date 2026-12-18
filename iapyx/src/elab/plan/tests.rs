@@ -2814,6 +2814,14 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
             "module top; localparam real R = '{1.5}; endmodule\n",
             "top.sv:1:33: error: the parameter `R` of `top` takes no assignment pattern",
         ),
+        (
+            "module top; localparam logic V = '{1}; endmodule\n",
+            "top.sv:1:34: error: the parameter `V` of `top` takes no assignment pattern",
+        ),
+        (
+            "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
+            "top.sv:1:56: error: `MISSING` does not name a parameter",
+        ),
     ] {
         let rendered = one(source);
         assert!(

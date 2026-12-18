@@ -776,9 +776,11 @@ endmodule"#,
             "  parameter int I = '{0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 1,0,1,1};\n",
             "  parameter byte T = '{1,0,1,0,1,0,1,0};\n",
             "  localparam logic [7:0] L = '{8'h1, 8'h0, 8'h1, 8'h0, 8'h01, 8'h00, 8'h1, 8'h1};\n",
+            "  localparam logic [3:0] G = (('{1'b1, 1'b0, 1'b0, 1'b0}));\n",
+            "  localparam logic [0:0] V = '{1'b1};\n",
             "  leaf u0();\n",
             "  leaf #(.P('{4'd0, 4'd1, 4'd0, 4'd1})) u1();\n",
-            "  initial $display(\"%m S=%0d I=%0d T=%0d L=%0d\", S, I, T, L);\n",
+            "  initial $display(\"%m S=%0d I=%0d T=%0d L=%0d G=%0d V=%0d\", S, I, T, L, G, V);\n",
             "endmodule\n",
         ),
         Language::SystemVerilog,
@@ -786,6 +788,14 @@ endmodule"#,
 ];
 
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "positional pattern of an ascending packed parameter",
+        r#"module top;
+  localparam logic [0:3] P = '{1'b1, 1'b0, 1'b0, 1'b0};
+  initial $display("%m P=%0d P0=%0d P3=%0d", P, P[0], P[3]);
+endmodule"#,
+        "Icarus Verilog 13.0 gives the first value to the declared left bound, with P=8 P0=1 P3=0; Verilator 5.054 gives P=1 P0=0 P3=1 (IEEE 1800-2017 §10.9, §7.4.1).",
+    ),
     (
         "a string parameter given to a real parameter",
         r#"module top;
@@ -1272,8 +1282,12 @@ endmodule"#,
             "  localparam byte T = '{8{1'b1}};\n",
             "  localparam int N = '{default: 1'b0};\n",
             "  localparam int G[2][2] = '{'{default: 1}, '{default: 2}};\n",
+            "  localparam int M[2][2] = '{default: 5};\n",
+            "  localparam int NESTED[2][2] = '{default: '{3, 7}};\n",
             "  initial $display(\"%m C=%0d %0d %0d D=%0d %0d %0d R=%0d %0d %0d E=%0d %0d %0d %0d T=%0d N=%0d G=%0d %0d %0d %0d\", ",
             "C[0], C[1], C[2], D[0], D[1], D[2], R[2], R[1], R[0], E[0], E[1], E[2], E[3], T, N, G[0][0], G[0][1], G[1][0], G[1][1]);\n",
+            "  initial $display(\"%m M=%0d %0d %0d %0d NESTED=%0d %0d %0d %0d\", ",
+            "M[0][0], M[0][1], M[1][0], M[1][1], NESTED[0][0], NESTED[0][1], NESTED[1][0], NESTED[1][1]);\n",
             "endmodule\n",
         ),
         "Icarus Verilog 13.0 reports a syntax error at a keyed pattern and at a replication, and does not read unpacked array parameters (`sorry: unpacked array parameters are not supported yet.`); Verilator 5.054 reads each pattern (IEEE 1800 §10.9)",
@@ -1399,6 +1413,8 @@ const REJECTED: &[&str] = &[
     "module top; localparam int A[2] = '{0: 1}; endmodule\n",
     "module top; localparam logic [3:0] P = '{1, 0, 1}; endmodule\n",
     "module top; localparam logic [3:0] P = '{4: 1, default: 0}; endmodule\n",
+    "module top; localparam logic V = '{1}; endmodule\n",
+    "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
     "module top; localparam unsigned U = '{1, 0}; endmodule\n",
     r#"module top; localparam string S = '{"a"}; endmodule"#,
 ];

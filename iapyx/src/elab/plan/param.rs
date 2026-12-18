@@ -774,10 +774,8 @@ fn evaluate_value(
     let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
-    // The parser wraps an expression in an `EXPR` node; its form is the
-    // node inside.
-    let inner = node.children().next().filter(|_| node.kind() == EXPR);
-    let form = inner.as_ref().map_or(node.kind(), SyntaxNode::kind);
+    let inner = eval::unwrapped(node);
+    let form = inner.kind();
     match ty {
         ResolvedType::Error => plain(eval::eval(cx, node)),
         ResolvedType::Type => match form {
@@ -803,21 +801,18 @@ fn evaluate_value(
                 }
             }
         },
+        _ if form == ASSIGN_PATTERN => plain(pattern(cx, &inner, ty, of)),
         ResolvedType::Array { .. } => {
-            if form == ASSIGN_PATTERN {
-                plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of))
-            } else {
-                let value = eval::eval(cx, node);
-                match value {
-                    Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
-                    _ => {
-                        let report = format!(
-                            "the array parameter `{name}` of `{module}` takes an array, not `{}`",
-                            written(node)
-                        );
-                        cx.report(node, report);
-                        plain(Value::Error)
-                    }
+            let value = eval::eval(cx, node);
+            match value {
+                Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
+                _ => {
+                    let report = format!(
+                        "the array parameter `{name}` of `{module}` takes an array, not `{}`",
+                        written(node)
+                    );
+                    cx.report(node, report);
+                    plain(Value::Error)
                 }
             }
         }
@@ -829,9 +824,6 @@ fn evaluate_value(
                 );
                 cx.report(node, report);
                 return (Value::Error, None);
-            }
-            if form == ASSIGN_PATTERN {
-                return plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of));
             }
             let width = ty.width();
             // A parameter with no written type takes the type of its value.
@@ -898,10 +890,10 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
             two_state,
             element,
             ..
-        } => {
+        } if range.is_some() || *width > 1 => {
             let (left, right) = match (*range, *element) {
                 (Some((left, right)), _) => (left, right),
-                (None, Element::Logic | Element::Bit) if *width > 1 => {
+                (None, Element::Logic | Element::Bit) => {
                     return unsupported_type(
                         cx,
                         node,
@@ -942,6 +934,7 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
     // The expression that gives each element its value, from the left
     // bound; `None` where a keyed pattern gives none yet.
     let mut values: Vec<Option<SyntaxNode>> = vec![None; count];
+    let mut default = None;
     if items.iter().all(|item| !keyed(item)) {
         let mut placed = Vec::new();
         for item in &items {
@@ -1026,7 +1019,6 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
             .zip(placed)
             .for_each(|(slot, value)| *slot = Some(value));
     } else {
-        let mut default: Option<SyntaxNode> = None;
         for item in &items {
             if !keyed(item) {
                 return unsupported_type(
@@ -1097,49 +1089,47 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
                 return Value::Error;
             }
         }
-        for (position, slot) in values.iter_mut().enumerate() {
-            if slot.is_none() {
-                match &default {
-                    Some(default) => *slot = Some(default.clone()),
-                    None => {
-                        let index = if left <= right {
-                            left + position as i128
-                        } else {
-                            left - position as i128
-                        };
-                        cx.report(
-                            node,
-                            format!("the assignment pattern gives no value to element `{index}` and has no `default`"),
-                        );
-                        return Value::Error;
-                    }
-                }
-            }
+        if let (None, Some(position)) = (&default, values.iter().position(Option::is_none)) {
+            let index = if left <= right {
+                left + position as i128
+            } else {
+                left - position as i128
+            };
+            cx.report(
+                node,
+                format!("the assignment pattern gives no value to element `{index}` and has no `default`"),
+            );
+            return Value::Error;
         }
     }
+    // Check the default even if explicit keys fill every slot.
+    let default = default.map(|value| pattern_default(cx, &value, element, of));
+    if matches!(default, Some(Value::Error)) {
+        return Value::Error;
+    }
+    let values = values.into_iter().map(|value| match value {
+        Some(value) => evaluate(cx, &value, element, of).0,
+        None => default
+            .as_ref()
+            .expect("a default for an unfilled slot")
+            .clone(),
+    });
     if packed {
         let ResolvedType::Integral { sign, .. } = ty else {
             unreachable!("a packed parameter")
         };
         let mut bits = Vec::with_capacity(count);
-        for value in values.iter().flatten() {
-            let value = evaluate(cx, value, element, of).0;
+        for value in values {
             let Value::Int(value, _) = value else {
                 return Value::Error;
             };
             bits.push(value.bit(0));
         }
-        if left < right {
-            bits.reverse();
-        }
+        // The declared left bound is the most significant bit in either direction.
         return Value::Int(Vec4::from_bits(&bits), *sign);
     }
-    let ResolvedType::Array { .. } = ty else {
-        unreachable!("an array parameter")
-    };
     let mut elements = Vec::with_capacity(count);
-    for value in values.iter().flatten() {
-        let value = evaluate(cx, value, element, of).0;
+    for value in values {
         // An element that could not be evaluated leaves the array without a value.
         if matches!(value, Value::Error) {
             return Value::Error;
@@ -1150,6 +1140,54 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
         left,
         right,
         elements,
+    }
+}
+
+/// A pattern or array value can initialize an entire unpacked row. A scalar
+/// expression reaches the innermost element and uses that element's width.
+fn pattern_default(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    of: Subject,
+) -> Value {
+    if !matches!(ty, ResolvedType::Array { .. }) || eval::unwrapped(node).kind() == ASSIGN_PATTERN {
+        return evaluate(cx, node, ty, of).0;
+    }
+    let mut leaf = ty;
+    while let ResolvedType::Array { element, .. } = leaf {
+        leaf = element;
+    }
+    let value = eval::eval_with_width(cx, node, leaf.width());
+    fill_default(cx, node, ty, value)
+}
+
+fn fill_default(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    value: Value,
+) -> Value {
+    match (ty, &value) {
+        (
+            ResolvedType::Array {
+                left,
+                right,
+                element,
+            },
+            Value::Int(..) | Value::Real(_) | Value::Str(_),
+        ) => {
+            let item = fill_default(cx, node, element, value);
+            if matches!(item, Value::Error) {
+                return Value::Error;
+            }
+            Value::Array {
+                left: *left,
+                right: *right,
+                elements: vec![item; left.abs_diff(*right) as usize + 1],
+            }
+        }
+        _ => convert(cx, value, ty, node),
     }
 }
 

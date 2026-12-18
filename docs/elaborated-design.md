@@ -290,17 +290,22 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `N { ... }` gives the values of its list `N` times over where it
   stands; or keyed, where an index gives its element a value, counted
   from the left bound of the range whichever way the range runs, and a
-  `default` gives every other element its value. An index outside the
-  range, one given twice and an element left with no `default` are
-  errors; a type key and a pattern of both forms are not read yet. A
-  packed parameter, a vector or an integer atom type, takes one value
-  per bit, the first at the left bound of its range, each converted to
-  one bit of its element type. A parameter of another type takes no
-  pattern, and both references reject one. Icarus Verilog 13.0 does not
-  read unpacked array parameters and reports a syntax error at a keyed or
-  a replicated pattern, so Verilator 5.054 is the reference for them; a
-  positional pattern of a packed parameter, it reads as Verilator 5.054
-  does.
+  `default` gives every other element its value. A default can initialize
+  an entire unpacked row with a pattern or an array value. A scalar default
+  fills the row recursively in the type of each innermost element.
+  Elaboration checks the default even when explicit keys fill every slot.
+  An index outside the range, one given twice and an element left with no
+  `default` are errors. A type key and a pattern of both forms are not read
+  yet. Grouping parentheses preserve the target type of a pattern.
+  A packed vector or an integer atom type takes one value per bit, starting
+  at the declared left bound, with each value converted to one bit of its
+  element type. A scalar `logic` or `bit` declaration cannot take an
+  assignment pattern. An explicit one-bit vector can.
+  Icarus Verilog 13.0 follows the declared left bound for a positional
+  pattern on an ascending packed vector. Verilator 5.054 reverses the
+  bit order for positional and keyed patterns on that range. Verilator
+  5.054 reads unpacked array parameters and keyed and replicated patterns,
+  which Icarus Verilog 13.0 rejects.
 - **String parameters.** A parameter declared `string` keeps a string
   (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
   dropped wherever they stand, leading, embedded or trailing. A string
