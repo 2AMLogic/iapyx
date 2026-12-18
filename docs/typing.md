@@ -132,6 +132,13 @@ typedef to key a signed or dimensioned type, such as
 `typedef logic [3:0] nibble_t;` followed by `'{nibble_t: 5, default: 0}`.
 The evaluator also accepts the bare `string` key used in the §10.9.2 example.
 
+A type reference, `type(expression)` in a declaration or a cast, takes the
+self-determined type of its operand without reading a value (§6.23). Two
+type references are compared by `==` and `!=` with the matching above: one
+`bit`, `1` when the two types match and `0` otherwise. A type reference is
+an operand of those two operators alone, and there the other operand is one
+too; anywhere else in an expression it is an error.
+
 Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default
 of a matching aggregate type initializes the whole member. Where no type
@@ -206,9 +213,9 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
 constants and `foreach` loops of dynamic, associative and queue types, the
-methods of strings and enums, `type ( ... )` as a data type,
-classes, interfaces, tagged unions, randomize, and any name or type in
-another scope.
+methods of a string that write into an argument (`putc`, `itoa` and the
+like), classes, interfaces, tagged unions, randomize, and any name or type
+in another scope.
 
 ## Tests
 

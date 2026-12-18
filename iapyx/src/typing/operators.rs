@@ -280,6 +280,11 @@ impl Evaluator<'_> {
                 "this token is not a binary operator here",
             );
         };
+        // A type reference stands as an operand of `==` or `!=` alone,
+        // compared with another (IEEE 1800-2017 §6.23).
+        if let Some(evaluated) = self.type_comparison(node, kind, lhs, rhs, want) {
+            return evaluated;
+        }
         match class_of(kind) {
             Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(
                 kind,
@@ -1246,7 +1251,7 @@ fn truthful(ty: &DataType) -> bool {
 }
 
 /// The operator a token spells, for a diagnostic.
-fn operator_name(kind: SyntaxKind) -> &'static str {
+pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
     match kind {
         SyntaxKind::PLUS => "+",
         SyntaxKind::DASH => "-",
