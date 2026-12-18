@@ -11619,6 +11619,63 @@ fn class_specializations_require_parameters_in_nested_types_and_scope_prefixes()
     )));
 }
 
+const SPECIALIZED: &str = concat!(
+    "class D; int m; endclass\n",
+    "class E; int n; endclass\n",
+    "class C #(type T = E); typedef T elem_t; static T s; T x; endclass\n",
+    "package pk; class P #(type T = E); T x; endclass endpackage\n",
+);
+
+fn reported(program: &str) -> Vec<String> {
+    rendered(&resolve(program))
+}
+
+#[test]
+fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
+    // `C#(D)::elem_t` is `D`, not the default `E` (§8.25.1).
+    clean(&resolve(&format!(
+        "{SPECIALIZED}module top; C#(D)::elem_t a; typedef C#(D)::elem_t alias_t; alias_t c; C#(C#(D)::elem_t) d; initial $display(a.m, c.m, d.x.m, C#(D)::s.m); endmodule\n"
+    )));
+    for member in ["a.n", "c.n", "d.x.n", "C#(D)::s.n"] {
+        let errors = reported(&format!(
+            "{SPECIALIZED}module top; C#(D)::elem_t a; typedef C#(D)::elem_t alias_t; alias_t c; C#(C#(D)::elem_t) d; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn an_inherited_member_is_read_in_the_specialization_the_extends_clause_writes() {
+    clean(&resolve(&format!(
+        "{SPECIALIZED}class Child extends C#(D); endclass class Far extends pk::P#(D); endclass class Deep extends Child; endclass module top; Child b; Far f; Deep g; initial $display(b.x.m, f.x.m, g.x.m, b.s.m); endmodule\n"
+    )));
+    for member in ["b.x.n", "f.x.n", "g.x.n"] {
+        let errors = reported(&format!(
+            "{SPECIALIZED}class Child extends C#(D); endclass class Far extends pk::P#(D); endclass class Deep extends Child; endclass module top; Child b; Far f; Deep g; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn an_extends_clause_is_checked_as_a_class_type() {
+    let named = reported("class C #(int P = 1); endclass class X extends C#(.NOPE(2)); endclass\n");
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("NOPE"), "{named:?}");
+    let bare = reported("class C #(int P); endclass class X extends C; endclass\n");
+    assert_eq!(bare.len(), 1, "{bare:?}");
+    assert!(bare[0].contains("no default specialization"), "{bare:?}");
+    // A name the clause misses is reported once, not once per reading.
+    let undeclared =
+        reported("class C #(type T = int); endclass class X extends C#(Nope); endclass\n");
+    assert_eq!(undeclared.len(), 1, "{undeclared:?}");
+    clean(&resolve(
+        "class C #(int P); endclass class X extends C#(2); endclass class Y extends C#(.P(3)); endclass\n",
+    ));
+}
+
 #[test]
 fn an_interface_array_is_distributed_over_an_array_of_instances() {
     // Each instance of an array takes one element of the interface array

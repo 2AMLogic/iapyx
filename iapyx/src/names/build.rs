@@ -412,6 +412,15 @@ impl Builder {
     }
 
     pub(super) fn error(&mut self, file: FileId, range: TextRange, message: String) {
+        // A clause read twice, as an `extends` clause is when its base is
+        // bound and when the class is walked, reports a problem once.
+        if self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message)
+        {
+            return;
+        }
         self.diagnostics.push(Diagnostic {
             file,
             range,
@@ -542,6 +551,7 @@ impl Builder {
             reexports: BTreeMap::new(),
             exports: Vec::new(),
             base: None,
+            base_arguments: Vec::new(),
         });
         if let Some(symbol) = self.declare(parent, name, SymbolKind::Element(id), node, file) {
             self.symbols[symbol].members = Some(scope);
