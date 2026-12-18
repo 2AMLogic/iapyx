@@ -243,6 +243,57 @@ fn type_references_compare_by_the_matching_rules() {
     assert_eq!(same("type(bw + bw) == type(bit [7:0])"), Some(1));
 }
 
+#[test]
+fn type_comparisons_preserve_function_return_declarations() {
+    let scope = scope_of_sv(
+        "function automatic struct packed { bit b; } f(); return '0; endfunction \
+         function automatic struct packed { bit b; } g(); return '0; endfunction \
+         function automatic union packed { bit b; } u(); return '0; endfunction \
+         function automatic enum { E } e(); return E; endfunction \
+         typedef type(f()) result_t;",
+    );
+    for (expr, expected) in [
+        ("type(f()) == type(f())", 1),
+        ("type(u()) == type(u())", 1),
+        ("type(e()) == type(e())", 1),
+        ("type(f()) == type(g())", 0),
+        ("type(result_t) == type(f())", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn type_comparisons_count_grouping_towards_expression_depth() {
+    let scope = scope_of_sv("int i;");
+    for (expr, needed) in [
+        ("(((type(int)))) == type(int)", 5),
+        ("type(int) != ((type(bit)))", 4),
+        ("(type(i)) == type(int)", 4),
+    ] {
+        let node = expr_sv(expr);
+        for limit in [2, needed - 1, needed] {
+            let options = Options {
+                max_depth: limit,
+                ..Options::default()
+            };
+            let mut diagnostics = Diagnostics::new();
+            let value =
+                Evaluator::with_options(&scope, &mut diagnostics, options).evaluate(&node, None);
+            if limit == needed {
+                assert_eq!(value.and_then(|v| v.to_i128()), Some(1), "{expr}");
+                assert!(diagnostics.messages().is_empty());
+            } else {
+                assert_eq!(value, None, "{expr} at depth {limit}");
+                assert_eq!(
+                    diagnostics.messages(),
+                    [format!("the expression nests deeper than {limit} levels")]
+                );
+            }
+        }
+    }
+}
+
 /// A type comparison takes the type of each operand and reads no value: a
 /// variable, a call that is not made and a data type stand as its operand,
 /// here and in a constant function. It stands in a constant expression as

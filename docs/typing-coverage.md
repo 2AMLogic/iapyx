@@ -450,7 +450,7 @@ a variable, a select, a call that is not made and a data type. Grouping
 parentheses around a reference change nothing.
 
 Verilator 5.054 reads the comparison in a parameter initializer, in a
-constant function and at run time, and the 51 cases of
+constant function and at run time, and the 55 cases of
 `type_reference_comparisons_match_verilator` follow it alone, since Icarus
 Verilog 13.0 does not parse a type reference. Verilator 5.054 makes
 `shortreal` one type with `real`, so `type(r) == type(shortreal)` is `1`

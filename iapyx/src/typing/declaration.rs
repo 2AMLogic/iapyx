@@ -360,7 +360,14 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Option<Evaluated> {
-        let (first, second) = (type_reference_in(lhs), type_reference_in(rhs));
+        let depth = self.spendings.depth.get()..self.options.max_depth;
+        let (first, second) = match (
+            type_reference_in(lhs, depth.clone()),
+            type_reference_in(rhs, depth),
+        ) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(range), _) | (_, Err(range)) => return Some(self.depth_error(range)),
+        };
         if first.is_none() && second.is_none() {
             return None;
         }
@@ -369,7 +376,7 @@ impl Evaluator<'_> {
             let range = first
                 .iter()
                 .chain(second.iter())
-                .map(|reference| reference.text_range())
+                .map(|(reference, _)| reference.text_range())
                 .reduce(|range, next| range.cover(next))
                 .expect("a type reference was found above");
             return Some(self.error(
@@ -398,8 +405,14 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let first = self.type_reference(&first);
-        let second = self.type_reference(&second);
+        let mut resolve = |(reference, depth): (SyntaxNode, u32)| {
+            let previous = self.spendings.depth.replace(depth);
+            let ty = self.type_reference(&reference);
+            self.spendings.depth.set(previous);
+            ty
+        };
+        let first = resolve(first);
+        let second = resolve(second);
         if first == DataType::Error || second == DataType::Error {
             return Some(Self::poison());
         }
@@ -1117,6 +1130,9 @@ impl Evaluator<'_> {
         match self.type_in(function.syntax()) {
             None => DataType::logic(),
             Some(ty) if ty == DataType::Error => ty,
+            Some(ty) if ty.is_integral() && declares_anonymous_return_type(function) => {
+                self.function_returns.bind(function, ty)
+            }
             Some(ty) if ty.is_integral() || ty.is_real() || ty == DataType::Void => ty,
             Some(ty) => {
                 self.error(
@@ -1127,6 +1143,20 @@ impl Evaluator<'_> {
             }
         }
     }
+}
+
+/// A named return type already shares its declaration's members. An inline
+/// declaration creates members while resolving the function's signature.
+fn declares_anonymous_return_type(function: &ast::FunctionDecl) -> bool {
+    let Some(ty) = function.syntax().child_node(SyntaxKind::DATA_TYPE) else {
+        return false;
+    };
+    ty.descendants().any(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::STRUCT_DECL | SyntaxKind::UNION_DECL | SyntaxKind::ENUM_DECL
+        )
+    })
 }
 
 /// Whether an element of a declaration is part of its type.
@@ -1332,20 +1362,25 @@ pub(super) fn bind_typedef(
 /// The type reference `type ( expression )` that stands as the operand
 /// `element` of a binary operator, through its grouping parentheses, when
 /// it is one (IEEE 1800-2017 §6.23).
-fn type_reference_in(element: &SyntaxElement) -> Option<SyntaxNode> {
+fn type_reference_in(
+    element: &SyntaxElement,
+    depths: std::ops::Range<u32>,
+) -> Result<Option<(SyntaxNode, u32)>, TextRange> {
     let SyntaxElement::Node(node) = element else {
-        return None;
+        return Ok(None);
     };
-    let mut inner = match Evaluator::unwrap(node) {
-        Unwrapped::Node(inner) => inner,
-        _ => return None,
-    };
-    while inner.kind() == SyntaxKind::PAREN_EXPR {
-        let parenthesis = ast::ParenExpr::cast(inner)?.inner()?;
-        inner = match Evaluator::unwrap(&parenthesis) {
-            Unwrapped::Node(inner) => inner,
-            _ => return None,
+    let mut node = node.clone();
+    for depth in depths {
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&node) else {
+            return Ok(None);
         };
+        if inner.kind() != SyntaxKind::PAREN_EXPR {
+            return Ok((inner.kind() == SyntaxKind::TYPE_EXPR).then_some((inner, depth + 1)));
+        }
+        let Some(expr) = ast::ParenExpr::from_syntax(inner).inner() else {
+            return Ok(None);
+        };
+        node = expr;
     }
-    (inner.kind() == SyntaxKind::TYPE_EXPR).then_some(inner)
+    Err(node.text_range())
 }

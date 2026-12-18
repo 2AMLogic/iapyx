@@ -1753,7 +1753,11 @@ const TYPE_COMPARISONS: Fixture = Fixture {
         if (type(k) == type(int)) r += 1; \
         if (type(m) != type(int)) r += 10; \
         if (type(i) == type(integer)) r += 100; \
-        return r; endfunction",
+        return r; endfunction \
+        function automatic struct packed { bit b; } fs(); return '0; endfunction \
+        function automatic struct packed { bit b; } gs(); return '0; endfunction \
+        function automatic union packed { bit b; } fu(); return '0; endfunction \
+        function automatic enum { E } fe(); return E; endfunction",
 };
 
 #[test]
@@ -1815,6 +1819,10 @@ fn type_reference_comparisons_match_verilator() {
         "$bits(type(i) == type(int))",
         "type(type(i) == type(int)) == type(bit)",
         "type(type(i) == type(int)) == type(logic)",
+        "type(fs()) == type(fs())",
+        "type(fu()) == type(fu())",
+        "type(fe()) == type(fe())",
+        "type(fs()) == type(gs())",
         "tc_fn()",
     ]
     .iter()

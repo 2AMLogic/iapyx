@@ -243,17 +243,7 @@ impl Evaluator<'_> {
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
-            self.diags.evaluation_limited = true;
-            if self.spendings.depth_reported.replace(true) {
-                return Self::poison();
-            }
-            return self.error(
-                node.text_range(),
-                format!(
-                    "the expression nests deeper than {} levels",
-                    self.options.max_depth
-                ),
-            );
+            return self.depth_error(node.text_range());
         }
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
@@ -263,6 +253,20 @@ impl Evaluator<'_> {
         };
         self.spendings.depth.set(depth);
         result
+    }
+
+    pub(super) fn depth_error(&mut self, range: TextRange) -> Evaluated {
+        self.diags.evaluation_limited = true;
+        if self.spendings.depth_reported.replace(true) {
+            return Self::poison();
+        }
+        self.error(
+            range,
+            format!(
+                "the expression nests deeper than {} levels",
+                self.options.max_depth
+            ),
+        )
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
