@@ -205,8 +205,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (§2.6.1). The size shall be a positive constant integer and the operand
   an integral value; each is an error where it is written. Both are read in
   a parameter initializer, a range bound, a generate condition, an instance
-  override, a defparam value and a probe; inside a constant function the
-  shared evaluator still types a size cast as unsigned. Icarus Verilog
+  override, a defparam value and a probe. A size cast also keeps its
+  operand's signedness inside a constant function. Icarus Verilog
   13.0 refuses a real operand, which Verilator 5.054 rounds, and
   elaboration follows Verilator. A `string` parameter given to `$signed`
   is refused by Icarus Verilog and read as 0 by Verilator, and
