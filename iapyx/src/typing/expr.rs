@@ -419,6 +419,43 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
+    /// Whether `node` is an unbased literal reached through grouping
+    /// parentheses and the context-determined unary `+`, `-` and `~` alone
+    /// (Table 5-22), which pass their context to the operand. The width is
+    /// decided by what the index is, not by how its first token is spelled.
+    fn is_unbased_in_context(node: &SyntaxNode) -> bool {
+        let mut node = node.clone();
+        for _ in 0..64 {
+            let Unwrapped::Node(inner) = Self::unwrap(&node) else {
+                return false;
+            };
+            node = inner;
+            match node.kind() {
+                SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node.clone()).inner() {
+                    Some(inner) => node = inner,
+                    None => return false,
+                },
+                SyntaxKind::UNARY_EXPR => {
+                    let unary = ast::UnaryExpr::from_syntax(node.clone());
+                    if !matches!(unary.op().unwrap_or_default(), "+" | "-" | "~") {
+                        return false;
+                    }
+                    match operands(&node).as_slice() {
+                        [SyntaxElement::Node(inner)] => node = inner.clone(),
+                        _ => return false,
+                    }
+                }
+                _ => {
+                    return node
+                        .first_token()
+                        .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
+                        && node.children_with_tokens().count() == 1;
+                }
+            }
+        }
+        false
+    }
+
     /// Reads the index of a string. `Str[index]` is equivalent to `getc`
     /// (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an `int`
     /// (§6.16.3): the index is cut to 32 signed bits before it is read, so
@@ -427,10 +464,7 @@ impl Evaluator<'_> {
     /// (`'1`) takes the width of that `int`; any other index is
     /// self-determined, as the index of a bit-select is (§11.6.1).
     fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
-        let unbased = node
-            .first_token()
-            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
-            && node.children_with_tokens().count() == 1;
+        let unbased = Self::is_unbased_in_context(node);
         let ctx = if unbased {
             Context {
                 width: Some(32),

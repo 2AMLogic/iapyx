@@ -11773,6 +11773,20 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[64'h0000_0001_xxxx_xxxx]", 0),
         ("S['1]", 0),
         ("S['0]", 97),
+        // Grouping and the context-determined unary operators pass the
+        // `int` width to the unbased literal, so `('1)` is as wide as `'1`.
+        ("S[('1)]", 0),
+        ("S[+'1]", 0),
+        ("S[+(+'1)]", 0),
+        ("S[-'1]", 98),
+        ("S[-('1)]", 98),
+        ("S[~'1]", 97),
+        // Recorded against Verilator 5.054, which prints 98 here: `~` passes
+        // the 32-bit context to its operand (Table 5-22), so this is -1.
+        ("S[~('0)]", 0),
+        ("{S, \"Q\"}[('1)]", 0),
+        ("{S, \"Q\"}[+'1]", 0),
+        ("S[1 ? '1 : '1]", 98),
         ("S[8'hff + 8'd2]", 98),
         ("S[8'd128 << 1]", 97),
         ("A[1][0]", 99),
@@ -11803,6 +11817,10 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
             "S.getc(64'hxxxx_xxxx_0000_0001)",
         ),
         ("S['1]", "S.getc('1)"),
+        ("S[('1)]", "S.getc(('1))"),
+        ("S[+'1]", "S.getc(+'1)"),
+        ("S[-'1]", "S.getc(-'1)"),
+        ("S[~'1]", "S.getc(~'1)"),
         ("H[2]", "H.getc(2)"),
     ] {
         assert_eq!(typed_sv(&scope, index), typed_sv(&scope, getc), "{index}");
