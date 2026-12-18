@@ -136,6 +136,15 @@ impl Evaluator<'_> {
         if cast_type == DataType::Error {
             return Self::poison();
         }
+        // A cast to `void` does without the value of its operand (IEEE
+        // 1800-2017 §6.24): the operand is read as it would be, and the
+        // cast gives no value, as a function declared `void` does.
+        if cast_type == DataType::Void {
+            if want {
+                self.value_of_node(&inner, SELF, true);
+            }
+            return Evaluated::new(DataType::Void, None);
+        }
         // Streaming an aggregate into another type is not read yet; it
         // would otherwise keep its aggregate value under the scalar type.
         if typed.ty.is_aggregate() {

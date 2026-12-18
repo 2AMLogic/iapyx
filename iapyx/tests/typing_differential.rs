@@ -2317,6 +2317,156 @@ fn string_and_enum_methods_match_verilator() {
     );
 }
 
+/// Constant functions that call a method of a string that writes the string
+/// it is called on, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` or
+/// `realtoa`, in the notation the pinned Verilator reads where a constant
+/// is needed (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Each returns
+/// what its string holds: its length and its first character. Icarus
+/// Verilog 13.0 reads none of the six, so Verilator 5.054 alone is the
+/// reference. A receiver behind a select, an element of an array or a
+/// member of a struct, and a `realtoa` of more than six significant
+/// digits, where Verilator 5.054 parts ways with the standard, are in
+/// `tests/typing_sv.rs` alone.
+const STRING_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int sw_putc(); string s = \"abc\"; s.putc(1, \"X\"); return s.len() * 10 + (s == \"aXc\"); endfunction \
+                function automatic int sw_putc_end(); string s = \"abc\"; s.putc(3, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_past(); string s = \"abc\"; s.putc(9, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_negative(); string s = \"abc\"; s.putc(-1, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_nul(); string s = \"abc\"; s.putc(1, 0); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_wrap(); string s = \"abc\"; s.putc(1, 321); return s.getc(1); endfunction \
+                function automatic int sw_putc_byte(); string s = \"abc\"; byte b = 67; s.putc(0, b); return s.getc(0); endfunction \
+                function automatic int sw_putc_real(); string s = \"abc\"; real r = 66.5; s.putc(0, r); return s.getc(0); endfunction \
+                function automatic int sw_putc_input(input string a, input int i); a.putc(i, \"G\"); return a.len() * 10 + (a == \"Gello\"); endfunction \
+                function automatic int sw_putc_arg(input string a); a.putc(1, \"Z\"); return a.len() * 10 + (a == \"hZllo\"); endfunction \
+                function automatic int sw_putc_twice(); string s = \"abc\"; s.putc(0, \"X\"); s.putc(2, \"Z\"); return (s == \"XbZ\") * 10 + s.len(); endfunction \
+                function automatic int sw_putc_empty(); string s; s.putc(0, \"X\"); return s.len() * 10 + (s == \"\"); endfunction \
+                function automatic int sw_putc_loop(); string s = \"    \"; int i; for (i = 0; i < 4; i++) s.putc(i, \"a\" + i); \
+                return (s == \"abcd\") * 10 + s.len(); endfunction \
+                function automatic int sw_void_itoa(); string s = \"keep\"; void'(s.itoa(7)); return s.len() * 10 + (s == \"7\"); endfunction \
+                function automatic int sw_itoa(); string s = \"keep\"; s.itoa(42); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_negative(); string s; s.itoa(-42); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_zero(); string s = \"keep\"; s.itoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_min(); string s; s.itoa(-2147483648); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_max(); string s; s.itoa(2147483647); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_long(); string s; longint n = 64'h1_0000_0005; s.itoa(n); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_real(); string s; s.itoa(2.5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_input(input int v); string s; s.itoa(v); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa(); string s; s.hextoa(255); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_zero(); string s = \"keep\"; s.hextoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_negative(); string s; s.hextoa(-1); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_wide(); string s; s.hextoa(65535); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa(); string s; s.octtoa(8); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa_zero(); string s = \"keep\"; s.octtoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa_negative(); string s; s.octtoa(-8); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa(); string s; s.bintoa(5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa_zero(); string s = \"keep\"; s.bintoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa_negative(); string s; s.bintoa(-2); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa(); string s; s.realtoa(3.5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_neg(); string s; s.realtoa(-0.25); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_tenth(); string s; s.realtoa(0.1); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_zero(); string s = \"keep\"; s.realtoa(0.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_one(); string s = \"keep\"; s.realtoa(1.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_big(); string s; s.realtoa(1.0e10); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_small(); string s; s.realtoa(-1.5e-7); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_million(); string s; s.realtoa(1000000.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_lakh(); string s; s.realtoa(100000.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_real(input real r); string s; s.realtoa(r); return s.len() * 100 + s.getc(0); endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_WRITES`].
+fn string_write_cases() -> Vec<Case> {
+    [
+        "sw_putc()",
+        "sw_putc_end()",
+        "sw_putc_past()",
+        "sw_putc_negative()",
+        "sw_putc_nul()",
+        "sw_putc_wrap()",
+        "sw_putc_byte()",
+        "sw_putc_real()",
+        "sw_putc_input(\"hello\", 0)",
+        "sw_putc_input(\"hello\", 4)",
+        "sw_putc_input(\"hello\", 5)",
+        "sw_putc_arg(\"hello\")",
+        "sw_putc_twice()",
+        "sw_putc_empty()",
+        "sw_putc_loop()",
+        "sw_void_itoa()",
+        "sw_itoa()",
+        "sw_itoa_negative()",
+        "sw_itoa_zero()",
+        "sw_itoa_min()",
+        "sw_itoa_max()",
+        "sw_itoa_long()",
+        "sw_itoa_real()",
+        "sw_itoa_input(1000)",
+        "sw_itoa_input(-7)",
+        "sw_hextoa()",
+        "sw_hextoa_zero()",
+        "sw_hextoa_negative()",
+        "sw_hextoa_wide()",
+        "sw_octtoa()",
+        "sw_octtoa_zero()",
+        "sw_octtoa_negative()",
+        "sw_bintoa()",
+        "sw_bintoa_zero()",
+        "sw_bintoa_negative()",
+        "sw_realtoa()",
+        "sw_realtoa_neg()",
+        "sw_realtoa_tenth()",
+        "sw_realtoa_zero()",
+        "sw_realtoa_one()",
+        "sw_realtoa_big()",
+        "sw_realtoa_small()",
+        "sw_realtoa_million()",
+        "sw_realtoa_lakh()",
+        "sw_realtoa_real(0.5)",
+        "sw_realtoa_real(2.25)",
+        "sw_realtoa_real(-12.5)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// The methods of a string that write it give the string it is called on
+/// the text the standard gives (IEEE 1800-2017 §6.16.2, §6.16.11 to
+/// §6.16.15). Icarus Verilog 13.0 reads none of them, so the calls of
+/// [`STRING_WRITES`] are compared with Verilator 5.054 alone.
+#[test]
+fn string_methods_that_write_their_string_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads none of the methods of a string that write it",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringwrites");
+    let cases = string_write_cases();
+    let source = module(&STRING_WRITES, &cases);
+    let output = run_verilator(&dir, "stringwrites", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_WRITES, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the methods of a string that write it, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 /// The declarations the calls of `$clog2` with a real operand stand on.
 const REAL_CLOG2: Fixture = Fixture {
     language: Language::SystemVerilog,

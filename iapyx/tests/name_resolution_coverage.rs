@@ -119,7 +119,7 @@ fn every_row_names_a_status_a_test_and_its_reader() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert_eq!(counts, [13, 11, 2], "update the totals under the table");
+    assert_eq!(counts, [13, 12, 2], "update the totals under the table");
 
     let totals = format!(
         "{} rows: {} done, {} partial, {} not started.",
