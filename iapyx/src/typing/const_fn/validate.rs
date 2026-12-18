@@ -126,6 +126,10 @@ pub(super) fn body(
         }
         let start = pending.len();
         match node.kind() {
+            TYPE_EXPR => pending.extend(
+                node.children()
+                    .map(|child| Visit::Node(child, Access::Type)),
+            ),
             FOREACH_STMT => {
                 // The loop variables are variables of the body alone. Visits
                 // pushed here run in the order pushed, all before the body

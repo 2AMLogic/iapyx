@@ -178,6 +178,9 @@ pub struct Evaluator<'a> {
     /// A runtime system call can supply a variable slice base. A called
     /// function checks its own declarations and body in a fresh scope.
     pub(super) probing_slice_base: bool,
+    /// Inside the operand of a type reference (§6.23), hierarchical names
+    /// and selections from dynamic objects are illegal even in a type query.
+    pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
     pub(crate) options: Options,
@@ -199,6 +202,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_slice_base: false,
+            in_type_reference: false,
             diags,
             spendings: Rc::new(Spendings::default()),
             options,
@@ -306,6 +310,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_slice_base: false,
+            in_type_reference: false,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
             options: self.options,
