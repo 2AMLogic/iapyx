@@ -10509,7 +10509,7 @@ fn string_parameters() {
     // A relational comparison reads the same operands as strings
     // (`strings_compare_in_lexicographic_order`).
     assert_eq!(eval_sv(&scope, "S < U"), bit_value(true));
-    assert_eq!(typed_sv(&scope, "S >= U"), DataType::logic());
+    assert_eq!(typed_sv(&scope, "S >= U"), DataType::bit());
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         typed_sv_diags(&scope, "S + 1", &mut diagnostics),
@@ -13260,8 +13260,8 @@ fn a_string_replication_can_produce_an_empty_string() {
 /// (IEEE 1800-2017 §6.16, §11.4.4): at the first byte where they differ the
 /// smaller byte is less, and a string that is a prefix of the other is
 /// less. A string literal beside a string is a string, and a byte of it
-/// that is 0 gives no character. The result is one bit of a four-state
-/// type, as it is for `==`. Icarus Verilog 13.0 compares the characters as
+/// that is 0 gives no character. The result is a two-state `bit`.
+/// Icarus Verilog 13.0 compares the characters as
 /// vectors of one width, and reads `"ab" < "b"` as 0; Verilator 5.054 and
 /// the standard read 1.
 #[test]
@@ -13271,7 +13271,7 @@ fn strings_compare_in_lexicographic_order() {
          localparam string E = \"\"; localparam string Same = \"ab\"; localparam string Big = \"B\"; \
          localparam string Low = \"a \"; localparam string Inner = \"a\\0b\"; localparam R = S < \"b\";",
     );
-    let one_bit = DataType::logic();
+    let one_bit = DataType::bit();
     for (text, expected) in [
         ("S < U", true),
         ("S <= U", true),
@@ -13337,6 +13337,13 @@ fn strings_compare_in_lexicographic_order() {
     // One bit, as a parameter with no written type shows, and an operand
     // of the logical operators.
     assert_eq!(eval_sv(&scope, "$bits(R)").to_i128(), Some(1));
+    for (text, expected) in [
+        ("type(R) == type(bit)", true),
+        ("type(S < T) == type(bit)", true),
+        ("type(S < T) == type(logic)", false),
+    ] {
+        assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
+    }
     assert_eq!(eval_sv(&scope, "(S < U) && (U > T)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "(U < S) || (E < S)"), bit_value(true));
     // Two literals alone are the unsigned constants they stand for (IEEE
@@ -13347,62 +13354,61 @@ fn strings_compare_in_lexicographic_order() {
     assert_eq!(eval_sv(&scope, "\"ab\" < \"abd\""), bit_value(true));
 }
 
-/// A string and an integral value compare as strings with `<`, `<=`, `>`
-/// and `>=`, as they do with `==` and `!=` (IEEE 1800-2017 §6.16): the
-/// integral operand takes the conversion an assignment to a string gives
-/// it, a byte that is 0 giving no character. The comparison is typed on a
-/// variable that has no value, and a real operand beside a string is an
-/// error at the comparison, as it is for `==`. Icarus Verilog 13.0 compares
-/// the characters as vectors, and reads `"ab" < 8'h63` as 0.
+/// Table 6-9 permits ordering two string expressions or a string
+/// expression with a string literal. Numeric operands require conversion
+/// to string before ordering. The existing string equality rule still
+/// accepts integral operands.
 #[test]
-fn a_string_and_an_integral_value_compare_as_strings() {
+fn string_ordering_requires_strings_or_string_literals() {
     let scope = scope_of_sv(
-        "localparam string S = \"ab\"; localparam string E = \"\"; localparam int N = 99; \
-         int n; real r;",
+        "localparam string S = \"ab\"; localparam int N = 99; int n; real r; string v;",
     );
+    for operator in ["<", "<=", ">", ">="] {
+        for other in ["8'h63", "65", "N", "n", "1.5", "r"] {
+            for text in [
+                format!("S {operator} {other}"),
+                format!("{other} {operator} S"),
+            ] {
+                let mut diagnostics = Diagnostics::new();
+                assert_eq!(
+                    typed_sv_diags(&scope, &text, &mut diagnostics),
+                    DataType::Error,
+                    "{text}"
+                );
+                assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+                let [error] = diagnostics.errors() else {
+                    panic!("{text}: {diagnostics:?}")
+                };
+                assert!(
+                    error.message.contains("needs integral or real operands"),
+                    "{text}"
+                );
+            }
+        }
+        for text in [format!("S {operator} v"), format!("v {operator} \"b\"")] {
+            assert_eq!(typed_sv(&scope, &text), DataType::bit(), "{text}");
+            assert_eq!(
+                eval_sv(&scope, &format!("type({text}) == type(bit)")),
+                bit_value(true),
+                "{text}"
+            );
+        }
+    }
     for (text, expected) in [
-        ("S < 8'h63", true),
-        ("S > 8'h63", false),
-        ("8'h63 > S", true),
-        ("S < N", true),
-        ("S < 16'h6200", true),
-        ("S < 32'h616200", false),
-        ("S > 32'h616200", false),
-        ("S <= 32'h616200", true),
-        ("E < 8'h63", true),
-        ("E < 8'h00", false),
-        ("E <= 8'h00", true),
-        ("S > 32'sd1", true),
-        ("S < 65", false),
-        ("S > 65", true),
+        ("S < string'(8'h63)", true),
+        ("string'(8'h63) > S", true),
+        ("S <= string'(32'h616200)", true),
+        ("S == 16'h6162", true),
+        ("8'h63 != S", true),
     ] {
-        assert_eq!(typed_sv(&scope, text), DataType::logic(), "{text}");
         assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
     }
-    // Typed on a variable that has no value, the comparison is one bit.
-    for text in ["S < n", "n >= S"] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::logic(),
-            "{text}"
-        );
-        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
-    }
-    for text in ["S < 1.5", "1.5 >= S"] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::Error,
-            "{text}"
-        );
-        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
-        let [error] = diagnostics.errors() else {
-            panic!("{text}: {diagnostics:?}")
-        };
-        assert!(
-            error.message.contains("needs integral or real operands"),
-            "{text}"
+
+    for expr in ["a < 8'h63", "8'h63 > a", "a <= n", "n >= a"] {
+        one_error_at(
+            &format!("function automatic bit f(input string a, input int n); return {expr}; endfunction localparam T = f(\"ab\", 99);"),
+            expr,
+            "needs integral or real operands",
         );
     }
 }
@@ -13455,7 +13461,7 @@ fn strings_compare_in_a_constant_function() {
          function automatic int sr_element(); string names[2]; names[0] = \"ab\"; names[1] = \"abc\"; \
          return names[0] < names[1]; endfunction \
          function automatic int sr_literal(input string a); return a < \"b\"; endfunction \
-         function automatic int sr_integral(input string a); return a < 8'h63; endfunction \
+         function automatic int sr_converted(input string a); return a < string'(8'h63); endfunction \
          function automatic int sr_grow(input string a); string s; s = a; s = {s, \"c\"}; \
          return s >= \"abc\"; endfunction",
     );
@@ -13478,7 +13484,7 @@ fn strings_compare_in_a_constant_function() {
         ("sr_member()", 1),
         ("sr_element()", 1),
         ("sr_literal(S)", 1),
-        ("sr_integral(S)", 1),
+        ("sr_converted(S)", 1),
         ("sr_grow(S)", 1),
     ] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");

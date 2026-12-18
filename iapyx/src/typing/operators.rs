@@ -597,11 +597,11 @@ impl Evaluator<'_> {
     /// `< <= > >= == != === !== ==? !=?`: one bit, from operands evaluated
     /// at the width of the wider one, outside the context (Table 5-22: one
     /// bit). The bit is `bit` when each operand is of a two-state type, and
-    /// `logic` otherwise, as it is for a real or a string operand. Two
-    /// strings, or a string and an integral value, compare as strings: by
-    /// their characters with `==` and `!=`, and in lexicographic order with
-    /// `<`, `<=`, `>` and `>=`, the order the sign of `compare` gives
-    /// (§6.16.6).
+    /// `logic` otherwise, as it is for a real operand. String equality
+    /// accepts two strings or a string and an integral value. String
+    /// ordering accepts two strings or a string and a string literal
+    /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
+    /// order whose sign `compare` gives (§6.16.6).
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -617,19 +617,17 @@ impl Evaluator<'_> {
         }
         let left_string = *first == DataType::String;
         let right_string = *second == DataType::String;
-        if matches!(
+        let string_order = matches!(
             kind,
-            SyntaxKind::LT
-                | SyntaxKind::LE
-                | SyntaxKind::GT
-                | SyntaxKind::GE
-                | SyntaxKind::EQ2
-                | SyntaxKind::NE
-        ) && ((left_string && (right_string || second.is_integral()))
-            || (right_string && first.is_integral()))
-        {
+            SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
+        ) && ((left_string && (right_string || is_string_literal(rhs)))
+            || (right_string && is_string_literal(lhs)));
+        let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
+            && ((left_string && (right_string || second.is_integral()))
+                || (right_string && first.is_integral()));
+        if string_order || string_equality {
             if !want {
-                return flag(None, false);
+                return flag(None, string_order);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
@@ -649,7 +647,7 @@ impl Evaluator<'_> {
                 }
                 _ => None,
             };
-            return flag(value, false);
+            return flag(value, string_order);
         }
         if !numeric(first) || !numeric(second) {
             return self.error(

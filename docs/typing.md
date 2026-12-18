@@ -63,11 +63,13 @@ for an index outside the string. The result initializes a string and
 compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
-a vector. Two strings, or a string and an integral value, compare as
-strings (IEEE 1800-2017 §6.16): `==` and `!=` by their characters, and
-`<`, `<=`, `>` and `>=` in lexicographic order, where at the first byte
-that differs the smaller byte is less and a string that is a prefix of
-the other is less.
+a vector. Two strings, or a string and an integral value, compare by
+their characters with `==` and `!=`. Ordering with `<`, `<=`, `>` and
+`>=` takes two strings, or a string and a string literal (IEEE 1800-2017
+§6.16, Table 6-9), and returns a two-state `bit`. At the first byte that
+differs the smaller byte is less, and a string that is a prefix of the
+other is less. Numeric operands require conversion to string before
+ordering.
 
 Three things the differential run settled, and the code follows:
 

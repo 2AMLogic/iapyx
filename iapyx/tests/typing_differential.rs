@@ -2644,10 +2644,9 @@ fn string_concatenations_in_constant_functions_match_verilator() {
 
 /// Parameter initializers that compare two strings with `<`, `<=`, `>` and
 /// `>=` (IEEE 1800-2017 §6.16, §11.4.4), written by both references. Icarus
-/// Verilog 13.0 compares the characters as vectors of one width, which
-/// reads the same as the lexicographic order while the two sides have as
-/// many characters; it aborts on an assertion where two literals of
-/// different widths are compared.
+/// Verilog 13.0 compares the characters as vectors of one width. These
+/// cases are ones where that comparison agrees with lexicographic order,
+/// including some strings of different lengths.
 const STRING_RELATIONS: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations: "localparam string ra = \"ab\"; localparam string rb = \"B\"; \
@@ -2655,8 +2654,8 @@ const STRING_RELATIONS: Fixture = Fixture {
     functions: "",
 };
 
-/// The comparisons of strings of [`STRING_RELATIONS`], each with two sides
-/// of as many characters.
+/// The comparisons of strings of [`STRING_RELATIONS`] on which both
+/// references agree.
 fn string_relation_cases() -> Vec<Case> {
     cases_of(&[
         "ra <= \"ab\"",
@@ -2728,11 +2727,11 @@ fn string_relations_match_both_references() {
 
 /// Parameter initializers that compare strings in the order IEEE 1800-2017
 /// §6.16 gives them (§11.4.4): a prefix is less, the empty string is less
-/// than any other, a byte that is 0 gives no character, and an integral
-/// operand takes the conversion to a string. Icarus Verilog 13.0 compares
-/// the characters as vectors of one width, which is not that order where
-/// the two sides differ in length; the standard decides, and Verilator
-/// 5.054 alone is the reference.
+/// than any other, and a byte that is 0 gives no character. Numeric
+/// values are explicitly converted to strings before ordering (Table
+/// 6-9). Icarus Verilog 13.0 compares the characters as vectors of one
+/// width, which can differ from lexicographic order; Verilator 5.054
+/// alone is the reference.
 const STRING_ORDERS: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations:
@@ -2762,17 +2761,22 @@ fn string_order_cases() -> Vec<Case> {
         "oa < \"ab\\0\"",
         "\"a\\0\" < oa",
         "oa < \"b\\0\"",
-        "oa < 8'h63",
-        "oa > 8'h63",
-        "oa < on",
-        "oa < 16'h6200",
-        "oa <= 32'h616200",
-        "oa > 32'h616200",
-        "ob < 8'h63",
-        "ob <= 8'h00",
-        "oa > 32'sd1",
-        "oa < 65",
-        "oa > 65",
+        "oa < string'(8'h63)",
+        "oa > string'(8'h63)",
+        "oa < string'(on)",
+        "oa < string'(16'h6200)",
+        "oa <= string'(32'h616200)",
+        "oa > string'(32'h616200)",
+        "ob < string'(8'h63)",
+        "ob <= string'(8'h00)",
+        "oa > string'(32'sd1)",
+        "oa < string'(65)",
+        "oa > string'(65)",
+        "type(oa < ob) == type(bit)",
+        "type(oa <= ob) == type(bit)",
+        "type(oa > ob) == type(bit)",
+        "type(oa >= ob) == type(bit)",
+        "type(oa < ob) == type(logic)",
     ])
 }
 
@@ -2825,7 +2829,7 @@ const STRING_ORDER_FUNCTIONS: Fixture = Fixture {
          function automatic int so_member(); so_item_t it; it.name = \"b\"; return it.name >= \"b\"; endfunction \
          function automatic int so_element(); string names[2]; names[0] = \"ab\"; names[1] = \"abc\"; \
          return names[0] < names[1]; endfunction \
-         function automatic int so_integral(input string a); return a < 8'h63; endfunction \
+         function automatic int so_converted(input string a); return a < string'(8'h63); endfunction \
          function automatic int so_order(input string a, input string b); \
          return (a < b) * 100 + (a <= b) * 10 + (a > b); endfunction \
          function automatic int so_grow(input string a); string s; s = a; s = {s, \"c\"}; \
@@ -2851,7 +2855,7 @@ fn string_order_function_cases() -> Vec<Case> {
         "so_loop()",
         "so_member()",
         "so_element()",
-        "so_integral(sa)",
+        "so_converted(sa)",
         "so_order(sa, sa)",
         "so_order(sa, \"abc\")",
         "so_order(\"abc\", sa)",
