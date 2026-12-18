@@ -44,6 +44,9 @@ impl Evaluator<'_> {
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let Some(function) = self.scope.function(&names) {
+            if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {
+                return error;
+            }
             return self.call_function(call, &function, want);
         }
         match self.scope.lookup(&names) {
@@ -72,13 +75,17 @@ impl Evaluator<'_> {
                     Some(prefix) => {
                         self.unsupported(node.text_range(), format!("a method call on `{prefix}`"))
                     }
-                    None => self.error(
-                        node.text_range(),
-                        format!(
-                            "`{}` is not a function this scope knows",
-                            segments.join(".")
-                        ),
-                    ),
+                    None => self
+                        .hierarchical_type_reference(callee.syntax())
+                        .unwrap_or_else(|| {
+                            self.error(
+                                node.text_range(),
+                                format!(
+                                    "`{}` is not a function this scope knows",
+                                    segments.join(".")
+                                ),
+                            )
+                        }),
                 }
             }
         }

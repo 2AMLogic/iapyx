@@ -608,14 +608,8 @@ impl<'s> Parser<'s> {
         let mark = self.start(TYPE_EXPR);
         self.expect(KW_type);
         self.expect(LPAREN);
-        if self.sv_at_data_type() && matches!(self.nth(1), LBRACKET | RPAREN) {
-            // `type(logic [11:0])`: a data type, where a type is expected.
-            let data_type = self.start(DATA_TYPE);
-            self.sv_data_type();
-            self.complete(data_type);
-        } else {
-            self.expr();
-        }
+        // A parameter actual likewise accepts either a data type or an expression.
+        self.param_value();
         self.expect(RPAREN);
         self.complete(mark);
     }

@@ -1657,6 +1657,53 @@ fn foreach_loops_of_several_dimensions_match_verilator() {
 }
 
 #[test]
+fn type_reference_declarations_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse type references",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "bit signed [2:6] sample; logic signed [7:0] offset; int i; typedef type(sample) sample_t; \
+            localparam sample_t P = '1; localparam type(sample + offset) S = 250; \
+            typedef struct packed { logic [4:1] tag; byte v; } rec_t; rec_t data[3:5]; \
+            var type(data) other; var type(data[i].tag) tag_copy; \
+            localparam type T = type(logic signed [6:2]); T t;",
+        functions: "",
+    };
+    let cases: Vec<_> = [
+        "P",
+        "S",
+        "$bits(P)",
+        "$left(P)",
+        "$right(P)",
+        "$left(other)",
+        "$right(other)",
+        "$bits(tag_copy)",
+        "$left(tag_copy)",
+        "$right(tag_copy)",
+        "$left(t)",
+        "$right(t)",
+        "type(sample)'(63)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, &text)| Case {
+        id,
+        text: text.to_owned(),
+    })
+    .collect();
+    let dir = Scratch::new("type-reference");
+    let source = module(&fixture, &cases);
+    let output = run_verilator(&dir, "type_reference", &source);
+    let (mismatches, count) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
 fn constant_expressions_match_icarus_verilog() {
     if !have_reference(
         "iverilog",
