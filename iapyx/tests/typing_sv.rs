@@ -13496,14 +13496,14 @@ fn string_relations_accept_literals_and_reject_integral_expressions() {
 
 #[test]
 fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
-    let scope = scope_of_sv("localparam string S = \"ab\"; string v; int n; byte unsigned b;");
+    let scope = scope_of_sv("localparam string S = \"ab\"; string v; int n; byte b;");
     let byte_type = typed_sv(&scope, "b");
     assert_eq!(typed_sv(&scope, "{v, \"Q\"}[n]"), byte_type);
     assert_eq!(typed_sv(&scope, "{n{\"Q\"}}[n]"), byte_type);
     for (text, expected) in [
         ("{S, \"Q\"}[0]", 97),
         ("{S, \"Q\"}[1]", 98),
-        ("{S, 8'hff}[2]", 255),
+        ("{S, 8'hff}[2]", -1),
         ("{2{S}}[2]", 97),
         ("{S, \"Q\"}[3]", 0),
         ("{2{S}}[-1]", 0),
@@ -13513,7 +13513,7 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
         assert_eq!(typed_sv(&scope, text), byte_type, "{text}");
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
-    assert_eq!(eval_sv(&scope, "int'({S, 8'hff}[2])").to_i128(), Some(255));
+    assert_eq!(eval_sv(&scope, "int'({S, 8'hff}[2])").to_i128(), Some(-1));
     one_error_at(
         "localparam string S = \"ab\"; localparam V = {2{S}}[1.5];",
         "1.5",
@@ -13524,4 +13524,69 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
         "[0+:1]",
         "`string` has no bits to select",
     );
+}
+
+/// A byte read from a string is a `byte` through both spellings, `getc`
+/// (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
+/// replication (§6.16, Table 6-9), and `byte` is signed (§6.11.1, Table
+/// 6-8): a byte at or above 0x80 reads negative, and a wider type takes it
+/// extended with ones (§6.11.2). A byte below 0x80 and an index outside
+/// the string read as they do of an unsigned byte. Verilator 5.054 reads
+/// both spellings unsigned, which
+/// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
+/// records.
+#[test]
+fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string H = 24'h6162ff; localparam string A = 24'h6180fe; \
+         localparam string X = \"\\377\"; string v; int n; \
+         function automatic int sb_wide(input string s, input int i); int c; c = s.getc(i); return c; endfunction \
+         function automatic int sb_narrow(input string s, input int i); byte c; c = s.getc(i); return c; endfunction",
+    );
+    let byte = vector(ElementType::Byte, Sign::Signed, &[]);
+    for (text, expected) in [
+        ("H.getc(2)", -1),
+        ("X.getc(0)", -1),
+        ("{S, 8'hff}[2]", -1),
+        ("{2{H}}[5]", -1),
+        ("A.getc(2)", -2),
+        ("{S, 8'hfe}[2]", -2),
+        ("A.getc(1)", -128),
+        ("{S, 8'h80}[2]", -128),
+        ("H.getc(0)", 97),
+        ("{S, 8'hff}[0]", 97),
+        ("H.getc(1)", 98),
+        ("{S, 8'hff}[1]", 98),
+        ("H.getc(3)", 0),
+        ("{S, 8'hff}[3]", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, text), byte, "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for text in ["v.getc(n)", "{v, 8'hff}[n]", "{n{H}}[n]"] {
+        assert_eq!(typed_sv(&scope, text), byte, "{text}");
+    }
+    for (text, expected) in [
+        ("int'(H.getc(2))", -1),
+        ("int'({S, 8'hff}[2])", -1),
+        ("A.getc(1) + 0", -128),
+        ("sb_wide(H, 2)", -1),
+        ("sb_narrow(H, 2)", -1),
+        ("sb_wide(A, 1)", -128),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for text in ["H.getc(2)", "{S, 8'hff}[2]"] {
+        assert_eq!(eval_sv(&scope, &format!("{text} < 0")), bit_value(true));
+        assert_eq!(
+            hex(&eval_in_sv(&scope, text, "logic [11:0] w")),
+            "12'hfff",
+            "{text}"
+        );
+        assert_eq!(
+            eval_in_sv(&scope, text, "int unsigned u").to_u128(),
+            Some(0xffff_ffff),
+            "{text}"
+        );
+    }
 }

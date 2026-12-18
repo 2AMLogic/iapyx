@@ -2813,6 +2813,151 @@ fn string_concatenations_in_constant_functions_match_verilator() {
     );
 }
 
+/// A byte of a string at or above 0x80, read through both spellings,
+/// `getc` (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
+/// replication (§6.16, Table 6-9). The standard gives `getc` as
+/// `function byte getc(int i)`, the index as returning a byte, and `byte`
+/// as signed (§6.11.1), so this crate reads `0xff` as -1, extended with
+/// ones where a wider type takes it (§6.11.2). Verilator 5.054 reads both
+/// spellings as unsigned, 255, so a call that gives such a byte is not
+/// compared for equality: what each prints for it is recorded. A byte below
+/// 0x80, an index outside the string, the byte cast to `byte` and a `getc`
+/// a constant function stores in a `byte` read the same in both, and are
+/// compared. Icarus Verilog 13.0 does not read the fixture: it refuses the
+/// integral initializer of a string parameter (`The expression '24'd6382335'
+/// cannot be implicitly cast to the target type.`), reads no method of a
+/// string but `len` (`Unknown or unsupport string method: getc`), and
+/// reads no select after a concatenation (a syntax error).
+const STRING_BYTES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string bs = \"ab\"; localparam string bh = 24'h6162ff;",
+    functions: "function automatic int sb_byte(input string s, input int i); byte c; c = s.getc(i); return c; endfunction",
+};
+
+/// The calls of [`STRING_BYTES`]: those Verilator 5.054 reads as this crate
+/// does, and those whose byte is at or above 0x80 as the call gives it,
+/// each with what Verilator 5.054 prints for it and what this crate prints:
+/// `$bits(R)`, `R < 0` and `R` of the call in the type it gives, then `C`
+/// and `S` as a 12-bit unsigned and a 20-bit signed target take it.
+/// Verilator extends the byte with zeros, this crate, as `byte` is signed,
+/// with its sign bit.
+fn string_byte_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) {
+    let mut id = 0;
+    let mut case = |text: &str| {
+        let case = Case {
+            id,
+            text: text.to_string(),
+        };
+        id += 1;
+        case
+    };
+    let unsigned = "8 0 11111111 12 000011111111 20 00000000000011111111";
+    let signed = "8 1 11111111 12 111111111111 20 11111111111111111111";
+    let wide_unsigned =
+        "32 0 00000000000000000000000011111111 12 000011111111 20 00000000000011111111";
+    let wide_signed =
+        "32 1 11111111111111111111111111111111 12 111111111111 20 11111111111111111111";
+    let alike = [
+        "bh.getc(0)",
+        "{bs, 8'hff}[1]",
+        "bh.getc(3)",
+        "{bs, 8'hff}[3]",
+        "byte'(bh.getc(2))",
+        "byte'({bs, 8'hff}[2])",
+        "sb_byte(bh, 2)",
+    ]
+    .into_iter()
+    .map(&mut case)
+    .collect();
+    let recorded = [
+        ("bh.getc(2)", unsigned, signed),
+        ("{bs, 8'hff}[2]", unsigned, signed),
+        ("{2{bh}}[5]", unsigned, signed),
+        (
+            "{bs, 8'h80}[2]",
+            "8 0 10000000 12 000010000000 20 00000000000010000000",
+            "8 1 10000000 12 111110000000 20 11111111111110000000",
+        ),
+        ("int'(bh.getc(2))", wide_unsigned, wide_signed),
+        ("int'({bs, 8'hff}[2])", wide_unsigned, wide_signed),
+        (
+            "bh.getc(2) < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+        (
+            "{bs, 8'hff}[2] < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+    ]
+    .into_iter()
+    .map(|(text, verilator, here)| (case(text), verilator, here))
+    .collect();
+    (alike, recorded)
+}
+
+/// A byte of a string at or above 0x80 is a signed `byte` in this crate
+/// and an unsigned one in Verilator 5.054 (IEEE 1800-2017 §6.16.3, §6.16
+/// Table 6-9, §6.11.1). The calls Verilator reads alike are compared with
+/// it; for each of the others what Verilator prints is asserted as
+/// measured, and what this crate prints as the standard reads it, so the
+/// disagreement is recorded and a change on either side is seen.
+#[test]
+fn a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not read a byte of a string: it has no `getc` and no \
+         select after a concatenation, so Verilator alone is the reference",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringbytes");
+    let (alike, recorded) = string_byte_cases();
+    let mut cases = alike.clone();
+    cases.extend(recorded.iter().map(|(case, _, _)| case.clone()));
+    let source = module(&STRING_BYTES, &cases);
+    let output = run_verilator(&dir, "stringbytes", &source);
+    let (mut problems, comparisons) =
+        compare("verilator", &STRING_BYTES, &alike, &source, &output, true);
+    let (scope, expressions, _) = read_module(&source, STRING_BYTES.language);
+    let seen = parse_output(&output);
+    for (case, verilator, here) in &recorded {
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut Diagnostics::new()),
+            &expressions,
+            case,
+        );
+        if own.as_deref() != Some(*here) {
+            problems.push(format!(
+                "case {} `{}`: this crate prints {own:?}, not `{here}` as the standard reads it",
+                case.id, case.text
+            ));
+        }
+        let printed = seen.get(&case.id);
+        if printed.map(String::as_str) != Some(*verilator) {
+            problems.push(format!(
+                "case {} `{}`: Verilator prints {printed:?}, not `{verilator}` as measured on 5.054",
+                case.id, case.text
+            ));
+        }
+    }
+    eprintln!(
+        "{comparisons} comparisons of a byte of a string read alike, {} recorded where Verilator \
+         reads it unsigned, {} problems",
+        recorded.len(),
+        problems.len()
+    );
+    for problem in problems.iter().take(25) {
+        eprintln!("{problem}");
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems against Verilator: {problems:?}",
+        problems.len()
+    );
+}
+
 /// The declarations the calls of `$clog2` with a real operand stand on.
 const REAL_CLOG2: Fixture = Fixture {
     language: Language::SystemVerilog,
