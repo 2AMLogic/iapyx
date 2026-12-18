@@ -59,12 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
-    Probe {
-        section: "§20.9",
-        construct: "$countbits",
-        source: "localparam int N = $countbits(8'hA5, 1'b1);",
-    },
+const PROBES: [Probe; 25] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",

@@ -5776,6 +5776,352 @@ endmodule"#,
     assert_eq!(unsupported, ["S", "A"]);
 }
 
+/// `$countbits` counts the bits of a value that have one of the values its
+/// control bits name, `'0`, `'1`, `'x` and `'z`; a control bit written
+/// wider is read by its least significant bit (IEEE 1800-2017 §20.9).
+#[test]
+fn countbits_counts_the_bits_its_control_bits_name() {
+    let found = systemverilog(
+        r#"module leaf #(parameter [129:0] V = 0);
+  localparam ONE = 1;
+  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z);
+  localparam KNOWN = $countbits(V, '0, '1), ALL = $countbits(V, '0, '1, 'x, 'z), TWICE = $countbits(V, '1, '1, '1);
+  localparam SIZED = $countbits(V, 1'b1), WIDE = $countbits(V, 32'd1), BY_NAME = $countbits(V, ONE);
+  localparam MIXED = $countbits(V, ONE - 1, 'x), UPPER = $countbits(V, 4'bxxx1), TEXT = $countbits("A", '1);
+endmodule
+module top;
+  leaf #({1'b1, 125'b0, 4'b1001}) ones();
+  leaf #({129'b0, 1'bx}) unknown();
+  leaf #({129'b0, 1'bz}) high_impedance();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let parameter = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        _ => panic!("{path} is not a parameter"),
+    };
+    for (instance, expected) in [
+        // Three ones, 127 zeros and no unknown bit.
+        ("ones", [3, 127, 0, 0, 130, 130, 3, 3, 3, 3, 127, 3, 2]),
+        // One `x`, 129 zeros and no one.
+        ("unknown", [0, 129, 1, 0, 129, 130, 0, 0, 0, 0, 130, 0, 2]),
+        // One `z`, 129 zeros and no one.
+        (
+            "high_impedance",
+            [0, 129, 0, 1, 129, 130, 0, 0, 0, 0, 129, 0, 2],
+        ),
+    ] {
+        for (name, value) in [
+            "N", "O", "X", "Z", "KNOWN", "ALL", "TWICE", "SIZED", "WIDE", "BY_NAME", "MIXED",
+            "UPPER", "TEXT",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                parameter(&format!("top.{instance}.{name}")),
+                Some(Const::int(value, 32, true)),
+                "top.{instance}.{name}"
+            );
+        }
+    }
+}
+
+/// The result of `$countbits` is an `int`: 32 bits, signed (IEEE 1800-2017
+/// §20.9), read where a constant is: a range bound, a generate condition
+/// and an instance's local parameter under an override and a defparam.
+#[test]
+fn countbits_is_an_int_read_in_a_range_a_condition_and_an_override() {
+    let found = systemverilog(
+        r#"module leaf #(parameter [7:0] V = 0);
+  localparam N = $countbits(V, '1, 'x);
+  if ($countbits(V, 'z)) begin : unknown initial $display("%m"); end
+endmodule
+module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam N = $countbits(U, '1), WIDE = $countbits({U, U}, '0, 'x);
+  wire [$countbits(U, '1)-1:0] w;
+  wire [$countbits(U, '1, 'x)-1:0] x;
+  if ($countbits(U, 'x, 'z) == 2) begin : two_unknown leaf u(); end
+  leaf a();
+  leaf #({7'b0, 1'bz}) z();
+  defparam a.V = {8{1'b1}};
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [("N", 3), ("WIDE", 8)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 32, true)),
+            "top.{name}"
+        );
+    }
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.w").packed, [Dim::new(2, 0)]);
+    assert_eq!(ty("top.x").packed, [Dim::new(3, 0)]);
+    instance(&found, "top.two_unknown.u");
+    let leaf = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        _ => panic!("{path} is not a parameter"),
+    };
+    assert_eq!(leaf("top.a.N"), Some(Const::int(8, 32, true)), "eight ones");
+    assert!(found.design.find("top.a.unknown").is_none());
+    assert_eq!(
+        leaf("top.z.N"),
+        Some(Const::int(0, 32, true)),
+        "a `z` is neither a one nor an `x`"
+    );
+    assert!(found.design.find("top.a.unknown").is_none());
+    assert!(matches!(
+        found.design.find("top.z.unknown"),
+        Some(Found::Scope(_))
+    ));
+}
+
+/// `$countbits` is a system function of IEEE 1800 (§20.9), and its
+/// arguments that are not a bit-stream value or a control bit are an error
+/// of the design at the argument.
+#[test]
+fn countbits_requires_systemverilog() {
+    let text = "module top; localparam Q = $countbits(3, 1'b1); endmodule";
+    let verilog = plain(text);
+    let [diagnostic] = verilog.diagnostics.as_slice() else {
+        panic!("{}", verilog.render());
+    };
+    assert_eq!(diagnostic.code, Code::Parameter);
+    assert!(diagnostic.message.contains("requires SystemVerilog"));
+    assert_eq!(
+        verilog.design.sources().text(diagnostic.loc.unwrap()),
+        Some("$countbits")
+    );
+
+    let sv = systemverilog(text);
+    assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+    assert_eq!(top_parameter(&sv, "Q"), Some(Const::int(2, 32, true)));
+}
+
+#[test]
+fn countbits_reports_invalid_calls_at_the_source() {
+    for (call, at, reason) in [
+        (
+            "$countbits(3)",
+            "$countbits(3)",
+            "takes a value and one or more control bits",
+        ),
+        (
+            "$countbits()",
+            "$countbits()",
+            "takes a value and one or more control bits",
+        ),
+        (
+            "$countbits(3, '1,)",
+            "$countbits(3, '1,)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(, '1)",
+            "$countbits(, '1)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(3, , '1)",
+            "$countbits(3, , '1)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(0.5, '1)",
+            "0.5",
+            "requires a bit-stream expression",
+        ),
+        (
+            "$countbits(int, '1)",
+            "int",
+            "requires a bit-stream expression",
+        ),
+        (
+            "$countbits(null, '1)",
+            "null",
+            "requires a bit-stream expression",
+        ),
+        ("$countbits(3, 0.5)", "0.5", "requires a control bit"),
+        ("$countbits(3, int)", "int", "requires a control bit"),
+        ("$countbits(3, null)", "null", "requires a control bit"),
+        (
+            "$countbits.member(3, '1)",
+            "$countbits.member",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countbits[0](3, '1)",
+            "$countbits[0]",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countbits(3, '1) with (item == 1)",
+            "with (item == 1)",
+            "does not accept a `with` clause",
+        ),
+    ] {
+        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render());
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(at),
+            "{call}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "A";
+  localparam int A[2] = '{1, 2};
+  localparam X = $countbits(S, '1), N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
+endmodule"#,
+    );
+    let unsupported: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            assert_eq!(
+                diagnostic.section,
+                Some(Section::Typing),
+                "{}",
+                found.render()
+            );
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(unsupported, ["S", "A", ".mode('1)"]);
+}
+
+/// A constant function reads `$countbits` with the arguments of the call
+/// (IEEE 1800-2017 §13.4, §20.9), and reports a call of it without a
+/// control bit where the call stands.
+#[test]
+fn countbits_runs_inside_a_constant_function() {
+    let found = systemverilog(
+        r#"module top;
+  localparam [7:0] V = 8'b1111_1000;
+  function automatic int matching(input [7:0] v, input bit level);
+    return $countbits(v, level, 'x);
+  endfunction
+  localparam ONES = matching(V, 1'b1), ZEROS = matching(V, 1'b0);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "ONES"), Some(Const::int(5, 32, true)));
+    assert_eq!(
+        top_parameter(&found, "ZEROS"),
+        Some(Const::int(3, 32, true))
+    );
+
+    let found = systemverilog(
+        r#"module top;
+  function automatic int bad(input [7:0] v);
+    return $countbits(v);
+  endfunction
+  localparam B = bad(8'd5);
+endmodule"#,
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert!(
+        diagnostic
+            .message
+            .contains("`$countbits` takes a value and one or more control bits"),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("$countbits(v)")
+    );
+}
+
+/// A string literal control of `$countbits` reads by its low bit, with or
+/// without parentheses, directly and in a constant function, and the name
+/// is case-sensitive (IEEE 1800-2017 §5.6.3, §5.9, §20.9).
+#[test]
+fn countbits_reads_a_string_control_both_ways_and_matches_its_name_as_written() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int bare(input [3:0] v);
+    return $countbits(v, "A");
+  endfunction
+  function automatic int wrapped(input [3:0] v);
+    return $countbits(v, ("A"));
+  endfunction
+  localparam A = $countbits(4'b1011, "A"), B = $countbits(4'b1011, ("A"));
+  localparam C = bare(4'b1011), D = wrapped(4'b1011);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["A", "B", "C", "D"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(3, 32, true)),
+            "top.{name}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  function automatic int upper(input [7:0] v);
+    return $COUNTBITS(v, '1);
+  endfunction
+  localparam U = upper(8'h42);
+endmodule"#,
+    );
+    assert!(!found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// An unpacked operand of `$countbits` is reported as not supported yet at
+/// the operand, directly and in a constant function.
+#[test]
+fn countbits_reports_an_unpacked_operand_the_same_in_a_constant_function() {
+    for source in [
+        "module top;\n  localparam int A[2] = '{1, 2};\n  localparam N = $countbits(A, '1);\nendmodule",
+        "module top;\n  localparam int A[2] = '{1, 2};\n  function automatic int f(input int x);\n    return $countbits(A, '1);\n  endfunction\n  localparam N = f(0);\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert!(
+            diagnostic
+                .message
+                .contains("`$countbits` of an unpacked value"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("A"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
 /// A string literal of zero characters given to `$bits` or `$clog2` is the
 /// one NUL character, eight bits of zero (IEEE 1364-2005 §2.6.1; IEEE
 /// 1800-2017 §5.9): `$bits` gives 8 and `$clog2` 0, as both references
