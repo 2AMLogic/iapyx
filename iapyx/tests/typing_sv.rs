@@ -13154,13 +13154,15 @@ fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
     let mut shown = Diagnostics::new();
     let ty = typed_sv_diags(&scope, "{n{v}}", &mut shown);
     assert_eq!(ty, DataType::String, "{:?}", shown.all());
-    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}"), DataType::String);
+    // A list of literals alone is a packed value, so its count is constant.
+    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}"), DataType::Error);
     let mut diagnostics = Diagnostics::new();
     assert!(eval_sv_diags(&scope, "{n{8'h41}}", &mut diagnostics).is_none());
     assert!(
-        diagnostics.errors().iter().any(|error| error
-            .message
-            .contains("a replication count shall be constant")),
+        diagnostics
+            .errors()
+            .iter()
+            .any(|error| error.message.contains("`n` is a variable")),
         "{:?}",
         diagnostics.all()
     );
