@@ -9638,8 +9638,8 @@ fn countbits_typing_matches_the_name_as_written() {
 }
 
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
-/// constant system function is matched as written, in every family, and a
-/// name in another case is an error at the call that keeps the spelling.
+/// constant system function is matched as written, in every family, and
+/// a wrong case or an extra dollar sign is reported at the call.
 #[test]
 fn constant_system_functions_typing_match_the_name_as_written() {
     let scope = scope_of_sv("localparam logic [7:0] v = 8'h42;");
@@ -9652,6 +9652,8 @@ fn constant_system_functions_typing_match_the_name_as_written() {
         ("$SIGNED(v)", "$SIGNED", "$signed"),
         ("$LN(1)", "$LN", "$ln"),
         ("$CountOnes(v)", "$CountOnes", "$countones"),
+        ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$$BiTs(v)", "$$$BiTs", "$bits"),
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(

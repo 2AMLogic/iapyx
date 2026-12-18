@@ -538,13 +538,9 @@ fn check_system_call(
     access: Access,
     values: bool,
 ) -> Result<(), BodyError> {
-    if let Some(message) = crate::typing::system::misspelt_function(name) {
-        return Err(BodyError::Invalid(range, message));
-    }
-    if values
-        && access == Access::Read
-        && !crate::typing::system::is_constant_function(name.trim_start_matches('$'))
-    {
+    let function = crate::typing::system::constant_function(name)
+        .map_err(|message| BodyError::Invalid(range, message))?;
+    if values && access == Access::Read && function.is_none() {
         return Err(BodyError::Invalid(
             range,
             format!("`{name}` is not a constant system function"),

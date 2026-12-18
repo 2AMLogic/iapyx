@@ -104,23 +104,21 @@ const FUNCTIONS: [&str; 44] = [
     "countbits",
 ];
 
-/// Whether the name (without its dollar prefix) denotes a constant system function.
-pub(super) fn is_constant_function(name: &str) -> bool {
-    FUNCTIONS.contains(&name)
-}
-
-/// What a system function name in another case is reported as, when the
-/// name in lowercase is a constant function's. System function names are
-/// case-sensitive (IEEE 1800-2017 §5.6.3), so `$CLOG2` names no system
-/// function. The resolver of a call and the check of a function body a
-/// call does not run report the same words. `name` keeps its `$`.
-pub(super) fn misspelt_function(name: &str) -> Option<String> {
-    let written = name.trim_start_matches('$');
-    FUNCTIONS
+/// Resolves a constant system function by its exact spelling (IEEE 1800-2017
+/// §5.6.3). A different case or extra leading dollars can suggest a spelling.
+/// Other names fall through to the runtime system functions.
+pub(super) fn constant_function(name: &str) -> Result<Option<&'static str>, String> {
+    let candidate = name.trim_start_matches('$');
+    match FUNCTIONS
         .iter()
         .copied()
-        .find(|function| *function != written && function.eq_ignore_ascii_case(written))
-        .map(|meant| format!("`{name}` is not a system function; did you mean `${meant}`?"))
+        .find(|function| function.eq_ignore_ascii_case(candidate))
+    {
+        Some(meant) if name.strip_prefix('$') != Some(meant) => Err(format!(
+            "`{name}` is not a system function; did you mean `${meant}`?"
+        )),
+        function => Ok(function),
+    }
 }
 
 /// Array inquiries read their first operand's type and an optional
@@ -367,32 +365,31 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let written_name = callee.name().unwrap_or_default();
-        let name = written_name.trim_start_matches('$').to_ascii_lowercase();
         let range = call.map_or_else(
             || callee.syntax().text_range(),
             |call| call.syntax().text_range(),
         );
         let args = call.map_or_else(Vec::new, Self::arguments);
-        if !is_constant_function(&name) {
-            return self.non_constant_function(&name, &args, range, want);
-        }
-        // System function names are case-sensitive (IEEE 1800-2017 §5.6.3),
-        // and a constant one is matched as written.
-        if let Some(message) = misspelt_function(written_name) {
-            return self.error(range, message);
-        }
-        let result = if let Some(query) = BitQuery::from_name(&name) {
+        let name = match constant_function(written_name) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                let name = written_name.strip_prefix('$').unwrap_or(written_name);
+                return self.non_constant_function(&name.to_ascii_lowercase(), &args, range, want);
+            }
+            Err(message) => return self.error(range, message),
+        };
+        let result = if let Some(query) = BitQuery::from_name(name) {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
-            self.bit_query(query, &name, &args, range, want)
+            self.bit_query(query, name, &args, range, want)
         } else if name == "countbits" {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.countbits(call, &args, range, want)
         } else {
-            self.dispatch(&name, &args, range, want)
+            self.dispatch(name, &args, range, want)
         };
         if want {
             result

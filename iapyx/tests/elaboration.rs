@@ -7472,7 +7472,7 @@ fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
 /// constant system function is matched as written, in every family, inside a
 /// constant function and directly in a constant expression, and a name in
-/// another case is rejected at the call with the spelling as written, where
+/// another case or with extra dollar signs is rejected at the call, where
 /// the statement runs, where it does not, and where only the return type of
 /// the call is read.
 #[test]
@@ -7485,6 +7485,9 @@ fn constant_system_functions_match_the_name_as_written() {
         ("$RTOI(1.2)", "$RTOI", "$rtoi"),
         ("$SIGNED(v)", "$SIGNED", "$signed"),
         ("$LN(1)", "$LN", "$ln"),
+        ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$bits(1)", "$$bits", "$bits"),
+        ("$$signed(8)", "$$signed", "$signed"),
     ] {
         let found = systemverilog(&format!(
             "module top;\n  localparam [7:0] V = 8'h42;\n  function automatic int f(input [7:0] v);\n    return {call};\n  endfunction\n  localparam P = f(V);\nendmodule"
