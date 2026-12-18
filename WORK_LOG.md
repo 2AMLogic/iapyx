@@ -12,6 +12,28 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #435**: fix(names): accept a comment inside the parentheses of binsof
+- **PR #434**: fix(preproc): read an elsif literal's size only in a based literal
+- **PR #433**: refactor(preproc): share one number-literal span scanner
+- **PR #428**: feat(typing): read string-writing methods in constant functions
+- **PR #427**: feat(names): resolve the names inside a covergroup
+- **PR #426**: fix(elab): read a real parameter and a real cast by known bits
+- **PR #425**: test: share the comment stripper between the conformance runners
+- **PR #422**: fix(typing): read a size cast of a real operand signed
+- **PR #419**: feat(names): resolve a bind directive that names target instances
+- **PR #421**: fix(typing): report a misspelt system call in an unexecuted statement
+- **PR #401**: feat(elab): read the constant system functions at elaboration
+- **PR #420**: feat(typing): read assignment patterns for packed structs and vectors
+- **PR #413**: feat(elab): read $bits of a net or a variable by its declared type
+- **PR #417**: refactor(bench): take the launch command from the corpus recipe
+- **Issue #432** (closed): names: binsof refuses a legal argument when a comment sits inside the parentheses
+- **Issue #431** (closed): preproc: an unsized integer or real literal above 2^32 in an `elsif` expression is rejected as too wide
+- **Issue #429** (closed): Share one number-literal span scanner between preproc expr and preprocessor
+- **Issue #423** (closed): Share one strip_comments between the two conformance runners
+- **Issue #359** (closed): typing: a size cast of a real operand is typed unsigned, where Verilator reads it signed
+- **Issue #416** (closed): typing: a misspelt system function in an index of an unexecuted statement is not reported
+- **Issue #409** (closed): elab: $bits of a net or a variable is rejected in a constant expression
+- **Issue #415** (closed): Use the corpus launch command in the benchmark runner
 - **PR #414**: fix(typing): name-check an index of a path in an unexecuted statement
 - **PR #411**: refactor: share tar.gz creation across tool test fixtures
 - **PR #406**: feat(typing): compare type references in constant expressions
