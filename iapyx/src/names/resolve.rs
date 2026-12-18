@@ -992,8 +992,6 @@ struct Selection<'a> {
     parents: Vec<ScopeId>,
     // Different occurrences of a declaring scope can have different rules.
     parent_rules: BTreeMap<ScopeId, Vec<Option<&'a InstanceRules>>>,
-    // All instances of a cell are selected by more specific instance rules.
-    shadowed: bool,
     // A potentially selected instance is under a generate branch whose
     // activity the static hierarchy cannot establish.
     unknown_generate: Option<ScopeId>,
@@ -4020,7 +4018,7 @@ impl Builder {
         let cell = target.map(|cell| self.elements[cell].name.clone());
         for param in ast::ConfigParam::from_list(&list) {
             let node = param.syntax();
-            let value = param.value().filter(|_| !selected.shadowed);
+            let value = param.value();
             if let Some(name) = node.child_node(NAME) {
                 let text = path::identifier(&name).unwrap_or_default();
                 let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
@@ -4658,24 +4656,13 @@ impl Builder {
                 .get(&top)
                 .map(|&id| ConfigSite::Static(id))
                 .or_else(|| default_bodies.get(&top).map(ConfigSite::Planned));
-            pending.push((top, path, true, site, None));
+            pending.push((top, path, site, None));
         }
-        let mut instantiated = false;
-        while let Some((declared, path, active, site, uncertain)) = pending.pop() {
-            let owner = if active {
-                bindings.effective(declared, path)
-            } else {
-                declared
-            };
-            if owner != declared {
-                // Remember instances removed by an ancestor binding. An
-                // override with every instance excluded has no value to read.
-                pending.push((declared, None, false, site, None));
-            }
-            let site = site.filter(|_| {
-                owner == declared && (!active || !bindings.overrides_parameters(declared, path))
-            });
-            if path.is_none() && site.is_none() && !seen.insert((owner, active, uncertain)) {
+        while let Some((declared, path, site, uncertain)) = pending.pop() {
+            let owner = bindings.effective(declared, path);
+            let site = site
+                .filter(|_| owner == declared && !bindings.overrides_parameters(declared, path));
+            if path.is_none() && site.is_none() && !seen.insert((owner, uncertain)) {
                 continue;
             }
             let root = self.elements[owner].scope;
@@ -4704,16 +4691,13 @@ impl Builder {
                     let child = path
                         .filter(|_| scope == root)
                         .and_then(|rule| rule.children.get(&symbol.name));
-                    if target == cell {
-                        instantiated = true;
-                        if active && !child.is_some_and(|rule| rule.selected) {
-                            if let Some(generate) = unknown {
-                                selected.unknown_generate.get_or_insert(generate);
-                            } else {
-                                let rules = selected.parent_rules.entry(scope).or_default();
-                                if path.is_some() || !rules.iter().any(Option::is_none) {
-                                    rules.push(path);
-                                }
+                    if target == cell && !child.is_some_and(|rule| rule.selected) {
+                        if let Some(generate) = unknown {
+                            selected.unknown_generate.get_or_insert(generate);
+                        } else {
+                            let rules = selected.parent_rules.entry(scope).or_default();
+                            if path.is_some() || !rules.iter().any(Option::is_none) {
+                                rules.push(path);
                             }
                         }
                     }
@@ -4728,7 +4712,7 @@ impl Builder {
                             .map(ConfigSite::Planned),
                         None => None,
                     };
-                    pending.push((target, child, active, below, unknown));
+                    pending.push((target, child, below, unknown));
                 }
             }
         }
@@ -4736,8 +4720,6 @@ impl Builder {
         selected
             .parents
             .sort_unstable_by_key(|&scope| (self.element_of(scope), scope));
-        selected.shadowed =
-            instantiated && selected.parents.is_empty() && selected.unknown_generate.is_none();
         selected
     }
 

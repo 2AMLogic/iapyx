@@ -6390,10 +6390,47 @@ fn a_cell_override_reads_the_declaring_scope_of_each_selected_instance() {
         .replace("parameter SIZE = 3;", "")
         .replace("endconfig", "  instance top.m.b use other.W(1);\nendconfig");
     an_error_at(&repeated, 3, "SIZE", &["is not declared"]);
-    clean(&resolve(&repeated.replace(
-        "endconfig",
-        "  instance top.n.b use other.W(1);\nendconfig",
-    )));
+    // Both paths now have instance rules. SIZE has no declaration in cfg.
+    error_at(
+        &repeated.replace("endconfig", "  instance top.n.b use other.W(1);\nendconfig"),
+        3,
+        "SIZE",
+        &["`SIZE` is not declared: no declaration in this scope"],
+    );
+}
+
+#[test]
+fn a_fully_superseded_cell_clause_reads_its_override_in_the_configuration_scope() {
+    let program = concat!(
+        "module leaf #(parameter W=1, parameter type T=int) (); endmodule\n",
+        "module top; parameter P=3; leaf a(); endmodule\n",
+        "config cfg; localparam K=2;\n",
+        "  design top;\n",
+        "  instance top.a use leaf.W(1);\n",
+        "  cell leaf use leaf.W(K);\n",
+        "endconfig\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "K"),
+        Target::Symbol(symbol_of(&design, "cfg", "K"))
+    );
+    for name in ["UNDECLARED", "P"] {
+        error_at(
+            &program.replace(".W(K)", &format!(".W({name})")),
+            6,
+            name,
+            &["is not declared"],
+        );
+    }
+    error_at(
+        &program.replace(".W(K)", ".T(K)"),
+        6,
+        "K",
+        &["is a local parameter", "not a type"],
+    );
+    clean(&resolve(&program.replace(".W(K)", ".T(int)")));
 }
 
 #[test]
@@ -6501,7 +6538,13 @@ fn a_cell_override_follows_the_binding_of_each_ancestor() {
     for rule in ["instance top.m use other;", "cell mid use other;"] {
         let removed = program.replace("RULE", rule);
         clean(&resolve(&removed));
-        clean(&resolve(&removed.replace("leaf a(); ", "")));
+        // Removing the last selected instance leaves only the configuration scope.
+        error_at(
+            &removed.replace("leaf a(); ", ""),
+            6,
+            "SIZE",
+            &["`SIZE` is not declared: no declaration in this scope"],
+        );
         let added = program
             .replace("mid; leaf b();", "mid;")
             .replace("other; endmodule", "other; leaf c(); endmodule")
