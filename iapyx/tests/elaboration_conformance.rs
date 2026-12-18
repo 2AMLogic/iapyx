@@ -50,7 +50,11 @@ mod oracle_pin;
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
 
+#[path = "../../tools/oracle/strip_comments.rs"]
+mod oracle_strip_comments;
+
 use oracle_scratch::Scratch;
+use oracle_strip_comments::strip_comments;
 
 const DOC: &str = "../docs/elaboration-conformance.md";
 const COVERAGE: &str = "../docs/elaboration-coverage.md";
@@ -273,39 +277,6 @@ fn value<'a>(meta: &'a [(String, String)], key: &str) -> Option<&'a str> {
     meta.iter()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.as_str())
-}
-
-/// The text without its comments, a line break kept where one was.
-fn strip_comments(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.peek() == Some(&'/') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        clean.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    if next == '\n' {
-                        clean.push('\n');
-                    }
-                    previous = next;
-                }
-            }
-            _ => clean.push(character),
-        }
-    }
-    clean
 }
 
 /// The top module the runner guesses for a text (`guess_top`): a module named
