@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T07:30:10Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T10:05:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -32,7 +32,7 @@ _None._
 
 ## Ready
 
-Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
+Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR.
 
 _None._
 
@@ -55,21 +55,22 @@ Issues currently being built (`loom:building`).
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
-- **#387**: typing/elab: a conditional's untaken arm and an untyped parameter still read a select two ways
 - **#393**: Share one PATH lookup for reference simulators in test helpers
+- **#409**: elab: $bits of a net or a variable is rejected in a constant expression
+- **#415**: Use the corpus launch command in the benchmark runner
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#399**: fix: read a conditional's arm left and an untyped parameter one way
-- **#401**: feat(elab): read the constant system functions at elaboration
+- **#417**: Use the corpus launch command in the benchmark runner
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
+- **#412**: Share one PATH lookup for reference simulators in test helpers — closes #393
 - **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
 - **#232**: fix: read a string literal's escapes with one decoder in every stage — closes #226 *(held: champion critical-file hold)*
@@ -85,8 +86,8 @@ Issues carrying `loom:curated`.
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
 - **#359**: typing: a size cast of a real operand is typed unsigned, where Verilator reads it signed *(curated)*
-- **#387**: typing/elab: a conditional's untaken arm and an untyped parameter still read a select two ways *(curated)*
-- **#400**: typing: a constant function requires a constant index in an untaken branch, where both references only require the names to resolve *(curated)*
+- **#409**: elab: $bits of a net or a variable is rejected in a constant expression *(curated)*
+- **#416**: typing: a misspelt system function in an index of an unexecuted statement is not reported *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -109,10 +110,10 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
+| In Progress (`loom:building`) | 12 |
 | Held, no other bucket | 0 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 4 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 5 |
 | Curated | 8 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
