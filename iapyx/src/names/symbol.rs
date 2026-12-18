@@ -154,6 +154,13 @@ pub enum ScopeKind {
     Enum,
     /// The aliases declared by a modport.
     Modport,
+    /// The body of a covergroup (IEEE 1800 §19.3): its formal arguments are
+    /// its names, and its coverpoints and crosses are in `coverage`.
+    Covergroup,
+    /// The scope a coverpoint creates for its bins (§19.5).
+    Coverpoint,
+    /// The scope a cross creates for its bins (§19.6).
+    Cross,
 }
 
 impl ScopeKind {
@@ -174,6 +181,9 @@ impl ScopeKind {
             Self::Struct => "struct",
             Self::Enum => "enum",
             Self::Modport => "modport",
+            Self::Covergroup => "covergroup",
+            Self::Coverpoint => "coverpoint",
+            Self::Cross => "cross",
         }
     }
 }
@@ -217,6 +227,11 @@ pub struct Scope {
     pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
     /// The `export` declarations of a package.
     pub exports: Vec<SyntaxNode>,
+    /// The coverage items a covergroup declares, its coverpoints and its
+    /// crosses (IEEE 1800 §19.5, §19.6). They are a name space of their own:
+    /// an identifier refers to a coverpoint in the list of a cross, in a
+    /// hierarchical name after a covergroup variable or after `::` only.
+    pub coverage: BTreeMap<String, SymbolId>,
 }
 
 /// The direction of a port.
@@ -307,7 +322,15 @@ pub enum SymbolKind {
     Label,
     Let,
     Nettype,
+    /// A covergroup type (§19.3); `members` is the scope of its body.
     Covergroup,
+    /// A coverpoint of a covergroup, named by its label or by the variable
+    /// it covers (§19.5); `members` is the scope of its bins.
+    Coverpoint,
+    /// A cross of a covergroup (§19.6); `members` is the scope of its bins.
+    Cross,
+    /// A bin of a coverpoint or of a cross.
+    Bin,
     Property,
     Sequence,
     Constraint,
@@ -362,6 +385,9 @@ impl SymbolKind {
             Self::Let => "a let declaration",
             Self::Nettype => "a net type",
             Self::Covergroup => "a covergroup",
+            Self::Coverpoint => "a coverpoint",
+            Self::Cross => "a cross",
+            Self::Bin => "a bins",
             Self::Property => "a property",
             Self::Sequence => "a sequence",
             Self::Constraint => "a constraint",
