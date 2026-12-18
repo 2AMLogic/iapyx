@@ -43,7 +43,7 @@ and the new row names the revision read and the specification it produced.
 | IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-18 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
-| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-16 | — | — |
+| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-18 | — | — |
 | [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-16 | — | — |
 | [cocotb](https://github.com/cocotb/cocotb) | A Python library for verifying RTL designs through a simulator's VPI | BSD-3-Clause | open to all | 2026-12-15 | — | — |
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
@@ -62,13 +62,16 @@ The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`. They include standards and manuals with no licence
 to read and Verilator, whose dual licence comes from its own notice. The rows
 dated 2026-12-15 were checked that day against GitHub's licence detection for
-the repository linked. The slang and Verible rows dated 2026-12-16 record
-when their licence files were read for the comparison of `randsequence` grammar in
-[`syntax.md`](syntax.md). The three rows with a revision record when the
-licence notices were read for the scheduling specification and the
-elaborated design note. Icarus Verilog's notice offers version 2 of the
-GNU General Public License or, at the option, any later version, so its
-row carries the identifier with that option. The
+the repository linked. The Verible row dated 2026-12-16 records when its
+licence file was read, with slang's, for the comparison of `randsequence`
+grammar in [`syntax.md`](syntax.md). The slang row dated 2026-12-18
+records when its licence was read again, for the methods of a string that
+write it that [`typing-coverage.md`](typing-coverage.md) cites it on. The
+three rows with a revision record when the licence notices were read for
+the scheduling specification and the elaborated design note. Icarus
+Verilog's notice offers version 2 of the GNU General Public License or,
+at the option, any later version, so its row carries the identifier with
+that option. The
 oracle binaries are the ones [`tools/oracle/pins.toml`](../tools/oracle/pins.toml)
 pins, which on 2026-12-15 reported `Icarus Verilog version 13.0 (stable)
 (v13_0)` and `Verilator 5.054 2026-11-01`. A version named in this register

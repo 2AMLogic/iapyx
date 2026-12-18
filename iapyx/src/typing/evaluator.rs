@@ -199,8 +199,11 @@ impl Evaluated {
             return true;
         }
         // A chandle, an event or a void takes only its own type, with or
-        // without a value (IEEE 1800-2017 §6.14).
-        if matches!(target, DataType::Chandle | DataType::Event | DataType::Void)
+        // without a value (IEEE 1800-2017 §6.14), and a value of type
+        // `void`, the call of a function declared `void` or a cast to
+        // `void`, gives no other type a value (§13.4).
+        if (matches!(target, DataType::Chandle | DataType::Event | DataType::Void)
+            || self.ty == DataType::Void)
             && !matches!(self.ty, DataType::Named(_))
             && self.ty != *target
         {

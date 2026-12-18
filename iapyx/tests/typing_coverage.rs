@@ -59,21 +59,11 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 29] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
         source: "specparam PATHPULSE$ = (1, 2);",
-    },
-    Probe {
-        section: "§6.16",
-        construct: "putc",
-        source: "localparam string S = \"ab\"; localparam P = S.putc(0, 65);",
-    },
-    Probe {
-        section: "§6.16",
-        construct: "itoa",
-        source: "localparam string S = \"ab\"; localparam P = S.itoa(5);",
     },
     Probe {
         section: "§6.16",

@@ -14,6 +14,7 @@ use iapyx_syntax::ast::{
     StructMember, TfPort, VarDecl,
 };
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::text::TextSize;
 use iapyx_syntax::Parse;
 use iapyx_syntax::SyntaxKind::*;
 
@@ -217,6 +218,24 @@ pub(crate) struct Builder {
     /// written, while its connections are read in its target (§17.3,
     /// §23.11).
     pub(super) checker_scope: Option<ScopeId>,
+    /// The range of the expression of a `with` filter of a coverpoint bin,
+    /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
+    pub(super) item_in: Option<TextRange>,
+    /// The range of the expression of a `with` filter of a cross's bin,
+    /// and the cross: the coverpoints it lists stand for the crossed values
+    /// in it (IEEE 1800 §19.6.1.2).
+    pub(super) crossed_in: Option<(TextRange, SymbolId)>,
+    /// The coverpoint or the cross whose bins are being read (IEEE 1800
+    /// §19.5.1.1, §19.6.1): a bin's selection names it, and the `binsof` of
+    /// a cross's bin names the coverpoints the cross lists.
+    pub(super) in_bins: Option<SymbolId>,
+    /// Each coverage option read so far, by the item whose it is, so that
+    /// one specified twice is reported (§19.7).
+    pub(super) coverage_options: BTreeSet<(FileId, TextSize, String)>,
+    /// The symbol of each coverpoint and cross declaration, by where it is
+    /// written: one with no name has a symbol too, which no name reaches
+    /// (IEEE 1800 §19.5, §19.6).
+    pub(super) coverage_owner: BTreeMap<(FileId, TextSize), SymbolId>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -286,6 +305,11 @@ impl Builder {
             in_bind: InBind::None,
             bind_sites: None,
             checker_scope: None,
+            item_in: None,
+            crossed_in: None,
+            in_bins: None,
+            coverage_options: BTreeSet::new(),
+            coverage_owner: BTreeMap::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -361,6 +385,7 @@ impl Builder {
             active_wildcards: BTreeMap::new(),
             imported: BTreeMap::new(),
             exports: Vec::new(),
+            coverage: BTreeMap::new(),
         });
         id
     }
@@ -1150,16 +1175,7 @@ impl Builder {
                     file,
                 );
             }
-            Item::Covergroup(covergroup) => {
-                let name = covergroup.name().unwrap_or_default();
-                self.declare(
-                    scope,
-                    name,
-                    SymbolKind::Covergroup,
-                    covergroup.syntax().clone(),
-                    file,
-                );
-            }
+            Item::Covergroup(covergroup) => self.build_covergroup(scope, file, &covergroup),
             Item::Checker(_) => {
                 let checker = ast::CheckerDecl::from_syntax(item.syntax().clone());
                 let name = checker.name().unwrap_or_default();
@@ -1205,6 +1221,272 @@ impl Builder {
             | Item::Dpi(_)
             | Item::Error(_) => {}
         }
+    }
+
+    /// A covergroup is a scope (IEEE 1800 §19.3): its formal arguments, those
+    /// of `with function sample` included, are its names, and its coverpoints
+    /// and crosses are its coverage items. A covergroup declared in a class
+    /// is embedded: it declares an instance variable of an anonymous
+    /// covergroup type, and its name names that variable (§19.4). Anywhere
+    /// else its name is the covergroup type, which `new` instantiates.
+    fn build_covergroup(&mut self, scope: ScopeId, file: FileId, covergroup: &ast::CovergroupDecl) {
+        let Some(name) = covergroup.name().map(str::to_owned) else {
+            return;
+        };
+        let node = covergroup.syntax().clone();
+        let group = self.new_scope(
+            ScopeKind::Covergroup,
+            Some(path::identifier_text(&name).to_owned()),
+            Some(scope),
+            Some(node.clone()),
+            file,
+        );
+        let sample_at = node
+            .descendant_tokens()
+            .find(|token| token.kind() == KW_function)
+            .map(|token| token.text_range().start);
+        for list in node.child_nodes(ARG_LIST) {
+            let sample = sample_at.is_some_and(|at| list.text_range().start >= at);
+            self.declare_covergroup_formals(group, file, &list, sample);
+        }
+        // Names are registered in source order, so that a duplicate is
+        // reported at the second declaration; a cross lists coverpoints
+        // declared before or after it, so the implicit coverpoints of the
+        // crosses come last.
+        for item in node.children() {
+            match item.kind() {
+                COVERPOINT_DECL => self.declare_coverpoint(group, file, &item),
+                CROSS_DECL => self.declare_cross(group, file, &item),
+                _ => {}
+            }
+        }
+        for item in node.child_nodes(CROSS_DECL) {
+            self.declare_implicit_coverpoints(group, file, &item);
+        }
+        let embedded = self.scopes[scope].kind == ScopeKind::Class;
+        let kind = if embedded {
+            SymbolKind::Var
+        } else {
+            SymbolKind::Covergroup
+        };
+        if let Some(symbol) = self.declare(scope, &name, kind, node, file) {
+            self.symbols[symbol].members = Some(group);
+        }
+    }
+
+    /// The formal arguments of a covergroup, and those of its sample method:
+    /// one lexical scope, so a name in both is declared twice (§19.3,
+    /// §19.8.1). A formal with no direction is an input (§13.5.1). An
+    /// `output` or an `inout` is illegal as a formal argument of a
+    /// covergroup, and a formal of the sample method does not take an
+    /// `output` either.
+    fn declare_covergroup_formals(
+        &mut self,
+        group: ScopeId,
+        file: FileId,
+        list: &SyntaxNode,
+        sample: bool,
+    ) {
+        let mut ty = None;
+        let mut symbols = Vec::new();
+        for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
+            let header = port
+                .syntax()
+                .children_with_tokens()
+                .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
+            if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                self.bind_declared_type(group, file, ty.take(), std::mem::take(&mut symbols));
+                ty = port.child(DATA_TYPE).and_then(DataType::cast);
+            }
+            for token in port.syntax().descendant_tokens() {
+                let written = match token.kind() {
+                    KW_output => "output",
+                    KW_inout if !sample => "inout",
+                    _ => continue,
+                };
+                let rule = if sample {
+                    "a formal argument of the sample method does not take an output direction (§19.8.1)"
+                } else {
+                    "an output or an inout is illegal as a formal argument of a covergroup (§19.3)"
+                };
+                self.error(
+                    file,
+                    token.text_range(),
+                    format!(
+                        "`{written}` is written before a formal argument of a covergroup: {rule}"
+                    ),
+                );
+            }
+            if let Some(name) = port.name() {
+                symbols.extend(self.declare(
+                    group,
+                    name,
+                    SymbolKind::Var,
+                    port.syntax().clone(),
+                    file,
+                ));
+            }
+        }
+        self.bind_declared_type(group, file, ty, symbols);
+    }
+
+    /// A coverpoint is named by its label. With no label it takes the name
+    /// of the single variable its expression is; a coverpoint of another
+    /// expression has no name the language can use (§19.5), but it has bins,
+    /// so it has a symbol no name reaches. A data type is written with a
+    /// label only. The bins are declared in a scope of the coverpoint, which
+    /// a hierarchical name reaches.
+    fn declare_coverpoint(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        if node.child_node(DATA_TYPE).is_some() && coverpoint_label(node).is_none() {
+            self.error(
+                file,
+                node.text_range(),
+                "a coverpoint with a data type is named by its label (§19.5)".to_owned(),
+            );
+        }
+        let named = coverpoint_name(node);
+        let bins = self.new_scope(
+            ScopeKind::Coverpoint,
+            named.as_ref().map(|(name, _)| name.clone()),
+            Some(group),
+            None,
+            file,
+        );
+        self.declare_bins(bins, file, node);
+        let symbol = match named {
+            Some((name, written)) => self.declare_coverage_item(
+                group,
+                Some(&name),
+                SymbolKind::Coverpoint,
+                written,
+                file,
+            ),
+            None => {
+                self.declare_coverage_item(group, None, SymbolKind::Coverpoint, node.clone(), file)
+            }
+        };
+        let Some(symbol) = symbol else {
+            return;
+        };
+        self.scopes[bins].owner = Some(symbol);
+        self.symbols[symbol].members = Some(bins);
+        self.coverage_owner
+            .insert((file, node.text_range().start), symbol);
+        // The type written before the coverpoint is read where it is.
+        if let Some(named) = node
+            .child_node(DATA_TYPE)
+            .and_then(DataType::cast)
+            .and_then(|ty| ty.type_name().map(|named| named.syntax().clone()))
+        {
+            self.types[group].push(PendingType {
+                node: named,
+                symbols: vec![symbol],
+                interface_candidate: false,
+            });
+        }
+    }
+
+    fn declare_bins(&mut self, bins: ScopeId, file: FileId, node: &SyntaxNode) {
+        for bin in node.child_nodes(BINS_DECL) {
+            if let Some(written) = bin.child_node(NAME) {
+                if let Some(text) = path::identifier(&written) {
+                    self.declare(bins, &text, SymbolKind::Bin, written.clone(), file);
+                }
+            }
+        }
+    }
+
+    /// A cross is named by its label, if it has one (§19.6); one with no
+    /// label has a symbol no name reaches. The names its list gives are
+    /// read in `resolve_cross`.
+    fn declare_cross(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        let label = cross_label(node)
+            .and_then(|label| path::identifier(&label).map(|name| (name, label.clone())));
+        let bins = self.new_scope(
+            ScopeKind::Cross,
+            label.as_ref().map(|(name, _)| name.clone()),
+            Some(group),
+            None,
+            file,
+        );
+        self.declare_bins(bins, file, node);
+        let symbol = match label {
+            Some((name, _)) => self.declare_coverage_item(
+                group,
+                Some(&name),
+                SymbolKind::Cross,
+                node.clone(),
+                file,
+            ),
+            None => self.declare_coverage_item(group, None, SymbolKind::Cross, node.clone(), file),
+        };
+        if let Some(symbol) = symbol {
+            self.scopes[bins].owner = Some(symbol);
+            self.symbols[symbol].members = Some(bins);
+            self.coverage_owner
+                .insert((file, node.text_range().start), symbol);
+        }
+    }
+
+    /// Each item of the list of a cross that no coverpoint or cross of the
+    /// covergroup names is a coverpoint as if `coverpoint V ;` were written,
+    /// named after the item. Whether it names a variable visible in the
+    /// covergroup is read in `resolve_cross`, with the lookup of any other
+    /// name, so that an import and a shadowing declaration count (§19.6).
+    fn declare_implicit_coverpoints(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        for item in cross_items(node) {
+            let Some(name) = path::identifier(&item) else {
+                continue;
+            };
+            if self.scopes[group].coverage.contains_key(&name) {
+                continue;
+            }
+            self.declare_coverage_item(group, Some(&name), SymbolKind::Coverpoint, item, file);
+        }
+    }
+
+    /// Declares a coverage item of a covergroup, a coverpoint or a cross,
+    /// in the name space of the coverage items; with no name it is declared
+    /// nowhere. A name declared twice there is reported at the second
+    /// declaration.
+    fn declare_coverage_item(
+        &mut self,
+        group: ScopeId,
+        name: Option<&str>,
+        kind: SymbolKind,
+        node: SyntaxNode,
+        file: FileId,
+    ) -> Option<SymbolId> {
+        let name = name.map(path::identifier_text);
+        if let Some(name) = name {
+            if let Some(&first) = self.scopes[group].coverage.get(name) {
+                let first = &self.symbols[first];
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{name}` is already {} of this covergroup; the first declaration is at {}",
+                        first.kind.as_str(),
+                        self.position(first.file, first.node.text_range())
+                    ),
+                );
+                return None;
+            }
+        }
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            name: name.unwrap_or_default().to_owned(),
+            kind,
+            scope: group,
+            file,
+            node,
+            members: None,
+            array: false,
+        });
+        if let Some(name) = name {
+            self.scopes[group].coverage.insert(name.to_owned(), id);
+        }
+        Some(id)
     }
 
     /// A variable, or an interface instance: `bus b ;` declares an instance
@@ -1545,14 +1827,7 @@ impl Builder {
                     self.build_class(self.elements[element].scope, &nested);
                 }
                 ast::ClassItemKind::Covergroup(covergroup) => {
-                    let name = covergroup.name().unwrap_or_default();
-                    self.declare(
-                        scope,
-                        name,
-                        SymbolKind::Covergroup,
-                        covergroup.syntax().clone(),
-                        file,
-                    );
+                    self.build_covergroup(scope, file, &covergroup);
                 }
                 ast::ClassItemKind::Error(_) => {}
             }
@@ -1863,6 +2138,82 @@ impl Builder {
     pub(super) fn element_of(&self, scope: ScopeId) -> Option<ElementId> {
         element_of(self, scope)
     }
+}
+
+/// The name a coverpoint takes and where it is written: its label, or the
+/// single variable its expression is (IEEE 1800 §19.5). A coverpoint of
+/// another expression, with no label, has none.
+pub(super) fn coverpoint_name(node: &SyntaxNode) -> Option<(String, SyntaxNode)> {
+    if let Some(label) = coverpoint_label(node) {
+        return path::identifier(&label).map(|name| (name, label.clone()));
+    }
+    let mut after = false;
+    for child in node.children_with_tokens() {
+        match child.kind() {
+            KW_coverpoint => after = true,
+            KW_iff => break,
+            EXPR if after => {
+                let SyntaxElement::Node(expression) = child else {
+                    return None;
+                };
+                let mut parts = expression.children();
+                let path = parts.next().filter(|part| part.kind() == PATH_EXPR)?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                let mut names = path.children();
+                let name_node = names.next().filter(|part| part.kind() == PATH_NAME)?;
+                if names.next().is_some() {
+                    return None;
+                }
+                return path::identifier(&name_node).map(|name| (name, name_node.clone()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The label of a coverpoint, `[ [ type ] label : ] coverpoint ...`
+/// (IEEE 1800 §19.5).
+pub(super) fn coverpoint_label(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.children()
+        .take_while(|child| child.kind() != KW_coverpoint)
+        .find(|child| child.kind() == NAME)
+}
+
+/// The label of a cross, `[ label : ] cross ...` (IEEE 1800 §19.6).
+pub(super) fn cross_label(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut elements = node
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (elements.next(), elements.next()) {
+        (Some(SyntaxElement::Node(first)), Some(next))
+            if first.kind() == NAME && next.kind() == COLON =>
+        {
+            Some(first)
+        }
+        _ => None,
+    }
+}
+
+/// The names in the list of a cross, after `cross` (IEEE 1800 §19.6).
+pub(super) fn cross_items(node: &SyntaxNode) -> Vec<SyntaxNode> {
+    let mut items = Vec::new();
+    let mut listed = false;
+    for child in node.children_with_tokens() {
+        match child.kind() {
+            KW_cross => listed = true,
+            KW_iff | LBRACE | SEMI => break,
+            NAME if listed => {
+                if let iapyx_syntax::syntax::SyntaxElement::Node(node) = child {
+                    items.push(node);
+                }
+            }
+            _ => {}
+        }
+    }
+    items
 }
 
 fn split_port_type(direction: Direction, kind: &SymbolKind) -> bool {

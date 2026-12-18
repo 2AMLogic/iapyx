@@ -13,12 +13,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl};
-use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
-    BindForm, BindTarget, BoundInstances, Builder, InBind, PendingTarget, PendingType, Placed,
+    self, BindForm, BindTarget, BoundInstances, Builder, InBind, PendingTarget, PendingType, Placed,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -174,6 +174,10 @@ enum Cursor {
     },
     Package(ElementId),
     Builtin,
+    /// The `option` or the `type_option` structure of a covergroup, a
+    /// coverpoint or a cross; the flag is set for `type_option` (IEEE 1800
+    /// §19.7). Its members are those Tables 19-2 and 19-4 list at the level.
+    CoverageOption(bool, ScopeKind),
 }
 
 /// The use of a path determines whether its last name is called, may
@@ -1029,6 +1033,65 @@ fn method_argument_mismatch(
 /// lifetime after `function` or `task` is inside the method declaration.
 /// A constant property may put the qualifier after `const` (A.1.9, §8.9).
 /// Once `var` appears, a following `static` is the data lifetime (A.2.1.1).
+/// The argument of `binsof ( ... )`, when `node` is that call.
+fn binsof_argument(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let callee = node.child_node(PATH_EXPR)?;
+    callee
+        .first_token()
+        .filter(|token| token.kind() == KW_binsof)?;
+    node.child_node(ARG_LIST)
+}
+
+/// A call written `name with (...)`: the selection of a bin that is the
+/// name of the item the bin belongs to, with its filter (IEEE 1800
+/// §19.5.1.1, §19.6.1.2). Returns where the name is written, the name, and
+/// the expression of the filter.
+fn item_filter(node: &SyntaxNode) -> Option<(SyntaxNode, String, Option<SyntaxNode>)> {
+    let filter = node.child_node(WITH_CLAUSE)?;
+    let path = node.child_node(PATH_EXPR)?;
+    let name = path.child_node(PATH_NAME)?;
+    let token = name.first_token()?;
+    (matches!(token.kind(), IDENT | ESCAPED_IDENT) && path.children().count() == 1).then(|| {
+        (
+            path.clone(),
+            path::identifier_text(token.text()).to_owned(),
+            filter.child_node(EXPR),
+        )
+    })
+}
+
+/// The levels at which a coverage option may be given: Tables 19-2 and 19-4
+/// (IEEE 1800 §19.7, §19.10). None for a name that is no option.
+fn option_levels(option: &str, name: &str) -> &'static [ScopeKind] {
+    const EVERY: &[ScopeKind] = &[
+        ScopeKind::Covergroup,
+        ScopeKind::Coverpoint,
+        ScopeKind::Cross,
+    ];
+    match (option, name) {
+        ("option", "weight" | "goal" | "comment" | "at_least") => EVERY,
+        ("option", "auto_bin_max" | "detect_overlap") => {
+            &[ScopeKind::Covergroup, ScopeKind::Coverpoint]
+        }
+        ("option", "cross_num_print_missing") => &[ScopeKind::Covergroup, ScopeKind::Cross],
+        ("option", "name" | "per_instance" | "get_inst_coverage") => &[ScopeKind::Covergroup],
+        ("type_option", "weight" | "goal" | "comment") => EVERY,
+        ("type_option", "strobe" | "merge_instances" | "distribute_first") => {
+            &[ScopeKind::Covergroup]
+        }
+        _ => &[],
+    }
+}
+
+/// The members of `option` or `type_option`, for a message.
+fn option_members(option: &str) -> &'static str {
+    if option == "type_option" {
+        "weight, goal, comment, strobe, merge_instances and distribute_first"
+    } else {
+        "name, weight, goal, comment, at_least, auto_bin_max, cross_num_print_missing, detect_overlap, per_instance and get_inst_coverage"
+    }
+}
+
 fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
     declaration
         .children_with_tokens()
@@ -2051,6 +2114,14 @@ impl Builder {
                         SymbolKind::Element(element)
                             if self.elements[element].kind == ElementKind::Class =>
                         {
+                            for &declared in &pending.symbols {
+                                self.type_bindings.insert(declared, symbol);
+                            }
+                        }
+                        // A variable of a covergroup type is instantiated by
+                        // `new` and has the covergroup's coverage items
+                        // (§19.3).
+                        SymbolKind::Covergroup => {
                             for &declared in &pending.symbols {
                                 self.type_bindings.insert(declared, symbol);
                             }
@@ -3374,20 +3445,46 @@ impl Builder {
         match child.kind() {
             PATH_EXPR => self.reference(scope, file, child, false),
             CALL => {
-                let mut callees = Callees::default();
-                for inner in child.children() {
-                    if inner.kind() == PATH_EXPR {
-                        let before = self.references.len();
-                        self.reference(scope, file, inner, true);
-                        callees = self.references[before..]
-                            .last()
-                            .map(callees_of)
-                            .unwrap_or_default();
-                    } else {
-                        if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                            self.named_arguments(scope, file, &inner, &callees);
+                // A selection of a bin of a coverpoint or of a cross that
+                // is a name, `cp with (...)`, names that coverpoint or that
+                // cross (§19.5.1.1, §19.6.1.2), and `binsof ( a )` names a
+                // coverpoint the cross lists, or a bin of one (§19.6.1).
+                let bins = self.in_bins;
+                let argument = bins
+                    .filter(|&owner| self.symbols[owner].kind == SymbolKind::Cross)
+                    .and_then(|_| binsof_argument(&child));
+                let filter = bins.and_then(|_| item_filter(&child));
+                if let Some(argument) = argument {
+                    self.binsof(bins.unwrap(), scope, file, &argument);
+                    // A `with` filter of a cross bin reads the crossed
+                    // values, which are variables (§19.6.1.2).
+                    if let Some(expression) = child
+                        .child_node(WITH_CLAUSE)
+                        .and_then(|filter| filter.child_node(EXPR))
+                    {
+                        self.walk_filter(scope, file, &expression, bins);
+                    }
+                } else if let Some((written, name, filter)) = filter {
+                    self.coverpoint_named(scope, file, &written, &name, bins);
+                    if let Some(expression) = filter {
+                        self.walk_filter(scope, file, &expression, bins);
+                    }
+                } else {
+                    let mut callees = Callees::default();
+                    for inner in child.children() {
+                        if inner.kind() == PATH_EXPR {
+                            let before = self.references.len();
+                            self.reference(scope, file, inner, true);
+                            callees = self.references[before..]
+                                .last()
+                                .map(callees_of)
+                                .unwrap_or_default();
+                        } else {
+                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
+                                self.named_arguments(scope, file, &inner, &callees);
+                            }
+                            self.walk(scope, file, &inner);
                         }
-                        self.walk(scope, file, &inner);
                     }
                 }
             }
@@ -3422,19 +3519,473 @@ impl Builder {
             }
             PORT_CONNECTION => self.implicit_connection(scope, file, &child),
             BIND_DECL => self.resolve_bind(scope, file, &child),
-            COVERGROUP_DECL => {
-                if self.wildcard_uses.is_none() {
-                    self.error(
-                        file,
-                        child.text_range(),
-                        "a covergroup is not resolved by name resolution yet".to_owned(),
-                    );
-                }
+            // A covergroup is a scope of its own, whose names are read on
+            // its own (IEEE 1800 §19.3).
+            COVERGROUP_DECL => {}
+            // A coverpoint and a cross are read in the covergroup: their
+            // bins are in scopes of their own, which no expression reads
+            // in (§19.5.1.2).
+            COVERPOINT_DECL if self.scopes[scope].kind == ScopeKind::Covergroup => {
+                self.resolve_coverpoint(scope, file, &child)
             }
+            CROSS_DECL if self.scopes[scope].kind == ScopeKind::Covergroup => {
+                self.resolve_cross(scope, file, &child)
+            }
+            COVERAGE_OPTION => self.coverage_option(
+                scope,
+                file,
+                &child,
+                self.scopes[scope]
+                    .node
+                    .clone()
+                    .unwrap_or_else(|| child.clone()),
+                ScopeKind::Covergroup,
+            ),
             kind if opens_scope(kind) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
             _ => self.walk(scope, file, &child),
         }
+    }
+
+    /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
+    /// guard and the expressions of its bins are read in the covergroup, so
+    /// in the scope of the covergroup and those that enclose it; its bins
+    /// are in a scope of their own, which no expression reads in
+    /// (§19.5.1.2). The name a bin's selection writes alone, `bins f[] = cp
+    /// with (...)`, is the coverpoint's own and no other, and `item` in a
+    /// `with` filter is the candidate value (§19.5.1.1).
+    fn resolve_coverpoint(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        for child in node.children() {
+            match child.kind() {
+                NAME | BINS_DECL => {}
+                COVERAGE_OPTION => {
+                    self.coverage_option(scope, file, &child, node.clone(), ScopeKind::Coverpoint)
+                }
+                _ => self.walk(scope, file, &child),
+            }
+        }
+        self.in_bins = self
+            .coverage_owner
+            .get(&(file, node.text_range().start))
+            .copied();
+        for bins in node.child_nodes(BINS_DECL) {
+            self.resolve_bins(scope, file, &bins, self.in_bins);
+        }
+        self.in_bins = None;
+    }
+
+    /// A cross of a covergroup (IEEE 1800 §19.6): each item of its list
+    /// names a coverpoint of the covergroup, or a variable visible in it,
+    /// for which a coverpoint is created as if `coverpoint V ;` were
+    /// written. A coverpoint of another covergroup does not take part, and
+    /// neither does a cross. The guard and the expressions of the bins are
+    /// read in the covergroup.
+    fn resolve_cross(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let cross = self
+            .coverage_owner
+            .get(&(file, node.text_range().start))
+            .copied();
+        let group = self.scopes[scope].name.clone().unwrap_or_default();
+        for item in build::cross_items(node) {
+            let Some(name) = path::identifier(&item) else {
+                continue;
+            };
+            let listed = self.scopes[scope].coverage.get(&name).copied();
+            // A coverpoint the build made for the item is not a declaration
+            // of one: the item names a variable, read as any name is.
+            let declared = listed.filter(|&symbol| {
+                let made = &self.symbols[symbol];
+                made.kind != SymbolKind::Coverpoint
+                    || made.file != file
+                    || made.node.text_range() != item.text_range()
+            });
+            if let Some(uses) = &mut self.wildcard_uses {
+                if declared.is_none() {
+                    let parsed = path::Path {
+                        segments: vec![path::Segment {
+                            text: name.clone(),
+                            node: item.clone(),
+                            system: false,
+                            keyword: None,
+                            selects: Vec::new(),
+                        }],
+                        links: Vec::new(),
+                    };
+                    uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+                }
+                continue;
+            }
+            let found = match declared {
+                Some(symbol) if self.symbols[symbol].kind == SymbolKind::Cross => {
+                    self.error(
+                        file,
+                        item.text_range(),
+                        format!(
+                            "`{name}` is a cross of covergroup `{group}`; a cross lists coverpoints and variables (§19.6)"
+                        ),
+                    );
+                    None
+                }
+                Some(coverpoint) => Some(coverpoint),
+                None => match self.lookup(scope, &name, self.used(file, &item)) {
+                    Ok(symbol)
+                        if matches!(
+                            self.symbols[symbol].kind,
+                            SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. }
+                        ) =>
+                    {
+                        // The item stands for the coverpoint made for the
+                        // variable, when the build made one.
+                        listed.or(Some(symbol))
+                    }
+                    Ok(symbol) => {
+                        let what = self.symbols[symbol].kind.as_str();
+                        self.error(
+                            file,
+                            item.text_range(),
+                            format!(
+                                "`{name}` is {what}; a cross of covergroup `{group}` lists its coverpoints and variables (§19.6)"
+                            ),
+                        );
+                        None
+                    }
+                    Err(Miss::NotFound) => {
+                        self.error(
+                            file,
+                            item.text_range(),
+                            format!(
+                                "`{name}` is neither a coverpoint of covergroup `{group}` nor a variable visible in it: a cross lists coverpoints of its own covergroup and variables (§19.6)"
+                            ),
+                        );
+                        None
+                    }
+                    Err(miss) => {
+                        self.miss(file, &item, &name, miss);
+                        None
+                    }
+                },
+            };
+            self.references.push(Reference {
+                node: item,
+                scope,
+                file,
+                target: found.map(Target::Symbol),
+                instance: None,
+                sites: Vec::new(),
+            });
+        }
+        self.in_bins = cross;
+        for child in node.children() {
+            match child.kind() {
+                NAME | KW_cross | BINS_DECL => {}
+                COVERAGE_OPTION => {
+                    self.coverage_option(scope, file, &child, node.clone(), ScopeKind::Cross)
+                }
+                _ => self.walk(scope, file, &child),
+            }
+        }
+        for bins in node.child_nodes(BINS_DECL) {
+            self.resolve_bins(scope, file, &bins, cross);
+        }
+        self.in_bins = None;
+    }
+
+    /// The expressions of the bins of a coverpoint or of a cross (IEEE 1800
+    /// §19.5.1, §19.6.1) are read while `owner` is the item they belong to,
+    /// so that a selection that is a name is read as naming it, and `item`
+    /// in a coverpoint's `with` filter is the candidate value (§19.5.1.1).
+    fn resolve_bins(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        bins: &SyntaxNode,
+        owner: Option<SymbolId>,
+    ) {
+        let mut in_filter = false;
+        for child in bins.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(token) if token.kind() == KW_with => in_filter = true,
+                SyntaxElement::Node(child) => match child.kind() {
+                    NAME => {}
+                    EXPR if in_filter => {
+                        in_filter = false;
+                        self.walk_filter(scope, file, &child, owner);
+                    }
+                    EXPR => self.walk_select(scope, file, &child, owner),
+                    _ => self.walk(scope, file, &child),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// A select expression of a bin of a cross (§19.6.1): conditions, each
+    /// of which may have a `with ( ... )` filter whose expression reads the
+    /// crossed values.
+    fn walk_select(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        select: &SyntaxNode,
+        owner: Option<SymbolId>,
+    ) {
+        let mut in_filter = false;
+        for child in select.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(token) => match token.kind() {
+                    KW_with => in_filter = true,
+                    RPAREN => in_filter = false,
+                    _ => {}
+                },
+                SyntaxElement::Node(child) if in_filter && child.kind() == EXPR => {
+                    in_filter = false;
+                    self.walk_filter(scope, file, &child, owner);
+                }
+                SyntaxElement::Node(child) => self.walk_child(scope, file, select, child),
+            }
+        }
+    }
+
+    /// The name a bin selects, `bins f[] = cp with (...)` or
+    /// `bins c = X with (...)`: it is the coverpoint, or the cross, the bin
+    /// is declared in, and no other (§19.5.1.1, §19.6.1.2).
+    fn coverpoint_named(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        written: &SyntaxNode,
+        name: &str,
+        owner: Option<SymbolId>,
+    ) {
+        let own = owner.filter(|&symbol| self.symbols[symbol].name == name);
+        if let Some(uses) = &mut self.wildcard_uses {
+            if own.is_none() {
+                uses.extend(Self::lexical_path_use(
+                    self.unit,
+                    scope,
+                    file,
+                    &path::parse(written),
+                ));
+            }
+            return;
+        }
+        match own {
+            Some(symbol) => self.references.push(Reference {
+                node: written.clone(),
+                scope,
+                file,
+                target: Some(Target::Symbol(symbol)),
+                instance: None,
+                sites: Vec::new(),
+            }),
+            None => {
+                let (item, rule) = match owner.map(|symbol| &self.symbols[symbol].kind) {
+                    Some(SymbolKind::Cross) => ("cross", "§19.6.1.2"),
+                    _ => ("coverpoint", "§19.5.1.1"),
+                };
+                self.error(
+                    file,
+                    written.text_range(),
+                    format!(
+                        "`{name}` is not the {item} this bin is declared in; the selection of a bin of a {item} names that {item} only ({rule})"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Reads the expression of a `with` filter. In a bin of a coverpoint,
+    /// `item` is the candidate value (IEEE 1800 §19.5.1.1).
+    fn walk_filter(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        expression: &SyntaxNode,
+        coverpoint: Option<SymbolId>,
+    ) {
+        let before = (self.item_in, self.crossed_in);
+        let range = expression.text_range();
+        self.item_in = None;
+        self.crossed_in = None;
+        match coverpoint.map(|symbol| &self.symbols[symbol].kind) {
+            Some(SymbolKind::Coverpoint) => self.item_in = Some(range),
+            Some(SymbolKind::Cross) => self.crossed_in = coverpoint.map(|cross| (range, cross)),
+            _ => {}
+        }
+        self.walk(scope, file, expression);
+        (self.item_in, self.crossed_in) = before;
+    }
+
+    /// A coverage option of a covergroup, a coverpoint or a cross (IEEE
+    /// 1800 §19.7, §19.10): `option` and `type_option` are built-in
+    /// structures, and Tables 19-2 and 19-4 list the members each has at
+    /// each level. An option specified twice for one item is an error. The
+    /// value is read where the option is written.
+    fn coverage_option(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        holder: SyntaxNode,
+        level: ScopeKind,
+    ) {
+        let Some(member) = node.child_node(NAME) else {
+            return;
+        };
+        if self.wildcard_uses.is_none() {
+            let option = node
+                .first_token()
+                .map_or(String::new(), |token| token.text().to_owned());
+            let name = path::identifier_text(member.text());
+            let spelled = format!("{option}.{name}");
+            let allowed = option_levels(&option, name);
+            if allowed.is_empty() {
+                let members = option_members(&option);
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` names no coverage option; `{option}` has the members {members} (§19.10)"
+                    ),
+                );
+            } else if !allowed.contains(&level) {
+                let levels = allowed
+                    .iter()
+                    .map(|kind| format!("a {}", kind.as_str()))
+                    .collect::<Vec<_>>();
+                let at = match levels.as_slice() {
+                    [] => String::new(),
+                    [one] => one.clone(),
+                    [all @ .., last] => format!("{} or {last}", all.join(", ")),
+                };
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` is an option of {at}, not of a {} (§19.7)",
+                        level.as_str()
+                    ),
+                );
+            } else if !self.coverage_options.insert((
+                file,
+                holder.text_range().start,
+                spelled.clone(),
+            )) {
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` is specified twice for this {}; an option is specified once (§19.7)",
+                        level.as_str()
+                    ),
+                );
+            }
+        }
+        for expression in node.child_nodes(EXPR) {
+            self.walk(scope, file, &expression);
+        }
+    }
+
+    /// `binsof ( a )`, the bins of the coverpoint `a` the cross lists, or
+    /// `binsof ( a.b )`, the bin `b` of that coverpoint (IEEE 1800 §19.6.1).
+    fn binsof(&mut self, cross: SymbolId, scope: ScopeId, file: FileId, list: &SyntaxNode) {
+        let Some(path) = list.descendants().find(|inner| inner.kind() == PATH_EXPR) else {
+            return;
+        };
+        let parsed = path::parse(&path);
+        let Some(first) = parsed.segments.first() else {
+            return;
+        };
+        if let Some(uses) = &mut self.wildcard_uses {
+            uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+            return;
+        }
+        // The argument is the coverpoint, or the coverpoint and a bin of it,
+        // and nothing else.
+        let written = list.text().trim().to_owned();
+        let whole = written
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .is_some_and(|inner| inner.trim() == path.text().trim());
+        if !whole || parsed.segments.len() > 2 || parsed.links.contains(&Link::Scope) {
+            self.error(
+                file,
+                list.text_range(),
+                format!(
+                    "the argument of `binsof` is a coverpoint of the cross or a bin of one, `binsof(a)` or `binsof(a.b)`, not `{}` (§19.6.1)",
+                    written
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .trim()
+                ),
+            );
+            return;
+        }
+        let text = parsed.text();
+        let group = self.scopes[scope].name.clone().unwrap_or_default();
+        let listed = build::cross_items(&self.symbols[cross].node)
+            .iter()
+            .any(|item| path::identifier(item).as_deref() == Some(first.text.as_str()));
+        let coverpoint = if !listed {
+            None
+        } else {
+            // An item the cross lists is a coverpoint; one made for a
+            // variable the build did not see is read as that variable.
+            self.scopes[scope]
+                .coverage
+                .get(&first.text)
+                .copied()
+                .or_else(|| {
+                    self.lookup(scope, &first.text, self.used(file, &first.node))
+                        .ok()
+                        .filter(|&symbol| self.symbols[symbol].kind.is_value())
+                })
+        };
+        let target = match coverpoint {
+            None => {
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`{}` is not a coverpoint cross `{}` lists; `binsof` names a coverpoint of the cross, or a bin of one ({text})",
+                        first.text,
+                        self.symbols[cross].name
+                    ),
+                );
+                None
+            }
+            Some(coverpoint) => match parsed.segments.get(1) {
+                None => Some(Target::Symbol(coverpoint)),
+                Some(bin) => {
+                    let found = self.symbols[coverpoint]
+                        .members
+                        .and_then(|bins| self.scopes[bins].symbols.get(&bin.text).copied());
+                    match found {
+                        Some(bin) => Some(Target::Member(bin)),
+                        None => {
+                            self.error(
+                                file,
+                                bin.node.text_range(),
+                                format!(
+                                    "`{}` is not a bin of coverpoint `{}` of covergroup `{group}` ({text})",
+                                    bin.text,
+                                    self.symbols[coverpoint].name
+                                ),
+                            );
+                            None
+                        }
+                    }
+                }
+            },
+        };
+        self.references.push(Reference {
+            node: path.clone(),
+            scope,
+            file,
+            target,
+            instance: None,
+            sites: Vec::new(),
+        });
     }
 
     /// The names of a `bind` directive (IEEE 1800 §23.11). Its target is a
@@ -4104,6 +4655,51 @@ impl Builder {
             return;
         }
         let parsed = path::parse(&node);
+        // `item` in the `with` filter of a coverpoint's bin is the
+        // candidate value, which no scope declares (§19.5.1.1); in the
+        // filter of a cross's bin, a coverpoint the cross lists stands for
+        // the crossed value (§19.6.1.2). Either is the head of the path:
+        // the selects and the members after it are the value's.
+        let head = parsed.segments.first().filter(|head| {
+            !head.system
+                && head.keyword.is_none()
+                && head
+                    .node
+                    .first_token()
+                    .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+        });
+        let at = node.text_range().start;
+        let bound = head.and_then(|head| {
+            if self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item" {
+                return Some(Target::Builtin);
+            }
+            let (range, cross) = self.crossed_in?;
+            if !range.contains(at)
+                || !build::cross_items(&self.symbols[cross].node)
+                    .iter()
+                    .any(|item| path::identifier(item).as_deref() == Some(head.text.as_str()))
+            {
+                return None;
+            }
+            match self.scopes[scope].coverage.get(&head.text) {
+                Some(&coverpoint) if parsed.segments.len() == 1 => Some(Target::Symbol(coverpoint)),
+                _ => Some(Target::Builtin),
+            }
+        });
+        if let Some(target) = bound {
+            if self.wildcard_uses.is_some() {
+                return;
+            }
+            self.references.push(Reference {
+                node,
+                scope,
+                file,
+                target: Some(target),
+                instance: None,
+                sites: Vec::new(),
+            });
+            return;
+        }
         if let Some(uses) = &mut self.wildcard_uses {
             if !self.binding_ports {
                 uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
@@ -4574,7 +5170,7 @@ impl Builder {
             Cursor::Instance(instance) => Target::Instance(*instance),
             Cursor::Interface { port, .. } => Target::Symbol(*port),
             Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
-            Cursor::Builtin => Target::Builtin,
+            Cursor::Builtin | Cursor::CoverageOption(..) => Target::Builtin,
         });
         // The last name can be the array itself, as in `.p(a[0])`.
         if let Some(found) = cursor
@@ -6480,6 +7076,11 @@ impl Builder {
                 SymbolKind::Typedef {
                     members: Some(members),
                 } => Some(Cursor::Scope(members, None)),
+                // A covergroup type, a coverpoint or a cross is read after
+                // `::` (§19.5, §19.6, §8.23).
+                SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
+                    Some(Cursor::Symbol(symbol))
+                }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
                     self.error(
@@ -6607,6 +7208,36 @@ impl Builder {
                     )
                 });
                 match members {
+                    Some(members) if self.scopes[members].kind == ScopeKind::Covergroup => {
+                        match self.scopes[members].coverage.get(&segment.text) {
+                            Some(&member) => Some(Cursor::Member(member)),
+                            None if matches!(
+                                segment.text.as_str(),
+                                "type_option" | "get_coverage"
+                            ) =>
+                            {
+                                // The type options of a covergroup type and
+                                // its coverage (§19.7.1, §19.8).
+                                if segment.text == "type_option" {
+                                    Some(Cursor::CoverageOption(true, ScopeKind::Covergroup))
+                                } else {
+                                    Some(Cursor::Builtin)
+                                }
+                            }
+                            None => {
+                                let owner = self.symbols[symbol].name.clone();
+                                self.error(
+                                    file,
+                                    segment.node.text_range(),
+                                    format!(
+                                        "`{owner}` has no coverage item `{}` ({text})",
+                                        segment.text
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    }
                     Some(members) => match self.scopes[members].symbols.get(&segment.text) {
                         Some(&member) => Some(Cursor::Member(member)),
                         None => {
@@ -6632,6 +7263,24 @@ impl Builder {
                 }
             }
             Cursor::Interface { port, .. } | Cursor::Member(port) => {
+                // After a coverpoint or a cross of a covergroup type, `::`
+                // reads its type options and its coverage (§19.6, §19.8).
+                if matches!(
+                    self.symbols[port].kind,
+                    SymbolKind::Coverpoint | SymbolKind::Cross
+                ) && matches!(segment.text.as_str(), "type_option" | "get_coverage")
+                {
+                    return Some(if segment.text == "type_option" {
+                        let level = if self.symbols[port].kind == SymbolKind::Cross {
+                            ScopeKind::Cross
+                        } else {
+                            ScopeKind::Coverpoint
+                        };
+                        Cursor::CoverageOption(true, level)
+                    } else {
+                        Cursor::Builtin
+                    });
+                }
                 let owner = self.symbols[port].name.clone();
                 self.error(
                     file,
@@ -6640,7 +7289,7 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Instance(_) | Cursor::Builtin => {
+            Cursor::Instance(_) | Cursor::Builtin | Cursor::CoverageOption(..) => {
                 self.error(
                     file,
                     segment.node.text_range(),
@@ -6907,7 +7556,38 @@ impl Builder {
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
                 self.member_of_value(symbol, segment, file, text, is_call)
             }
-            Cursor::Builtin => None,
+            // The members of a built-in member, `option.weight`, are
+            // built-in too (§19.10).
+            Cursor::Builtin => Some(Cursor::Builtin),
+            Cursor::CoverageOption(type_option, level) => {
+                let option = if type_option { "type_option" } else { "option" };
+                if option_levels(option, path::identifier_text(&segment.text)).is_empty() {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{}.{}` names no coverage option; `{option}` has the members {} ({text})",
+                            option,
+                            segment.text,
+                            option_members(option)
+                        ),
+                    );
+                    return None;
+                }
+                if !option_levels(option, path::identifier_text(&segment.text)).contains(&level) {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{option}.{}` is not an option of a {} (§19.7, {text})",
+                            segment.text,
+                            level.as_str()
+                        ),
+                    );
+                    return None;
+                }
+                Some(Cursor::Builtin)
+            }
         }
     }
 
@@ -6922,17 +7602,52 @@ impl Builder {
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
+        let kind = self.symbols[symbol]
+            .members
+            .map(|members| self.scopes[members].kind);
+        let coverage = match (kind, &self.symbols[symbol].kind) {
+            (Some(ScopeKind::Covergroup), _) | (_, SymbolKind::Covergroup) => {
+                Some(ScopeKind::Covergroup)
+            }
+            (Some(ScopeKind::Cross), _) | (_, SymbolKind::Cross) => Some(ScopeKind::Cross),
+            (Some(ScopeKind::Coverpoint), _) | (_, SymbolKind::Coverpoint) => {
+                Some(ScopeKind::Coverpoint)
+            }
+            _ => None,
+        };
+        let builtin = |name: &str| {
+            // `option` and `type_option` are built-in members of every
+            // covergroup, coverpoint and cross (§19.7), with the methods of
+            // Table 19-5.
+            (coverage.is_some() && matches!(name, "option" | "type_option"))
+                || (is_call
+                    && coverage.is_some_and(|level| {
+                        matches!(
+                            name,
+                            "get_coverage" | "get_inst_coverage" | "start" | "stop"
+                        ) || (level == ScopeKind::Covergroup
+                            && matches!(name, "sample" | "set_inst_name"))
+                    }))
+        };
         let member = self.symbols[symbol].members.and_then(|members| {
-            if self.scopes[members].kind == ScopeKind::Class {
-                self.scopes[members]
+            match self.scopes[members].kind {
+                ScopeKind::Class => self.scopes[members]
                     .element
-                    .and_then(|element| self.tables().class_member(element, &segment.text))
-            } else {
-                self.scopes[members].symbols.get(&segment.text).copied()
+                    .and_then(|element| self.tables().class_member(element, &segment.text)),
+                // A covergroup value reaches its coverage items; its formal
+                // arguments are not reached through it (§19.3).
+                ScopeKind::Covergroup => self.scopes[members].coverage.get(&segment.text).copied(),
+                _ => self.scopes[members].symbols.get(&segment.text).copied(),
             }
         });
         match member {
             Some(member) => Some(Cursor::Member(member)),
+            None if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
+                ("option" | "type_option", Some(level)) => {
+                    Some(Cursor::CoverageOption(segment.text == "type_option", level))
+                }
+                _ => Some(Cursor::Builtin),
+            },
             None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
                 Some(Cursor::Builtin)
             }

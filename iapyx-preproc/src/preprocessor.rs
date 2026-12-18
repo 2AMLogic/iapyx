@@ -1721,50 +1721,8 @@ fn argument_plain_len(text: &str) -> usize {
         .count()
 }
 
-fn number_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-        pos += 1;
-    }
-    if bytes.get(pos) == Some(&b'\'') {
-        pos += 1;
-        if matches!(bytes.get(pos), Some(b's') | Some(b'S')) {
-            pos += 1;
-        }
-        if matches!(
-            bytes.get(pos),
-            Some(b'd')
-                | Some(b'D')
-                | Some(b'b')
-                | Some(b'B')
-                | Some(b'o')
-                | Some(b'O')
-                | Some(b'h')
-                | Some(b'H')
-        ) {
-            pos += 1;
-            while matches!(bytes.get(pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'?')
-            {
-                pos += 1;
-            }
-        }
-        return pos;
-    }
-    if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
-        pos += 1;
-        while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-            pos += 1;
-        }
-    }
-    if matches!(bytes.get(pos), Some(b'e') | Some(b'E')) {
-        pos += 1;
-        if matches!(bytes.get(pos), Some(b'+') | Some(b'-')) {
-            pos += 1;
-        }
-        while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit()) {
-            pos += 1;
-        }
-    }
-    pos
+/// The length of the number literal at the start of `text`: as many bytes
+/// as the evaluation of an `elsif` expression reads as one number.
+pub(crate) fn number_len(text: &str) -> usize {
+    scan::number_span(text).end
 }
