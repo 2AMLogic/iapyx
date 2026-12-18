@@ -1202,8 +1202,8 @@ element of a multidimensional array that a variable index names, so a
   mismatches: 82 with Verilator 5.054 and 41 with Icarus Verilog 13.0, which
   refuses a size cast of a real and prints `x` where a two-state parameter
   takes `0`.
-- On 2026-12-18, the 51 cases of `type_reference_comparisons_match_verilator`,
-  a comparison of two type references, made 51 comparisons with zero
+- On 2026-12-18, the 55 cases of `type_reference_comparisons_match_verilator`,
+  a comparison of two type references, made 55 comparisons with zero
   mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 does not parse
   a type reference.
 
