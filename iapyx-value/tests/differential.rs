@@ -30,6 +30,9 @@ mod oracle_iverilog;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/verilator.rs"]
+mod oracle_verilator;
+
 use oracle_pin::have_reference;
 
 /// Operand widths the generated module declares.
@@ -522,36 +525,14 @@ fn run_iverilog(dir: &Scratch, source: &str) -> String {
 }
 
 fn run_verilator(dir: &Scratch, source: &str) -> String {
-    let sv = dir.0.join("top.v");
-    fs::write(&sv, source).unwrap();
-    let exe = dir.0.join("top");
-    let out = Command::new("verilator")
-        .args([
-            "--binary",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--Mdir",
-        ])
-        .arg(dir.0.join("obj_dir"))
-        .arg("-o")
-        .arg(&exe)
-        .arg(&sv)
-        .current_dir(&dir.0)
-        .output()
-        .expect("run verilator");
-    assert!(
-        out.status.success(),
-        "verilator failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = Command::new(&exe).output().expect("run verilator model");
-    assert!(
-        out.status.success(),
-        "verilator model failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_verilator::run(
+        &dir.0,
+        "top",
+        "v",
+        source,
+        &dir.0.join("obj_dir"),
+        &dir.0.join("top"),
+    )
 }
 
 /// Compare a simulator's output with this crate, returning the mismatches.
