@@ -10254,3 +10254,43 @@ module top; leaf none[0](); endmodule",
         found.render()
     );
 }
+
+#[test]
+fn instance_array_size_shorthand_is_specific_to_systemverilog() {
+    let source = concat!(
+        "module leaf; endmodule\n",
+        "module top; wire q, a;\n",
+        "  leaf u[3](), v[2:0]();\n",
+        "  buf b[3](q, a), c[2:0](q, a);\n",
+        "endmodule"
+    );
+    for (found, shorthand) in [(plain(source), false), (systemverilog(source), true)] {
+        let errors = problems(&found, Severity::Error);
+        let missing_bounds: Vec<_> = errors
+            .iter()
+            .filter(|error| error.contains("an instance array without both its bounds"))
+            .map(String::as_str)
+            .collect();
+        if shorthand {
+            assert!(missing_bounds.is_empty(), "{}", found.render());
+        } else {
+            assert_eq!(
+                missing_bounds,
+                [
+                    "top.v:3:9: an instance array without both its bounds",
+                    "top.v:4:8: an instance array without both its bounds",
+                ]
+            );
+        }
+        for index in 0..3 {
+            for name in ["u", "b"] {
+                let path = format!("top.{name}[{index}]");
+                assert_eq!(found.design.find(&path).is_some(), shorthand, "{path}");
+            }
+            for name in ["v", "c"] {
+                let path = format!("top.{name}[{index}]");
+                assert!(found.design.find(&path).is_some(), "{path}");
+            }
+        }
+    }
+}

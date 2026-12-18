@@ -1980,13 +1980,18 @@ impl Builder {
         // IEEE 1800-2017 §7.4.2: a dimension written as a size starts
         // at zero. A range instead uses its two explicit bounds.
         let mut bounds = ast::exprs(&array);
-        let Some(first) = bounds.next() else {
-            self.report(
-                &array,
-                file,
-                "an instance array without both its bounds".to_owned(),
-            );
-            return;
+        let (first, second) = match (bounds.next(), bounds.next()) {
+            (Some(first), second) if second.is_some() || array.language().is_systemverilog() => {
+                (first, second)
+            }
+            _ => {
+                self.report(
+                    &array,
+                    file,
+                    "an instance array without both its bounds".to_owned(),
+                );
+                return;
+            }
         };
         let mut cx = Context {
             builder: self,
@@ -1995,7 +2000,7 @@ impl Builder {
             in_specparam: false,
         };
         let first = eval::eval(&mut cx, &first);
-        let second = bounds.next().map(|bound| eval::eval(&mut cx, &bound));
+        let second = second.map(|bound| eval::eval(&mut cx, &bound));
         let extent = match second {
             Some(second) => match (first.to_i128(), second.to_i128()) {
                 (Some(left), Some(right)) => Some((left.min(right), left.max(right))),
