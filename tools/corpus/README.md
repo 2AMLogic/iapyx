@@ -86,7 +86,8 @@ kept at `$IAPYX_CORPUS_HOME/build/<name>/<sim>.log` and every build at
 
 Every command runs under a time limit taken from `--timeout`. One that
 outlives it is killed together with the processes it started, and the design
-does not complete.
+does not complete. Cancelling the runner with SIGTERM, SIGHUP or SIGINT
+also kills its active simulator process groups before the runner exits.
 
 ## Environment
 

@@ -13,6 +13,7 @@ own callers keep. Standard library only, Python 3.8 or newer.
 import os
 import signal
 import subprocess
+import threading
 import time
 from collections import namedtuple
 
@@ -59,6 +60,88 @@ def abandon(proc):
         pass
 
 
+class _Children:
+    """Keep track of simulator groups across the CLI's worker threads.
+
+    The main thread handles termination signals. It waits for any ongoing
+    launches to register their children before killing the groups. Launches
+    can proceed concurrently during ordinary runs.
+    """
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.active = set()
+        self.starting = 0
+        self.main_starting = False
+        self.cancelled = None
+
+    def start(self, command, **kwargs):
+        main = threading.current_thread() is threading.main_thread()
+        if main:
+            self.main_starting = True
+        try:
+            with self.changed:
+                if self.cancelled is not None:
+                    raise SystemExit(128 + self.cancelled)
+                self.starting += 1
+            try:
+                proc = subprocess.Popen(command, **kwargs)
+                with self.changed:
+                    self.active.add(proc)
+                return proc
+            finally:
+                with self.changed:
+                    self.starting -= 1
+                    self.changed.notify_all()
+        finally:
+            if main:
+                self.main_starting = False
+                if self.cancelled is not None:
+                    self.terminate()
+
+    def finished(self, proc):
+        with self.changed:
+            self.active.discard(proc)
+
+    def cancel(self, signum, _frame):
+        if self.cancelled is not None:
+            return
+        self.cancelled = signum
+        # A signal during Popen on the main thread cannot wait for that
+        # launch here. Defer termination until start() has registered it.
+        if not self.main_starting:
+            self.terminate()
+
+    def terminate(self):
+        with self.changed:
+            self.changed.wait_for(lambda: self.starting == 0)
+            for proc in self.active:
+                kill_group(proc)
+            for proc in self.active:
+                # The signal might have interrupted Popen.wait() while it
+                # held its waitpid lock. Reap directly before exiting;
+                # another worker may already have reaped its own child.
+                try:
+                    os.waitpid(proc.pid, 0)
+                except ChildProcessError:
+                    pass
+            signal.signal(self.cancelled, signal.SIG_DFL)
+            os.kill(os.getpid(), self.cancelled)
+
+
+_children = _Children()
+
+
+def install_cancellation_handlers():
+    """For a CLI's main thread, clean up the detached groups on termination
+    and preserve its signal exit status. Respect inherited ignored signals
+    and leave other application-installed handlers in place.
+    """
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        if signal.getsignal(signum) in (signal.SIG_DFL, signal.default_int_handler):
+            signal.signal(signum, _children.cancel)
+
+
 def run(command, cwd, timeout, *, env=None, stdin=None):
     """`command` run in `cwd` under `env`, for at most `timeout` seconds.
 
@@ -76,12 +159,14 @@ def run(command, cwd, timeout, *, env=None, stdin=None):
     a group of its own outlives the limit, and one that still holds the
     output open then costs the output it writes later, not the wait. An
     exception on its way out of `run`, `KeyboardInterrupt` among them,
-    kills the group and reaps the child first. `env` and `stdin` reach `Popen` as they are: neither named, the
-    child has the runner's. A command that cannot start raises the error
-    `Popen` raises.
+    kills the group and reaps the child first. The command-line runners
+    install cancellation handlers for SIGTERM, SIGHUP and SIGINT so their
+    detached simulator groups also end when the runner is killed.
+    `env` and `stdin` reach `Popen` as they are: neither named, the child has
+    the runner's. A command that cannot start raises the error `Popen` raises.
     """
     started = time.monotonic()
-    proc = subprocess.Popen(
+    proc = _children.start(
         command,
         cwd=str(cwd),
         stdin=stdin,
@@ -103,4 +188,6 @@ def run(command, cwd, timeout, *, env=None, stdin=None):
     except BaseException:
         abandon(proc)
         raise
+    finally:
+        _children.finished(proc)
     return Result(proc.returncode, timed_out, time.monotonic() - started, output or "")

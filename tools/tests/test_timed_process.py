@@ -68,6 +68,35 @@ try:
 except ChildProcessError:
     print("reaped", flush=True)
 """
+
+CANCEL_DURING_LAUNCH = """\
+import concurrent.futures
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+import timed_process
+
+original = subprocess.Popen
+def launch(*args, **kwargs):
+    proc = original(*args, **kwargs)
+    print(proc.pid, flush=True)
+    # The process is running but Popen has not returned to the registry.
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(0.1)
+    return proc
+
+timed_process.install_cancellation_handlers()
+subprocess.Popen = launch
+if sys.argv[2] == "worker":
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(timed_process.run, sys.argv[3:], os.getcwd(), 60).result()
+else:
+    timed_process.run(sys.argv[3:], os.getcwd(), 60)
+"""
 CHILD_DELAY = 2
 MARGIN = 0.3
 TIMEOUT = 1
@@ -266,6 +295,20 @@ class RunTest(ProcessCase):
         self.assertEqual((runner.returncode, output), (0, "interrupted\nreaped\n"))
         self.let_the_child_write(launched)
         self.assertFalse(self.marker.exists())
+
+    def test_termination_during_launch_reaps_the_new_child(self):
+        driver = self.tmp / "cancel-launch.py"
+        driver.write_text(CANCEL_DURING_LAUNCH, encoding="utf-8")
+        for thread in ("main", "worker"):
+            with self.subTest(thread=thread):
+                result = subprocess.run(
+                    [sys.executable, str(driver), str(TOOLS), thread,
+                     *self.python("import time; time.sleep(2)")],
+                    cwd=self.tmp, capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(result.stdout), 0)
 
     def test_a_command_that_cannot_start_raises_the_error_of_popen(self):
         with self.assertRaises(FileNotFoundError):

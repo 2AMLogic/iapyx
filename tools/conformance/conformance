@@ -1402,4 +1402,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    TIMED_PROCESS.install_cancellation_handlers()
     sys.exit(main(sys.argv))
