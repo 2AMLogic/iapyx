@@ -16,8 +16,6 @@
 //! recorded run names them.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -30,10 +28,14 @@ mod oracle_iverilog;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 #[path = "../../tools/oracle/verilator.rs"]
 mod oracle_verilator;
 
 use oracle_pin::have_reference;
+use oracle_scratch::Scratch;
 
 /// Operand widths the generated module declares.
 const WIDTHS: [u32; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 31, 32, 40, 65];
@@ -494,44 +496,18 @@ fn version(binary: &PathBuf, arg: &str) -> String {
     )
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = env::temp_dir().join(format!(
-            "iapyx-value-differential-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch directory");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
-        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
 fn run_iverilog(dir: &Scratch, source: &str) -> String {
-    oracle_iverilog::run(&dir.0, "top", source, 60)
+    oracle_iverilog::run(dir.path(), "top", source, 60)
 }
 
 fn run_verilator(dir: &Scratch, source: &str) -> String {
     oracle_verilator::run(
-        &dir.0,
+        dir.path(),
         "top",
         "v",
         source,
-        &dir.0.join("obj_dir"),
-        &dir.0.join("top"),
+        &dir.path().join("obj_dir"),
+        &dir.path().join("top"),
     )
 }
 
@@ -558,7 +534,7 @@ fn expressions_match_icarus_verilog() {
         return;
     }
     let cases = generate(1500, false, 0x5eed_0001);
-    let dir = Scratch::new("iverilog");
+    let dir = Scratch::new("iapyx-value-differential", "iverilog");
     let output = run_iverilog(&dir, &module(&cases));
     let mismatches = compare("iverilog", &cases, &output);
     let vvp_version = Command::new("vvp")
@@ -606,7 +582,7 @@ fn two_state_expressions_match_both_references() {
         .collect();
     let source = module(&cases);
     let mut mismatches = Vec::new();
-    let dir = Scratch::new("two-state");
+    let dir = Scratch::new("iapyx-value-differential", "two-state");
     let mut icarus: Option<BTreeMap<usize, String>> = None;
     if have_iverilog {
         let output = run_iverilog(&dir, &source);
@@ -806,7 +782,7 @@ fn strength_resolution_matches_icarus_verilog() {
                 usize::from(drives_nothing(*a, case.drive_a) || drives_nothing(*b, case.drive_b));
         }
     }
-    let dir = Scratch::new("strength");
+    let dir = Scratch::new("iapyx-value-differential", "strength");
     let output = run_iverilog(&dir, &strength_module(&cases));
     let mismatches = strength_mismatches("iverilog", &cases, &output);
     eprintln!("iverilog: {}", version(&PathBuf::from("iverilog"), "-V"));
@@ -870,7 +846,7 @@ fn strength_resolution_matches_verilator() {
             }
         }
     }
-    let dir = Scratch::new("strength-verilator");
+    let dir = Scratch::new("iapyx-value-differential", "strength-verilator");
     let output = run_verilator(&dir, &strength_module(&cases));
     let mismatches = strength_mismatches("verilator", &cases, &output);
     eprintln!(
@@ -994,7 +970,7 @@ fn directed_corners_match_both_references() {
         return;
     }
     let cases = directed_cases();
-    let dir = Scratch::new("directed");
+    let dir = Scratch::new("iapyx-value-differential", "directed");
     let mut mismatches = Vec::new();
     if have_iverilog {
         let output = run_iverilog(&dir, &module(&cases));
