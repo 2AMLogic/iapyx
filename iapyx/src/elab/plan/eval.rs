@@ -1422,11 +1422,21 @@ fn operands(
         two_state &= operand_two_state;
         match value {
             Value::Int(bits, _) => parts.push(bits),
-            Value::Real(_) | Value::Str(_) => {
+            // Both references read a string operand as its characters (IEEE
+            // 1800-2017 §6.16, §11.4.12), a form elaboration has yet to read;
+            // the typing evaluator defers to the same words.
+            Value::Str(_) => {
                 return Err(unsupported(
                     cx,
                     &operand,
-                    &format!("a real or a string operand in {list}"),
+                    &format!("a string operand in {list}"),
+                ))
+            }
+            Value::Real(_) => {
+                return Err(unsupported(
+                    cx,
+                    &operand,
+                    &format!("a real operand in {list}"),
                 ))
             }
             Value::Error => return Err(Value::Error),
@@ -1844,6 +1854,17 @@ fn string_constant(mut bytes: Vec<u8>) -> Value {
     Value::Int(bits, Sign::Unsigned)
 }
 
+/// An elaborated array has fixed bounds, and its converted elements
+/// preserve their declared type. It is a bit-stream value only when every
+/// element (including those of nested arrays) is integral.
+fn is_fixed_bit_stream(value: &Value) -> bool {
+    match value {
+        Value::Int(..) => true,
+        Value::Array { elements, .. } => elements.iter().all(is_fixed_bit_stream),
+        _ => false,
+    }
+}
+
 fn bit_query(
     cx: &mut impl Constants,
     call: &iapyx_syntax::ast::Call,
@@ -1892,11 +1913,13 @@ fn bit_query(
             Value::Int(bits, sign)
         }
         Value::Error => Value::Error,
-        Value::Array { .. } => unsupported(cx, at, &format!("`{name}` of an unpacked value")),
+        Value::Array { .. } if is_fixed_bit_stream(&value) => {
+            unsupported(cx, at, &format!("`{name}` of an unpacked value"))
+        }
         // A string operand is an error of the design at the operand, as the
         // typing evaluator reports it.
         Value::Str(_) => invalid(cx, at, &string_operand(name.trim_start_matches('$'))),
-        Value::Real(_) | Value::Type(_) => invalid(
+        Value::Real(_) | Value::Type(_) | Value::Array { .. } => invalid(
             cx,
             at,
             &format!("`{name}` requires a bit-stream expression"),
@@ -1948,11 +1971,11 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
     let bits = match value {
         Value::Int(bits, _) => bits,
         Value::Error => return Value::Error,
-        Value::Array { .. } => {
+        Value::Array { .. } if is_fixed_bit_stream(&value) => {
             return unsupported(cx, at, "`$countbits` of an unpacked value");
         }
         Value::Str(_) => return invalid(cx, at, &string_operand("countbits")),
-        Value::Real(_) | Value::Type(_) => {
+        Value::Real(_) | Value::Type(_) | Value::Array { .. } => {
             return invalid(cx, at, "`$countbits` requires a bit-stream expression");
         }
     };

@@ -12,9 +12,11 @@ use iapyx_value::Bit;
 
 use super::{Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit, UnaryOp,
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
+    Type, UnaryOp,
 };
 use crate::typing::literal::{digits, MAX_WIDTH};
+use crate::typing::system::{string_operand, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -201,9 +203,9 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let segments: Vec<String> = path.segments().collect();
         if path.is_system() {
-            let name = segments
-                .first()
-                .map_or_else(String::new, |name| name.trim_start_matches('$').to_owned());
+            let name = segments.first().map_or_else(String::new, |name| {
+                name.strip_prefix('$').unwrap_or(name).to_owned()
+            });
             if path.selects().next().is_some() {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
@@ -314,7 +316,7 @@ impl Elaborator<'_> {
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
         let callee = if callee.is_system() {
-            Callee::System(path.trim_start_matches('$').to_owned())
+            Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
         } else {
             self.unsupported(
                 Section::TasksFunctions,
@@ -342,9 +344,36 @@ impl Elaborator<'_> {
                 }
             }
         }
+        if let Callee::System(name) = &callee {
+            self.check_bit_query_operand(name, &args);
+        }
         ExprKind::Call {
             callee,
             args: args.into_boxed_slice(),
+        }
+    }
+
+    /// The value operand of a bit-vector query shall be of a fixed-size
+    /// bit-stream type, which `string` is not (IEEE 1800-2017 §20.9). A
+    /// process expression is not typed beyond that: a name of the string
+    /// type standing as the operand is reported as the constant evaluators
+    /// report it, at the operand, instead of elaborating silently.
+    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+        if BitQuery::from_name(name).is_none() && name != "countbits" {
+            return;
+        }
+        let Some(operand) = args.first() else {
+            return;
+        };
+        let expr = self.design().expr(*operand);
+        let ExprKind::Ref(object) = expr.kind else {
+            return;
+        };
+        let string =
+            *self.design().r#type(self.design().object(object).ty) == Type::of(Element::String);
+        if string {
+            let loc = expr.loc;
+            self.error(Code::Parameter, loc, string_operand(name));
         }
     }
 
