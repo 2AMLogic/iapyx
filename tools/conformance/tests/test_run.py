@@ -1,8 +1,13 @@
 import json
 import os
+import signal
+import subprocess
+import sys
+import time
 import unittest
 
 from support import (
+    CONFORMANCE,
     REVISION,
     STUB_TIMEOUT,
     ConformanceTestCase,
@@ -15,6 +20,8 @@ OK = 0
 STRICT = 1
 USAGE = 2
 SIMULATOR = 5
+CHILD_DELAY = 2
+MARGIN = 0.3
 
 
 def sim(name, tags, act, **extra):
@@ -347,6 +354,65 @@ class RunTest(SuiteTestCase):
         self.assertLess(hang["build"]["seconds"], 4)
         self.assertIsNone(hang["run"])
         self.assertEqual(doc["options"]["build_timeout"], 1)
+
+    def test_a_simulator_that_leaves_a_child_behind_takes_it_down_at_the_timeout(self):
+        """`//@spawn`: while simulating, the simulator starts a child that
+        writes $FAKE_MARKER two seconds in, then hangs past its limit."""
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--spawn.sv": sim("spawn", "9.2", "spawn", timeout="1")},
+        )
+        marker = self.tmp / "late"
+        launched = time.monotonic()
+        doc = self.outcomes("--simulator", "iverilog", "--suite", suite, FAKE_MARKER=str(marker))
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        (spawn,) = doc["tests"]
+        self.assertEqual(
+            (spawn["outcome"], spawn["observed"], spawn["phase"], spawn["returncode"]),
+            ("timeout", "timeout", "run", -9),
+        )
+        self.assertTrue(spawn["run"]["timed_out"])
+        self.assertIn("started", spawn["run"]["log"])
+        self.assertFalse(marker.exists())
+
+    def test_an_interrupted_run_ends_the_simulator_and_removes_its_default_scratch(self):
+        """SIGINT after the simulator is ready: the runner unwinds, so the
+        compiled output in the default scratch directory goes with it, the
+        simulator's child never writes its marker, and the status is SIGINT's."""
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--spawn.sv": sim("spawn", "9.2", "spawn")},
+        )
+        scratch_root = self.tmp / "scratch-root"
+        scratch_root.mkdir()
+        marker = self.tmp / "late"
+        runner = subprocess.Popen(
+            [
+                sys.executable, str(CONFORMANCE), "run", "--simulator", "iverilog",
+                "--suite", str(suite), "--jobs", "1", "--timeout", "60",
+                "--out", str(self.tmp / "results.json"),
+            ],
+            env=self.environment(FAKE_MARKER=str(marker), TMPDIR=str(scratch_root)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(runner.kill)
+        deadline = time.monotonic() + 10
+        # "started" is printed once the simulator is running; the compiled
+        # output already sits in the scratch directory by then.
+        while time.monotonic() < deadline and not list(scratch_root.glob("iapyx-conformance-*/**/top.vvp")):
+            time.sleep(0.02)
+        self.assertTrue(list(scratch_root.glob("iapyx-conformance-*/**/top.vvp")), "the build never finished")
+        time.sleep(0.3)  # let the simulator start its child
+        launched = time.monotonic()
+        os.killpg(runner.pid, signal.SIGINT)
+        runner.communicate(timeout=15)
+        self.assertEqual(runner.returncode, -signal.SIGINT)
+        self.assertEqual(list(scratch_root.iterdir()), [])
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        self.assertFalse(marker.exists())
 
     def test_a_missing_library_is_reported_not_run(self):
         result = self.conformance("run", "--simulator", "iverilog", "--match", "uvm")
