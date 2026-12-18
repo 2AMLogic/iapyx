@@ -1112,6 +1112,17 @@ fn conversion_functions() {
     assert_eq!(eval(&scope, "$rtoi(r)").to_i128(), Some(-3));
     assert_eq!(eval(&scope, "$rtoi(3.9)").to_i128(), Some(3));
     assert_eq!(eval(&scope, "$rtoi(-0.5)").to_i128(), Some(0));
+    // Beyond the range of an `integer`, the low 32 bits, as Icarus Verilog
+    // 13.0 reads it.
+    assert_eq!(eval(&scope, "$rtoi(1.5e18)").to_i128(), Some(2065039360));
+    assert_eq!(eval(&scope, "$rtoi(1e30)").to_i128(), Some(0));
+    assert_eq!(
+        eval(&scope, "$rtoi(64'h0020000000000001)").to_i128(),
+        Some(1)
+    );
+    assert_eq!(eval(&scope, "$rtoi(8'hff)").to_i128(), Some(255));
+    assert_eq!(eval(&scope, "$rtoi(8'shff)").to_i128(), Some(-1));
+    assert_eq!(eval(&scope, "$rtoi(8'hx1)").to_i128(), Some(1));
     assert_eq!(eval(&scope, "$itor(3) / 2"), Value::Real(1.5));
     assert_eq!(typed(&scope, "$bitstoreal(b)"), DataType::real());
     assert_eq!(

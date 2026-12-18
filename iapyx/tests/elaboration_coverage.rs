@@ -104,6 +104,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
                 "  localparam [7:0] V = 8'hA5;\n",
                 "  localparam N = $countones(V), C = $countbits(V, '1, 'x);\n",
                 "  localparam S = $signed(4'(V)), U = $unsigned(V);\n",
+                "  localparam real L = $ln($size(V)), R = $rtoi(L), B = $left(V), D = $dimensions(V);\n",
                 "endmodule\n",
             )),
         ),

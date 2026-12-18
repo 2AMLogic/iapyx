@@ -16,7 +16,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::value::Value;
+use crate::typing::value::{convert_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
 fn int(number: i128) -> Evaluated {
@@ -25,20 +25,104 @@ fn int(number: i128) -> Evaluated {
 
 /// The type a system function gives its result in a constant expression,
 /// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
-/// `$countones` and `$countbits` (IEEE 1800-2017 §20.6, §20.8, §20.9; IEEE
-/// 1364-2005 §17.11), and one `logic` bit for `$onehot`, `$onehot0` and
-/// `$isunknown` (§20.9). `name` is the function's without its `$`. `None`
-/// for a function the typing layer types another way or not at all.
+/// the array query functions, `$countones` and `$countbits` (IEEE
+/// 1800-2017 §20.6, §20.7, §20.8, §20.9; IEEE 1364-2005 §17.11), one
+/// `logic` bit for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
+/// `integer` for `$rtoi` and a `time` for `$realtobits` (IEEE 1364-2005
+/// §17.4; IEEE 1800-2017 §20.4). `name` is the function's without its `$`.
+/// `None` for a function the typing layer types another way or not at all.
 pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
     Some(match name {
         "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
         "onehot" | "onehot0" | "isunknown" => DataType::logic(),
+        "size"
+        | "left"
+        | "right"
+        | "high"
+        | "low"
+        | "increment"
+        | "dimensions"
+        | "unpacked_dimensions" => DataType::int(),
+        "rtoi" => DataType::integer(),
+        "realtobits" => DataType::time(),
         _ => return None,
     })
 }
 
+/// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017
+/// §20.8), of which [`TWO_ARGUMENTS`] take two arguments.
+const MATHEMATICAL: [&str; 21] = [
+    "ln", "log10", "exp", "sqrt", "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+];
+
 /// The mathematical functions of two arguments.
 const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
+
+/// How many arguments a mathematical function takes: 1, or 2 for `$pow`,
+/// `$atan2` and `$hypot`. `None` for any other name. `name` is the
+/// function's without its `$`.
+pub(crate) fn math_arguments(name: &str) -> Option<usize> {
+    MATHEMATICAL
+        .contains(&name)
+        .then_some(if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 })
+}
+
+/// The real a mathematical function gives of its arguments as reals (IEEE
+/// 1364-2005 §17.11; IEEE 1800-2017 §20.8); `second` is unused by a
+/// function of one argument. The result of a call outside the function's
+/// domain, as `$ln(-1)`, is not a number.
+pub(crate) fn math_value(name: &str, first: f64, second: f64) -> f64 {
+    match name {
+        "ln" => first.ln(),
+        "log10" => first.log10(),
+        "exp" => first.exp(),
+        "sqrt" => first.sqrt(),
+        "pow" => first.powf(second),
+        "floor" => first.floor(),
+        "ceil" => first.ceil(),
+        "sin" => first.sin(),
+        "cos" => first.cos(),
+        "tan" => first.tan(),
+        "asin" => first.asin(),
+        "acos" => first.acos(),
+        "atan" => first.atan(),
+        "atan2" => first.atan2(second),
+        "hypot" => first.hypot(second),
+        "sinh" => first.sinh(),
+        "cosh" => first.cosh(),
+        "tanh" => first.tanh(),
+        "asinh" => first.asinh(),
+        "acosh" => first.acosh(),
+        _ => first.atanh(),
+    }
+}
+
+/// The `integer` `$rtoi` gives of a real (IEEE 1364-2005 §17.4; IEEE 1800-2017
+/// §20.4): the real truncated toward zero, in the 32 bits of the type. A
+/// NaN or an infinity is no integer: every bit is `x`.
+pub(crate) fn rtoi(real: f64) -> Vec4 {
+    Vec4::from_real(32, real.trunc(), false)
+}
+
+/// The `integer` `$rtoi` gives of an integral operand: keep the low 32
+/// bits, extending a narrow value by its own signedness. Unknown bits
+/// read as zero, as in the elaboration evaluator.
+pub(crate) fn rtoi_integral(bits: &Vec4, sign: Sign) -> Vec4 {
+    convert_bits(bits, 32, sign, true)
+}
+
+/// The real `$bitstoreal` gives of the bits of one (IEEE 1364-2005 §17.4;
+/// IEEE 1800-2017 §20.4): its low 64 bits as the bits of a real. A value
+/// with an `x` or a `z` bit is not the bits of a real: not a number.
+pub(crate) fn bitstoreal(bits: &Vec4) -> f64 {
+    if !bits.is_two_state() {
+        return f64::NAN;
+    }
+    bits.resized(64, Sign::Unsigned)
+        .to_u128()
+        .map_or(f64::NAN, |raw| f64::from_bits(raw as u64))
+}
 
 /// What `$countbits` is called with (IEEE 1800-2017 §20.9).
 pub(crate) const COUNTBITS_ARGUMENTS: &str =
@@ -111,7 +195,7 @@ pub(super) fn is_constant_function(name: &str) -> bool {
 
 /// Array inquiries read their first operand's type and an optional
 /// dimension number's value.
-pub(super) fn is_array_query(name: &str) -> bool {
+pub(crate) fn is_array_query(name: &str) -> bool {
     matches!(
         name,
         "size"
@@ -242,6 +326,17 @@ impl BitQuery {
                 format!("`{name}` requires SystemVerilog"),
             ));
         }
+        Self::validate_bare(callee, call, name)
+    }
+
+    /// A system function with a bare identifier and no `with` clause, in
+    /// any language (IEEE 1364-2005 §17; IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_bare(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
         if node
             .descendant_tokens()
             .filter(|token| !token.is_trivia())
@@ -303,9 +398,76 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 
 /// A dimension of a type, for the array query functions.
 #[derive(Clone, Copy, Debug)]
-enum Dimension {
+pub(crate) enum Dimension {
     Fixed(Range),
     Unbounded,
+}
+
+/// What an array query function answers of the dimensions of a type
+/// (IEEE 1800-2017 §20.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayQuery {
+    /// The value of the function.
+    Value(i128),
+    /// `$size` of a dimension whose size is not constant.
+    NotConstant,
+    /// The dimension asked for is beyond those of the type.
+    Fewer { count: usize },
+}
+
+/// The value an array query function gives of the dimensions of a type
+/// (IEEE 1800-2017 §20.7). `dimensions` holds the unpacked ones first and
+/// the packed ones after, `unpacked` of them unpacked, and `number` the
+/// dimension asked for, 1 the outermost; `None` when no dimension is
+/// written, which reads dimension 1, and a type with no dimension as one
+/// element. `name` is the function's without its `$`.
+pub(crate) fn array_query(
+    name: &str,
+    dimensions: &[Dimension],
+    unpacked: usize,
+    number: Option<usize>,
+) -> ArrayQuery {
+    if name == "dimensions" {
+        return ArrayQuery::Value(dimensions.len() as i128);
+    }
+    if name == "unpacked_dimensions" {
+        return ArrayQuery::Value(unpacked as i128);
+    }
+    let index = match number {
+        Some(number) => number.checked_sub(1),
+        None if dimensions.is_empty() => {
+            // A type with no dimension is one element, asked without a
+            // dimension.
+            return ArrayQuery::Value(if name == "size" { 1 } else { 0 });
+        }
+        None => Some(0),
+    };
+    let Some(dimension) = index.and_then(|index| dimensions.get(index)) else {
+        return ArrayQuery::Fewer {
+            count: dimensions.len(),
+        };
+    };
+    let range = match dimension {
+        Dimension::Unbounded => {
+            return match name {
+                "size" => ArrayQuery::NotConstant,
+                "left" | "low" => ArrayQuery::Value(0),
+                "right" | "high" => ArrayQuery::Value(-1),
+                _ => ArrayQuery::Value(1),
+            }
+        }
+        Dimension::Fixed(range) => *range,
+    };
+    match name {
+        "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
+        "left" => ArrayQuery::Value(range.left),
+        "right" => ArrayQuery::Value(range.right),
+        "high" => ArrayQuery::Value(range.left.max(range.right)),
+        "low" => ArrayQuery::Value(range.left.min(range.right)),
+        // A dimension written `[left:right]` with `left` at or above
+        // `right` counts up, as `[3:0]` does; `[0:3]` counts down (§20.7).
+        _ => ArrayQuery::Value(if range.left < range.right { -1 } else { 1 }),
+    }
 }
 
 /// Unpacked dimensions come first, followed by the packed dimensions of the
@@ -343,6 +505,21 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
         dimensions.push(Dimension::Fixed(Range::new(i128::from(width) - 1, 0)));
     }
     (dimensions, unpacked)
+}
+
+/// The fixed dimensions an array query reads of `ty`, as `(left, right)`
+/// bounds with the unpacked ones first, and how many are unpacked; `None`
+/// when a dimension has no fixed bounds.
+pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
+    let (dimensions, unpacked) = query_dimensions(ty);
+    let ranges = dimensions
+        .iter()
+        .map(|dimension| match dimension {
+            Dimension::Fixed(range) => Some((range.left, range.right)),
+            Dimension::Unbounded => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((ranges, unpacked))
 }
 
 impl Evaluator<'_> {
@@ -604,24 +781,37 @@ impl Evaluator<'_> {
 
     /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
-    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost.
+    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
+    /// dimension asked for shall be a positive constant within the type's.
     fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
+        if !rest.is_empty() && matches!(name, "dimensions" | "unpacked_dimensions") {
+            // The two counts take no dimension number (IEEE 1800-2017 §20.7).
+            return self.error(range, format!("`${name}` takes one argument"));
+        }
         let evaluated = self.type_or_expression(arg);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
         let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
         let number = match rest {
-            [] => 1,
+            [] => None,
             [arg] => match self
                 .argument(arg, SELF, true)
                 .value
                 .and_then(|value| value.to_i128())
             {
-                Some(number) if number >= 1 => number as usize,
+                Some(number) if number >= 1 => match usize::try_from(number) {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        return self.error(
+                            arg.syntax().text_range(),
+                            "the dimension shall be a positive constant",
+                        )
+                    }
+                },
                 _ => {
                     return self.error(
                         arg.syntax().text_range(),
@@ -631,62 +821,24 @@ impl Evaluator<'_> {
             },
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
-        if name == "dimensions" {
-            return int(dimensions.len() as i128);
-        }
-        if name == "unpacked_dimensions" {
-            return int(unpacked as i128);
-        }
-        // A type with no dimension is one element, asked without a dimension.
-        if dimensions.is_empty() && rest.is_empty() {
-            return int(match name {
-                "size" => 1,
-                "increment" => 0,
-                _ => 0,
-            });
-        }
-        let Some(dimension) = dimensions.get(number - 1) else {
-            let count = dimensions.len();
-            return self.error(
+        match array_query(name, &dimensions, unpacked, number) {
+            ArrayQuery::Value(value) => int(value),
+            ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),
                 format!(
-                    "`{}` has {count} dimension{}, not {number}",
+                    "the size of a dimension of `{}` is not constant",
+                    evaluated.ty
+                ),
+            ),
+            ArrayQuery::Fewer { count } => self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`{}` has {count} dimension{}, not {}",
                     evaluated.ty,
-                    if count == 1 { "" } else { "s" }
+                    if count == 1 { "" } else { "s" },
+                    number.unwrap_or(1)
                 ),
-            );
-        };
-        match dimension {
-            Dimension::Unbounded => match name {
-                "size" => self.error(
-                    arg.syntax().text_range(),
-                    format!(
-                        "the size of a dimension of `{}` is not constant",
-                        evaluated.ty
-                    ),
-                ),
-                "left" | "low" => int(0),
-                "right" | "high" => int(-1),
-                _ => int(1),
-            },
-            Dimension::Fixed(range) => {
-                let (low, high) = if range.left < range.right {
-                    (range.left, range.right)
-                } else {
-                    (range.right, range.left)
-                };
-                match name {
-                    "size" => int(high - low + 1),
-                    "left" => int(range.left),
-                    "right" => int(range.right),
-                    "high" => int(high),
-                    "low" => int(low),
-                    // A dimension written `[left:right]` with `left` at or
-                    // above `right` counts up, as `[3:0]` does; `[0:3]`
-                    // counts down (§20.7).
-                    _ => int(if range.left >= range.right { 1 } else { -1 }),
-                }
-            }
+            ),
         }
     }
 
@@ -735,29 +887,7 @@ impl Evaluator<'_> {
         let (first, second) = (numbers[0], numbers.get(1).copied().unwrap_or(0.0));
         Evaluated::new(
             DataType::real(),
-            Some(Value::Real(match name {
-                "ln" => first.ln(),
-                "log10" => first.log10(),
-                "exp" => first.exp(),
-                "sqrt" => first.sqrt(),
-                "pow" => first.powf(second),
-                "floor" => first.floor(),
-                "ceil" => first.ceil(),
-                "sin" => first.sin(),
-                "cos" => first.cos(),
-                "tan" => first.tan(),
-                "asin" => first.asin(),
-                "acos" => first.acos(),
-                "atan" => first.atan(),
-                "atan2" => first.atan2(second),
-                "hypot" => first.hypot(second),
-                "sinh" => first.sinh(),
-                "cosh" => first.cosh(),
-                "tanh" => first.tanh(),
-                "asinh" => first.asinh(),
-                "acosh" => first.acosh(),
-                _ => first.atanh(),
-            })),
+            Some(Value::Real(math_value(name, first, second))),
         )
     }
 
@@ -788,24 +918,16 @@ impl Evaluator<'_> {
                         .unwrap_or(f64::NAN),
                 )),
             ),
-            "rtoi" if numeric => {
-                let truncated = evaluated
-                    .value
-                    .as_ref()
-                    .and_then(real_of)
-                    .filter(|real| real.is_finite())
-                    .map(|real| real.trunc());
-                let Some(truncated) = truncated.filter(|real| real.abs() < 2f64.powi(53)) else {
-                    return Evaluated::new(
-                        DataType::integer(),
-                        Some(Value::unknown(32, Sign::Signed)),
-                    );
-                };
-                Evaluated::new(
-                    DataType::integer(),
-                    Some(Value::int(truncated as i128, 32, Sign::Signed)),
-                )
-            }
+            "rtoi" if numeric => Evaluated::new(
+                DataType::integer(),
+                Some(Value::Int(
+                    match evaluated.value.as_ref() {
+                        Some(Value::Int(bits, sign)) => rtoi_integral(bits, *sign),
+                        value => rtoi(value.and_then(real_of).unwrap_or(f64::NAN)),
+                    },
+                    Sign::Signed,
+                )),
+            ),
             "bitstoreal" | "bitstoshortreal" => {
                 let Some(bits) = self.integral_argument(name, &evaluated, range) else {
                     return Evaluated::error();
@@ -817,18 +939,14 @@ impl Evaluator<'_> {
                     DataType::real()
                 };
                 let value = bits.map(|bits| {
-                    if !bits.is_two_state() {
-                        return Value::Real(f64::NAN);
+                    if short {
+                        let real = bits
+                            .resized(32, Sign::Unsigned)
+                            .to_u128()
+                            .map(|raw| f64::from(f32::from_bits(raw as u32)));
+                        return Value::Real(real.unwrap_or(f64::NAN));
                     }
-                    let width = if short { 32 } else { 64 };
-                    let real = bits.resized(width, Sign::Unsigned).to_u128().map(|raw| {
-                        if short {
-                            f64::from(f32::from_bits(raw as u32))
-                        } else {
-                            f64::from_bits(raw as u64)
-                        }
-                    });
-                    Value::Real(real.unwrap_or(f64::NAN))
+                    Value::Real(bitstoreal(&bits))
                 });
                 Evaluated::new(ty, value)
             }

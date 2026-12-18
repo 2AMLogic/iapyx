@@ -822,7 +822,10 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let found = preprocessed(
         &[
-            ("defs.vh", "`define LIMIT localparam L = $ln(2);\n"),
+            (
+                "defs.vh",
+                "`define LIMIT localparam L = $shortrealtobits(2);\n",
+            ),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -833,7 +836,7 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let diagnostics = lines(&found);
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
     assert!(diagnostics[0].starts_with("defs.vh:1:"));
-    assert!(diagnostics[0].contains("the system function `$ln`"));
+    assert!(diagnostics[0].contains("the system function `$shortrealtobits`"));
     assert_eq!(
         diagnostics[1],
         "top.v:3:3: note: in this expansion of macro `LIMIT`"
@@ -2615,6 +2618,9 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
            localparam L = {{Y ? A : tally(64), B}}[40+:8];
            localparam R = {{!Y ? tally(64) : A, B}}[40+:8];
            localparam Nested = {{Y ? A : {{tally(64)}}, B}}[39:32];
+           localparam real Math = Y ? 2.0 : $sqrt(tally(64));
+           localparam real Conversion = Y ? 2.0 : $itor(tally(64));
+           localparam Dimension = Y ? 7 : $size(A, tally(64));
            localparam W = Y ? A : {{tally(2){{A}}}};
            function automatic int inner(input int n); return tally(n); endfunction
            localparam S = Y ? -8'sd1 : tally(inner(64));
@@ -2629,6 +2635,13 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
             "{name}"
         );
     }
+    for name in ["Math", "Conversion"] {
+        assert_eq!(top_parameter(&found, name), Some(Const::Real(2.0)));
+    }
+    assert_eq!(
+        top_parameter(&found, "Dimension"),
+        Some(Const::int(7, 32, true))
+    );
     assert_eq!(
         top_parameter(&found, "W"),
         Some(Const::int(0x5a, 16, false))
@@ -2641,6 +2654,11 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
     for (expr, message) in [
         ("Y ? A : tally(1, 2)", "takes at most 1 argument"),
         ("Y ? A : tally(missing)", "`missing` is not a name"),
+        ("Y ? A : $sqrt(tally(1, 2))", "takes at most 1 argument"),
+        (
+            "Y ? A : $size(A, $itor(1))",
+            "the dimension shall be a positive constant",
+        ),
         ("Y ? tally(64) : A", "deeper than 64 levels"),
         ("1'bx ? A : tally(64)", "deeper than 64 levels"),
     ] {
@@ -3320,7 +3338,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:$sqrt(4)];\n",
+        "  wire [3:0] r [0:$shortrealtobits(4)];\n",
         "  specify specparam t = 1; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
@@ -8469,6 +8487,788 @@ fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
     }
 }
 
+/// An integral value becomes a real by its bits, an `x` or a `z` bit of it
+/// reading 0 and the others kept, wherever a constant expression makes it
+/// one: in a real operator, in a real conditional, and as the argument of
+/// a system function. Icarus Verilog 13.0 and Verilator 5.054 read it so.
+#[test]
+fn an_integral_value_becomes_a_real_by_its_known_bits() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam [7:0] U = 8'hx1, V = 8'hx;\n",
+        "  localparam real A = 8'hx1 + 0.5, B = 1.5 * U, C = U / 2.0, D = V - 0.25;\n",
+        "  localparam real E = 1 ? U : 2.0, F = 0 ? 2.0 : U, G = 8'h1x < 2.0;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A", 1.5),
+        ("B", 1.5),
+        ("C", 0.5),
+        ("D", -0.25),
+        ("E", 1.0),
+        ("F", 1.0),
+        ("G", 0.0),
+    ] {
+        let value = real_parameter(&found, name);
+        assert_eq!(value, expected, "top.{name}");
+    }
+}
+
+/// The real a parameter holds, for a test of the functions that give one.
+fn real_parameter(found: &Elaborated, name: &str) -> f64 {
+    match top_parameter(found, name) {
+        Some(Const::Real(value)) => value,
+        other => panic!("top.{name} is {other:?}, not a real"),
+    }
+}
+
+/// The mathematical functions give a real of their arguments (IEEE
+/// 1364-2005 §17.11; IEEE 1800-2017 §20.8), in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, in either language. An integral argument becomes a real
+/// by its value, an `x` or a `z` bit of it reading 0, and a string literal
+/// is the unsigned constant it stands for (§2.6.1). The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn mathematical_functions_give_a_real_of_their_arguments() {
+    let text = concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  parameter N = 10;\n",
+        "  localparam real LN = $ln(N), LOG = $log10(1000.0), EXP = $exp(1.0), SQRT = $sqrt(144.0);\n",
+        "  localparam real POW = $pow(2, 10), FLOOR = $floor(2.7), CEIL = $ceil(2.3), HYPOT = $hypot(3, 4);\n",
+        "  localparam real SIN = $sin(2), COS = $cos(2), TAN = $tan(0.5), ATAN2 = $atan2(1, 1);\n",
+        "  localparam real ASIN = $asin(0.5), ACOS = $acos(0.5), ATAN = $atan(2);\n",
+        "  localparam real SINH = $sinh(1), COSH = $cosh(1), TANH = $tanh(1);\n",
+        "  localparam real ASINH = $asinh(1), ACOSH = $acosh(2), ATANH = $atanh(0.5);\n",
+        "  localparam real SIGNED = $ln(-8'sd1), UNKNOWN = $ln(8'hx1), TEXT = $ln(\"A\"), NESTED = $sqrt($pow(3, 2));\n",
+        "  localparam int BITS = $clog2($rtoi($pow(2, 10)));\n",
+        "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
+        "  inner #($rtoi($pow(2, 4))) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $rtoi($sqrt(256.0));\n",
+        "  if ($ceil(2.3) == 3.0 && $floor(2.7) == 2.0) begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("LN", 10f64.ln()),
+        ("LOG", 3.0),
+        ("EXP", std::f64::consts::E),
+        ("SQRT", 12.0),
+        ("POW", 1024.0),
+        ("FLOOR", 2.0),
+        ("CEIL", 3.0),
+        ("HYPOT", 5.0),
+        ("SIN", 2f64.sin()),
+        ("COS", 2f64.cos()),
+        ("TAN", 0.5f64.tan()),
+        ("ATAN2", std::f64::consts::FRAC_PI_4),
+        ("ASIN", 0.5f64.asin()),
+        ("ACOS", 0.5f64.acos()),
+        ("ATAN", 2f64.atan()),
+        ("SINH", 1f64.sinh()),
+        ("COSH", 1f64.cosh()),
+        ("TANH", 1f64.tanh()),
+        ("ASINH", 1f64.asinh()),
+        ("ACOSH", 2f64.acosh()),
+        ("ATANH", 0.5f64.atanh()),
+        // The logarithm of -1 is not a number; of `8'hx1`, which reads 1,
+        // it is 0.
+        ("SIGNED", f64::NAN),
+        ("UNKNOWN", 0.0),
+        ("TEXT", 65f64.ln()),
+        ("NESTED", 3.0),
+    ] {
+        let value = real_parameter(&found, name);
+        let same = if expected.is_nan() {
+            value.is_nan()
+        } else {
+            (value - expected).abs() <= 1e-9 * expected.abs().max(1.0)
+        };
+        assert!(same, "top.{name} is {value}, not {expected}");
+    }
+    assert_eq!(
+        top_parameter(&found, "BITS"),
+        Some(Const::int(10, 32, true))
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(7, 0)]
+    );
+    for name in ["u.V", "d.V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(16, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same functions, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam real P = $pow(2, 3) + $floor(1.5) + $ceil(1.5) + $sqrt(9) + $exp(0);\n",
+        "  localparam real Q = $ln(10) + $log10(10) + $hypot(3, 4) + $sin(0) + $cos(0) + $tan(0);\n",
+        "  localparam real R = $asin(0) + $acos(1) + $atan(0) + $atan2(0, 1);\n",
+        "  localparam real S = $sinh(0) + $cosh(0) + $tanh(0) + $asinh(0) + $acosh(1) + $atanh(0);\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    for (name, expected) in [("P", 15.0), ("Q", 7.0 + 10f64.ln()), ("R", 0.0), ("S", 1.0)] {
+        let value = real_parameter(&verilog, name);
+        assert!(
+            (value - expected).abs() <= 1e-9,
+            "{name} is {value}, not {expected}"
+        );
+    }
+}
+
+/// `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
+/// integer and a real, and between a real and the bits of it (IEEE
+/// 1364-2005 §17.4; IEEE 1800-2017 §20.4), in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, in either language. An `x` or a `z` bit of an integral
+/// argument reads 0 where it becomes a real, as the references read it.
+/// `$itor` of a real rounds it to the nearest integer first, and `$rtoi`
+/// of a real truncates it toward zero and keeps the low 32 bits, as Icarus
+/// Verilog 13.0 reads them. The other values are those Icarus Verilog 13.0
+/// and Verilator 5.054 give.
+#[test]
+fn conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression() {
+    let text = concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hFF;\n",
+        "  localparam signed [7:0] S = -8'sd1;\n",
+        "  localparam real R = -2.5;\n",
+        "  localparam real I = $itor(3), IS = $itor(S), IA = $itor(A), IX = $itor(8'hx1), IR = $itor(R), IT = $itor(\"A\");\n",
+        "  localparam integer T = $rtoi(2.7), TN = $rtoi(-2.7), TR = $rtoi(R), TX = $rtoi($ln(-1));\n",
+        "  localparam integer TW = $rtoi(1.5e18), TI = $rtoi(64'd8589934593), TT = $rtoi(\"A\");\n",
+        "  localparam integer TK = $rtoi(8'hx1), TA = $rtoi(A), TS = $rtoi(S), TB = $rtoi(\"\\377\");\n",
+        "  localparam [63:0] B = $realtobits(1.5), BN = $realtobits(R), BI = $realtobits(A), BX = $realtobits(8'hx);\n",
+        "  localparam [31:0] BL = $realtobits(1.5);\n",
+        "  localparam real D = $bitstoreal(64'hC000400000000000), DB = $bitstoreal(B), DA = $bitstoreal(A);\n",
+        "  localparam real DX = $bitstoreal(64'hxxxx000000000000), INF = $bitstoreal(64'h7FF0000000000000);\n",
+        "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
+        "  inner #($rtoi($pow(2, 4))) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $rtoi($sqrt(256.0));\n",
+        "  if ($itor(3) == 3.0 && $rtoi(2.7) == 2 && $bitstoreal($realtobits(R)) == R)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("I", 3.0),
+        ("IS", -1.0),
+        ("IA", 255.0),
+        // The unknown bit reads 0 and the known one is kept.
+        ("IX", 1.0),
+        ("IR", -3.0),
+        ("IT", 65.0),
+        ("D", -2.03125),
+        ("DB", 1.5),
+        ("DA", f64::from_bits(255)),
+        ("DX", f64::NAN),
+        ("INF", f64::INFINITY),
+    ] {
+        let value = real_parameter(&found, name);
+        let same = if expected.is_nan() {
+            value.is_nan()
+        } else {
+            value == expected
+        };
+        assert!(same, "top.{name} is {value}, not {expected}");
+    }
+    for (name, expected) in [
+        ("T", Const::int(2, 32, true)),
+        ("TN", Const::int(-2i64 as u64, 32, true)),
+        ("TR", Const::int(-2i64 as u64, 32, true)),
+        // 1.5e18 keeps its low 32 bits, and the wide literal its low ones.
+        ("TW", Const::int(0x7b16_0000, 32, true)),
+        ("TI", Const::int(1, 32, true)),
+        ("TT", Const::int(65, 32, true)),
+        ("TK", Const::int(1, 32, true)),
+        ("TA", Const::int(255, 32, true)),
+        ("TS", Const::int(u32::MAX as u64, 32, true)),
+        ("TB", Const::int(255, 32, true)),
+        ("B", Const::int(0x3FF8_0000_0000_0000, 64, false)),
+        ("BN", Const::int(0xC004_0000_0000_0000, 64, false)),
+        ("BI", Const::int(0x406F_E000_0000_0000, 64, false)),
+        ("BX", Const::int(0, 64, false)),
+        ("BL", Const::int(0, 32, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        top_parameter(&found, "TX"),
+        Some(Const::Int {
+            value: Vec4::parse(&"x".repeat(32)).unwrap(),
+            signed: true,
+        })
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(7, 0)]
+    );
+    for name in ["u.V", "d.V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(16, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same functions, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam real I = $itor(5), D = $bitstoreal(64'h4014000000000000);\n",
+        "  localparam integer T = $rtoi(-7.5);\n",
+        "  localparam [63:0] B = $realtobits(5.0);\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    assert_eq!(real_parameter(&verilog, "I"), 5.0);
+    assert_eq!(real_parameter(&verilog, "D"), 5.0);
+    assert_eq!(
+        top_parameter(&verilog, "T"),
+        Some(Const::int(-7i64 as u64, 32, true))
+    );
+    assert_eq!(
+        top_parameter(&verilog, "B"),
+        Some(Const::int(0x4014_0000_0000_0000, 64, false))
+    );
+}
+
+/// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
+/// and `$unpacked_dimensions` give a dimension of the declared type of
+/// their argument (IEEE 1800-2017 §20.7): the unpacked dimensions first
+/// and the packed ones after, an integer type's implicit bit range
+/// included, and dimension 1 the outermost. A name is read by its declared
+/// type, a data type or a type parameter by its own, and another integral
+/// expression by its width. They are read in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, and `$bits` reads a data type too. The values are those
+/// Verilator 5.054 gives.
+#[test]
+fn array_queries_give_the_dimensions_of_a_constant() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  parameter type T = logic [3:0];\n",
+        "  localparam [7:0] D = 8'h12;\n",
+        "  localparam [0:7] U = 8'h12;\n",
+        "  localparam signed [3:-4] S = 9'h1AB;\n",
+        "  localparam int N = 5;\n",
+        "  localparam integer G = 5;\n",
+        "  localparam bit B = 1;\n",
+        "  localparam int A[0:3] = '{1, 2, 3, 4};\n",
+        "  localparam int AA[1:2][3:4] = '{'{1, 2}, '{3, 4}};\n",
+        "  localparam SZ = $size(D), LF = $left(D), RT = $right(D), HI = $high(D), LO = $low(D), INC = $increment(D);\n",
+        "  localparam DIM = $dimensions(D), UD = $unpacked_dimensions(D);\n",
+        "  localparam SZU = $size(U), LFU = $left(U), RTU = $right(U), HIU = $high(U), LOU = $low(U), INCU = $increment(U);\n",
+        "  localparam SZS = $size(S), LFS = $left(S), RTS = $right(S), HIS = $high(S), LOS = $low(S);\n",
+        "  localparam SZN = $size(N), LFN = $left(N), DIMN = $dimensions(N), SZG = $size(G), LFG = $left(G);\n",
+        "  localparam SZW = $size(W), LFW = $left(W);\n",
+        "  localparam SZB = $size(B), LFB = $left(B);\n",
+        "  localparam SZA = $size(A), LFA = $left(A), RTA = $right(A), HIA = $high(A), LOA = $low(A), INCA = $increment(A);\n",
+        "  localparam DIMA = $dimensions(A), UDA = $unpacked_dimensions(A), SZA2 = $size(A, 2), LFA2 = $left(A, 2);\n",
+        "  localparam SZAA = $size(AA), LFAA = $left(AA), SZAA2 = $size(AA, 2), LFAA2 = $left(AA, 2), RTAA2 = $right(AA, 2);\n",
+        "  localparam SZAA3 = $size(AA, 3), DIMAA = $dimensions(AA), UDAA = $unpacked_dimensions(AA);\n",
+        "  localparam SZT = $size(T), LFT = $left(T), RTT = $right(T), DIMT = $dimensions(T), UDT = $unpacked_dimensions(T);\n",
+        "  localparam SZI = $size(int), LFI = $left(int), DIMI = $dimensions(int), SZL = $size(logic [5:0]), LFL = $left(logic [5:0]);\n",
+        "  localparam SZE = $size(A[0]), LFE = $left(A[0]), SZA1 = $size(AA[1]), LFA1 = $left(AA[1]);\n",
+        "  localparam SZA13 = $size(AA[1][3]), LFA13 = $left(AA[1][3]);\n",
+        "  localparam SZR1 = $size(AA[1]), LFR1 = $left(AA[1]), SZP = $size(D[3:0]), LFP = $left(D[3:0]), SZB1 = $size(D[2]);\n",
+        "  localparam string TXT = \"ab\";\n",
+        "  localparam real RL = 2.5;\n",
+        "  localparam SZLT = $size(8'h12), LFLT = $left(8'h12), SZ3 = $size(3), LF3 = $left(3), SZST = $size(\"AB\");\n",
+        "  localparam SZSTR = $size(TXT), LFSTR = $left(TXT), DIMSTR = $dimensions(TXT), SZR = $size(RL);\n",
+        "  localparam SZEX = $size(D + 1), SZEX8 = $size(D + 8'd1);\n",
+        "  localparam SZD1 = $size(D, 1), LFD1 = $left(D, 1), HID1 = $high(D, 1), INC1 = $increment(D, 1);\n",
+        "  localparam BITSI = $bits(int), BITSL = $bits(logic [5:0]);\n",
+        "  wire [$size(D) - 1:0] w;\n",
+        "  wire [$left(A):$right(A)] wu;\n",
+        "  wire [$size(AA, 3) - 1:0] w3;\n",
+        "  inner #($size(D) + $left(D)) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $size(A, 2);\n",
+        "  if ($size(D) == 8 && $left(D) == 7 && $unpacked_dimensions(D) == 0)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SZ", 8),
+        ("LF", 7),
+        ("RT", 0),
+        ("HI", 7),
+        ("LO", 0),
+        ("INC", 1),
+        ("DIM", 1),
+        ("UD", 0),
+        ("SZU", 8),
+        ("LFU", 0),
+        ("RTU", 7),
+        ("HIU", 7),
+        ("LOU", 0),
+        ("INCU", -1),
+        ("SZS", 8),
+        ("LFS", 3),
+        ("RTS", -4),
+        ("HIS", 3),
+        ("LOS", -4),
+        ("SZN", 32),
+        ("LFN", 31),
+        ("DIMN", 1),
+        ("SZG", 32),
+        ("LFG", 31),
+        ("SZW", 32),
+        ("LFW", 31),
+        // A type with no dimension is one element.
+        ("SZB", 1),
+        ("LFB", 0),
+        ("SZA", 4),
+        ("LFA", 0),
+        ("RTA", 3),
+        ("HIA", 3),
+        ("LOA", 0),
+        ("INCA", -1),
+        ("DIMA", 2),
+        ("UDA", 1),
+        ("SZA2", 32),
+        ("LFA2", 31),
+        ("SZAA", 2),
+        ("LFAA", 1),
+        ("SZAA2", 2),
+        ("LFAA2", 3),
+        ("RTAA2", 4),
+        ("SZAA3", 32),
+        ("DIMAA", 3),
+        ("UDAA", 2),
+        ("SZT", 4),
+        ("LFT", 3),
+        ("RTT", 0),
+        ("DIMT", 1),
+        ("UDT", 0),
+        ("SZI", 32),
+        ("LFI", 31),
+        ("DIMI", 1),
+        ("SZL", 6),
+        ("LFL", 5),
+        ("SZE", 32),
+        ("LFE", 31),
+        ("SZA1", 2),
+        ("LFA1", 3),
+        ("SZA13", 32),
+        ("LFA13", 31),
+        ("SZR1", 2),
+        ("LFR1", 3),
+        ("SZP", 4),
+        ("LFP", 3),
+        ("SZB1", 1),
+        ("SZLT", 8),
+        ("LFLT", 7),
+        ("SZ3", 32),
+        ("LF3", 31),
+        ("SZST", 16),
+        // A string reads as the unsigned constant of its bytes.
+        ("SZSTR", 16),
+        ("LFSTR", 15),
+        ("DIMSTR", 1),
+        ("SZR", 1),
+        // The unsized `1` makes `D + 1` 32 bits wide.
+        ("SZEX", 32),
+        ("SZEX8", 8),
+        ("SZD1", 8),
+        ("LFD1", 7),
+        ("HID1", 7),
+        ("INC1", 1),
+        ("BITSI", 32),
+        ("BITSL", 6),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected as u64, 32, true)),
+            "top.{name}"
+        );
+    }
+    for (name, packed) in [
+        ("top.w", Dim::new(7, 0)),
+        ("top.wu", Dim::new(0, 3)),
+        ("top.w3", Dim::new(31, 0)),
+    ] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![packed],
+            "{name}"
+        );
+    }
+    for (name, expected) in [("u.V", 15), ("d.V", 32)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+/// The constant system functions take the arguments the standard gives
+/// them. Icarus Verilog 13.0 and Verilator 5.054 refuse another number of
+/// arguments and an argument of another kind: each is an error at the call
+/// or at the argument. A dimension shall be a positive constant within the
+/// type's dimensions (IEEE 1800-2017 §20.7), which Icarus Verilog 13.0
+/// cannot answer and Verilator 5.054 answers as it does dimension 1; each
+/// is an error where it is written. The array query functions are of IEEE
+/// 1800 alone, and in Verilog-2005 they are an error.
+#[test]
+fn the_constant_system_functions_report_invalid_calls_at_the_source() {
+    let source = |declarations: &str, call: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
+    };
+    const NUMBER: &str = "needs an integral or a real argument";
+    const DIMENSION: &str = "the dimension shall be a positive constant";
+    let vector = "localparam [7:0] D = 8'h12;";
+    let typed = "localparam type T = int;";
+    let array = "localparam int M[2] = '{1, 2};";
+    for (declarations, call, column, message) in [
+        ("", "$ln()", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(1, 2)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(,)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(1,)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$pow(2)", 18, "`$pow` takes two arguments".to_owned()),
+        (
+            "",
+            "$pow(2, 3, 4)",
+            18,
+            "`$pow` takes two arguments".to_owned(),
+        ),
+        (
+            "",
+            "$pow(.x(2), .y(3))",
+            23,
+            "`$pow` takes no named argument".to_owned(),
+        ),
+        (
+            typed,
+            "$ln(int)",
+            22,
+            format!("`$ln` {NUMBER}, and this is a type"),
+        ),
+        (
+            typed,
+            "$ln(T)",
+            22,
+            format!("`$ln` {NUMBER}, and this is a type"),
+        ),
+        (
+            array,
+            "$sqrt(M)",
+            24,
+            format!("`$sqrt` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$bitstoreal(R)",
+            30,
+            "`$bitstoreal` needs an integral argument, and this is a real".to_owned(),
+        ),
+        (
+            typed,
+            "$bitstoreal(T)",
+            30,
+            "`$bitstoreal` needs an integral argument, and this is a type".to_owned(),
+        ),
+        (
+            typed,
+            "$itor(int)",
+            24,
+            format!("`$itor` {NUMBER}, and this is a type"),
+        ),
+        (
+            array,
+            "$itor(M)",
+            24,
+            format!("`$itor` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            array,
+            "$rtoi(M)",
+            24,
+            format!("`$rtoi` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            typed,
+            "$realtobits(T)",
+            30,
+            format!("`$realtobits` {NUMBER}, and this is a type"),
+        ),
+        (
+            vector,
+            "$size()",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(D, 1, 2)",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(D,)",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(.v(D))",
+            24,
+            "`$size` takes no named argument".to_owned(),
+        ),
+        (vector, "$size(D, 0)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, -1)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, 4'bx)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, 2.0)", 27, DIMENSION.to_owned()),
+        (
+            vector,
+            "$left(D, 2)",
+            24,
+            "`$left` asks for dimension 2 of a value with 1 dimension".to_owned(),
+        ),
+        (
+            "localparam int A[0:1] = '{1, 2};",
+            "$right(A, 4)",
+            25,
+            "`$right` asks for dimension 4 of a value with 2 dimensions".to_owned(),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$size(R, 1)",
+            24,
+            "`$size` asks for dimension 1 of a value with no dimension".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, call));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{call}");
+    }
+
+    // The array query functions are of IEEE 1800 alone.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam [7:0] D = 8'h12;\n",
+        "  localparam S = $size(D), L = $left(D);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        [
+            "top.v:3:18: `$size` requires SystemVerilog",
+            "top.v:3:32: `$left` requires SystemVerilog",
+        ],
+        "{}",
+        verilog.render()
+    );
+}
+
+/// A signed operand wider than 128 bits keeps its sign where a constant
+/// expression makes it a real: `-1` at 128 and at 129 bits reads `-1.0`,
+/// as Icarus Verilog 13.0 reads it.
+#[test]
+fn a_wide_signed_operand_keeps_its_sign_as_a_real() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam signed [127:0] N = -1;\n",
+        "  localparam signed [128:0] W = -1;\n",
+        "  localparam signed [128:0] M = -(129'sd1 << 100);\n",
+        "  localparam signed [128:0] P = 129'sd1 << 100;\n",
+        "  localparam real A = $floor(N), B = $itor(W), C = $floor(W), D = $itor(M), E = $itor(P);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let two_100 = 2f64.powi(100);
+    for (name, expected) in [
+        ("A", -1.0),
+        ("B", -1.0),
+        ("C", -1.0),
+        ("D", -two_100),
+        ("E", two_100),
+    ] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
+/// The array queries read a string parameter by its bytes in an
+/// initializer and in a declaration range alike, and an array of strings
+/// counts its own unpacked dimensions once.
+#[test]
+fn array_queries_of_a_string_parameter_agree_across_contexts() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam string T[0:1] = '{\"ab\", \"cd\"};\n",
+        "  localparam int N = $size(S), U = $unpacked_dimensions(T);\n",
+        "  wire [$size(S) - 1:0] w;\n",
+        "  wire [$unpacked_dimensions(T):0] v;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "U"), Some(Const::int(1, 32, true)));
+    let packed = |name: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty)
+            .packed
+            .clone()
+    };
+    assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
+    assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+/// The declared bounds of a name survive its parentheses, and an element
+/// select of an unpacked array drops only the dimensions it consumes.
+#[test]
+fn array_queries_keep_declared_bounds_through_grouping_and_selects() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [0:7] A = 8'h12;\n",
+        "  localparam logic [0:7] U[0:1] = '{8'h12, 8'h34};\n",
+        "  localparam LA = $left(A), LP = $left((A)), LU = $left(U[0]), RU = $right(U[1]);\n",
+        "  localparam IP = $increment((A)), DU = $dimensions(U[0]), UU = $unpacked_dimensions(U[0]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("LA", 0),
+        ("LP", 0),
+        ("LU", 0),
+        ("RU", 7),
+        ("IP", -1),
+        ("DU", 1),
+        ("UU", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected as u64, 32, true)),
+            "top.{name}"
+        );
+    }
+}
+
+/// A system function call with a dimension number for a count, a `with`
+/// clause, a longer callee, a select on the callee or a trailing comma is
+/// rejected at the call.
+#[test]
+fn malformed_constant_system_function_calls_are_rejected() {
+    for (call, reason) in [
+        ("$dimensions(D, 1)", "takes one argument"),
+        ("$unpacked_dimensions(D, 1)", "takes one argument"),
+        ("$sqrt(4) with (1)", "does not accept a `with` clause"),
+        (
+            "$sqrt.extra(4)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$rtoi[0](3.9)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int,)", "$bits"),
+        ("$bits(int, 8'hff)", "takes one argument"),
+        ("$bits(8'hff, int)", "takes one argument"),
+        (
+            "$bits.extra(int)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$bits[0](int)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int) with (0)", "does not accept a `with` clause"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam [7:0] D = 8'h12; localparam Q = {call}; endmodule"
+        ));
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(reason)),
+            "{call}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A select of an array of strings reads the width of the string it
+/// selects, in a declaration range and in an initializer alike.
+#[test]
+fn array_query_of_a_selected_string_reads_that_string() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string T[0:1] = '{\"a\", \"abcd\"};\n",
+        "  localparam int N0 = $size(T[0]), N1 = $size(T[1]);\n",
+        "  wire [$size(T[1]) - 1:0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N0"), Some(Const::int(8, 32, true)));
+    assert_eq!(top_parameter(&found, "N1"), Some(Const::int(32, 32, true)));
+    let packed = found
+        .design
+        .r#type(found.design.object(object(&found, "top.w")).ty)
+        .packed
+        .clone();
+    assert_eq!(packed, vec![Dim::new(31, 0)]);
+}
+
+/// An array query gives an `int` whatever the declared bounds, also in an
+/// inferred parameter.
+#[test]
+fn array_query_of_large_bounds_keeps_the_int_type() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [64'd4294967303:64'd4294967296] A = 8'h12;\n",
+        "  localparam L = $left(A), R = $right(A);\n",
+        "  localparam int BL = $bits(L), BR = $bits(R);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "L"), Some(Const::int(7, 32, true)));
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(0, 32, true)));
+    assert_eq!(top_parameter(&found, "BL"), Some(Const::int(32, 32, true)));
+    assert_eq!(top_parameter(&found, "BR"), Some(Const::int(32, 32, true)));
+}
+
 /// An untyped parameter keeps the state of its value's type, so a select
 /// past its end reads `0` for a two-state value in a parameter and in a
 /// declaration range alike (IEEE 1800-2017 §6.20.2, §11.5.1).
@@ -8563,6 +9363,218 @@ fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() 
         assert_eq!(
             top_parameter(&found, "R"),
             Some(Const::int(expected, 32, true))
+        );
+    }
+}
+
+#[test]
+fn rtoi_preserves_wide_integer_bits_inside_and_outside_constant_functions() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic integer truncate(input logic [63:0] v);
+        return $rtoi(v);
+      endfunction
+      localparam logic [63:0] W = 64'h0020_0000_0000_0001;
+      localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
+      wire [DIRECT:0] a;
+      wire [INDIRECT:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["DIRECT", "INDIRECT"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(1, 0)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn wide_integer_real_conversion_rounds_the_whole_magnitude_once() {
+    let found = systemverilog(
+        r#"module top;
+      localparam logic [127:0] U = 128'h0020000000000001_0000000000000001;
+      localparam logic signed [127:0] S = U;
+      localparam logic [128:0] W = U;
+      localparam logic signed [128:0] N = -129'sh0020000000000001_0000000000000001;
+      localparam real RU = $itor(U), RS = $itor(S), RW = $itor(W), RN = $itor(N);
+      localparam logic [63:0] BU = $realtobits(U), BS = $realtobits(S);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let expected = f64::from_bits(0x4740_0000_0000_0001);
+    for name in ["RU", "RS", "RW"] {
+        assert_eq!(real_parameter(&found, name), expected, "{name}");
+    }
+    assert_eq!(real_parameter(&found, "RN"), -expected);
+    for name in ["BU", "BS"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected.to_bits(), 64, false)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn array_queries_read_fixed_function_return_shapes_without_running_them() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic logic [31:0] tally(input integer n);
+        if (n == 0) return 0;
+        return 1 + tally(n - 1);
+      endfunction
+      localparam int S = $size(tally(70)), L = $left(tally(70)), D = $dimensions(tally(70));
+      localparam int R = $right(tally(70)), H = $high(tally(70)), LO = $low(tally(70));
+      localparam int I = $increment(tally(70)), U = $unpacked_dimensions(tally(70));
+      wire [$size(tally(70))-1:0] w;
+      localparam string T[0:1] = '{"a", "abcd"};
+      localparam int SELECTED = $size(T[tally(1)]);
+      localparam int CHOSEN = $size(tally(1) ? T[1] : T[0]);
+      localparam string A[1:2][1:2] = '{'{"a", "b"}, '{"c", "abcd"}};
+      localparam int NESTED = $size(A[tally(2)][tally(2)]);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("S", 32),
+        ("L", 31),
+        ("D", 1),
+        ("R", 0),
+        ("H", 31),
+        ("LO", 0),
+        ("I", 1),
+        ("U", 0),
+        ("SELECTED", 32),
+        ("CHOSEN", 32),
+        ("NESTED", 32),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(31, 0)]
+    );
+    let invalid = systemverilog(
+        r#"module top;
+      function automatic int f(input int n); return n; endfunction
+      localparam Q = $size(f(1, 2));
+    endmodule"#,
+    );
+    assert!(
+        problems(&invalid, Severity::Error)
+            .iter()
+            .any(|error| error.contains("takes at most 1 argument")),
+        "{}",
+        invalid.render()
+    );
+}
+
+/// A call and a cast to a type read the declared dimensions of that type,
+/// not those of the flattened value (IEEE 1800-2017 §20.7), and a lookup of
+/// them does not run the function.
+#[test]
+fn array_queries_keep_the_declared_bounds_of_returns_and_casts() {
+    let found = systemverilog(
+        r#"module top;
+      parameter type pair_t = logic [3:2][2:5];
+      function automatic logic [2:9] asc(input int n); return n; endfunction
+      function automatic logic [3:2][2:5] two(input int n); return '0; endfunction
+      function automatic int left_of(input int n); return $left(asc(n)); endfunction
+      localparam int OUTER = $left(asc(1)), INNER = left_of(1);
+      localparam int CD = $dimensions(two(1)), CS = $size(two(1)), CL = $left(two(1), 2);
+      localparam int KD = $dimensions(pair_t'(0)), KS = $size(pair_t'(0));
+      wire [OUTER:INNER] w;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("OUTER", 2),
+        ("INNER", 2),
+        ("CD", 2),
+        ("CS", 2),
+        ("CL", 2),
+        ("KD", 2),
+        ("KS", 2),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+}
+
+/// A dimension that is statically invalid is diagnosed in an untaken
+/// branch as in a taken one (IEEE 1800-2017 §20.7).
+#[test]
+fn array_query_dimension_is_checked_in_an_untaken_branch() {
+    for text in [
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 0);",
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 2);",
+    ] {
+        let found = systemverilog(&format!("module top;\n{text}\nendmodule\n"));
+        assert!(
+            !problems(&found, Severity::Error).is_empty(),
+            "{text}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top;\n\
+         localparam [7:0] A = '1;\n\
+         localparam int X = 1 ? 4 : $size(A, 1);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn array_queries_of_empty_strings_use_the_packed_string_width() {
+    let found = systemverilog(
+        r#"module top;
+      localparam string S = "";
+      localparam int N = $size(S), L = $size(""), G = $size(("")), B = $bits("");
+      localparam string T[0:1] = '{"a", ""};
+      localparam int E = $size(T[1]);
+      wire [$size(S)-1:0] a;
+      wire [$size("")-1:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["N", "L", "G", "B", "E"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(8, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(7, 0)],
+            "{name}"
         );
     }
 }
