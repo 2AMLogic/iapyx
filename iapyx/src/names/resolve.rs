@@ -4622,15 +4622,7 @@ impl Builder {
             };
             match (target, class) {
                 (_, Some((symbol, base))) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(
-                        element,
-                        scope,
-                        file,
-                        path,
-                        assignment.as_ref(),
-                        symbol,
-                        base,
-                    );
+                    self.bind_base(element, file, path, assignment.as_ref(), symbol, base);
                 }
                 (Some(Target::Builtin) | None, _) => {}
                 _ => self.error(
@@ -4651,15 +4643,7 @@ impl Builder {
         match self.lookup(scope, &name, self.used(file, path.syntax())) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(
-                        element,
-                        scope,
-                        file,
-                        path,
-                        assignment.as_ref(),
-                        symbol,
-                        base,
-                    );
+                    self.bind_base(element, file, path, assignment.as_ref(), symbol, base);
                 }
                 _ => {
                     self.error(
@@ -4678,23 +4662,24 @@ impl Builder {
     /// keeping what it gives the type parameters of the base. The walk of
     /// the class records the references of the clause; only its diagnostics
     /// are wanted here.
-    #[allow(clippy::too_many_arguments)]
     fn bind_base(
         &mut self,
         element: ElementId,
-        scope: ScopeId,
         file: FileId,
         path: &ast::PathExpr,
         assignment: Option<&SyntaxNode>,
         symbol: SymbolId,
         base: ElementId,
     ) {
-        self.elements[element].base = Some(base);
         let typed = self.typed.len();
         let references = self.references.len();
+        // The derived class's header parameters are in scope for the
+        // actuals in `extends`. Bind the base after reading those actuals.
+        let scope = self.elements[element].scope;
         let reference = self.class_type_reference(scope, file, path.syntax(), assignment, symbol);
         self.typed.truncate(typed);
         self.references.truncate(references);
+        self.elements[element].base = Some(base);
         self.elements[element].base_arguments = reference.map_or_else(Vec::new, |r| r.arguments);
     }
 

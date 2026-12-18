@@ -2812,6 +2812,20 @@ fn parameterized_classes_agree_with_verilator() {
             &[],
         ),
         (
+            "derived_parameter_forwarded_to_base",
+            "class Mid #(type U = D) extends C#(.T(U)); endclass\n\
+             module top; Mid a; Mid#(E) b; initial $display(a.x.m, b.x.n); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "overridden_derived_parameter_changes_inherited_member",
+            "class Mid #(type U = D) extends C#(U); endclass\n\
+             module top; Mid#(E) b; initial $display(b.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
             "dependent_default_does_not_use_overridden_type",
             "module top; H #(E) a; initial $display(a.x.m); endmodule\n",
             &["Member 'm' not found in class 'E'"],

@@ -11660,6 +11660,27 @@ fn an_inherited_member_is_read_in_the_specialization_the_extends_clause_writes()
 }
 
 #[test]
+fn a_derived_class_can_forward_its_type_parameter_to_its_base() {
+    // The actual in the extends clause names the derived class's parameter
+    // (§8.25, §8.26). Each specialization supplies its own inherited type.
+    for (base, path) in [("C#(U)", "x"), ("pk::P#(.T(U))", "x"), ("C#(C#(U))", "x.x")] {
+        let classes = format!(
+            "{SPECIALIZED}package derived; class Mid #(type U = D) extends {base}; endclass endpackage\n"
+        );
+        let module = "module top; derived::Mid a; derived::Mid#(E) b;";
+        clean(&resolve(&format!(
+            "{classes}{module} initial $display(a.{path}.m, b.{path}.n); endmodule\n"
+        )));
+        one_error(
+            &resolve(&format!(
+                "{classes}{module} initial $display(b.{path}.m); endmodule\n"
+            )),
+            &["no member `m`"],
+        );
+    }
+}
+
+#[test]
 fn an_extends_clause_is_checked_as_a_class_type() {
     let named = reported("class C #(int P = 1); endclass class X extends C#(.NOPE(2)); endclass\n");
     assert_eq!(named.len(), 1, "{named:?}");
