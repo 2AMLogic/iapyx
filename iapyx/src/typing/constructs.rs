@@ -17,9 +17,14 @@ use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
-/// operator, unsigned and four-state.
-pub(crate) fn flag(value: Option<Bit>) -> Evaluated {
-    Evaluated::new(DataType::logic(), value.map(Value::from_bit))
+/// operator, unsigned. It is `bit` when each operand gives a two-state type
+/// to the result and `logic` otherwise (IEEE 1800-2017 §6.11.2). The result
+/// gives a two-state type to the expression it stands in when each operand
+/// does and its own value holds no unknown bit.
+pub(crate) fn flag(value: Option<Bit>, two_state: bool) -> Evaluated {
+    let known = value.is_none_or(|bit| !bit.is_unknown());
+    Evaluated::new(DataType::flag_of(two_state), value.map(Value::from_bit))
+        .computed(two_state && known)
 }
 
 /// The logical `or` of two bits, `x` when the first does not settle it.
@@ -193,7 +198,7 @@ impl Evaluator<'_> {
             sign = signs_together(sign, ty.sign().unwrap_or_default());
         }
         if !want {
-            return flag(None);
+            return flag(None, false);
         }
         if let Err(message) = checked_width(width, "the comparison") {
             return self.error(inside.syntax().text_range(), message);
@@ -232,7 +237,7 @@ impl Evaluator<'_> {
             };
             result = bit_or(result, matched);
         }
-        flag(Some(result))
+        flag(Some(result), false)
     }
 
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:

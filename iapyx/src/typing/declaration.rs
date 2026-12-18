@@ -914,6 +914,7 @@ impl Evaluator<'_> {
         // The unpacked dimensions after the name make the parameter an
         // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
         let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
+        let inferred = written.is_none() && dimensions.peek().is_none();
         let element = match written {
             Some(ty) => ty.clone(),
             // The dimensions make an implicit array type with logic
@@ -936,8 +937,38 @@ impl Evaluator<'_> {
         if ty == DataType::Error {
             return None;
         }
-        let value = self.evaluate(&value, Some(&ty))?;
+        let (ty, value) = if inferred {
+            self.value_of_inferred_type(&value, ty)?
+        } else {
+            let read = self.evaluate(&value, Some(&ty))?;
+            (ty, read)
+        };
         Some((name, Binding::constant(ty, value)))
+    }
+
+    /// The value of an initializer in the type an untyped parameter or
+    /// specparam takes from it (IEEE 1364-2005 §3.11, §3.12), with that
+    /// type. A vector of a `bit` element stays two-state only when the value
+    /// holds no unknown bit: a two-state type would read the `x` of a
+    /// division by zero as `0` (IEEE 1800-2017 §11.4.3, §6.11.2).
+    fn value_of_inferred_type(
+        &mut self,
+        value: &SyntaxNode,
+        ty: DataType,
+    ) -> Option<(DataType, Value)> {
+        let Some(four_state) = ty.four_state_vector() else {
+            let read = self.evaluate(value, Some(&ty))?;
+            return Some((ty, read));
+        };
+        // The value is read in the four-state type, where an unknown bit is
+        // still there to be seen.
+        let read = self.evaluate(value, Some(&four_state))?;
+        Some(if read.is_unknown() {
+            (four_state, read)
+        } else {
+            let read = read.convert_to(&ty);
+            (ty, read)
+        })
     }
 
     /// Reads one specparam assignment using its initializer's type (IEEE
@@ -960,8 +991,13 @@ impl Evaluator<'_> {
         }
         let value = assign.value()?;
         let ty = written.cloned().unwrap_or_else(|| self.type_of(&value));
-        let value = self.evaluate(&value, Some(&ty));
-        Some((name, Binding::constant(ty, value?)))
+        let (ty, value) = if written.is_none() {
+            self.value_of_inferred_type(&value, ty)?
+        } else {
+            let read = self.evaluate(&value, Some(&ty))?;
+            (ty, read)
+        };
+        Some((name, Binding::constant(ty, value)))
     }
 
     /// Whether a declaration writes a signing and nothing else of a type, as

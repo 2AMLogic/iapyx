@@ -64,13 +64,15 @@ fn integer_atom_types_have_their_widths_and_signs() {
     assert_eq!(ty("u").to_string(), "int unsigned");
     assert_eq!(ty("pair").to_string(), "int [1:0]");
     assert_eq!(typed_sv(&scope, "k + v"), DataType::logic());
+    // The result of an operator over two-state operands is two-state, and
+    // over a two-state and a four-state operand four-state.
     assert_eq!(
         typed_sv(&scope, "b + s"),
-        DataType::vector(16, Sign::Signed)
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(15, 0)])
     );
     assert_eq!(
         typed_sv(&scope, "u + i"),
-        DataType::vector(32, Sign::Unsigned)
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(31, 0)])
     );
 }
 
@@ -1350,6 +1352,273 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     assert_eq!(typed_sv(&scope, "{1{A[0]}}[0]"), DataType::bit());
 }
 
+/// An operand of a concatenation that an operator, a conditional or a cast
+/// computes gives the vector the state type of its expression, as the
+/// constant evaluator of elaboration reads it (IEEE 1800-2017 §11.4.12,
+/// §11.5.1, §6.11.2), so the two layers read one select the same way. An
+/// operator, a conditional (its predicate too) or a replication gives a
+/// two-state type to the vector when each of its operands does and its
+/// value holds no unknown bit; a cast has the type it casts to, and a call
+/// its return type. A number literal standing as an operand of the
+/// concatenation is four-state whatever its digits (§5.7); inside an
+/// operator it is two-state when its value holds no unknown bit. The first
+/// eight rows are those of the issue, for `localparam bit [7:0] A = 8'h5A,
+/// B = 8'hA5`, and
+/// `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it`
+/// reads them in a parameter.
+#[test]
+fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5; localparam logic [7:0] C = 8'h5A; \
+         localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1; \
+         function automatic bit [7:0] mask(); mask = 8'h5A; endfunction \
+         function automatic logic [7:0] wide(); wide = 8'h5A; endfunction",
+    );
+    let eight = [Range::new(7, 0)];
+    for (expression, expected) in [
+        ("{A + 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A & 8'hFF, B}[9+:8]", "8'b00101101"),
+        ("{A == B, B}[9+:8]", "8'b00000000"),
+        ("{A ? B : A, B}[9+:8]", "8'b01010010"),
+        ("{bit'(8'h5A), B}[9+:8]", "8'b00000000"),
+        ("{~A, B}[9+:8]", "8'b01010010"),
+        ("{A[7:0], B}[9+:8]", "8'b00101101"),
+        ("{ {A, B} }[9+:8]", "8'b00101101"),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            vector(ElementType::Bit, Sign::Unsigned, &eight),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // Every class of operator, and a replication of computed operands.
+    for (expression, expected) in [
+        ("{A * 8'd1, B}[9+:8]", "8'b00101101"),
+        ("{A - 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A % 8'd3, B}[9+:8]", "8'b00000000"),
+        ("{A | 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A ^ 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A ** 8'd1, B}[9+:8]", "8'b00101101"),
+        ("{A << 8'd1, B}[9+:8]", "8'b01011010"),
+        ("{A >> 8'd1, B}[9+:8]", "8'b00010110"),
+        ("{A != B, B}[9+:8]", "8'b00000000"),
+        ("{A < B, B}[8+:2]", "2'b01"),
+        ("{A >= B, B}[8+:2]", "2'b00"),
+        ("{(A == B) || (A != B), B}[8+:2]", "2'b01"),
+        ("{!A, B}[8+:2]", "2'b00"),
+        ("{|A, B}[8+:2]", "2'b01"),
+        ("{&A, B}[8+:2]", "2'b00"),
+        ("{^A, B}[8+:2]", "2'b00"),
+        ("{A ? A : B, B}[9+:8]", "8'b00101101"),
+        ("{A == B ? A : B, B}[9+:8]", "8'b01010010"),
+        ("{2{A + 8'd0}}[17:9]", "9'b000101101"),
+        ("{2{A == B}}[2:1]", "2'b00"),
+        ("{ {A + 8'd0, B} }[9+:8]", "8'b00101101"),
+        // A cast has the type it casts to, and a call its return type.
+        ("{byte'(8'h5A), B}[9+:8]", "8'b00101101"),
+        ("{byte'(C), B}[9+:8]", "8'b00101101"),
+        ("{bit'(8'hx0), B}[9+:8]", "8'b00000000"),
+        ("{int'(C), B}[40+:8]", "8'b00000000"),
+        ("{unsigned'(A), B}[9+:8]", "8'b00101101"),
+        ("{$bits(A), B}[40+:8]", "8'b00000000"),
+        ("{$clog2(B), B}[40+:8]", "8'b00000000"),
+        ("{$countones(A), B}[40+:8]", "8'b00000000"),
+        ("{mask(), B}[9+:8]", "8'b00101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("{logic'(A), B}[9+:8]", "8'bxxxxxxxx"),
+        ("{integer'(A), B}[40+:8]", "8'bxxxxxxxx"),
+        ("{signed'(8'h5A), B}[9+:8]", "8'bx0101101"),
+        ("{$onehot(A), B}[8+:2]", "2'bx0"),
+        ("{wide(), B}[9+:8]", "8'bx0101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // A literal standing as an operand and a four-state operand with known
+    // bits stay four-state, in a select wholly, partly or not at all outside
+    // the vector.
+    for (expression, expected) in [
+        ("{8'h5A, 8'hA5}[9+:8]", "8'bx0101101"),
+        ("{A, C}[9+:8]", "8'bx0101101"),
+        ("{C, B}[9+:8]", "8'bx0101101"),
+        ("{A + C, B}[9+:8]", "8'bx1011010"),
+        ("{A + 8'hx0, B}[9+:8]", "8'bxxxxxxxx"),
+        ("{A & 8'hx0 & 8'd0, B}[9+:8]", "8'bx0000000"),
+        ("{A, C}[33+:8]", "8'bxxxxxxxx"),
+        ("{A, C}[15+:3]", "3'bxx0"),
+        ("{A, C}[-2+:4]", "4'b10xx"),
+        ("{A, C}[9:7]", "3'b100"),
+        ("{(8'h5A), B}[9+:8]", "8'bx0101101"),
+        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "8'bx0101101"),
+        ("{'1, A}[8+:2]", "2'bx1"),
+        ("{A & 'x, B}[9+:8]", "8'bx0x0xx0x"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("{A, B}[33+:8]", "8'b00000000"),
+        ("{A + 8'd0, B}[33+:8]", "8'b00000000"),
+        ("{A, B}[-2+:4]", "4'b0100"),
+        ("{A, B}[9:7]", "3'b101"),
+        ("{A, B}[9+:8]", "8'b00101101"),
+        ("{(A:A:A), B}[9+:8]", "8'b00101101"),
+        ("{A & '1, B}[9+:8]", "8'b00101101"),
+        // The branch a known condition does not select is typed and not
+        // run, so an unknown bit only that branch would produce is not
+        // seen. Elaboration prepares both arms and reads `x`
+        // (`a_select_after_a_concatenation_accounts_for_both_conditional_arms`).
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // An unknown bit that evaluation produces makes the operand four-state,
+    // even when a later operator masks it. Typed without evaluation, these
+    // follow the types of their operands, `$clog2` included, and read
+    // two-state.
+    for expression in [
+        "{A / 8'd0, B}[9+:8]",
+        "{(A / 8'd0) & 8'd0, B}[9+:8]",
+        "{$clog2(X), B}[40+:8]",
+    ] {
+        assert!(typed_sv(&scope, expression).is_two_state(), "{expression}");
+    }
+    for (expression, expected) in [
+        ("{$clog2(X), B}[40+:8]", "8'bxxxxxxxx"),
+        ("{A / 8'd0, B}[9+:8]", "8'bxxxxxxxx"),
+        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "8'bx0000000"),
+        ("{(A / 8'd0) ? A : A, B}[9+:8]", "8'bx0101101"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// An operand of a process expression has no constant value, so it gives
+/// the vector the state its types give. The type of an operator's result
+/// follows the types of its operands alone (IEEE 1800-2017 §11.3.4): a
+/// number literal is of a four-state type, so `a + 8'd0` is of a four-state
+/// type where it is typed, and two-state operands give `a + b` a two-state
+/// type.
+#[test]
+fn computed_operands_without_a_value_take_their_state_from_their_types() {
+    let scope = scope_of_sv(
+        "bit [7:0] a, b; logic [7:0] c; \
+         wire [7:0] y = {a + 8'd0, b}[9+:8]; wire [7:0] z = {a + c, b}[9+:8];",
+    );
+    let eight = [Range::new(7, 0)];
+    let bit_vector = vector(ElementType::Bit, Sign::Unsigned, &eight);
+    for expression in [
+        "{a + 8'd0, b}[9+:8]",
+        "{a & 8'hFF, b}[9+:8]",
+        "{a ** 8'd1, b}[9+:8]",
+        "{a << 8'd1, b}[9+:8]",
+        "{a == b, b}[9+:8]",
+        "{a < b, b}[9+:8]",
+        "{a && b, b}[9+:8]",
+        "{a ? b : a, b}[9+:8]",
+        "{~a, b}[9+:8]",
+        "{&a, b}[9+:8]",
+        "{bit'(a), b}[9+:8]",
+    ] {
+        assert_eq!(typed_sv(&scope, expression), bit_vector, "{expression}");
+    }
+    for expression in [
+        "{a + c, b}[9+:8]",
+        "{c, b}[9+:8]",
+        "{8'h5A, b}[9+:8]",
+        "{a + 8'hx0, b}[9+:8]",
+        "{a & 8'hx0 & 8'd0, b}[9+:8]",
+        "{logic'(a), b}[9+:8]",
+        "{signed'(8'h5A), b}[9+:8]",
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+    }
+    assert_eq!(typed_sv(&scope, "y"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "z"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        typed_sv(&scope, "a + 8'd0"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "a + b"), bit_vector);
+    assert_eq!(typed_sv(&scope, "a == b"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "a ? b : a"), bit_vector);
+
+    let scope = scope_of_sv(
+        "bit [7:0] a, b; var type(a + b) sum; var type(a + 8'd0) shifted; var type(a == b) same;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("sum"), bit_vector);
+    assert_eq!(ty("shifted"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("same"), DataType::bit());
+}
+
+/// An untyped parameter has the type of its value (IEEE 1364-2005 §3.11),
+/// so one computed over two-state operands is of a two-state type. A value
+/// that holds an unknown bit gives it a four-state type: a two-state one
+/// would read the `x` of a division by zero as `0` (IEEE 1800-2017 §11.4.3,
+/// §6.11.2), where elaboration keeps the `x` in the parameter.
+#[test]
+fn an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, Z = 8'd0; localparam logic [7:0] C = 8'h5A; \
+         localparam P = A + B; localparam Q = A / Z; localparam S = A + C; localparam T = A == B; \
+         specparam SP = A + B, SQ = A / Z;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("P"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    assert_eq!(eval_sv(&scope, "P").to_string(), "8'b11111111");
+    assert_eq!(ty("Q"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "Q").to_string(), "8'bxxxxxxxx");
+    assert_eq!(ty("S"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("T"), DataType::bit());
+    assert_eq!(
+        ty("SP"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    assert_eq!(ty("SQ"), DataType::vector(8, Sign::Unsigned));
+}
+
 #[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(
@@ -1818,9 +2087,11 @@ fn enums_take_their_base_type_and_number_their_names() {
         typed_sv(&scope, "A + B"),
         DataType::vector(3, Sign::Unsigned)
     );
+    // `plain_t` has the two-state base `int`, so a sum of its members is
+    // two-state where `A + B` over `state_t` is not.
     assert_eq!(
         typed_sv(&scope, "X + Y"),
-        DataType::vector(32, Sign::Signed)
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(31, 0)])
     );
     assert_eq!(eval_sv(&scope, "A + B").to_u128(), Some(1));
     assert_eq!(eval_sv(&scope, "state_t'(7)").to_string(), "3'b111");
