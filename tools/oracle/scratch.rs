@@ -1,6 +1,7 @@
 //! The scratch-directory lifecycle that the differential tests and the
-//! elaboration conformance test share: `iapyx-value/tests/differential.rs`,
-//! `iapyx-preproc/tests/differential.rs` and, under `iapyx/tests/`,
+//! conformance tests share: `iapyx-value/tests/differential.rs`,
+//! `iapyx-preproc/tests/differential.rs`,
+//! `iapyx-syntax/tests/conformance.rs` and, under `iapyx/tests/`,
 //! `typing_differential.rs`, `elaboration_differential.rs`,
 //! `name_resolution_differential.rs` and `elaboration_conformance.rs` include
 //! this file with `#[path]`.

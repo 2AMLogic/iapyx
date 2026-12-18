@@ -52,9 +52,13 @@ use std::thread;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 #[path = "../../tools/oracle/strip_comments.rs"]
 mod oracle_strip_comments;
 
+use oracle_scratch::Scratch;
 use oracle_strip_comments::strip_comments;
 
 /// Files Icarus Verilog reads as Verilog-2005 although they are
@@ -345,9 +349,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
     // file that uses a text macro and does not parse as written is parsed
     // again after the oracle's preprocessor (`iverilog -E`), and that
     // must be clean. Every file must still round-trip as written.
-    let scratch =
-        std::env::temp_dir().join(format!("iapyx-syntax-conformance-{}", std::process::id()));
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = Scratch::new("iapyx-syntax-conformance", "verilog-2005");
     let mut failures = Vec::new();
     let mut preprocessed = 0;
     let required: Vec<&PathBuf> = parsed
@@ -361,7 +363,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
             failures.push(format!("{}: the tree does not round-trip", file.display()));
         }
         if !parse.is_ok() {
-            let out = scratch.join(file.file_name().unwrap());
+            let out = scratch.path().join(file.file_name().unwrap());
             let status = Command::new(&iverilog)
                 .args(["-g2005", "-E", "-o"])
                 .arg(&out)
@@ -727,11 +729,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
     // Every entry of SV_DEFERRED still holds: a reference parses the file,
     // the file uses the keyword, and this parser still rejects it. An
     // entry whose file parses is reported, so the list only shrinks.
-    let scratch = std::env::temp_dir().join(format!(
-        "iapyx-syntax-conformance-sv-{}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = Scratch::new("iapyx-syntax-conformance", "sv");
     let mut stale = Vec::new();
     let mut deferred = Vec::new();
     for (name, keyword) in SV_DEFERRED {
@@ -748,7 +746,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
             stale.push(format!("{name}: no reference parses it any more"));
         } else if !sv_uses(&source, keyword) {
             stale.push(format!("{name}: no longer uses `{keyword}`"));
-        } else if sv_clean(&source, &iverilog, &tests, &file, &scratch).is_some() {
+        } else if sv_clean(&source, &iverilog, &tests, &file, scratch.path()).is_some() {
             stale.push(format!("{name}: parsed by this parser"));
         } else {
             deferred.push(file);
@@ -788,7 +786,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
         let directory = sv_directory(file, &tests);
         let counts = by_directory.entry(directory).or_insert((0, 0));
         counts.0 += 1;
-        let clean = sv_clean(&source, &iverilog, &tests, file, &scratch);
+        let clean = sv_clean(&source, &iverilog, &tests, file, scratch.path());
         match clean {
             Some(true) => counts.1 += 1,
             Some(false) => {
@@ -835,7 +833,6 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
         not_round_tripping, 0,
         "files of the suite that do not round-trip"
     );
-    let _ = fs::remove_dir_all(&scratch);
 }
 
 // ---- checkers (§17) ---------------------------------------------------------
@@ -1234,17 +1231,13 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
             .unwrap_or("");
         eprintln!("oracle: {first}");
     }
-    let scratch = std::env::temp_dir().join(format!(
-        "iapyx-syntax-conformance-checkers-{}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = Scratch::new("iapyx-syntax-conformance", "checkers");
     let mut failures = Vec::new();
     for (index, (name, source)) in CHECKER_PROBES.iter().enumerate() {
-        let file = scratch.join(format!("probe{index}.sv"));
+        let file = scratch.path().join(format!("probe{index}.sv"));
         fs::write(&file, source).unwrap();
-        let icarus = checker_icarus(&iverilog, &scratch, &file);
-        let verilator = checker_verilator(&verilator, &scratch, &file);
+        let icarus = checker_icarus(&iverilog, scratch.path(), &file);
+        let verilator = checker_verilator(&verilator, scratch.path(), &file);
         let _ = fs::remove_file(&file);
         eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
         if icarus.parsed() || verilator.parsed() {
@@ -1257,7 +1250,6 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
             }
         }
     }
-    let _ = fs::remove_dir_all(&scratch);
     assert!(
         failures.is_empty(),
         "{} checker probes a reference parses did not parse:\n{}",
