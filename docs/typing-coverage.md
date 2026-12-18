@@ -49,7 +49,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
 | 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it` |
+| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
 | 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references` |
@@ -912,9 +912,9 @@ both are compared there. For a NaN or an infinity the two references part
 ways. A NaN and an infinity name no integer to round to, so a four-state
 value is `x`, as Icarus Verilog 13.0 gives it, and a two-state type holds no
 `x` (IEEE 1800-2017 §6.11.2) and takes `0`, as Verilator 5.054 gives it.
-The standard decides, and this crate reads both so. The 86 cases of
+The standard decides, and this crate reads both so. The 88 cases of
 `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`
-are 80 comparisons with Verilator 5.054 and 40 with Icarus Verilog 13.0,
+are 82 comparisons with Verilator 5.054 and 41 with Icarus Verilog 13.0,
 and `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`,
 `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`
 and `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`
@@ -968,9 +968,9 @@ element of a multidimensional array that a variable index names, so a
   against this record, so an added case fails the test until the record is
   made again. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
-- On 2026-12-18, the 86 cases of `reals_converted_to_wide_values_match_the_references`,
-  a real converted to an integral value, made 120 comparisons with zero
-  mismatches: 80 with Verilator 5.054 and 40 with Icarus Verilog 13.0, which
+- On 2026-12-18, the 88 cases of `reals_converted_to_wide_values_match_the_references`,
+  a real converted to an integral value, made 123 comparisons with zero
+  mismatches: 82 with Verilator 5.054 and 41 with Icarus Verilog 13.0, which
   refuses a size cast of a real and prints `x` where a two-state parameter
   takes `0`.
 

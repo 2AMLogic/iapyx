@@ -499,15 +499,15 @@ mod tests {
             format!("{}1{}", "0".repeat(71), "0".repeat(128))
         );
         assert_eq!(Vec4::from_real(128, 2f64.powi(128), false), Vec4::zero(128));
-        // 2^52 + 1 is an odd integer of 53 bits, and the integer below 2^53
-        // is itself: adding a half to it would round it up to 2^53.
+        // An odd integer from 2^52 up is itself: a half added to it does not
+        // fit the double, and would round it up to the next even integer.
         assert_eq!(
             Vec4::from_real(64, 4_503_599_627_370_497.0, false).to_u64(),
             Some(1 << 52 | 1)
         );
         assert_eq!(
-            Vec4::from_real(64, 4_503_599_627_370_495.0, false).to_u64(),
-            Some((1 << 52) - 1)
+            Vec4::from_real(64, 9_007_199_254_740_991.0, false).to_u64(),
+            Some((1 << 53) - 1)
         );
         // A negative real is the negation of its magnitude in the width.
         let large = Vec4::from_real(200, 1e40, false);

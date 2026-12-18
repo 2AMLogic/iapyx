@@ -769,6 +769,60 @@ fn a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast() {
     assert_eq!(eval_sv(&scope, "int'(NAN)").to_i128(), Some(0));
 }
 
+/// In a width up to 128 bits the conversion reads as both references print
+/// it, where the 128-bit conversion it replaces did not: a real of 2^128
+/// or more keeps its low bits instead of reading as all zeros or all
+/// ones, an odd integer from 2^52 to 2^53 is itself instead of the next
+/// even integer, and a negative infinity is no integer, `x` in a
+/// four-state type and `0` in a two-state one, instead of all ones. The
+/// initializer cases are what both references print for the same
+/// declarations; for a size cast and a two-state type, Verilator 5.054.
+#[test]
+fn a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it() {
+    let scope = scope_of_sv("localparam real ODD = 4503599627370497.0;");
+    for (text, target, printed) in [
+        (
+            "2.0**128 + 2.0**80",
+            "logic [100:0] x",
+            "101'h00000100000000000000000000",
+        ),
+        (
+            "-(2.0**128 + 2.0**80)",
+            "logic [100:0] x",
+            "101'h1fffff00000000000000000000",
+        ),
+        (
+            "2.0**128 + 2.0**100",
+            "logic [127:0] x",
+            "128'h00000010000000000000000000000000",
+        ),
+        (
+            "-(2.0**128 + 2.0**100)",
+            "logic [127:0] x",
+            "128'hfffffff0000000000000000000000000",
+        ),
+    ] {
+        assert_eq!(hex(&eval_in_sv(&scope, text, target)), printed, "{text}");
+    }
+    assert_eq!(
+        hex(&eval_sv(&scope, "101'(2.0**128 + 2.0**80)")),
+        "101'h00000100000000000000000000"
+    );
+    assert_eq!(
+        eval_sv(&scope, "longint'(ODD)").to_i128(),
+        Some(4_503_599_627_370_497)
+    );
+    assert_eq!(
+        eval_sv(&scope, "longint'(9007199254740991.0)").to_i128(),
+        Some(9_007_199_254_740_991)
+    );
+    assert_eq!(eval_sv(&scope, "int'(-1.0/0.0)").to_i128(), Some(0));
+    assert_eq!(
+        eval_sv(&scope, "101'(-1.0/0.0)").to_string(),
+        format!("101'b{}", "x".repeat(101))
+    );
+}
+
 /// A real that initializes an integral value takes the conversion of an
 /// assignment, the one a cast to the target's width makes (IEEE 1364-2005
 /// §5.4.1; IEEE 1800-2017 §10.8): rounded half away from zero and written
