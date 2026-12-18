@@ -424,8 +424,10 @@ impl Evaluator<'_> {
     /// (Table 5-22), which pass their context to the operand. The width is
     /// decided by what the index is, not by how its first token is spelled.
     fn is_unbased_in_context(node: &SyntaxNode) -> bool {
+        // Iterative over a finite tree, so no depth bound is needed here: the
+        // evaluator reports its own configured limit when the nesting reaches it.
         let mut node = node.clone();
-        for _ in 0..64 {
+        loop {
             let Unwrapped::Node(inner) = Self::unwrap(&node) else {
                 return false;
             };
@@ -453,7 +455,6 @@ impl Evaluator<'_> {
                 }
             }
         }
-        false
     }
 
     /// Reads the index of a string. `Str[index]` is equivalent to `getc`
@@ -473,7 +474,8 @@ impl Evaluator<'_> {
         } else {
             SELF
         };
-        let mut evaluated = self.eval_element(&SyntaxElement::Node(node.clone()), ctx, want);
+        // A type is not a value: `S[Idx]` is diagnosed at the index, as `getc(Idx)` is.
+        let mut evaluated = self.value_of_node(node, ctx, want);
         if evaluated.ty.is_integral() {
             if let Some(Value::Int(bits, sign)) = &evaluated.value {
                 evaluated.value = Some(Value::Int(bits.resized(32, *sign), Sign::Signed));

@@ -11882,6 +11882,38 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         "1.5",
         "not an integer",
     );
+    // A type name is not a value: it is diagnosed at the index, as
+    // `S.getc(Idx)` is, in a declaration and in the typing API alike.
+    for text in ["S[Idx]", "S.getc(Idx)"] {
+        one_error_at(
+            &format!(
+                "localparam string S = \"ab\"; typedef int Idx; localparam byte Result = {text};"
+            ),
+            "Idx",
+            "is a type, not a value",
+        );
+    }
+    {
+        let types = scope_of_sv("localparam string S = \"ab\"; typedef int Idx;");
+        let mut diagnostics = Diagnostics::new();
+        typed_sv_diags(&types, "S[Idx]", &mut diagnostics);
+        assert!(!diagnostics.errors().is_empty(), "S[Idx] has no diagnostic");
+    }
+    // Redundant parentheses keep the width of an unbased index at any depth
+    // the evaluator reads: `'1` is -1 as an `int`, so every spelling reads 0.
+    for pairs in [1usize, 63, 64, 65, 80] {
+        let index = format!("{}'1{}", "(".repeat(pairs), ")".repeat(pairs));
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")).to_i128(),
+            Some(0),
+            "{pairs} pairs"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")),
+            eval_sv(&scope, &format!("S.getc({index})")),
+            "{pairs} pairs"
+        );
+    }
 
     // A write through an index of a string is reported as unsupported at the
     // select, and as no error of the design.
