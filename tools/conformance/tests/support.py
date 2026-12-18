@@ -115,6 +115,7 @@ FAKE_SIMULATOR = """\
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import time
 
@@ -144,6 +145,11 @@ def behave(act, phase):
     # suite that tests --build-timeout. The sleep outlasts any limit the
     # tests pass, so a hang is always recorded as a timeout.
     if (act, phase) in (("hang", "run"), ("hang-build", "build")):
+        time.sleep(60)
+    if (act, phase) == ("spawn", "run"):
+        child = "import sys, time; time.sleep(2); open(sys.argv[1], 'w').write('late')"
+        subprocess.Popen([sys.executable, "-c", child, os.environ["FAKE_MARKER"]])
+        print("started", flush=True)
         time.sleep(60)
 
 

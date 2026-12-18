@@ -20,7 +20,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 from pathlib import Path
 
@@ -86,6 +85,15 @@ def pinned_module():
 
 
 PINNED = pinned_module()
+
+
+def timed_process_module():
+    """tools/timed_process.py, loaded as a module: the child process with a
+    time limit that the simulator runners share."""
+    return load_module("timed_process", HERE.parent / "timed_process.py")
+
+
+TIMED_PROCESS = timed_process_module()
 
 
 def load_manifest(text):
@@ -503,25 +511,11 @@ def build_jobs():
 
 
 def timed_run(cmd, cwd, env, timeout):
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as err:
-        output = err.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return time.monotonic() - start, None, output
-    return time.monotonic() - start, proc.returncode, proc.stdout
+    """`cmd` run in `cwd` under `env` with the runner's stdin, for at most
+    `timeout` seconds: the seconds it took by the monotonic clock, its exit
+    status, or None when the limit ended it, and what it printed."""
+    done = TIMED_PROCESS.run(cmd, cwd, timeout, env=env)
+    return done.seconds, None if done.timed_out else done.returncode, done.output
 
 
 def verilog_commands(design, path, sim, build, jobs, plusargs=(), wrapper=None):
@@ -1066,4 +1060,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    TIMED_PROCESS.install_cancellation_handlers()
     sys.exit(main())
