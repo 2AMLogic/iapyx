@@ -837,6 +837,33 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
 }
 
 #[test]
+fn a_parameter_without_a_value_is_reported_in_the_file_of_its_instance_or_of_its_declaration() {
+    use iapyx_syntax::Language;
+    let files = || {
+        vec![
+            SourceFile::new(
+                "child.sv",
+                Language::SystemVerilog.parse("module child #(parameter A);\nendmodule\n"),
+            ),
+            SourceFile::new(
+                "top.sv",
+                Language::SystemVerilog.parse("module top;\n  child u();\nendmodule\n"),
+            ),
+        ]
+    };
+    let rendered = elaborate(files(), None).render_diagnostics();
+    assert_eq!(
+        rendered.trim(),
+        "top.sv:2:9: error: parameter `A` has no value: `u` gives no override and the declaration has no default"
+    );
+    let rendered = elaborate(files(), Some("child")).render_diagnostics();
+    assert_eq!(
+        rendered.trim(),
+        "child.sv:1:26: error: parameter `A` has no value: `child` gives no override and the declaration has no default"
+    );
+}
+
+#[test]
 fn a_recursive_instantiation_and_an_endless_loop_are_reported_not_followed() {
     let recursive = design(concat!("module top;\n", "  top self();\n", "endmodule\n",));
     let rendered = recursive.render_diagnostics();

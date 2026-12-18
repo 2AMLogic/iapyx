@@ -117,9 +117,6 @@ impl GivenValue {
 /// A scope while it is elaborated.
 struct ScopeState {
     scope: Scope,
-    /// The file of the scope's node, when it has one: an instance's node is
-    /// in the file that instantiates it.
-    node_file: usize,
     params: Vec<ParamState>,
     /// The specparams of a module body, for an instance scope.
     specparams: Vec<SpecparamState>,
@@ -520,10 +517,8 @@ impl Builder {
         if let Some(parent) = scope.parent {
             self.scopes[parent].scope.children.push(id);
         }
-        let node_file = scope.file;
         self.scopes.push(ScopeState {
             scope,
-            node_file,
             params: Vec::new(),
             specparams: Vec::new(),
             generate_counter: 0,
@@ -686,13 +681,13 @@ impl Builder {
         };
         let value = match value {
             None => {
-                let at = self.scopes[scope]
-                    .scope
-                    .node
-                    .clone()
-                    .unwrap_or_else(|| decl.clone());
-                let file = if self.scopes[scope].scope.node.is_some() {
-                    self.scopes[scope].node_file
+                let state = &self.scopes[scope];
+                let at = state.scope.node.clone().unwrap_or_else(|| decl.clone());
+                let file = if state.scope.node.is_some() {
+                    state
+                        .scope
+                        .parent
+                        .map_or(state.scope.file, |parent| self.file(parent))
                 } else {
                     self.file(scope)
                 };
@@ -901,9 +896,6 @@ impl Builder {
         if root {
             self.roots.push(id);
         }
-        self.scopes[id].node_file = parent.map_or(design.definitions[definition].file, |parent| {
-            self.file(parent)
-        });
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
