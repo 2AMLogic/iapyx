@@ -366,8 +366,12 @@ impl Evaluator<'_> {
     /// entry at every other member; each value is converted to the type the
     /// declaration gives it. A type key and a `default` that match no
     /// element or member as a whole reach into it part by part, at every
-    /// depth. A pattern for a value of another type, and the other forms of
-    /// pattern, are reported as unsupported where they are written.
+    /// depth. A packed struct, a packed array, a vector and an integer atom
+    /// type take the same patterns, one value per member, per element of the
+    /// first packed dimension or per bit of the atom (§6.3.2, §7.4), and the
+    /// parts are assembled into one packed value. A pattern for a value of
+    /// another type, and the other forms of pattern, are reported as
+    /// unsupported where they are written.
     pub(crate) fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -419,7 +423,7 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => match self.keyed_form(&items) {
+            DataType::Struct(record) => match self.keyed_form(&items) {
                 Err(reported) => reported,
                 Ok(true) => self.member_pattern(pattern, target, record, &items, want),
                 Ok(false) => self.positional_pattern(
@@ -431,6 +435,34 @@ impl Evaluator<'_> {
                     want,
                 ),
             },
+            integral @ (DataType::Vector(_) | DataType::PackedArray(_)) => {
+                match packed_dimension(integral) {
+                    Some((range, element)) => match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => {
+                            self.keyed_pattern(pattern, target, range, &element, &items, want)
+                        }
+                        Ok(false) => {
+                            let Some(count) = range.checked_len() else {
+                                return self
+                                    .error(node.text_range(), "the type has too many elements");
+                            };
+                            self.positional_pattern(
+                                pattern,
+                                target,
+                                count,
+                                std::iter::repeat(&element),
+                                &items,
+                                want,
+                            )
+                        }
+                    },
+                    None => self.unsupported(
+                        node.text_range(),
+                        format!("an assignment pattern for a value of type `{integral}`"),
+                    ),
+                }
+            }
             other => self.unsupported(
                 node.text_range(),
                 format!("an assignment pattern for a value of type `{other}`"),
@@ -459,13 +491,15 @@ impl Evaluator<'_> {
         Ok(keyed)
     }
 
-    /// A keyed assignment pattern for a fixed-size unpacked array (IEEE
-    /// 1800-2017 §10.9): an `index: value` entry gives its value to the
+    /// A keyed assignment pattern for a fixed-size unpacked array, a
+    /// packed array, a vector or an integer atom type (IEEE 1800-2017
+    /// §10.9): an `index: value` entry gives its value to the
     /// element the index names in the declared range, the last `type:
     /// value` entry whose type matches the element type gives its value to
     /// every element no index names, and a `default: value` entry to every
     /// element no other entry names. Each value is read in the element
-    /// type, as a positional pattern reads it. A key shall be a constant,
+    /// type, as a positional pattern reads it, and the parts of a packed
+    /// type are assembled into one value. A key shall be a constant,
     /// known index inside the range, or a name that names a type here; an
     /// index shall be named once and a `default` written once. An entry
     /// that breaks a rule is an error at the entry, and elements that no
@@ -589,17 +623,15 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), missing_message(&missing, range, target));
         }
         let values = want.then(|| {
-            Value::Array(
-                values
-                    .into_iter()
-                    .map(|element| element.expect("every element has a value"))
-                    .collect(),
-            )
+            values
+                .into_iter()
+                .map(|element| element.expect("every element has a value"))
+                .collect()
         });
-        Evaluated::new(target.clone(), values)
+        Evaluated::new(target.clone(), assembled(target, values))
     }
 
-    /// A keyed assignment pattern for an unpacked struct (§10.9.2). Use
+    /// A keyed assignment pattern for a struct, packed or not (§10.9.2). Use
     /// the explicit member name first, then the last matching type key,
     /// then the default. Each winning expression is read in the destination
     /// type and shared among the members it initializes.
@@ -692,14 +724,12 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), missing_members(&missing, record, target));
         }
         let values = want.then(|| {
-            Value::Struct(
-                members
-                    .into_iter()
-                    .map(|member| member.expect("every member has a value"))
-                    .collect(),
-            )
+            members
+                .into_iter()
+                .map(|member| member.expect("every member has a value"))
+                .collect()
         });
-        Evaluated::new(target.clone(), values)
+        Evaluated::new(target.clone(), assembled(target, values))
     }
 
     /// Reads the entries of a keyed assignment pattern, `'{ ... }` at
@@ -1147,14 +1177,7 @@ impl Evaluator<'_> {
             }
         }
         let values = want.then_some(values);
-        Evaluated::new(
-            target.clone(),
-            if matches!(target, DataType::Struct(_)) {
-                values.map(Value::Struct)
-            } else {
-                values.map(Value::Array)
-            },
-        )
+        Evaluated::new(target.clone(), assembled(target, values))
     }
 
     /// The values of the positional assignment pattern at `node`, of
@@ -1648,6 +1671,46 @@ impl Keys<'_, '_> {
                             .any(|(key, _)| ty.pattern_subpart_matches(key)))
             }
         }
+    }
+}
+
+/// The value of a pattern's `target` from the value of each of its parts, in
+/// order: the members of an unpacked struct, the elements of an unpacked
+/// array, or the packed value of a packed struct, a packed array, a vector
+/// or an integer atom type (IEEE 1800-2017 §7.2.1, §7.4.3).
+fn assembled(target: &DataType, values: Option<Vec<Value>>) -> Option<Value> {
+    let values = values?;
+    if target.is_integral() {
+        let parts = values.into_iter().map(Some).collect();
+        return Some(packed_parts(
+            parts,
+            target.sign().unwrap_or(Sign::Unsigned),
+            target.bit_width().unwrap_or(0),
+        ));
+    }
+    Some(match target {
+        DataType::Struct(_) => Value::Struct(values),
+        _ => Value::Array(values),
+    })
+}
+
+/// The outermost packed dimension of an integral type that is not a struct,
+/// and the type of one of its elements (IEEE 1800-2017 §6.3.2, §7.4.1): the
+/// first range of a vector or of a packed array, or the implicit range of an
+/// integer atom type, whose elements are one bit of the atom's state. `None`
+/// for a scalar of one bit, which has no element.
+fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
+    match ty {
+        DataType::Vector(vector) => match vector.dims.first() {
+            Some(range) => Some((*range, vector.row())),
+            None if vector.element.width() > 1 => Some((
+                Range::new(i128::from(vector.element.width()) - 1, 0),
+                DataType::vector_of(1, Sign::Unsigned, ty.is_two_state()),
+            )),
+            None => None,
+        },
+        DataType::PackedArray(array) => array.dims.first().map(|range| (*range, array.row())),
+        _ => None,
     }
 }
 
