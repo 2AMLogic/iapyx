@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T17:13:59Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T19:46:42Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -57,14 +57,15 @@ Issues currently being built (`loom:building`).
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
 - **#393**: Share one PATH lookup for reference simulators in test helpers
-- **#439**: Diagnose configuration names used as cell-clause selections
+- **#443**: typing: a byte read from a string is signed through getc and unsigned through an index (§6.16)
+- **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#437**: feat(typing): read a string as an operand of a concatenation
+- **#447**: fix(typing): read a string index as the signed byte getc returns
 
 ## Approved (Awaiting Merge)
 
@@ -85,7 +86,9 @@ Issues carrying `loom:curated`.
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
-- **#439**: Diagnose configuration names used as cell-clause selections *(curated)*
+- **#443**: typing: a byte read from a string is signed through getc and unsigned through an index (§6.16) *(curated)*
+- **#445**: A cell-clause override value is not read in a parent when the cell has several (§33.4.3) *(curated)*
+- **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -108,11 +111,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
+| In Progress (`loom:building`) | 12 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 5 |
-| Curated | 6 |
+| Curated | 8 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
