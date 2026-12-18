@@ -327,6 +327,39 @@ impl ResolvedType {
         }
     }
 
+    /// The dimensions the array query functions read of a constant of this
+    /// type (IEEE 1800-2017 §20.7). A parameter whose type comes from its
+    /// value, and a string, are read by the value.
+    pub(crate) fn dimensions(&self, value: &Value) -> eval::Dimensions {
+        match self {
+            Self::Array {
+                left,
+                right,
+                element,
+            } => {
+                let mut dimensions = eval::Dimensions {
+                    ranges: vec![(*left, *right)],
+                    unpacked: 1,
+                };
+                let inner = element.dimensions(value);
+                dimensions.ranges.extend(inner.ranges);
+                dimensions.unpacked += inner.unpacked;
+                dimensions
+            }
+            Self::Integral { width, range, .. } => eval::Dimensions {
+                ranges: match *range {
+                    Some(range) => vec![range],
+                    None => eval::implicit_range(Some(*width)),
+                },
+                unpacked: 0,
+            },
+            Self::Real => eval::Dimensions::default(),
+            Self::Inferred | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
+                eval::Dimensions::of_value(value)
+            }
+        }
+    }
+
     /// The integral type an integer element names: its bits, the signing
     /// its keyword gives them and its state (IEEE 1800 §6.3, §6.11.2). The
     /// `signed` or `unsigned` a declaration writes after the keyword

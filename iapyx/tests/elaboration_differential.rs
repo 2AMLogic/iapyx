@@ -37,7 +37,10 @@
 //! and Verilator rounds, and which elaboration rounds as Verilator does. An
 //! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
 //! refuses and Verilator reads as 0, and which elaboration refuses at the
-//! argument.
+//! argument. A twelfth pins `$rtoi` of a real beyond 32 bits, which Icarus
+//! Verilog reads as the low 32 bits and Verilator as -2147483648, and
+//! `$itor` of a real argument, which Icarus Verilog rounds to an integer and
+//! Verilator cannot read.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -642,6 +645,58 @@ endmodule"#,
         ),
         Language::SystemVerilog,
     ),
+    (
+        "the constant system functions",
+        concat!(
+            "module inner #(parameter V = 1);\n",
+            "  initial $display(\"%m V=%0d\", V);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter W = 8;\n",
+            "  localparam int N = 10;\n",
+            "  localparam [7:0] D = 8'h12;\n",
+            "  localparam integer G = 5;\n",
+            "  localparam real LN = $ln(N) * 1000000.0, SIN = $sin(2) * 1000000.0;\n",
+            "  localparam real COS = $cos(2) * 1000000.0, TAN = $tan(0.5) * 1000000.0;\n",
+            "  localparam real ASIN = $asin(0.5) * 1000000.0, ACOS = $acos(0.5) * 1000000.0;\n",
+            "  localparam real ATAN = $atan(2) * 1000000.0, ATAN2 = $atan2(1, 1) * 1000000.0;\n",
+            "  localparam real SINH = $sinh(1) * 1000000.0, COSH = $cosh(1) * 1000000.0;\n",
+            "  localparam real TANH = $tanh(1) * 1000000.0, ASINH = $asinh(1) * 1000000.0;\n",
+            "  localparam real ACOSH = $acosh(2) * 1000000.0, ATANH = $atanh(0.5) * 1000000.0;\n",
+            "  localparam real LOG = $log10(1000.0), EXP = $exp(0.0), SQRT = $sqrt(144.0);\n",
+            "  localparam real POW = $pow(2, 10), FLOOR = $floor(2.7), CEIL = $ceil(2.3), HYPOT = $hypot(3, 4);\n",
+            "  localparam real NESTED = $sqrt($pow(3, 2)), TEXT = $ln(\"A\"), UNKNOWN = $ln(8'hx1);\n",
+            "  localparam real MIXED = 8'hx1 + 0.5, OTHER = 1.5 * $itor(8'hx2);\n",
+            "  localparam integer TRUNCATED = $rtoi(2.7), NEGATIVE = $rtoi(-2.7), UNKNOWNBITS = $rtoi(8'hx1);\n",
+            "  localparam real ITOR = $itor(W) / 4, IUNKNOWN = $itor(8'hx1), ITEXT = $itor(\"A\");\n",
+            "  localparam SZ = $size(D), LF = $left(D), RT = $right(D), HI = $high(D), LO = $low(D);\n",
+            "  localparam INC = $increment(D), SZW = $size(W), LFW = $left(W), SZG = $size(G), LFG = $left(G);\n",
+            "  localparam SZ1 = $size(D, 1), LF1 = $left(D, 1), RT1 = $right(D, 1), HI1 = $high(D, 1);\n",
+            "  localparam LO1 = $low(D, 1), INC1 = $increment(D, 1), ROUNDED = $rtoi($pow(2, 10));\n",
+            "  wire [$size(D) + $right(D):0] w;\n",
+            "  inner #($size(D) + $left(D)) u();\n",
+            "  inner d();\n",
+            "  defparam d.V = $left(D);\n",
+            "  if ($size(D) == 8 && $left(D) == 7 && $rtoi($pow(2, 3)) == 8) begin : taken\n",
+            "    initial $display(\"%m\");\n",
+            "  end else begin : skipped\n",
+            "    initial $display(\"%m\");\n",
+            "  end\n",
+            "  initial $display(\"%m a=%0d %0d %0d %0d\", LN, SIN, COS, TAN);\n",
+            "  initial $display(\"%m b=%0d %0d %0d %0d\", ASIN, ACOS, ATAN, ATAN2);\n",
+            "  initial $display(\"%m c=%0d %0d %0d\", SINH, COSH, TANH);\n",
+            "  initial $display(\"%m d=%0d %0d %0d\", ASINH, ACOSH, ATANH);\n",
+            "  initial $display(\"%m e=%0d %0d %0d %0d %0d %0d %0d %0d\", LOG, EXP, SQRT, POW, FLOOR, CEIL, HYPOT, NESTED);\n",
+            "  initial $display(\"%m f=%0d %0d %0d %0d %0d %0d %0d\", TEXT, UNKNOWN, TRUNCATED, NEGATIVE, UNKNOWNBITS, ITOR, ITEXT);\n",
+            "  initial $display(\"%m k=%0d %0d\", MIXED * 10, OTHER * 10);\n",
+            "  initial $display(\"%m g=%0d %0d %0d %0d %0d %0d\", SZ, LF, RT, HI, LO, INC);\n",
+            "  initial $display(\"%m h=%0d %0d %0d %0d\", SZW, LFW, SZG, LFG);\n",
+            "  initial $display(\"%m i=%0d %0d %0d %0d %0d %0d\", SZ1, LF1, RT1, HI1, LO1, INC1);\n",
+            "  initial $display(\"%m j=%0d %0d\", ROUNDED, $rtoi($pow(2, 3)));\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -973,6 +1028,54 @@ endmodule"#,
   initial $display("%m T=%0d U=%0d", T, U);
 endmodule"#,
         "Icarus Verilog 13.0 prints x for each; a two-state type holds no x (IEEE 1800 §6.11.2).",
+    ),
+    (
+        "the conversions between a real and its bits",
+        r#"module top;
+  localparam real R = -2.5;
+  localparam [63:0] B = $realtobits(1.5), N = $realtobits(R), W = $realtobits(8'hFF), X = $realtobits(8'hx1);
+  localparam [63:0] INTEGRAL = $realtobits(3);
+  localparam [31:0] L = $realtobits(1.5);
+  localparam real D = $bitstoreal(64'hC000400000000000), BACK = $bitstoreal(B);
+  localparam real SCALED = $bitstoreal($realtobits(0.1)) * 10000000.0;
+  initial $display("%m bits=%0d %0d %0d %0d %0d %0d", B, N, W, X, INTEGRAL, L);
+  initial $display("%m reals=%0d %0d %0d", D * 8, BACK * 8, SCALED);
+endmodule"#,
+        "Icarus Verilog 13.0 refuses `$realtobits` and `$bitstoreal` in a parameter initializer (`Unable to evaluate parameter B value: $realtobits(1.50000)`); Verilator 5.054 reads them (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4).",
+    ),
+    (
+        "the array queries of arrays, of another dimension than the first, of a type, and $dimensions",
+        r#"module top;
+  parameter type T = logic [3:0];
+  localparam [0:7] U = 8'h12;
+  localparam signed [3:-4] S = 9'h1AB;
+  localparam int A[0:3] = '{1, 2, 3, 4};
+  localparam byte B[3:0] = '{1, 2, 3, 4};
+  localparam int AA[1:2][3:4] = '{'{1, 2}, '{3, 4}};
+  localparam SZ = $size(A), LF = $left(A), RT = $right(A), HI = $high(A), LO = $low(A), INC = $increment(A);
+  localparam DIM = $dimensions(A), UD = $unpacked_dimensions(A), SZ2 = $size(A, 2), LF2 = $left(A, 2);
+  localparam SZB = $size(B), LFB = $left(B), RTB = $right(B), DIMB = $dimensions(B);
+  localparam SZAA = $size(AA), LFAA = $left(AA), SZAA2 = $size(AA, 2), LFAA2 = $left(AA, 2);
+  localparam RTAA2 = $right(AA, 2), SZAA3 = $size(AA, 3), DIMAA = $dimensions(AA), UDAA = $unpacked_dimensions(AA);
+  localparam SZU = $size(U), LFU = $left(U), RTU = $right(U), HIU = $high(U), LOU = $low(U), INCU = $increment(U);
+  localparam SZS = $size(S), LFS = $left(S), RTS = $right(S), HIS = $high(S), LOS = $low(S);
+  localparam SZT = $size(T), LFT = $left(T), RTT = $right(T), DIMT = $dimensions(T);
+  localparam SZI = $size(int), LFI = $left(int), DIMI = $dimensions(int), SZL = $size(logic [5:0]), LFL = $left(logic [5:0]);
+  localparam BITSI = $bits(int), BITSL = $bits(logic [5:0]), DIMD = $dimensions(U), UDD = $unpacked_dimensions(U);
+  localparam WR = $left(A) + $right(A) + $size(AA, 3);
+  localparam SZE = $size(A[0]), LFE = $left(A[0]), SZA1 = $size(AA[1]), LFA1 = $left(AA[1]);
+  localparam SZLT = $size(8'h12), LFLT = $left(8'h12), SZ3 = $size(3), LF3 = $left(3), SZST = $size("AB");
+  wire [$left(A):$right(A)] wu [0:0];
+  wire [$size(AA, 3) - 1:0] w3;
+  initial $display("%m a=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZ, LF, RT, HI, LO, INC, DIM, UD, SZ2, LF2);
+  initial $display("%m b=%0d %0d %0d %0d", SZB, LFB, RTB, DIMB);
+  initial $display("%m c=%0d %0d %0d %0d %0d %0d %0d %0d", SZAA, LFAA, SZAA2, LFAA2, RTAA2, SZAA3, DIMAA, UDAA);
+  initial $display("%m d=%0d %0d %0d %0d %0d %0d", SZU, LFU, RTU, HIU, LOU, INCU);
+  initial $display("%m e=%0d %0d %0d %0d %0d", SZS, LFS, RTS, HIS, LOS);
+  initial $display("%m f=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZT, LFT, RTT, DIMT, SZI, LFI, DIMI, SZL, LFL, BITSI, BITSL, DIMD, UDD);
+  initial $display("%m g=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZE, LFE, SZA1, LFA1, SZLT, LFLT, SZ3, LF3, SZST, WR);
+endmodule"#,
+        "Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not supported yet.`; asked for a dimension other than the first it aborts (`assert: eval_tree.cc:2174: failed assertion dim == 1`), it prints `0` for `$dimensions` of a packed vector and nothing for `$unpacked_dimensions`, and it reads `$left` and `$right` of an ascending range as `[7:0]`; Verilator 5.054 reads them (IEEE 1800-2017 §20.7).",
     ),
 ];
 
@@ -2316,6 +2419,77 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`
+/// (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4). Of a real beyond them
+/// Icarus Verilog 13.0 keeps the low 32 bits, as elaboration does, and
+/// Verilator 5.054 gives -2147483648. `$itor` of a real argument rounds it
+/// to the nearest integer first (IEEE 1364-2005 §4.8.2) in Icarus Verilog
+/// 13.0, and elaboration reads it so; Verilator 5.054 stops with an
+/// internal error. These are the disagreements `elaboration-coverage.md`
+/// records.
+#[test]
+fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
+    let references = references();
+    let work = scratch_directory("rtoi-wide");
+    let cases: [(&str, &str, &str, &str); 2] = [
+        (
+            concat!(
+                "module top;\n",
+                "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
+                "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+                "endmodule\n",
+            ),
+            "top T=1410065408 U=2065039360 V=0",
+            "top T=1410065408 U=2065039360 V=0",
+            "top T=-2147483648 U=-2147483648 V=-2147483648",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  localparam real R = 2.5;\n",
+                "  localparam real A = $itor(R), B = $itor(2.4), C = $itor(-2.5);\n",
+                "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
+                "endmodule\n",
+            ),
+            "top A=3 B=2 C=-3",
+            "top A=3 B=2 C=-3",
+            "Number operation called with non-logic (double or string) argument",
+        ),
+    ];
+    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
+        assert_eq!(
+            ours(program, Language::SystemVerilog, false).unwrap(),
+            [*ours_expected],
+            "case {index}"
+        );
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference prints, so that a moved pin which changes
+            // either reading makes the record be written again.
+            let ran = match *simulator {
+                "iverilog" => run_iverilog(&source, &work, index),
+                _ => run_verilator(&source, &work, index),
+            };
+            let printed = match ran {
+                Ok(output) => lines(&output).join("\n"),
+                Err(error) => error,
+            };
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            assert!(
+                printed.contains(expected),
+                "{simulator} {version} reads case {index} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
     }
     fs::remove_dir_all(&work).ok();
 }

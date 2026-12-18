@@ -16,7 +16,7 @@ use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::CALL;
 use iapyx_syntax::SyntaxNode;
 
-use super::eval::{self, unescape, Constant, Constants};
+use super::eval::{self, unescape, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
 use super::{render_path, Parameter, Plan, ScopeId};
@@ -184,6 +184,7 @@ fn parameter(parameter: &Parameter) -> Constant {
         value: parameter.value.clone(),
         range: parameter.packed_range,
         two_state: parameter.ty.two_state(),
+        dimensions: parameter.ty.dimensions(&parameter.value),
     }
 }
 
@@ -243,6 +244,7 @@ impl Probe<'_> {
                             value: Value::Error,
                             range: None,
                             two_state: false,
+                            dimensions: Dimensions::default(),
                         });
                     }
                 }
@@ -250,6 +252,7 @@ impl Probe<'_> {
                     value: specparam.value.clone(),
                     range: specparam.ty.range(),
                     two_state: specparam.ty.two_state(),
+                    dimensions: specparam.ty.dimensions(&specparam.value),
                 })
             }
             _ => None,

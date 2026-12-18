@@ -984,6 +984,7 @@ impl RangeConstants<'_, '_> {
                     .first()
                     .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
                 two_state: !ty.element.is_four_state(),
+                dimensions: eval::Dimensions::of_type(ty),
             })
         })
     }

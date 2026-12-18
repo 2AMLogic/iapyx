@@ -17,17 +17,27 @@
 //! type of its expression, so that a select after the concatenation reads
 //! `0` outside the vector when every operand is two-state, where a
 //! four-state vector reads `x` (IEEE 1800-2017 §11.5.1, §6.11.2).
+//!
+//! A constant system function is read with the definition the typing layer
+//! gives it (`crate::typing::system`): the mathematical functions, the
+//! array query functions, the conversions between an integer and a real,
+//! `$bits` and `$clog2`, and the bit-vector queries. An integral value
+//! becomes a real by its bits, an `x` or a `z` bit reading 0, as the
+//! references read it.
 
-use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
+use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
+use crate::typing::data_type::Range;
 use crate::typing::literal::digits;
 use crate::typing::system::{
-    clog2_of, control_bit, count_matching_bits, string_operand, BitQuery, COUNTBITS_ARGUMENTS,
+    array_query as query_dimensions, bitstoreal, clog2_of, control_bit, count_matching_bits,
+    is_array_query, math_arguments, math_value, rtoi, string_operand, ArrayQuery, BitQuery,
+    Dimension, COUNTBITS_ARGUMENTS,
 };
 
 /// The constant a name denotes in a scope, with what a select of it reads
@@ -41,6 +51,82 @@ pub struct Constant {
     /// a select of it reads `0` where a four-state type reads `x` (IEEE
     /// 1800-2017 §11.5.1).
     pub two_state: bool,
+    /// The dimensions the array query functions read of its declared type
+    /// (IEEE 1800-2017 §20.7).
+    pub dimensions: Dimensions,
+}
+
+/// The dimensions the array query functions read of a type (IEEE 1800-2017
+/// §20.7): the unpacked ones first and the packed ones after, each as
+/// declared, `[left:right]`, with the implicit bit range of an integer
+/// type that declares none, `[31:0]` for `int`; and how many of them are
+/// unpacked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dimensions {
+    pub ranges: Vec<(i128, i128)>,
+    pub unpacked: usize,
+}
+
+impl Dimensions {
+    /// The dimensions of a data type an elaborated design holds.
+    pub(crate) fn of_type(ty: &crate::design::Type) -> Self {
+        let mut ranges: Vec<_> = ty
+            .unpacked
+            .iter()
+            .chain(&ty.packed)
+            .map(|dim| (i128::from(dim.left), i128::from(dim.right)))
+            .collect();
+        let unpacked = ty.unpacked.len();
+        if ty.packed.is_empty() {
+            ranges.extend(implicit_range(ty.element.bits()));
+        }
+        Self { ranges, unpacked }
+    }
+
+    /// The dimensions of a value whose declared type is not read here: an
+    /// integral value has the implicit bit range of its width, an array its
+    /// bounds and its element's dimensions after them, a data type its own,
+    /// and a string the bytes of it as an unsigned constant (IEEE 1364-2005
+    /// §2.6.1).
+    pub(super) fn of_value(value: &Value) -> Self {
+        match value {
+            Value::Int(bits, _) => Self {
+                ranges: implicit_range(Some(bits.width())),
+                unpacked: 0,
+            },
+            Value::Str(bytes) => Self {
+                ranges: implicit_range(Some(8 * bytes.len() as u32)),
+                unpacked: 0,
+            },
+            Value::Array {
+                left,
+                right,
+                elements,
+            } => {
+                let mut dimensions = Self {
+                    ranges: vec![(*left, *right)],
+                    unpacked: 1,
+                };
+                if let [first, ..] = elements.as_slice() {
+                    let element = Self::of_value(first);
+                    dimensions.ranges.extend(element.ranges);
+                    dimensions.unpacked += element.unpacked;
+                }
+                dimensions
+            }
+            Value::Type(ty) => Self::of_type(ty),
+            Value::Real(_) | Value::Error => Self::default(),
+        }
+    }
+}
+
+/// The bit range a value of `bits` bits takes when its type declares none:
+/// `[bits-1:0]` for more than one bit, and none for a scalar.
+pub(super) fn implicit_range(bits: Option<u32>) -> Vec<(i128, i128)> {
+    bits.filter(|bits| *bits > 1)
+        .map(|bits| (i128::from(bits) - 1, 0))
+        .into_iter()
+        .collect()
 }
 
 impl Constant {
@@ -51,6 +137,7 @@ impl Constant {
             value: Value::integer(value),
             range: None,
             two_state: false,
+            dimensions: Dimensions::of_value(&Value::integer(value)),
         }
     }
 }
@@ -644,6 +731,7 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         value,
         range,
         two_state,
+        ..
     } = match cx.constant(name, node) {
         Some(constant) => constant,
         None => return (Value::Error, false),
@@ -1174,8 +1262,8 @@ fn binary_value(
         return unsupported(cx, node, "a string operand of this operator");
     }
     if matches!(lhs, Value::Real(_)) || matches!(rhs, Value::Real(_)) {
-        let a = lhs.to_f64().unwrap_or(0.0);
-        let b = rhs.to_f64().unwrap_or(0.0);
+        let a = real_of(&lhs).unwrap_or(0.0);
+        let b = real_of(&rhs).unwrap_or(0.0);
         return match op {
             PLUS => Value::Real(a + b),
             DASH => Value::Real(a - b),
@@ -1350,7 +1438,7 @@ fn conditional_branches(
                 ),
             };
             if real {
-                selected.to_f64().map_or_else(
+                real_of(&selected).map_or_else(
                     || {
                         unsupported(
                             cx,
@@ -2128,8 +2216,10 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
 }
 
 /// A call of a system function in a constant expression: `$bits`, `$clog2`
-/// (IEEE 1800-2017 §20.6, §20.8) and the bit-vector queries (§20.9). Any
-/// other is reported where it stands.
+/// (IEEE 1800-2017 §20.6, §20.8), the bit-vector queries (§20.9), the
+/// mathematical functions (§20.8), the array query functions (§20.7) and
+/// `$itor`, `$rtoi`, `$bitstoreal` and `$realtobits` (§20.4). Any other is
+/// reported where it stands.
 fn system_call(
     cx: &mut impl Constants,
     node: &SyntaxNode,
@@ -2146,6 +2236,25 @@ fn system_call(
         return match query {
             Some(query) => bit_query(cx, call, name, query),
             None => count_bits(cx, call),
+        };
+    }
+    let bare = &name[1..];
+    if let Some(expected) = math_arguments(bare) {
+        return math_function(cx, call, name, expected);
+    }
+    if is_array_query(bare) {
+        return array_query(cx, node, call, callee, name);
+    }
+    if matches!(bare, "itor" | "rtoi" | "bitstoreal" | "realtobits") {
+        return conversion(cx, call, name);
+    }
+    // A data type written as the one argument gives `$bits` the bits of
+    // the type (IEEE 1800 §20.6.2).
+    if let Some(written) = data_type_argument(call) {
+        return match param::data_type(cx, &written) {
+            Value::Type(ty) if name == "$bits" => bits_of_type(cx, &written, &ty),
+            Value::Error => Value::Error,
+            _ => unsupported(cx, node, &format!("`{name}` of a data type")),
         };
     }
     let arguments: Vec<_> = call
@@ -2221,18 +2330,9 @@ fn system_call(
         },
         _ if name == "$bits" => match value {
             Value::Int(bits, _) => Value::integer(i128::from(bits.width())),
-            // Of a data type, the bits that represent it; the argument shall
-            // be of a bit-stream type (IEEE 1800 §20.6.2).
-            Value::Type(ty) => match ty.width() {
-                Some(bits) => Value::integer(i128::from(bits)),
-                None => {
-                    cx.report(
-                        argument,
-                        "`$bits` of a type that is not a bit-stream type".to_owned(),
-                    );
-                    Value::Error
-                }
-            },
+            // Of a data type, the bits that represent it; the argument
+            // shall be of a bit-stream type (IEEE 1800 §20.6.2).
+            Value::Type(ty) => bits_of_type(cx, argument, &ty),
             _ => unsupported(
                 cx,
                 argument,
@@ -2240,6 +2340,356 @@ fn system_call(
             ),
         },
         _ => unsupported(cx, node, &format!("the system function `{name}`")),
+    }
+}
+
+/// `$bits` of a data type: the bits that represent it. The type shall be
+/// of a bit-stream type (IEEE 1800 §20.6.2).
+fn bits_of_type(cx: &mut impl Constants, at: &SyntaxNode, ty: &crate::design::Type) -> Value {
+    match ty.width() {
+        Some(bits) => Value::integer(i128::from(bits)),
+        None => {
+            cx.report(
+                at,
+                "`$bits` of a type that is not a bit-stream type".to_owned(),
+            );
+            Value::Error
+        }
+    }
+}
+
+/// The data type the one argument of a call writes, when it writes one
+/// (IEEE 1800-2017 §20.6.2, §20.7).
+fn data_type_argument(call: &iapyx_syntax::ast::Call) -> Option<SyntaxNode> {
+    let list = call.args()?;
+    let arguments: Vec<Arg> = list.args().collect();
+    let [argument] = arguments.as_slice() else {
+        return None;
+    };
+    argument
+        .syntax()
+        .children()
+        .find(|child| child.kind() == DATA_TYPE)
+}
+
+/// What an argument is when a system function needs a number, in the words
+/// of the typing layer.
+const NUMERIC: &str = "needs an integral or a real argument";
+const INTEGRAL: &str = "needs an integral argument";
+
+/// The arguments of a call that takes exactly `count` of them, none named
+/// and none omitted; an error of the design at the call, or at the named
+/// argument, otherwise.
+fn arguments_of(
+    cx: &mut impl Constants,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+    count: usize,
+) -> Result<Vec<Arg>, Value> {
+    let takes = || {
+        let count = match count {
+            1 => "one argument".to_owned(),
+            2 => "two arguments".to_owned(),
+            count => format!("{count} arguments"),
+        };
+        format!("`{name}` takes {count}")
+    };
+    let Some(list) = call.args() else {
+        return Err(invalid(cx, call.syntax(), &takes()));
+    };
+    let arguments: Vec<Arg> = list.args().collect();
+    if list.has_trailing_comma() || arguments.len() != count || arguments.iter().any(Arg::is_empty)
+    {
+        return Err(invalid(cx, call.syntax(), &takes()));
+    }
+    if let Some(named) = arguments.iter().find(|argument| argument.name().is_some()) {
+        return Err(invalid(
+            cx,
+            named.syntax(),
+            &format!("`{name}` takes no named argument"),
+        ));
+    }
+    Ok(arguments)
+}
+
+/// The node an argument's expression stands for and its value: a string
+/// literal stands alone, as the string it writes. `None` for an argument
+/// that is no expression, a data type among them.
+fn argument_value(cx: &mut impl Constants, argument: &Arg) -> Option<(SyntaxNode, Value)> {
+    let expression = argument.expr()?;
+    match expression.node() {
+        Some(node) => Some((node.clone(), eval(cx, node))),
+        None => match expression.string() {
+            Some(token) => Some((
+                argument.syntax().clone(),
+                Value::Str(unescape(token.text())),
+            )),
+            None => Some((
+                argument.syntax().clone(),
+                unsupported(
+                    cx,
+                    argument.syntax(),
+                    "a lone token in a constant expression",
+                ),
+            )),
+        },
+    }
+}
+
+/// The known bits of a value, each `x` and each `z` reading 0.
+fn known_bits(bits: &Vec4) -> Vec4 {
+    let ones: Vec<u64> = bits
+        .one_plane()
+        .iter()
+        .zip(bits.zero_plane())
+        .map(|(one, zero)| one & !zero)
+        .collect();
+    let zeros: Vec<u64> = ones.iter().map(|one| !one).collect();
+    Vec4::from_planes(bits.width(), &zeros, &ones)
+}
+
+/// The real an integral value reads as where a constant expression makes
+/// it one: by its sign, an `x` or a `z` bit of it reading 0, as Icarus
+/// Verilog 13.0 and Verilator 5.054 read it (`$ln(8'hx1)` is the logarithm
+/// of 1, and `8'hx1 + 0.5` is 1.5).
+fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
+    Value::Int(
+        if bits.is_two_state() {
+            bits.clone()
+        } else {
+            known_bits(bits)
+        },
+        sign,
+    )
+    .to_f64()
+    .unwrap_or(0.0)
+}
+
+/// The real a value reads as where a constant expression makes it one: an
+/// integral value as [`real_of_bits`] reads it, as a system function, a
+/// real operator and a real conditional do; a real as it is; and a string
+/// by its bytes, the unsigned constant it stands for (IEEE 1364-2005
+/// §2.6.1). `None` for a value that is no number.
+fn real_of(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(bits, sign) => Some(real_of_bits(bits, *sign)),
+        Value::Real(real) => Some(*real),
+        Value::Str(bytes) => Some(real_of_bits(&packed_string(bytes), Sign::Unsigned)),
+        Value::Type(_) | Value::Array { .. } | Value::Error => None,
+    }
+}
+
+/// A mathematical function: the real it gives of its arguments, each read
+/// as a real (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). It takes
+/// `expected` arguments, one or two.
+fn math_function(
+    cx: &mut impl Constants,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+    expected: usize,
+) -> Value {
+    let arguments = match arguments_of(cx, call, name, expected) {
+        Ok(arguments) => arguments,
+        Err(value) => return value,
+    };
+    let mut numbers = [0.0f64; 2];
+    for (number, argument) in numbers.iter_mut().zip(&arguments) {
+        let Some((at, value)) = argument_value(cx, argument) else {
+            return invalid(
+                cx,
+                argument.syntax(),
+                &format!("`{name}` {NUMERIC}, and this is a type"),
+            );
+        };
+        match real_of(&value) {
+            Some(real) => *number = real,
+            None if matches!(value, Value::Error) => return Value::Error,
+            None => {
+                return invalid(
+                    cx,
+                    &at,
+                    &format!("`{name}` {NUMERIC}, and this is {}", kind(&value)),
+                )
+            }
+        }
+    }
+    Value::Real(math_value(&name[1..], numbers[0], numbers[1]))
+}
+
+/// `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005
+/// §17.4; IEEE 1800-2017 §20.4), each of one argument. `$itor` gives a
+/// real of an integral value, and of a real argument the integer it rounds
+/// to, away from zero at a half (§4.8.2), as Icarus Verilog 13.0 reads it.
+/// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`,
+/// and keeps the low 32 bits of an integral argument. `$realtobits` gives
+/// the 64 bits of the real its argument reads as, and `$bitstoreal` the
+/// real of the low 64 bits of an integral argument.
+fn conversion(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call, name: &str) -> Value {
+    let arguments = match arguments_of(cx, call, name, 1) {
+        Ok(arguments) => arguments,
+        Err(value) => return value,
+    };
+    let [argument] = arguments.as_slice() else {
+        unreachable!("one argument")
+    };
+    let bare = &name[1..];
+    let need = if bare == "bitstoreal" {
+        INTEGRAL
+    } else {
+        NUMERIC
+    };
+    let Some((at, value)) = argument_value(cx, argument) else {
+        return invalid(
+            cx,
+            argument.syntax(),
+            &format!("`{name}` {need}, and this is a type"),
+        );
+    };
+    let bits_of =
+        |real: f64| Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned);
+    match value {
+        Value::Error => Value::Error,
+        Value::Real(real) => match bare {
+            "itor" => Value::Real(real.round()),
+            "rtoi" => Value::Int(rtoi(real), Sign::Signed),
+            "realtobits" => bits_of(real),
+            _ => invalid(cx, &at, &format!("`{name}` {INTEGRAL}, and this is a real")),
+        },
+        Value::Int(bits, sign) => match bare {
+            "itor" => Value::Real(real_of_bits(&bits, sign)),
+            "rtoi" => Value::Int(known_bits(&bits).resized(32, Sign::Signed), Sign::Signed),
+            "realtobits" => bits_of(real_of_bits(&bits, sign)),
+            _ => Value::Real(bitstoreal(&bits)),
+        },
+        Value::Str(bytes) => {
+            let constant = packed_string(&bytes);
+            match bare {
+                "itor" => Value::Real(real_of_bits(&constant, Sign::Unsigned)),
+                "rtoi" => Value::Int(constant.resized(32, Sign::Signed), Sign::Signed),
+                "realtobits" => bits_of(real_of_bits(&constant, Sign::Unsigned)),
+                _ => Value::Real(bitstoreal(&constant)),
+            }
+        }
+        other => invalid(
+            cx,
+            &at,
+            &format!("`{name}` {need}, and this is {}", kind(&other)),
+        ),
+    }
+}
+
+/// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
+/// and `$unpacked_dimensions`: a dimension of the declared type of the
+/// first argument, an `int` (IEEE 1800-2017 §20.7). The argument is read by
+/// its declared type when it is a parameter's name, by the type itself
+/// when it is a data type or a type parameter, and by its value otherwise.
+/// Dimension 1
+/// is the outermost, and a second argument names another dimension; it
+/// shall be a positive constant within the type's dimensions, which
+/// Verilator 5.054 answers as it does dimension 1.
+fn array_query(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
+    callee: &iapyx_syntax::ast::PathExpr,
+    name: &str,
+) -> Value {
+    let bare = &name[1..];
+    if let Err(diagnostic) = BitQuery::validate_call(callee, Some(call), name) {
+        cx.report_range(diagnostic.range, diagnostic.message);
+        return Value::Error;
+    }
+    let takes = || format!("`{name}` takes one or two arguments");
+    let Some(list) = call.args() else {
+        return invalid(cx, node, &takes());
+    };
+    let arguments: Vec<Arg> = list.args().collect();
+    let [value, rest @ ..] = arguments.as_slice() else {
+        return invalid(cx, node, &takes());
+    };
+    if rest.len() > 1 || list.has_trailing_comma() || arguments.iter().any(Arg::is_empty) {
+        return invalid(cx, node, &takes());
+    }
+    if let Some(named) = arguments.iter().find(|argument| argument.name().is_some()) {
+        return invalid(
+            cx,
+            named.syntax(),
+            &format!("`{name}` takes no named argument"),
+        );
+    }
+    let found = queried_dimensions(cx, value);
+    let dimensions: Vec<Dimension> = found
+        .ranges
+        .iter()
+        .map(|&(left, right)| Dimension::Fixed(Range::new(left, right)))
+        .collect();
+    let number = match rest {
+        [] => None,
+        [argument] => {
+            let Some((at, number)) = argument_value(cx, argument) else {
+                return invalid(
+                    cx,
+                    argument.syntax(),
+                    "the dimension shall be a positive constant",
+                );
+            };
+            match number.to_i128() {
+                Some(number) if number >= 1 => match usize::try_from(number) {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        return invalid(cx, &at, "the dimension shall be a positive constant")
+                    }
+                },
+                _ => return invalid(cx, &at, "the dimension shall be a positive constant"),
+            }
+        }
+        _ => unreachable!("at most two arguments"),
+    };
+    match query_dimensions(bare, &dimensions, found.unpacked, number) {
+        ArrayQuery::Value(value) => Value::integer(value),
+        ArrayQuery::NotConstant => invalid(
+            cx,
+            value.syntax(),
+            &format!("the size of a dimension asked of `{name}` is not constant"),
+        ),
+        ArrayQuery::Fewer { count } => invalid(
+            cx,
+            value.syntax(),
+            &format!(
+                "`{name}` asks for dimension {} of {}",
+                number.unwrap_or(1),
+                match count {
+                    0 => "a value with no dimension".to_owned(),
+                    1 => "a value with 1 dimension".to_owned(),
+                    count => format!("a value with {count} dimensions"),
+                }
+            ),
+        ),
+    }
+}
+
+/// The dimensions an array query reads of its first argument (IEEE
+/// 1800-2017 §20.7): a data type's own, a name's declared type, and any
+/// other value's.
+fn queried_dimensions(cx: &mut impl Constants, argument: &Arg) -> Dimensions {
+    if let Some(written) = argument
+        .syntax()
+        .children()
+        .find(|child| child.kind() == DATA_TYPE)
+    {
+        return match param::data_type(cx, &written) {
+            Value::Type(ty) => Dimensions::of_type(&ty),
+            _ => Dimensions::default(),
+        };
+    }
+    let Some((node, value)) = argument_value(cx, argument) else {
+        return Dimensions::default();
+    };
+    match single_name(&node) {
+        Some(name) => cx
+            .constant(&name, &node)
+            .map_or_else(Dimensions::default, |constant| constant.dimensions),
+        None => Dimensions::of_value(&value),
     }
 }
 

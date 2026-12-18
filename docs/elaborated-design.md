@@ -174,8 +174,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two-state operands, or a nested concatenation or replication. A cast to
   a data type has that type's state. A `signed'` or `unsigned'` cast keeps
   the state its operand would give a concatenation. A call has the state
-  of its result, an `int` for `$bits`, `$clog2` and the bit counts and a
-  constant function's declared return type. A bare number literal gives
+  of its result, an `int` for `$bits`, `$clog2`, the bit counts and the
+  array query functions, an `integer` for `$rtoi` and a `time` for
+  `$realtobits`, and a constant function's declared return type. A bare number literal gives
   four-state behavior (§5.7), including when selected by a min:typ:max
   expression or kept by a signing cast. An operand is also four-state if its
   evaluation produces an unknown bit that a later operation may mask, or if
@@ -199,7 +200,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   override, `#(.T())`, keeps the default. A declaration may name the
   parameter as its data type, `T x;`, and another parameter may be of that
   type, `parameter T P = 1;`. In a constant expression `$bits(T)` gives the
-  bits of an integral type and `T'(x)` casts to the type. An expression that
+  bits of an integral type, as `$bits` of a data type written as its
+  argument does, the array query functions read `T` as a type, and `T'(x)`
+  casts to the type. An expression that
   is not a type given to a type parameter, and a defparam naming one, are
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
@@ -222,6 +225,32 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   elaboration follows Verilator. A `string` parameter given to `$signed`
   is refused by Icarus Verilog and read as 0 by Verilator, and
   elaboration refuses it. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Constant system functions.** The mathematical functions give a real of
+  their arguments (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The array
+  query functions `$size`, `$left`, `$right`, `$high`, `$low`,
+  `$increment`, `$dimensions` and `$unpacked_dimensions` give a dimension
+  of the declared type of a parameter, of a data type or of a type
+  parameter, and of the width of another integral value (IEEE 1800-2017
+  §20.7): the unpacked dimensions first and the packed ones after, an
+  integer type's implicit bit range included, and dimension 1 the
+  outermost. `$itor`,
+  `$rtoi`, `$realtobits` and `$bitstoreal` convert between an integer and a
+  real and between a real and its bits (IEEE 1364-2005 §17.4; IEEE 1800-2017
+  §20.4). Each is read in a parameter initializer, a range bound, a
+  generate condition, an instance override, a defparam value and a probe,
+  with the definition the typing layer gives the same call inside a
+  constant function. An integral value becomes a real by its bits, an `x`
+  or a `z` bit reading 0 and the others kept, wherever a constant
+  expression makes it one: in a real operator, in a real conditional and
+  as the argument of a system function. The array query functions are of
+  IEEE 1800 alone, the conversions of a `shortreal` are not read, and
+  neither are `$bits` or an array query of a net or a variable outside a
+  constant function. The references disagree on the value of a real beyond
+  the range of an `integer`, on `$itor` of a real argument, on
+  `$dimensions` of a packed vector and on the size of a value without a
+  dimension; elaboration follows the standard and, where the standard
+  leaves room, Icarus Verilog 13.0. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Unpacked array parameters.** A parameter with unpacked dimensions
   (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
@@ -333,7 +362,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: the system function `$ln` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: the system function `$shortrealtobits` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```

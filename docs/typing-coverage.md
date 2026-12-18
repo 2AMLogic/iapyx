@@ -1008,6 +1008,21 @@ and `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_be
 and `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`
 check the same forms against the standard. Measured on 2026-12-18.
 
+### `$rtoi` of a real beyond the range of an `integer`
+
+`$rtoi` truncates a real toward zero into the 32 bits of an `integer`
+(IEEE 1364-2005 §17.4), and §17.4 says nothing of a real beyond the range
+of one. Of `1e10`, `1.5e18` and `1e30` Icarus Verilog 13.0 prints the low
+32 bits of the truncated integer, `1410065408`, `2065039360` and `0`, and
+Verilator 5.054 prints `-2147483648` for each. This crate keeps the low 32
+bits at any magnitude, as elaboration reads the same call, and a NaN or an
+infinity is `x`, as Icarus Verilog 13.0 prints it.
+`tests/typing.rs::conversion_functions` checks it. `$itor` of a real
+argument keeps the real here, where Icarus Verilog 13.0 rounds it to an
+integer first and Verilator 5.054 stops with an internal error; that
+reading was not measured until the elaboration record of
+`elaboration-coverage.md` pinned it. Measured on 2026-12-18.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
