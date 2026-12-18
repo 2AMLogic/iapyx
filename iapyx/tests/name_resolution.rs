@@ -6162,13 +6162,10 @@ fn a_nested_class_does_not_reach_an_outer_instance_member_through_a_path_or_a_me
     )));
 }
 
-// The `static` that lets a nested class read a member of its outer class by
-// name is the class-item qualifier (IEEE 1800 §8.9, §8.10): it stands before
-// `function` or `task` and before `var`, a visibility qualifier or the type
-// of a property. The lifetime `static` (§6.21) stands after `function` or
-// `task`, or after `var` or `const` (A.2.1.1), and does not make the member
-// static: the bare name is reported at the reference as for any other
-// instance member (§8.23).
+// A nested class can read a static outer member by name (§8.9, §8.10,
+// §8.23). A constant property can carry the qualifier after `const`
+// (A.1.9). After `var`, `function` or `task`, `static` gives the lifetime
+// (§6.21, A.2.1.1, A.1.4).
 #[test]
 fn a_static_lifetime_does_not_make_a_member_of_an_outer_class_static() {
     let nested = |member: &str, body: &str| {
@@ -6196,6 +6193,7 @@ fn a_static_lifetime_does_not_make_a_member_of_an_outer_class_static() {
         (nested("static task g(); endtask", "g(); return 1;"), "g"),
         (nested("static int q;", "return q;"), "q"),
         (nested("static var int q;", "return q;"), "q"),
+        (nested("const static int q = 1;", "return q;"), "q"),
         (nested("local static int q;", "return q;"), "q"),
     ] {
         let design = resolve(&program);
@@ -6237,8 +6235,8 @@ fn a_static_lifetime_does_not_make_a_member_of_an_outer_class_static() {
         "g();",
         &[through("g", "method")],
     );
-    // The lifetime after `var` or `const`: the property is not static.
-    for property in ["var static int q = 1;", "const static int q = 1;"] {
+    // After `var`, the lifetime applies even when the declaration starts with `const`.
+    for property in ["var static int q = 1;", "const var static int q = 1;"] {
         one_error_at(
             &nested(property, "return q;"),
             2,

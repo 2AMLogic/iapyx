@@ -1003,23 +1003,15 @@ fn method_argument_mismatch(
     None
 }
 
-/// Whether the declaration of a class item carries the class-item qualifier
-/// `static` (IEEE 1800 §8.9, §8.10), which makes its member static. The
-/// lifetime `static` (§6.21) is the keyword in its other use, and is not the
-/// qualifier: in a data declaration it stands after `const` or `var`
-/// (A.2.1.1), `var static int q`, and in a method after `function` or
-/// `task` (A.1.4), inside the declaration the qualifier is on.
+/// A method qualifier (§8.10) is a direct child of `CLASS_METHOD`. A
+/// lifetime after `function` or `task` is inside the method declaration.
+/// A constant property may put the qualifier after `const` (A.1.9, §8.9).
+/// Once `var` appears, a following `static` is the data lifetime (A.2.1.1).
 fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
-    let mut data_declaration = false;
     declaration
         .children_with_tokens()
-        .filter(|part| !part.is_trivia())
-        .any(|part| {
-            let qualifier = part.kind() == KW_static && !data_declaration;
-            data_declaration |=
-                matches!(part.kind(), KW_const | KW_var) || part.kind().is_lifetime();
-            qualifier
-        })
+        .find(|part| part.kind() == KW_var || part.kind().is_lifetime())
+        .is_some_and(|part| part.kind() == KW_static)
 }
 
 /// The range of the `static` lifetime a method declares after `function`
@@ -3233,10 +3225,7 @@ impl Builder {
         else {
             return;
         };
-        // The declaration is the declarator; the qualifiers are on the
-        // declaration that holds it. The `static` that makes the member
-        // static is the class-item qualifier of that declaration, not the
-        // lifetime written after `function`, `task`, `var` or `const`.
+        // The symbol names a declarator. Its enclosing declaration owns the qualifiers.
         let range = self.symbols[symbol].node.text_range();
         let is_static = self.elements[owner].node.descendants().any(|holder| {
             matches!(holder.kind(), VAR_DECL | CLASS_METHOD)

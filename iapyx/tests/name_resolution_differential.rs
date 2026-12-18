@@ -2501,11 +2501,10 @@ struct StaticMember<'a> {
     ours: &'a [&'a str],
 }
 
-/// The `static` that makes a member of a class static is the class-item
-/// qualifier, before `function` or `task` and before `var`, `const` or the
-/// type of a property (§8.9, §8.10). The lifetime `static` (§6.21) stands
-/// after `function` or `task`, or after `var` or `const` (A.2.1.1), and does
-/// not. Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a
+/// A constant class property can carry the `static` qualifier after `const`
+/// (A.1.9, §8.9). After `var`, `function` or `task`, `static` gives the
+/// lifetime (§6.21, A.2.1.1, A.1.4).
+/// Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a
 /// class with that lifetime, `function static` or `task static`, and each
 /// accepts a static method, a static task and an `automatic` lifetime. A
 /// nested class reading a member of its outer class by name (§8.23) has
@@ -2599,6 +2598,13 @@ fn static_members_match_the_references_or_the_standard() {
             verilator: "Cannot call non-static member function 'g' without object",
             iverilog: "Invalid class item",
             ours: &[method],
+        },
+        StaticMember {
+            name: "static_constant_of_the_outer_class_read_by_name",
+            program: &nested("const static int q = 1;", "return q;"),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
         },
         StaticMember {
             name: "property_declared_var_static_of_the_outer_class_read_by_name",
