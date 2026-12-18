@@ -5711,7 +5711,7 @@ fn configuration_with_parameters(rules: &str) -> String {
     format!(
         concat!(
             "config cfg;\n",
-            "  localparam P = 4, Q = P + 1;\n",
+            "  localparam P = 4, Q = 5;\n",
             "  design top;\n",
             "{}",
             "endconfig\n",
@@ -5758,8 +5758,9 @@ fn a_configuration_declares_its_local_parameters_in_itself() {
     // (§33.4.3), and what their types and their values name is read there.
     let design = resolve(concat!(
         "config cfg;\n",
-        "  localparam P = 4, Q = P + 1;\n",
-        "  localparam int R = Q * 2;\n",
+        "  localparam P = 4, Q = -5;\n",
+        "  localparam int R = 'h10;\n",
+        "  localparam S = \"text\";\n",
         "  localparam type T2 = logic [P-1:0];\n",
         "  design top;\n",
         "endconfig\n",
@@ -5776,33 +5777,50 @@ fn a_configuration_declares_its_local_parameters_in_itself() {
     ] {
         assert_eq!(design.symbol(symbol(name)).kind, kind, "{name}");
     }
-    assert_eq!(target(&design, "Q"), Target::Symbol(symbol("Q")));
-    for index in 0..2 {
-        assert_eq!(
-            nth_reference(&design, "P", index),
-            Some(Target::Symbol(symbol("P")))
-        );
-    }
-    // What a value and a type name is read in the configuration and in
-    // what encloses it, the compilation unit here.
+    assert_eq!(
+        nth_reference(&design, "P", 0),
+        Some(Target::Symbol(symbol("P")))
+    );
+    // What a type names is read in the configuration and in what encloses
+    // it, the compilation unit here.
     let design = resolve(concat!(
-        "int U = 3; typedef int t;\n",
+        "typedef int t;\n",
         "config cfg;\n",
-        "  localparam P = U + 1;\n",
-        "  localparam t Q = P;\n",
+        "  localparam t Q = 3;\n",
         "  design top;\n",
         "endconfig\n",
         "module top; endmodule\n",
     ));
     clean(&design);
-    let unit = *design.symbols_of(design.unit()).get("U").unwrap();
-    assert_eq!(target(&design, "U"), Target::Symbol(unit));
+    let unit = *design.symbols_of(design.unit()).get("t").unwrap();
+    assert_eq!(target(&design, "t"), Target::Symbol(unit));
+    // A local parameter is assigned a literal value (§33.4.3).
+    for (initializer, at) in [("P + 1", "P"), ("U", "U"), ("2 * 3", "2")] {
+        let program = format!(
+            concat!(
+                "int U = 3;\n",
+                "config cfg;\n",
+                "  localparam P = 4;\n",
+                "  localparam Q = {};\n",
+                "  design top;\n",
+                "endconfig\n",
+                "module top; endmodule\n",
+            ),
+            initializer
+        );
+        an_error_at(
+            &program,
+            4,
+            at,
+            &["local parameter `Q` of a configuration is not a literal"],
+        );
+    }
     // The local parameters come before the design statement: the parser
     // reports one after it.
     assert!(!iapyx_syntax::Language::SystemVerilog
         .parse("config cfg;\n  design top;\n  localparam P = 4;\nendconfig\n")
         .is_ok());
-    // A local parameter is declared once, and a value names what is declared.
+    // A local parameter is declared once, and a type names what is declared.
     error_at(
         concat!(
             "config cfg;\n",
@@ -5821,7 +5839,7 @@ fn a_configuration_declares_its_local_parameters_in_itself() {
     error_at(
         concat!(
             "config cfg;\n",
-            "  localparam P = NOSUCH;\n",
+            "  localparam NOSUCH P = 1;\n",
             "  design top;\n",
             "endconfig\n",
             "module top; endmodule\n",
@@ -5870,7 +5888,7 @@ fn a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names() {
         );
     }
     assert_eq!(
-        nth_reference(&design, "P", 1),
+        nth_reference(&design, "P", 0),
         Some(Target::Symbol(symbol_of(&design, "cfg", "P")))
     );
     assert_eq!(
@@ -5932,30 +5950,114 @@ fn a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names() {
         "X",
         &["parameter `X` is not declared by `leaf`"],
     );
-    // A clause that overrides parameters and names no cell.
+    // A clause may override parameters and name no cell: the names are
+    // those of the instance or of the cell the clause selects (A.1.5).
+    let design = resolve(&configuration_with_parameters(concat!(
+        "  instance top.a use .W(4), .T();\n",
+        "  cell leaf2 use .X(P);\n",
+    )));
+    clean(&design);
+    for (name, owner) in [("W", "leaf"), ("T", "leaf"), ("X", "leaf2")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(symbol_of(&design, owner, name)),
+            "{name}"
+        );
+    }
+    for (rule, name, expected) in [
+        (
+            "  instance top.a use .NOSUCH(4);\n",
+            "NOSUCH",
+            "parameter `NOSUCH` is not declared by `leaf`",
+        ),
+        (
+            "  instance top.b use .W(4);\n",
+            "W",
+            "parameter `W` is not declared by `leaf2`",
+        ),
+        (
+            "  instance top.a use .L(4);\n",
+            "L",
+            "local parameter `L` of `leaf` cannot be overridden",
+        ),
+        (
+            "  cell leaf use .X(4);\n",
+            "X",
+            "parameter `X` is not declared by `leaf`",
+        ),
+    ] {
+        error_at(&configuration_with_parameters(rule), 4, name, &[expected]);
+    }
+    // No cell and no overrides names nothing.
     error_at(
-        &configuration_with_parameters("  instance top.a use .W(4);\n"),
+        &configuration_with_parameters("  instance top.a use :config;\n"),
         4,
         "use",
         &["a use clause of a configuration names no cell (§33.4.1.6)"],
     );
-    // IEEE 1364-2005 writes an override `name = value` in parentheses after
-    // the cell, and it is read as Verilog-2005.
+    // `.T()` gives a type parameter its default; an actual is checked.
+    clean(&resolve(&configuration_with_parameters(
+        "  instance top.a use leaf.T();\n",
+    )));
+    error_at(
+        &configuration_with_parameters("  instance top.a use .T(4);\n"),
+        4,
+        "4",
+        &["a type parameter override requires a type"],
+    );
+    // A name the configuration does not declare is read in the scope the
+    // selected instance is in; a hierarchical identifier of a design
+    // parameter stands alone (§33.4.3).
+    let program = concat!(
+        "config cfg;\n",
+        "  localparam P = 4;\n",
+        "  design top;\n",
+        "  instance top.a use .W(WIDTH);\n",
+        "  instance top.b use .X(P);\n",
+        "endconfig\n",
+        "module top; parameter WIDTH = 8; leaf a(); leaf2 b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "module leaf2 #(parameter X = 1) (); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "WIDTH"),
+        Target::Symbol(symbol_of(&design, "top", "WIDTH"))
+    );
+    // The parameter of another scope is not seen from the configuration.
+    an_error_at(
+        &program.replace(".X(P)", ".X(WIDTH2)"),
+        5,
+        "WIDTH2",
+        &["`WIDTH2` is not declared"],
+    );
+    clean(&resolve(&program.replace(".W(WIDTH)", ".W(top.WIDTH)")));
+    an_error_at(
+        &program.replace(".W(WIDTH)", ".W(top.WIDTH + 7)"),
+        4,
+        "top.WIDTH",
+        &["hierarchical identifier `top.WIDTH` is part of an expression"],
+    );
+    clean(&resolve(&program.replace(".W(WIDTH)", ".W(WIDTH + P)")));
+    // IEEE 1364-2005 writes no parameter override in a use clause
+    // (§13.3.1.6, A.1.5): a list in parentheses after the cell is read as
+    // an error, and `use leaf;` is read.
     let verilog = concat!(
         "module top; leaf a(); endmodule\n",
         "module leaf #(parameter W = 1) (); endmodule\n",
         "config cfg;\n",
         "  design top;\n",
-        "  instance top.a use leaf(W = 4);\n",
+        "  instance top.a use leaf;\n",
         "endconfig\n",
     );
     clean(&Design::resolve(vec![SourceFile::verilog2005(
         "t.v", verilog,
     )]));
-    let verilog = verilog.replace("use leaf(W = 4);", "use leaf(W = 4, X = 1);");
-    one_error(
-        &Design::resolve(vec![SourceFile::verilog2005("t.v", &verilog)]),
-        &["parameter `X` is not declared by `leaf`"],
+    let listed = verilog.replace("use leaf;", "use leaf(W = 4);");
+    assert!(
+        !iapyx_syntax::Language::Verilog2005.parse(&listed).is_ok(),
+        "a parameter list in a use clause of Verilog-2005 is a syntax error"
     );
     // A use clause with `:config` binds an instance to a configuration: its
     // values are read in the configuration, and its names name parameters

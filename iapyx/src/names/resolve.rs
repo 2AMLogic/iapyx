@@ -931,6 +931,28 @@ struct CellName {
     range: TextRange,
 }
 
+/// What a clause of a configuration selects (§33.4.1.3, §33.4.1.4): the cell
+/// an instance or a cell clause is about, and for an instance the scope it
+/// is declared in.
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    cell: Option<ElementId>,
+    parent: Option<ScopeId>,
+}
+
+/// Whether `node` is a literal, a signed one included.
+fn is_literal(node: &SyntaxNode) -> bool {
+    match ast::expr_kind(node.clone()) {
+        Some(ast::ExprKind::Number(_)) => true,
+        Some(ast::ExprKind::Unary(unary)) => {
+            matches!(unary.op(), Some("-" | "+"))
+                && unary.operand().is_some_and(|operand| is_literal(&operand))
+        }
+        Some(_) => false,
+        None => ast::first_expr(node).is_some_and(|expr| expr.string().is_some()),
+    }
+}
+
 /// The names of a `CELL_REF` of a configuration, `library.cell` or
 /// `top.a1.u`, in order.
 fn cell_names(cell: &SyntaxNode) -> Vec<CellName> {
@@ -3360,6 +3382,7 @@ impl Builder {
         // The local parameters of the configuration (IEEE 1800 §33.4.3):
         // what their types and their values name is read in it.
         for param in config.localparams() {
+            self.config_localparam(file, &param);
             self.walk(scope, file, param.syntax());
         }
         let mut default_liblist: Option<TextRange> = None;
@@ -3392,7 +3415,15 @@ impl Builder {
                             "the use expansion clause cannot be used with a default selection clause (§33.4.1.2)"
                                 .to_owned(),
                         );
-                        self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        let bound =
+                            self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        self.config_overrides(
+                            bound,
+                            Selection::default(),
+                            &use_clause,
+                            file,
+                            scope,
+                        );
                     }
                 }
                 Some(KW_instance) => {
@@ -3402,68 +3433,76 @@ impl Builder {
                     let bound = clause.child_node(CONFIG_USE).and_then(|use_clause| {
                         self.config_use(keyword(clause, KW_use), &use_clause, file, scope)
                     });
-                    let names = clause
-                        .child_node(CELL_REF)
-                        .map(|cell| cell_names(&cell))
-                        .unwrap_or_default();
-                    let Some(first) = names.first() else {
-                        self.error(
-                            file,
-                            start(clause),
-                            format!(
-                                "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
-                            ),
-                        );
-                        continue;
-                    };
-                    let text = CellName::path(&names);
-                    // Nothing is under a top the design statement does not name.
-                    if tops.is_empty() {
-                        continue;
-                    }
-                    let Some(&top) = tops
-                        .iter()
-                        .find(|&&top| self.elements[top].name == first.text)
-                    else {
-                        let cells = join(
-                            &tops
-                                .iter()
-                                .map(|&top| self.elements[top].name.as_str())
-                                .collect::<Vec<_>>(),
-                        );
-                        if first.node.is_none() {
+                    let mut selected = Selection::default();
+                    'path: {
+                        let names = clause
+                            .child_node(CELL_REF)
+                            .map(|cell| cell_names(&cell))
+                            .unwrap_or_default();
+                        let Some(first) = names.first() else {
                             self.error(
                                 file,
-                                first.range,
+                                start(clause),
                                 format!(
-                                    "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
+                                    "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
                                 ),
                             );
-                        } else {
-                            self.error(
-                                file,
-                                first.range,
-                                format!(
-                                    "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
-                                    first.text
-                                ),
-                            );
+                            break 'path;
+                        };
+                        let text = CellName::path(&names);
+                        // Nothing is under a top the design statement does not name.
+                        if tops.is_empty() {
+                            break 'path;
                         }
-                        continue;
-                    };
-                    if let Some(symbol) = self.element_symbol(top) {
-                        self.config_reference(first, symbol, file, scope);
+                        let Some(&top) = tops
+                            .iter()
+                            .find(|&&top| self.elements[top].name == first.text)
+                        else {
+                            let cells = join(
+                                &tops
+                                    .iter()
+                                    .map(|&top| self.elements[top].name.as_str())
+                                    .collect::<Vec<_>>(),
+                            );
+                            if first.node.is_none() {
+                                self.error(
+                                    file,
+                                    first.range,
+                                    format!(
+                                        "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
+                                    ),
+                                );
+                            } else {
+                                self.error(
+                                    file,
+                                    first.range,
+                                    format!(
+                                        "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
+                                        first.text
+                                    ),
+                                );
+                            }
+                            break 'path;
+                        };
+                        if let Some(symbol) = self.element_symbol(top) {
+                            self.config_reference(first, symbol, file, scope);
+                        }
+                        let Some(chain) =
+                            self.config_instances(top, &names[1..], file, scope, &text)
+                        else {
+                            break 'path;
+                        };
+                        if let Some(config) = bound
+                            .filter(|&config| self.elements[config].kind == ElementKind::Config)
+                        {
+                            configured.push((Self::texts(&names), config));
+                        }
+                        selected = self.instance_selection(&chain, &names);
+                        paths.push((names, chain, text));
                     }
-                    let Some(chain) = self.config_instances(top, &names[1..], file, scope, &text)
-                    else {
-                        continue;
-                    };
-                    if let Some(config) =
-                        bound.filter(|&config| self.elements[config].kind == ElementKind::Config)
-                    {
-                        configured.push((Self::texts(&names), config));
+                    if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        self.config_overrides(bound, selected, &use_clause, file, scope);
                     }
-                    paths.push((names, chain, text));
                 }
                 Some(KW_cell) => {
                     let names = clause
@@ -3510,6 +3549,11 @@ impl Builder {
                     if let Some(use_clause) = clause.child_node(CONFIG_USE) {
                         let bound =
                             self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        let selected = Selection {
+                            cell: selection,
+                            parent: None,
+                        };
+                        self.config_overrides(bound, selected, &use_clause, file, scope);
                         if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
                             self.elements[*config].kind == ElementKind::Config
                         }) {
@@ -3702,8 +3746,7 @@ impl Builder {
     /// The names of a use clause of a configuration (IEEE 1800 §33.4.1.6):
     /// the cell an instance or a cell is bound to, a module, a primitive, an
     /// interface, a program or a configuration, and with `:config` a
-    /// configuration. The element the clause binds to. Its parameter
-    /// overrides are read in the configuration (§33.4.3).
+    /// configuration. The element the clause binds to.
     fn config_use(
         &mut self,
         at: TextRange,
@@ -3715,18 +3758,21 @@ impl Builder {
             .child_node(CELL_REF)
             .map(|cell| cell_names(&cell))
             .unwrap_or_default();
-        let Some(last) = names.last() else {
-            self.error(
-                file,
-                at,
-                "a use clause of a configuration names no cell (§33.4.1.6)".to_owned(),
-            );
-            self.config_overrides(None, use_clause, file, scope);
-            return None;
-        };
         let config = use_clause
             .children_with_tokens()
             .any(|element| element.kind() == COLON);
+        let Some(last) = names.last() else {
+            // Parameter overrides alone, `use .W(4)`, bind the cell the
+            // clause selects (§A.1.5); `:config` needs a cell to name.
+            if config || use_clause.child_node(CONFIG_PARAM_LIST).is_none() {
+                self.error(
+                    file,
+                    at,
+                    "a use clause of a configuration names no cell (§33.4.1.6)".to_owned(),
+                );
+            }
+            return None;
+        };
         let found = self.config_cell(&names, file, scope, config);
         let bound = found.filter(|&found| is_bindable(self.elements[found].kind));
         if let Some(found) = found.filter(|_| bound.is_none()) {
@@ -3740,20 +3786,20 @@ impl Builder {
                 ),
             );
         }
-        // A clause with `:config` binds an instance to a configuration, and
-        // no clause of the standard says what its overrides name.
-        self.config_overrides(bound.filter(|_| !config), use_clause, file, scope);
         bound
     }
 
     /// The parameter overrides of a use clause (IEEE 1800 §33.4.3, A.1.5):
-    /// each names a parameter of the cell the clause binds to, and a local
-    /// parameter is one that cannot be overridden; its value is read in the
-    /// configuration. With `bound` `None` the values are read and the names
-    /// are not compared.
+    /// each names a parameter of the cell the clause binds to, or, when it
+    /// names no cell, of the instance or the cell the clause selects, and a
+    /// local parameter is one that cannot be overridden. A clause with
+    /// `:config` binds an instance to a configuration, and no clause of the
+    /// standard says what its overrides name: the values are read and the
+    /// names are not compared.
     fn config_overrides(
         &mut self,
         bound: Option<ElementId>,
+        selected: Selection,
         use_clause: &SyntaxNode,
         file: FileId,
         scope: ScopeId,
@@ -3761,10 +3807,24 @@ impl Builder {
         let Some(list) = use_clause.child_node(CONFIG_PARAM_LIST) else {
             return;
         };
-        let body = bound.map(|cell| self.elements[cell].scope);
-        let cell = bound.map(|cell| self.elements[cell].name.clone());
+        let configuration = use_clause
+            .children_with_tokens()
+            .any(|element| element.kind() == COLON);
+        let names_a_cell = use_clause
+            .child_node(CELL_REF)
+            .is_some_and(|cell| !cell_names(&cell).is_empty());
+        let target = if configuration {
+            None
+        } else if names_a_cell {
+            bound
+        } else {
+            selected.cell
+        };
+        let body = target.map(|cell| self.elements[cell].scope);
+        let cell = target.map(|cell| self.elements[cell].name.clone());
         for param in ast::ConfigParam::from_list(&list) {
             let node = param.syntax();
+            let value = param.value();
             if let Some(name) = node.child_node(NAME) {
                 let text = path::identifier(&name).unwrap_or_default();
                 let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
@@ -3793,18 +3853,150 @@ impl Builder {
                         None
                     }
                 };
-                if matches!(
-                    symbol.map(|id| &self.symbols[id].kind),
-                    Some(SymbolKind::TypeParam { .. })
-                ) {
-                    let argument = param.argument();
-                    self.check_type_value(scope, file, &argument);
+                // `.T()` gives a type parameter its declared default
+                // (§33.4.3): only an actual is a type to check.
+                if let Some(argument) = param.argument().filter(|_| value.is_some()) {
+                    if matches!(
+                        symbol.map(|id| &self.symbols[id].kind),
+                        Some(SymbolKind::TypeParam { .. })
+                    ) {
+                        self.check_type_value(scope, file, &argument);
+                    }
                 }
                 self.connection_reference(scope, file, name, symbol);
             }
-            if let Some(value) = param.value() {
-                self.walk(scope, file, &value);
+            if let Some(value) = value {
+                self.config_value(scope, selected.parent, file, &value);
             }
+        }
+    }
+
+    /// The value of a parameter override (IEEE 1800 §33.4.3): a literal, a
+    /// local parameter of the configuration, a parameter identifier read in
+    /// `parent`, the scope the selected instance is in, or a hierarchical
+    /// identifier of a design parameter, which stands alone.
+    fn config_value(
+        &mut self,
+        scope: ScopeId,
+        parent: Option<ScopeId>,
+        file: FileId,
+        value: &SyntaxNode,
+    ) {
+        let paths: Vec<SyntaxNode> = std::iter::once(value.clone())
+            .chain(value.descendants())
+            .filter(|node| node.kind() == PATH_EXPR)
+            .collect();
+        // A name the configuration does not declare is the instance's
+        // parent's.
+        let mut in_parent = Vec::new();
+        if let Some(parent) = parent {
+            for node in &paths {
+                let parsed = path::parse(node);
+                let [segment] = parsed.segments.as_slice() else {
+                    continue;
+                };
+                if segment.system || segment.keyword.is_some() {
+                    continue;
+                }
+                if self.lookup(scope, &segment.text, None) == Err(Miss::NotFound)
+                    && self.lookup(parent, &segment.text, None).is_ok()
+                {
+                    in_parent.push(node.clone());
+                }
+            }
+        }
+        if in_parent.is_empty() {
+            self.walk(scope, file, value);
+        } else {
+            self.walk_in_parent(scope, parent.unwrap_or(scope), file, value, &in_parent);
+        }
+        // A hierarchical identifier is the whole value.
+        let alone = value.kind() == PATH_EXPR
+            || (value.kind() == EXPR
+                && value.children().count() == 1
+                && value.children().all(|child| child.kind() == PATH_EXPR));
+        if alone {
+            return;
+        }
+        for node in &paths {
+            if path::parse(node).links.contains(&Link::Member) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the hierarchical identifier `{}` is part of an expression: a hierarchical identifier of a design parameter stands alone as the value of an override (§33.4.3)",
+                        path::parse(node).text()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `walk`, with the names `in_parent` read in `parent`.
+    fn walk_in_parent(
+        &mut self,
+        scope: ScopeId,
+        parent: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        in_parent: &[SyntaxNode],
+    ) {
+        for child in node.children() {
+            if in_parent.contains(&child) {
+                self.reference(parent, file, child, false);
+            } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
+                self.walk_in_parent(scope, parent, file, &child, in_parent);
+            } else {
+                self.walk_child(scope, file, node, child);
+            }
+        }
+    }
+
+    /// The instance a path of an instance clause selects and the scope it
+    /// is in: `chain` holds the elements of the path, the top first, and a
+    /// gate instance, which has no parameters, selects nothing.
+    fn instance_selection(&self, chain: &[ElementId], names: &[CellName]) -> Selection {
+        let [.., parent, cell] = chain else {
+            return Selection {
+                cell: chain.first().copied(),
+                parent: None,
+            };
+        };
+        let gate = names.last().is_some_and(|last| {
+            self.scopes[self.elements[*parent].scope]
+                .symbols
+                .get(&last.text)
+                .is_some_and(|&symbol| {
+                    matches!(
+                        self.symbols[symbol].kind,
+                        SymbolKind::Instance { gate: true, .. }
+                    )
+                })
+        });
+        Selection {
+            cell: (!gate).then_some(*cell),
+            parent: Some(self.elements[*parent].scope),
+        }
+    }
+
+    /// A local parameter of a configuration is assigned a literal value
+    /// (IEEE 1800 §33.4.3).
+    fn config_localparam(&mut self, file: FileId, param: &ast::ParamDecl) {
+        if param.is_type() {
+            return;
+        }
+        for assign in param.assignments() {
+            let Some(value) = assign.value().filter(|value| !is_literal(value)) else {
+                continue;
+            };
+            self.error(
+                file,
+                value.text_range(),
+                format!(
+                    "the value of local parameter `{}` of a configuration is not a literal: a local parameter of a configuration is assigned a literal value (§33.4.3)",
+                    assign.name().unwrap_or_default()
+                ),
+            );
         }
     }
 
@@ -5322,8 +5514,7 @@ impl Builder {
 
     /// Checks the outer type of an override (§6.20.3): `argument` holds the
     /// data type or the expression given to a type parameter, the argument
-    /// of a `.name(value)` or the `name = value` of a use clause of a
-    /// configuration read as Verilog-2005.
+    /// of a `.name(value)`.
     fn check_type_value(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
         let actual = if let Some(data_type) = argument.child_node(DATA_TYPE) {
             data_type

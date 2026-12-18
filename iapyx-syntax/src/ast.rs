@@ -242,9 +242,8 @@ node_type!(
     ConfigDecl = CONFIG_DECL
 );
 node_type!(
-    /// One parameter override of a use clause of a configuration (§A.1.5):
-    /// `parameter_identifier = expression` as IEEE 1364-2005 writes it, or
-    /// `.parameter_identifier([expression])` as IEEE 1800 writes it.
+    /// One parameter override of a use clause of a configuration, as IEEE
+    /// 1800 writes it (§A.1.5): `.parameter_identifier([expression])`.
     ConfigParam = CONFIG_PARAM
 );
 node_type!(
@@ -2042,19 +2041,16 @@ impl ConfigParam {
         name_of(&self.0)
     }
 
-    /// The node that holds the value: the argument of `.name(value)`, or
-    /// the override itself for `name = value`.
-    pub fn argument(&self) -> SyntaxNode {
-        self.0
-            .child_node(ARG_LIST)
-            .and_then(|args| args.child_node(ARG))
-            .unwrap_or_else(|| self.0.clone())
+    /// The node that holds the value, the argument of `.name(value)`; `None`
+    /// for `.name()`.
+    pub fn argument(&self) -> Option<SyntaxNode> {
+        self.0.child_node(ARG_LIST)?.child_node(ARG)
     }
 
     /// The value: an expression, or the data type a type parameter takes;
     /// `None` for `.name()`.
     pub fn value(&self) -> Option<SyntaxNode> {
-        let argument = self.argument();
+        let argument = self.argument()?;
         exprs(&argument)
             .next()
             .or_else(|| argument.child_node(DATA_TYPE))

@@ -2436,51 +2436,53 @@ fn a_configuration_declares_local_parameters_overrides_parameters_and_ends_with_
 }
 
 #[test]
-fn a_use_clause_of_a_configuration_overrides_parameters_as_ieee_1364_writes_them() {
-    // IEEE 1364-2005 A.1.5: `use [library .] cell [: config] [ ( param_value_pair
-    // { , param_value_pair } ) ]`, `param_value_pair ::= parameter_identifier =
-    // expression`. It has no local parameter in a configuration and no label.
-    let parsed =
-        ok("config c; design lib.top; instance top.sub use lib.mycell(W = 4, X = P); endconfig");
-    let config = ast::ConfigDecl::cast(parsed.syntax().child_node(CONFIG_DECL).unwrap()).unwrap();
-    assert_eq!(
-        configuration_parts(&config),
-        (
-            Vec::new(),
-            vec!["W = 4".to_owned(), "X = P".to_owned()],
-            None
-        )
-    );
-    let overrides: Vec<(Option<String>, Option<String>)> = parsed
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == CONFIG_PARAM)
-        .filter_map(ast::ConfigParam::cast)
-        .map(|param| {
-            (
-                param.name().map(str::to_owned),
-                param.value().map(|value| value.text().to_owned()),
-            )
-        })
-        .collect();
-    assert_eq!(
-        overrides,
-        [
-            (Some("W".to_owned()), Some("4".to_owned())),
-            (Some("X".to_owned()), Some("P".to_owned())),
-        ]
-    );
+fn a_use_clause_of_ieee_1364_takes_no_parameter_list() {
+    // IEEE 1364-2005 §13.3.1.6, Syntax 13-9 and A.1.5: `use [library .] cell
+    // [: config]` ends there. It has no parameter override, no local
+    // parameter in a configuration and no label.
+    ok("config c; design lib.top; instance top.sub use lib.mycell; endconfig");
+    ok("config c; design lib.top; cell mycell use lib.other:config; endconfig");
     for unread in [
-        "config c; design lib.top; localparam P = 4; endconfig",
-        "config c; design top; endconfig : c",
+        "config c; design lib.top; instance top.sub use lib.mycell(W = 4); endconfig",
+        "config c; design lib.top; instance top.sub use lib.mycell:config(W = 4); endconfig",
         "config c; design lib.top; instance top.sub use lib.mycell.W(4); endconfig",
         "config c; design lib.top; instance top.sub use lib.mycell(); endconfig",
-        "config c; design lib.top; instance top.sub use lib.mycell(W 4); endconfig",
+        "config c; design lib.top; localparam P = 4; endconfig",
+        "config c; design top; endconfig : c",
     ] {
         let parsed = parse(unread);
         assert!(!parsed.diagnostics().is_empty(), "{unread}");
     }
-    ok("config c; design lib.top; cell mycell use lib.other:config(S = 4); endconfig");
+}
+
+#[test]
+fn an_entry_of_a_named_parameter_list_without_its_dot_is_reported() {
+    // IEEE 1800 A.1.5: each entry is `. name ( [value] )`. A bare name after
+    // a comma is reported, and the next rule of the configuration is read.
+    let source = concat!(
+        "config c;\n",
+        "  design top;\n",
+        "  instance top.a use leaf.W(4), X;\n",
+        "  instance top.b use leaf.W(5);\n",
+        "endconfig\n",
+    );
+    let parsed = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        parsed.diagnostics().len(),
+        1,
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert!(
+        parsed.render("test.sv").contains("test.sv:3:"),
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert_eq!(parsed.syntax().text(), source);
+    let config = ast::ConfigDecl::cast(parsed.syntax().child_node(CONFIG_DECL).unwrap()).unwrap();
+    assert_eq!(config.clauses().count(), 3);
+    let (_, overrides, _) = configuration_parts(&config);
+    assert!(overrides.contains(&".W(5)".to_owned()), "{overrides:?}");
 }
 
 #[test]

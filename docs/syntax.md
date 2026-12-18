@@ -167,13 +167,14 @@ the file still parses.
 - `pullup` and `pulldown` take one strength or a pair (A.3.1); every
   other gate needs a pair.
 - A configuration's `use` clause takes the keyword `config` after a
-  colon (`use lib.cell:config`, A.1.5), never a name after the colon, and
-  may override the parameters of its cell in the form of each language.
-  IEEE 1364-2005 writes `param_value_pair`s in parentheses after the cell
-  and its `: config` (`use lib.cell(W = 4)`, `use lib.cell:config(W = 4)`);
-  IEEE 1800-2017 writes named parameter assignments before the colon
-  (`use lib.cell.W(4), .X(1)`, `use lib.cell.W(4):config`), so a `.` that
-  a named parameter assignment follows does not continue the cell.
+  colon (`use lib.cell:config`, A.1.5), never a name after the colon.
+  IEEE 1364-2005 ends the clause there (§13.3.1.6): a parameter list after
+  the cell is a syntax error. IEEE 1800-2017 may override the parameters of
+  its cell with named parameter assignments before the colon
+  (`use lib.cell.W(4), .X(1)`, `use lib.cell.W(4):config`), alone or after
+  no cell (`use .W(4)`), so a `.` that a named parameter assignment
+  follows does not continue the cell, and an entry without its dot is
+  reported.
   `cell` is a keyword (Annex B), so `use lib.cell` names no cell and is
   reported.
 - A configuration declares local parameters before its design statement

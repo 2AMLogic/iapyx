@@ -2730,51 +2730,19 @@ impl<'s> Parser<'s> {
     }
 
     /// What follows `use` (§A.1.5). IEEE 1364-2005 writes
-    /// `[library .] cell [: config] [ ( param_value_pair { , param_value_pair } ) ]`
-    /// and IEEE 1800 `[library .] cell [named_parameter_assignment { , ... }] [: config]`
+    /// `[library .] cell [: config]` and IEEE 1800
+    /// `[library .] cell [named_parameter_assignment { , ... }] [: config]`
     /// or `named_parameter_assignment { , ... } [: config]`.
     fn config_use_clause(&mut self) {
         if self.is_sv() {
             self.config_use_cell();
             self.config_named_params();
-            if self.eat(COLON) {
-                self.expect(KW_config);
-            }
         } else {
             self.cell_ref();
-            if self.eat(COLON) {
-                self.expect(KW_config);
-            }
-            if self.at(LPAREN) {
-                self.config_params();
-            }
         }
-    }
-
-    /// The `( parameter = value {, parameter = value } )` of a use clause
-    /// of IEEE 1364-2005 (§A.1.5 `param_value_pair`). An entry that names
-    /// no parameter is reported and skipped to the next comma.
-    fn config_params(&mut self) {
-        let list = self.start(CONFIG_PARAM_LIST);
-        self.expect(LPAREN);
-        loop {
-            let before = self.raw();
-            let param = self.start(CONFIG_PARAM);
-            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-                self.name();
-                self.expect(EQ);
-                self.param_value();
-            } else {
-                self.name();
-                self.recover_until_comma_or_close();
-            }
-            self.complete(param);
-            if !self.eat(COMMA) || self.raw() == before {
-                break;
-            }
+        if self.eat(COLON) {
+            self.expect(KW_config);
         }
-        self.expect(RPAREN);
-        self.complete(list);
     }
 
     /// The cell a use clause names, `[library .] cell`, which a `.` that a
@@ -2819,7 +2787,15 @@ impl<'s> Parser<'s> {
                 self.expect(RPAREN);
                 self.complete(args);
             } else {
-                self.name();
+                // Each entry is a named assignment (§A.1.5): a name alone,
+                // as in `use leaf.W(4), X;`, lacks its dot and its value.
+                self.error(format!(
+                    "expected `.` and a named parameter assignment, found {}",
+                    self.found()
+                ));
+                if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                    self.name();
+                }
                 self.recover_until_comma_or_close();
             }
             self.complete(param);

@@ -656,7 +656,7 @@ pub enum SyntaxKind {
     CELL_REF,
     /// The parameter overrides of a use clause of a configuration (§A.1.5).
     CONFIG_PARAM_LIST,
-    /// One override of that list: `name = value` or `.name(value)`.
+    /// One override of that list: `.name(value)`.
     CONFIG_PARAM,
     /// A list of comma-separated elements.
     LIST,
