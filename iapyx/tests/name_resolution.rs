@@ -10097,6 +10097,66 @@ fn the_whole_argument_of_binsof_is_checked_and_names_are_canonical() {
 }
 
 #[test]
+fn a_comment_inside_the_parentheses_of_binsof_is_white_space() {
+    // A comment separates tokens as white space does (§5.3), wherever it
+    // falls in the argument.
+    for (argument, written, bin) in [
+        ("pa /* c */", "pa", false),
+        ("/* c */ pa", "pa", false),
+        ("pa // c\n", "pa", false),
+        ("\\pa /* c */", "\\pa", false),
+        ("pa /* c */ . /* c */ lo", "pa /* c */ . /* c */ lo", true),
+    ] {
+        let design = resolve(&format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({argument}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument = argument
+        ));
+        clean(&design);
+        let pa = coverage_item(&design, "pa").unwrap();
+        let expected = if bin {
+            let bins = design.symbol(pa).members.unwrap();
+            Target::Member(design.symbols_of(bins)["lo"])
+        } else {
+            Target::Symbol(pa)
+        };
+        assert!(
+            design
+                .references()
+                .iter()
+                .filter(|reference| reference.node.text() == written)
+                .any(|reference| reference.target == Some(expected)),
+            "binsof({argument}): {written} does not resolve to {expected:?}"
+        );
+    }
+    // What is not a coverpoint and a bin of one is still refused, comment or no comment.
+    for (argument, shown) in [
+        ("pa /* c */ + nowhere", "pa /* c */ + nowhere"),
+        ("(pa /* c */)", "pa /* c */"),
+        ("pa /* c */, pb", "pa /* c */, pb"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({argument}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument = argument
+        );
+        error_at(&program, 4, "(", &[shown]);
+    }
+}
+
+#[test]
 fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
     error_at(
         concat!(

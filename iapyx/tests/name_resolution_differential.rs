@@ -3588,6 +3588,25 @@ fn covergroups_agree_with_verilator() {
                 ours: &[],
             },
             Port {
+                name: "binsof_with_a_comment_inside_its_parentheses",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    pa: coverpoint a { bins lo = {1}; } pb: coverpoint b;\n",
+                    "    X: cross pa, pb {\n",
+                    "      bins q = binsof(pa /* here */);\n",
+                    "      bins r = binsof(/* c */ pa) || binsof(pa // c\n",
+                    "      );\n",
+                    "      ignore_bins i = binsof(pa /* c */ . lo);\n",
+                    "    }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
                 name: "a_cross_of_variables_and_a_coverpoint_declared_after_it",
                 program: concat!(
                     "module top;\n",
