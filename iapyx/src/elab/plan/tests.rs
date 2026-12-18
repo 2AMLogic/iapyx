@@ -2788,19 +2788,31 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     for (source, expected) in [
         (
             "module top; parameter [31:0] p = '{1, 2, 3, 4}; endmodule\n",
-            "not supported yet: an assignment pattern for a parameter that is not an unpacked array",
+            "top.sv:1:34: error: an assignment pattern of 4 values for a packed parameter of 32 bits",
         ),
         (
-            "module top; parameter logic [31:0] p [3:0] = '{4{8'hff}}; endmodule\n",
-            "not supported yet: a replication in an assignment pattern",
+            "module top; localparam int A[3] = '{0: 1, 2: 2}; endmodule\n",
+            "top.sv:1:35: error: the assignment pattern gives no value to element `1` and has no `default`",
         ),
         (
-            "module top; parameter logic [31:0] p [3:0] = '{default: 8'hff}; endmodule\n",
-            "not supported yet: a default or a keyed element of an assignment pattern",
+            "module top; localparam int A[2] = '{0: 1, 0: 2}; endmodule\n",
+            "top.sv:1:43: error: two entries of the assignment pattern give element `0` its value",
         ),
         (
-            "module top; parameter logic [31:0] p [3:0] = '{0: 8'hff, 1: 8'h00, 2: 8'h00, 3: 8'h00}; endmodule\n",
-            "not supported yet: a default or a keyed element of an assignment pattern",
+            "module top; localparam int A[2] = '{2: 1, default: 0}; endmodule\n",
+            "top.sv:1:37: error: the index `2` of an entry of an assignment pattern is outside the declared range `[0:1]`",
+        ),
+        (
+            "module top; localparam int A[2] = '{default: 1, default: 2}; endmodule\n",
+            "top.sv:1:49: error: an assignment pattern has a `default` entry already",
+        ),
+        (
+            "module top; localparam unsigned U = '{1, 0}; endmodule\n",
+            "top.sv:1:37: error: the parameter `U` of `top` takes no assignment pattern",
+        ),
+        (
+            "module top; localparam real R = '{1.5}; endmodule\n",
+            "top.sv:1:33: error: the parameter `R` of `top` takes no assignment pattern",
         ),
     ] {
         let rendered = one(source);
@@ -2810,6 +2822,14 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         );
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
     }
+    let rendered = one("module top; localparam int A[2] = '{1, 1, default: 0}; endmodule\n");
+    assert!(
+        rendered.contains(
+            "not supported yet: an assignment pattern that mixes values with no key and entries with a key"
+        ),
+        "{rendered}"
+    );
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
 }
 
 /// A constant expression read from a finished plan, as name resolution

@@ -285,10 +285,22 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `[index]` after the parameter's name selects an element, one select per
   dimension; an index out of range or not known reads the default of the
   element type, `0` for a two-state element and unknown for a four-state
-  one (IEEE 1800-2017 §11.5.1, Table 6-7). A keyed, a
-  default or a replicated element of a pattern, and a pattern for a packed
-  parameter, are not read yet. Icarus Verilog 13.0 does not read unpacked
-  array parameters, so Verilator 5.054 is the reference for them.
+  one (IEEE 1800-2017 §11.5.1, Table 6-7). A pattern takes one form
+  throughout (IEEE 1800-2017 §10.9): positional, where a replication
+  `N { ... }` gives the values of its list `N` times over where it
+  stands; or keyed, where an index gives its element a value, counted
+  from the left bound of the range whichever way the range runs, and a
+  `default` gives every other element its value. An index outside the
+  range, one given twice and an element left with no `default` are
+  errors; a type key and a pattern of both forms are not read yet. A
+  packed parameter, a vector or an integer atom type, takes one value
+  per bit, the first at the left bound of its range, each converted to
+  one bit of its element type. A parameter of another type takes no
+  pattern, and both references reject one. Icarus Verilog 13.0 does not
+  read unpacked array parameters and reports a syntax error at a keyed or
+  a replicated pattern, so Verilator 5.054 is the reference for them; a
+  positional pattern of a packed parameter, it reads as Verilator 5.054
+  does.
 - **String parameters.** A parameter declared `string` keeps a string
   (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
   dropped wherever they stand, leading, embedded or trailing. A string

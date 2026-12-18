@@ -765,10 +765,26 @@ module top;
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "positional patterns of packed parameters",
+        concat!(
+            "module leaf #(parameter logic [3:0] P = '{1, 0, 1, 1}, parameter bit [3:0] Q = '{4'd3, 4'd2, 4'd1, 4'd0});\n",
+            "  initial $display(\"%m P=%0d Q=%0d P3=%0d P0=%0d Q3=%0d\", P, Q, P[3], P[0], Q[3]);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter signed [3:0] S = '{1, 1, 1, 1};\n",
+            "  parameter int I = '{0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,1,0,0, 1,0,1,1};\n",
+            "  parameter byte T = '{1,0,1,0,1,0,1,0};\n",
+            "  localparam logic [7:0] L = '{8'h1, 8'h0, 8'h1, 8'h0, 8'h01, 8'h00, 8'h1, 8'h1};\n",
+            "  leaf u0();\n",
+            "  leaf #(.P('{4'd0, 4'd1, 4'd0, 4'd1})) u1();\n",
+            "  initial $display(\"%m S=%0d I=%0d T=%0d L=%0d\", S, I, T, L);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
 ];
 
-/// Programs where iapyx follows Icarus Verilog and Verilator rejects the
-/// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
     (
         "a string parameter given to a real parameter",
@@ -1238,6 +1254,30 @@ endmodule"#,
 endmodule"#,
         "Icarus Verilog 13.0 gives -0.000000 for each signed value and for `$itor`, the cast and the conditional of one, where it reads the unsigned `8'hx1` as 1; Verilator 5.054 reads the known bits with the sign of the value, -112, -48, 9 and -128, and 0 for `0 + 8'sh9x`, whose sum is all unknown (IEEE 1364-2005 §5.1.5, §5.4.1).",
     ),
+    (
+        "keyed, default and replicated elements of assignment patterns",
+        concat!(
+            "module leaf #(parameter int A[4] = '{default: 1, 1: 5}, parameter int B[4] = '{2{1, 2}}, ",
+            "parameter logic [3:0] P = '{0: 1, default: 0});\n",
+            "  initial $display(\"%m A=%0d %0d %0d %0d B=%0d %0d %0d %0d P=%0d\", A[0], A[1], A[2], A[3], B[0], B[1], B[2], B[3], P);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  leaf u0();\n",
+            "  leaf #(.A('{0: 9, default: 3}), .B('{4{7}}), .P('{3: 1, default: 0})) u1();\n",
+            "  leaf #('{0: 1, default: 2}, '{0, 0, 2{1}}, '{default: 1}) u2();\n",
+            "  localparam int C[3] = '{default: 4};\n",
+            "  localparam int D[0:2] = '{2: 8, 0: 6, default: 1};\n",
+            "  localparam int R[2:0] = '{default: 5, 2: 1, 0: 7};\n",
+            "  localparam int E[4] = '{2{2, 1}};\n",
+            "  localparam byte T = '{8{1'b1}};\n",
+            "  localparam int N = '{default: 1'b0};\n",
+            "  localparam int G[2][2] = '{'{default: 1}, '{default: 2}};\n",
+            "  initial $display(\"%m C=%0d %0d %0d D=%0d %0d %0d R=%0d %0d %0d E=%0d %0d %0d %0d T=%0d N=%0d G=%0d %0d %0d %0d\", ",
+            "C[0], C[1], C[2], D[0], D[1], D[2], R[2], R[1], R[0], E[0], E[1], E[2], E[3], T, N, G[0][0], G[0][1], G[1][0], G[1][1]);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 reports a syntax error at a keyed pattern and at a replication, and does not read unpacked array parameters (`sorry: unpacked array parameters are not supported yet.`); Verilator 5.054 reads each pattern (IEEE 1800 §10.9)",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
@@ -1355,6 +1395,12 @@ const REJECTED: &[&str] = &[
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(A, A); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(.x(A)); endmodule\n",
     "module top; localparam type T = int; localparam X = 4'(T); endmodule\n",
+    "module top; localparam int A[3] = '{1, 2}; endmodule\n",
+    "module top; localparam int A[2] = '{0: 1}; endmodule\n",
+    "module top; localparam logic [3:0] P = '{1, 0, 1}; endmodule\n",
+    "module top; localparam logic [3:0] P = '{4: 1, default: 0}; endmodule\n",
+    "module top; localparam unsigned U = '{1, 0}; endmodule\n",
+    r#"module top; localparam string S = '{"a"}; endmodule"#,
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
