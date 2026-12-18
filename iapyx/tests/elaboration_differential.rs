@@ -212,6 +212,24 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "unknown bits of parameters printed in decimal",
+        concat!(
+            "module leaf #(parameter V = 1); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam A1 = 4'bx, A2 = 4'bx1, A3 = 4'bx000, A4 = 4'bxz;\n",
+            "  localparam A5 = 4'bz, A6 = 4'bz1, A7 = 8'b0000_z0x1;\n",
+            "  localparam B1 = 4'bxxzz, B2 = 4'bzx01, B3 = 4'bz000;\n",
+            "  parameter P = 4'bx1;\n",
+            "  leaf #(4'bz1) u();\n",
+            "  leaf #(.V(4'bx000)) v();\n",
+            "  initial $display(\"%m A1=%0d A2=%0d A3=%0d A4=%0d A5=%0d A6=%0d A7=%0d\",\n",
+            "                   A1, A2, A3, A4, A5, A6, A7);\n",
+            "  initial $display(\"%m B1=%0d B2=%0d B3=%0d P=%0d\", B1, B2, B3, P);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "indexed part selects of constants",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -819,11 +837,13 @@ endmodule"#,
             localparam X2 = {A, B}[9:2], X3 = {2{A}}[9:2], X5 = {A, B}[3];
             localparam NESTED = { {2{A}}[3:0], B[1:0] };
             localparam X6 = {T, U}[9+:8], X7 = {2{T}}[9+:8];
+            localparam X8 = {T + 8'd0, U}[9+:8], X9 = {T[7:0], U}[9+:8], X10 = { {T, U} }[9+:8];
             if (X2 == 8'b10101001 && X3 == 8'b10010110 && X5 == 1'b0 && NESTED == 6'b101001
-                && X6 == 8'b00101101 && X7 == 8'b00101101) begin : selected initial $display("%m"); end
+                && X6 == 8'b00101101 && X7 == 8'b00101101 && X8 == 8'b00101101
+                && X9 == 8'b00101101 && X10 == 8'b00101101) begin : selected initial $display("%m"); end
             else begin : other initial $display("%m"); end
         endmodule"#,
-        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 and iapyx both read `0` for the out-of-range bit of `[9+:8]` over two-state constants. Icarus Verilog 13.0 reports a syntax error at each select.",
+        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 and iapyx both read `0` for the out-of-range bit of `[9+:8]` over two-state constants, named, computed, selected or nested. Icarus Verilog 13.0 reports a syntax error at each select.",
     ),
     (
         "unpacked array and string parameters",

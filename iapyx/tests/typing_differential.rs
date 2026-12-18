@@ -255,6 +255,31 @@ fn systemverilog_cases() -> Vec<Case> {
         "20'('hA5)",
         "8'(u40)",
         "12'(u40)",
+        // A size cast keeps the signedness of its operand (IEEE 1800-2017
+        // §6.24.1): narrowed and widened, of a signed vector, an integer, a
+        // byte and a longint; of an unsigned int, an enum, a `bit` vector, a
+        // bitwise expression with an unsigned operand and a part select; and
+        // as an operand of a comparison, a shift, a division, an equality, a
+        // concatenation, a second size cast and `$bits`.
+        "4'(s8)",
+        "12'(s8)",
+        "20'(s8)",
+        "4'(i)",
+        "4'(b8)",
+        "4'(lg)",
+        "4'(iu)",
+        "4'(e2)",
+        "4'(bit8)",
+        "4'(s8 | u8)",
+        "4'(s8[7:4])",
+        "4'(s8) < 0",
+        "12'(s8) < 0",
+        "4'(s8) >>> 1",
+        "4'(s8) / 2",
+        "4'(s8) == -4",
+        "{4'(s8), 4'(u4)}",
+        "4'(4'(s8))",
+        "$bits(4'(s8))",
         "signed'(8'h80)",
         "unsigned'(8'sh80)",
         "byte'(300)",
@@ -1517,6 +1542,54 @@ fn foreach_dimension_cases() -> Vec<Case> {
     .collect()
 }
 
+/// Constant functions with a size cast of an argument, in the notation both
+/// references read where a constant is needed (IEEE 1800-2017 §6.24.1,
+/// §13.4). A size cast keeps the signedness of its argument. Verilator
+/// 5.054 and this crate read it so wherever the function uses it; Icarus
+/// Verilog 13.0 does too when the function returns the cast or assigns it
+/// to a variable, and reads it as unsigned when the function compares,
+/// divides or shifts it. So only Verilator checks these calls, and
+/// `docs/typing-coverage.md` records the disagreement.
+const SIZE_CAST_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam signed [7:0] sc_signed = -8'sd100; localparam [7:0] sc_unsigned = 8'hFD;",
+    functions: "function automatic integer sc_value(input signed [7:0] v); return 4'(v); endfunction \
+                function automatic integer sc_negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_wide(input signed [7:0] v); return 12'(v); endfunction \
+                function automatic integer sc_wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
+                function automatic integer sc_half(input signed [7:0] v); return 4'(v) / 2; endfunction \
+                function automatic integer sc_shift(input signed [7:0] v); return 4'(v) >>> 1; endfunction \
+                function automatic integer sc_assigned(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
+                function automatic integer sc_compared(input signed [7:0] v); reg r; r = (4'(v) < 0); return r; endfunction \
+                function automatic integer sc_plain(input logic [7:0] v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_plain_value(input logic [7:0] v); return 4'(v); endfunction",
+};
+
+/// The calls of the constant functions of [`SIZE_CAST_FUNCTIONS`].
+fn size_cast_function_cases() -> Vec<Case> {
+    [
+        "sc_value(sc_signed)",
+        "sc_assigned(sc_signed)",
+        "sc_wide(sc_signed)",
+        "sc_negative(sc_signed)",
+        "sc_wide_negative(sc_signed)",
+        "sc_half(sc_signed)",
+        "sc_shift(sc_signed)",
+        "sc_compared(sc_signed)",
+        "sc_value(8'h9C)",
+        "sc_plain_value(sc_unsigned)",
+        "sc_plain(sc_unsigned)",
+        "sc_plain(8'h9C)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";
@@ -1644,6 +1717,87 @@ fn foreach_loops_of_several_dimensions_match_verilator() {
     );
     eprintln!(
         "{comparisons} comparisons of constant functions with a `foreach` over an array of several dimensions, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn type_reference_declarations_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse type references",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "bit signed [2:6] sample; logic signed [7:0] offset; int i; typedef type(sample) sample_t; \
+            localparam sample_t P = '1; localparam type(sample + offset) S = 250; \
+            typedef struct packed { logic [4:1] tag; byte v; } rec_t; rec_t data[3:5]; \
+            var type(data) other; var type(data[i].tag) tag_copy; \
+            localparam type T = type(logic signed [6:2]); T t;",
+        functions: "",
+    };
+    let cases: Vec<_> = [
+        "P",
+        "S",
+        "$bits(P)",
+        "$left(P)",
+        "$right(P)",
+        "$left(other)",
+        "$right(other)",
+        "$bits(tag_copy)",
+        "$left(tag_copy)",
+        "$right(tag_copy)",
+        "$left(t)",
+        "$right(t)",
+        "type(sample)'(63)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, &text)| Case {
+        id,
+        text: text.to_owned(),
+    })
+    .collect();
+    let dir = Scratch::new("type-reference");
+    let source = module(&fixture, &cases);
+    let output = run_verilator(&dir, "type_reference", &source);
+    let (mismatches, count) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn size_casts_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares constant functions with a size cast of an argument with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("sizecasts");
+    let cases = size_cast_function_cases();
+    let source = module(&SIZE_CAST_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "sizecasts", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &SIZE_CAST_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a size cast, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

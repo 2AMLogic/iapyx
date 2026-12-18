@@ -75,6 +75,122 @@ fn integer_atom_types_have_their_widths_and_signs() {
 }
 
 #[test]
+fn type_references_use_the_operand_type_without_reading_its_value() {
+    let scope = scope_of_sv(
+        "bit signed [2:6] sample; logic signed [7:0] offset; int index; \
+         typedef type(sample) sample_t; localparam sample_t P = '1; \
+         var type(sample + offset) sum; var type(sample[index]) selected; \
+         var type(\"abc\") literal; string text; var type(text) copy; \
+         var type(logic signed [4:1]) nibble; var type(sample_t) copied; \
+         wire type(nibble) line; localparam type T = type(sample_t [3:2]); T rows; \
+         function automatic byte unused(input int n); return $random; endfunction \
+         var type(unused(index)) result; var type(type(nibble)) nested;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap();
+    assert_eq!(ty("P"), ty("sample"));
+    assert_eq!(ty("copied"), ty("sample"));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(-1));
+    assert_eq!(*ty("sum"), DataType::vector(8, Sign::Signed));
+    assert_eq!(*ty("selected"), DataType::bit());
+    assert_eq!(ty("literal").bit_width(), Some(24));
+    assert_eq!(*ty("copy"), DataType::String);
+    assert_eq!(
+        *ty("nibble"),
+        vector(ElementType::Logic, Sign::Signed, &[Range::new(4, 1)])
+    );
+    assert_eq!(ty("line"), ty("nibble"));
+    assert_eq!(ty("nested"), ty("nibble"));
+    assert_eq!(eval_sv(&scope, "$left(type(sample))").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$left(rows)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "$right(rows, 2)").to_i128(), Some(6));
+    assert_eq!(ty("result").bit_width(), Some(8));
+    assert_eq!(eval_sv(&scope, "type(sample)'(63)").to_i128(), Some(-1));
+}
+
+#[test]
+fn type_references_preserve_array_bounds_members_and_enum_identity() {
+    let scope = scope_of_sv(
+        "typedef enum bit [1:0] { OFF, ON } state_t; \
+         typedef struct { state_t state; int x; } cell_t; cell_t cells[4:2]; \
+         typedef type(cells) array_t; localparam array_t A = '{'{ON, 1}, '{OFF, 2}, '{ON, 3}}; \
+         int i; var type(cells[i]) item; localparam type(item.state) S = ON; \
+         int queue[$]; var type(queue) copy; \
+         function automatic int f(); var type(cells[i].state) s = ON; return s; endfunction \
+         localparam P = f();",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap();
+    assert_eq!(ty("cells"), ty("A"));
+    assert_eq!(ty("queue"), ty("copy"));
+    assert_eq!(ty("S"), ty("ON"));
+    assert_eq!(eval_sv(&scope, "$left(A)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "A[2].x").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(1));
+}
+
+#[test]
+fn a_type_reference_distinguishes_scope_resolution_from_hierarchy() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            (path == ["p", "N"]).then(|| Binding::variable(DataType::int()))
+        }
+    }
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::new(&Scope, &mut diagnostics);
+    assert_eq!(
+        evaluator.type_of(&expr_sv("type(p::N)'(1)")),
+        DataType::int()
+    );
+    assert_eq!(
+        evaluator.type_of(&expr_sv("type(p.N)'(1)")),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+    assert!(diagnostics.errors()[0].message.contains("hierarchical"));
+}
+
+#[test]
+fn type_reference_errors_point_to_the_invalid_operand_or_declaration() {
+    for (declarations, place, message) in [
+        ("typedef type(missing) t;", "missing", "not a name"),
+        ("typedef type(top.u.N + 1) t;", "top.u.N", "hierarchical"),
+        ("typedef type(top.u.f()) t;", "top.u.f", "hierarchical"),
+        ("int q[$]; typedef type(q[0]) t;", "[0]", "dynamic object"),
+        (
+            "int a[][2]; typedef type(a[1][0]) t;",
+            "[1]",
+            "dynamic object",
+        ),
+        (
+            "int a[int]; typedef type(1 + a[2]) t;",
+            "[2]",
+            "dynamic object",
+        ),
+        ("typedef int T; typedef type(T[2]) bad;", "[2]", "range"),
+        ("int x; type(x) y;", "type(x)", "requires `var`"),
+    ] {
+        let source = format!("module m; {declarations} endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(errors[0].message.contains(message), "{:?}", errors[0]);
+        let range = errors[0].range;
+        assert_eq!(&source[range.start.as_usize()..range.end.as_usize()], place);
+    }
+}
+
+#[test]
 fn variable_qualifiers_preserve_the_declared_type() {
     let scope = scope_of_sv(
         "var static logic [7:0] V; const var static bit signed [3:0] C = 0; var implicit_v;",
@@ -460,8 +576,8 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 // ---- casts (§6.24; Table 11-21) ---------------------------------------------------
 
 /// A cast converts the self-determined value to the type it names: a size is
-/// a vector of that many bits, a signing keeps the width, and `const'` is
-/// the operand's own type.
+/// a vector of that many bits with the signedness of the operand, a signing
+/// keeps the width, and `const'` is the operand's own type.
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
@@ -475,6 +591,20 @@ fn casts_convert_to_the_cast_type() {
         DataType::vector(4, Sign::Unsigned)
     );
     assert_eq!(eval_sv(&scope, "4'(V)").to_string(), "4'b0101");
+    assert_eq!(typed_sv(&scope, "4'(S)"), DataType::vector(4, Sign::Signed));
+    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-1));
+    assert_eq!(
+        typed_sv(&scope, "12'(S)"),
+        DataType::vector(12, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "12'(S)").to_string(), "12'b111111111111");
+    assert_eq!(eval_sv(&scope, "8'(I)").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "4'(I) >>> 1").to_string(), "4'b1111");
+    assert_eq!(eval_sv(&scope, "4'(I) * 2").to_i128(), Some(-2));
+    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "4'(V) < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "4'(S - V) < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "4'(S[7:4]) < 0"), bit_value(false));
     assert_eq!(
         typed_sv(&scope, "signed'(8'h80)"),
         DataType::vector(8, Sign::Signed)
@@ -505,6 +635,35 @@ fn casts_convert_to_the_cast_type() {
     assert_eq!(eval_sv(&scope, "int'(-1.5)").to_i128(), Some(-2));
     assert_eq!(eval_sv(&scope, "shortint'(I)").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
+}
+
+/// A size cast keeps the signedness of its operand in a constant function
+/// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
+/// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).
+#[test]
+fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "localparam signed [7:0] S = -8'sd5; localparam [7:0] V = 8'hFD; \
+         function automatic integer value(input signed [7:0] v); return 4'(v); endfunction \
+         function automatic integer negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
+         function automatic integer twice(input signed [7:0] v); return 4'(v) * 2; endfunction \
+         function automatic integer wide(input signed [7:0] v); return 12'(v); endfunction \
+         function automatic integer wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
+         function automatic integer narrowed(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
+         function automatic integer plain(input [7:0] v); return 4'(v) < 0; endfunction \
+         function automatic integer plain_value(input [7:0] v); return 4'(v); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "value(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "narrowed(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "negative(S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "twice(S)").to_i128(), Some(-10));
+    assert_eq!(eval_sv(&scope, "wide(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "wide_negative(S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
+    assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
 }
 
 fn real_value(real: f64) -> iapyx::typing::Value {

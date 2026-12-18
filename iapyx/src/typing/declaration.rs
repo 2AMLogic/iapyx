@@ -14,7 +14,7 @@ use crate::typing::data_type::{
     Range, RealType, StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator};
+use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator, SELF};
 use crate::typing::expr::Index;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
@@ -92,6 +92,18 @@ impl Evaluator<'_> {
     /// as `parameter P = 1` and `input a` do; the caller decides what that
     /// means. The keyword that opens the declaration is skipped.
     pub(crate) fn type_in(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        if let Some(reference) = ast::VarDecl::cast(node.clone())
+            .filter(|decl| !decl.is_var())
+            .and_then(|decl| decl.data_type()?.type_expression())
+        {
+            return Some(
+                self.error(
+                    reference.syntax().text_range(),
+                    "a variable declared with a type reference requires `var`",
+                )
+                .ty,
+            );
+        }
         let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
         if !started {
             return None;
@@ -135,15 +147,15 @@ impl Evaluator<'_> {
     }
 
     /// The type a cast casts to: what stands before its apostrophe (IEEE
-    /// 1800-2017 §6.24). A size alone is a vector of that many bits; a
-    /// signing alone is the operand's type with that signedness; `const'`
-    /// is the operand's own type.
+    /// 1800-2017 §6.24). A size alone is a vector of that many bits with the
+    /// signedness of the operand; a signing alone is the operand's type
+    /// with that signedness; `const'` is the operand's own type.
     pub(crate) fn cast_type(&mut self, node: &SyntaxNode, operand: &DataType) -> DataType {
         let const_cast = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
-        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
         if !started || const_cast {
             return operand.clone();
         }
@@ -166,6 +178,16 @@ impl Evaluator<'_> {
                     .ty
                 }
             };
+        }
+        // A size cast has the signedness of the expression it casts (IEEE
+        // 1800-2017 §6.24.1).
+        if parts.width.is_some()
+            && parts.signing.is_none()
+            && parts.element.is_none()
+            && parts.record.is_none()
+            && parts.named.is_none()
+        {
+            parts.signing = operand.sign();
         }
         self.type_of_parts(parts, node.text_range())
     }
@@ -239,8 +261,7 @@ impl Evaluator<'_> {
                 TypeStep::More
             }
             SyntaxKind::TYPE_EXPR => {
-                self.unsupported(child.text_range(), "`type ( expression )` as a type");
-                parts.record = Some(DataType::Error);
+                parts.record = Some(self.type_reference(child));
                 TypeStep::More
             }
             SyntaxKind::CLASS_TYPE => {
@@ -266,6 +287,47 @@ impl Evaluator<'_> {
                 TypeStep::More
             }
             _ => TypeStep::End,
+        }
+    }
+
+    /// IEEE 1800-2017 §6.23. An expression contributes its self-determined
+    /// type, including its declared ranges and any nominal type identity.
+    pub(super) fn type_reference(&mut self, node: &SyntaxNode) -> DataType {
+        let Some(operand) = node.children_with_tokens().find(|child| {
+            !child.is_trivia()
+                && !matches!(
+                    child.kind(),
+                    SyntaxKind::KW_type | SyntaxKind::LPAREN | SyntaxKind::RPAREN
+                )
+        }) else {
+            return self
+                .error(
+                    node.text_range(),
+                    "`type` requires an expression or a data type",
+                )
+                .ty;
+        };
+        if let SyntaxElement::Node(data_type) = &operand {
+            if data_type.kind() == SyntaxKind::DATA_TYPE {
+                return self.data_type(data_type);
+            }
+        }
+        let previous = std::mem::replace(&mut self.in_type_reference, true);
+        let ty = self.eval_element(&operand, SELF, false).ty;
+        self.in_type_reference = previous;
+        ty
+    }
+
+    /// A bracketed name inside `type(...)` can designate either a value
+    /// selection or a named data type with additional packed dimensions.
+    pub(super) fn referenced_named_type(&mut self, ty: DataType, path: &ast::PathExpr) -> DataType {
+        let dims: Option<Vec<_>> = path
+            .selects()
+            .map(|select| self.range_of(&select))
+            .collect();
+        match dims {
+            Some(dims) => self.resign(ty, None, &dims, path.syntax().text_range()),
+            None => DataType::Error,
         }
     }
 

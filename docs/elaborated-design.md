@@ -169,11 +169,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   operands that remain; alone in its braces or outside them it is reported.
   §11.3.4 describes the possible result values. iapyx interprets the
   vector's type as two-state when every operand is two-state and four-state
-  when any operand is four-state. Here the evaluator recognizes named
-  constants, including in parentheses, and treats other operands as
-  four-state. Icarus Verilog 13.0 reads `x` for an out-of-range select of
-  a two-state named constant too, and Verilator 5.054 stops with an internal
-  error on a constant unknown index. The readings are in
+  when any operand is four-state. The evaluator reads the type of each
+  operand's expression: a named constant, a select of one, an operator over
+  two-state operands, or a nested concatenation or replication. A number
+  literal standing as an operand is four-state (§5.7), including when
+  selected by a min:typ:max expression. An operand is also four-state if
+  its type is unread or its evaluation produces an unknown bit that a
+  later operation may mask. Icarus Verilog 13.0 reads `x` for an out-of-range
+  select of a two-state named constant too, and Verilator 5.054 stops with
+  an internal error on a constant unknown index. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
   clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,

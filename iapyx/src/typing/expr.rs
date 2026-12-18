@@ -281,6 +281,11 @@ impl Evaluator<'_> {
             },
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(&min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(&cast, want),
+            Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
+                ty: self.type_reference(reference.syntax()),
+                value: None,
+                is_type: true,
+            },
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -612,6 +617,22 @@ impl Evaluator<'_> {
         )
     }
 
+    /// After separating member selections from a name, a dot in the
+    /// remaining path denotes hierarchy. Only `::` can qualify a name
+    /// inside the operand of a type reference (§6.23).
+    pub(super) fn hierarchical_type_reference(&mut self, path: &SyntaxNode) -> Option<Evaluated> {
+        (self.in_type_reference
+            && path
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT))
+        .then(|| {
+            self.error(
+                path.text_range(),
+                "a type reference shall not contain a hierarchical name",
+            )
+        })
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
@@ -619,8 +640,12 @@ impl Evaluator<'_> {
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
         let names: Vec<_> = node
-            .children()
-            .take_while(|child| child.kind() != SyntaxKind::SELECT)
+            .children_with_tokens()
+            .take_while(|child| {
+                child.kind() != SyntaxKind::SELECT
+                    && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
+            })
+            .filter_map(SyntaxElement::into_node)
             .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
             .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
             .collect();
@@ -645,7 +670,9 @@ impl Evaluator<'_> {
         let Some((len, binding)) = found else {
             // A name in another scope, `top.u1.p` or `pkg::T`, is for name
             // resolution to find; the flat scopes here do not read it.
-            return if self.scope.is_constant_function() {
+            return if let Some(error) = self.hierarchical_type_reference(node) {
+                error
+            } else if self.scope.is_constant_function() {
                 self.error(
                     node.text_range(),
                     "a constant function shall not read a hierarchical name",
@@ -665,6 +692,17 @@ impl Evaluator<'_> {
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
             Binding::Type(ty) if len == names.len() => {
+                let ty = if self.in_type_reference {
+                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > len {
+                        return self.error(
+                            node.text_range(),
+                            "a member of a type must be qualified with `::`",
+                        );
+                    }
+                    self.referenced_named_type(ty, path)
+                } else {
+                    ty
+                };
                 return Evaluated {
                     ty,
                     value: None,
@@ -879,6 +917,14 @@ impl Evaluator<'_> {
             })
             .map(|token| token.kind());
         if let Some(array) = ty.array() {
+            if self.in_type_reference
+                && !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+            {
+                return Err(self.error(
+                    select.text_range(),
+                    "a type reference shall not select an element of a dynamic object",
+                ));
+            }
             if exprs.len() != 1 || operator.is_some() {
                 return Err(self.error(
                     select.text_range(),
@@ -1012,8 +1058,10 @@ impl Evaluator<'_> {
     /// The caller checks a nonconstant base in the normal expression scope.
     fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
+        let in_type_reference = self.in_type_reference;
         let mut probe = self.in_scope(self.constant_scope);
         probe.probing_slice_base = true;
+        probe.in_type_reference = in_type_reference;
         probe.diags = &mut diagnostics;
         let index = probe.index_for(base, true);
         if diagnostics.failed_constant_probe() {
