@@ -3994,11 +3994,12 @@ fn covergroup_disagreements_with_verilator_follow_the_standard() {
     );
 }
 
-/// A program with a configuration (IEEE 1800 §33.4), and what Verilator
-/// 5.054 says of it against what name resolution says.
+/// Expected diagnostics for a configuration (IEEE 1800 §33.4). An empty
+/// simulator diagnostic means the pinned simulator accepts the program.
 struct Config<'a> {
     name: &'a str,
     program: &'a str,
+    iverilog: &'a str,
     verilator: &'a str,
     ours: &'a [&'a str],
 }
@@ -4037,15 +4038,13 @@ fn check_configs(scratch: &str, cells: &str, programs: &[Config<'_>]) {
             }
         }
         for (simulator, _path, version) in &references {
-            let reference = match *simulator {
-                "iverilog" => iverilog(&source, work.path(), index),
-                _ => verilator(&source),
+            let (reference, expected) = match *simulator {
+                "iverilog" => (iverilog(&source, work.path(), index), config.iverilog),
+                _ => (verilator(&source), config.verilator),
             };
-            let as_expected = match (*simulator, &reference) {
-                ("iverilog", Ok(())) => true,
-                ("iverilog", Err(error)) => error.contains("syntax error"),
-                (_, Ok(())) => config.verilator.is_empty(),
-                (_, Err(error)) => error.contains(config.verilator) && !config.verilator.is_empty(),
+            let as_expected = match &reference {
+                Ok(()) => expected.is_empty(),
+                Err(error) => !expected.is_empty() && error.contains(expected),
             };
             if !as_expected {
                 failures.push(format!(
@@ -4082,24 +4081,28 @@ fn configurations_agree_with_the_references() {
                     "  cell child use work.child;\n",
                     "endconfig\n",
                 ),
+                iverilog: "",
                 verilator: "",
                 ours: &[],
             },
             Config {
                 name: "a_configuration_named_as_a_module",
                 program: "config top;\n  design top;\n  default liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &[],
             },
             Config {
                 name: "a_second_design_statement",
                 program: "config cfg;\n  design top;\n  design top;\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected design",
                 ours: &["configuration `cfg` has a second design statement"],
             },
             Config {
                 name: "a_design_statement_after_a_config_rule",
                 program: "config cfg;\n  default liblist work;\n  design top;\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected default, expecting design",
                 ours: &["the design statement shall appear before any config rule statement"],
             },
@@ -4107,6 +4110,7 @@ fn configurations_agree_with_the_references() {
                 name: "an_instance_path_through_every_instance",
                 program:
                     "config cfg;\n  design top;\n  instance top.*.a liblist work;\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected .*",
                 ours: &["`*` names no instance"],
             },
@@ -4114,6 +4118,7 @@ fn configurations_agree_with_the_references() {
                 name: "an_instance_clause_starting_at_a_cell_the_design_statement_does_not_name",
                 program:
                     "config cfg;\n  design top;\n  instance nosuchtop.a liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "Can't find top-level module for instance path: 'nosuchtop.a'",
                 ours: &[
                     "`nosuchtop` is not a cell the design statement of configuration `cfg` names",
@@ -4123,6 +4128,7 @@ fn configurations_agree_with_the_references() {
                 name: "config_after_a_module",
                 program:
                     "config cfg;\n  design top;\n  instance top.a use top:config;\nendconfig\n",
+                iverilog: "",
                 verilator: "Unsupported: hierarchical config rule",
                 ours: &["`top` is a module: `:config` names a configuration"],
             },
@@ -4255,6 +4261,7 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
             Config {
                 name: "a_design_statement_naming_no_cell",
                 program: "config cfg;\n  design nosuchtop;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["`nosuchtop` is not a cell of the compilation"],
             },
@@ -4264,6 +4271,7 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
                     "config other; design top; endconfig\n",
                     "config cfg;\n  design other;\nendconfig\n",
                 ),
+                iverilog: "",
                 verilator: "",
                 ours: &[
                     "`other` is a configuration: the cells a design statement names cannot be configurations",
@@ -4272,18 +4280,33 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
             Config {
                 name: "a_design_statement_naming_a_package",
                 program: "config cfg;\n  design pk;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["`pk` is a package: the design statement names a top-level module"],
             },
             Config {
                 name: "a_cell_clause_naming_no_cell",
                 program: "config cfg;\n  design top;\n  cell nosuch liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["`nosuch` is not a cell of the compilation"],
             },
             Config {
+                name: "a_cell_clause_naming_a_configuration",
+                program: concat!(
+                    "config other; design top; endconfig\n",
+                    "config cfg;\n  design top;\n  cell other liblist work;\nendconfig\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[
+                    "`other` is a configuration: a cell clause selects instances of a module, a primitive, an interface or a program",
+                ],
+            },
+            Config {
                 name: "a_cell_clause_with_a_library_name_and_a_liblist",
                 program: "config cfg;\n  design top;\n  cell lib1.top liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &[
                     "a cell clause that names a library shall not have a liblist clause",
@@ -4296,30 +4319,35 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
                     "config cfg;\n  design top;\n",
                     "  default liblist work;\n  default liblist work;\nendconfig\n",
                 ),
+                iverilog: "",
                 verilator: "",
                 ours: &["a second default clause for a liblist in configuration `cfg`"],
             },
             Config {
                 name: "an_instance_path_naming_a_net",
                 program: "config cfg;\n  design top;\n  instance top.w liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["`w` is a net, not an instance"],
             },
             Config {
                 name: "an_instance_path_naming_what_the_element_does_not_declare",
                 program: "config cfg;\n  design top;\n  instance top.nosuch liblist work;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["`nosuch` is not declared in module `top`"],
             },
             Config {
                 name: "a_use_clause_naming_a_library_other_than_work",
                 program: "config cfg;\n  design top;\n  instance top.a use rtlLib.child;\nendconfig\n",
+                iverilog: "",
                 verilator: "",
                 ours: &["library `rtlLib` is not `work`"],
             },
             Config {
                 name: "several_top_level_cells_in_the_design_statement",
                 program: "config cfg;\n  design top, child;\n  instance child liblist work;\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected ','",
                 ours: &[],
             },
@@ -4329,6 +4357,7 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
                     "config other; design child; endconfig\n",
                     "config cfg;\n  design top;\n  instance top.a use work.other:config;\nendconfig\n",
                 ),
+                iverilog: "",
                 verilator: "Unsupported: hierarchical config rule",
                 ours: &[],
             },

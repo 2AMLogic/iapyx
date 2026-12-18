@@ -5468,6 +5468,81 @@ fn a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_config
 }
 
 #[test]
+fn a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_program() {
+    const SELECTS: &str =
+        "a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)";
+    const OTHER: &str = "config other; design top; endconfig\n";
+    error_at(
+        concat!(
+            "module leaf; endmodule\nmodule top; leaf a(); endmodule\n\n",
+            "config other; design top; endconfig\n",
+            "config cfg;\n  design top;\n  cell other liblist work;\nendconfig\n",
+        ),
+        7,
+        "other",
+        &["`other` is a configuration: ", SELECTS],
+    );
+    error_at(
+        &(configuration("  cell work.other use leaf2;\n") + OTHER),
+        3,
+        "other",
+        &["`other` is a configuration: ", SELECTS],
+    );
+    clean(&resolve(
+        &(configuration(concat!(
+            "  cell leaf liblist work;\n",
+            "  cell u1 liblist work;\n",
+            "  cell itf use leaf2;\n",
+            "  cell prog liblist work;\n",
+        )) + concat!(
+            "primitive u1(out, a); output out; input a; table 0 : 0; endtable endprimitive\n",
+            "interface itf; endinterface\nprogram prog; endprogram\n",
+        )),
+    ));
+    // A configuration a use clause binds instances to is not a selection.
+    let design = resolve(
+        &(configuration(concat!(
+            "  cell leaf use other;\n",
+            "  cell leaf use work.other:config;\n",
+            "  instance top.a use other;\n",
+            "  instance top.a use work.other:config;\n",
+        )) + OTHER),
+    );
+    clean(&design);
+    let bound: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "other")
+        .collect();
+    assert_eq!(
+        bound.len(),
+        4,
+        "each use clause names `other` once: {design}"
+    );
+    assert!(
+        bound.iter().all(|reference| matches!(reference.target, Some(Target::Symbol(symbol)) if matches!(
+            design.symbol(symbol).kind,
+            SymbolKind::Element(found) if design.element_by_id(found).kind == ElementKind::Config
+        ))),
+        "a name `other` of a use clause does not resolve to the configuration: {design}"
+    );
+    // A configuration of the same name does not hide the cell selected.
+    let shared = resolve(concat!(
+        "config cfg;\n  design top;\n  cell leaf liblist work;\nendconfig\n",
+        "config leaf; design top; endconfig\n",
+        "module top; endmodule\nmodule leaf; endmodule\n",
+    ));
+    clean(&shared);
+    assert!(
+        matches!(target(&shared, "leaf"), Target::Symbol(symbol) if matches!(
+            shared.symbol(symbol).kind,
+            SymbolKind::Element(found) if shared.element_by_id(found).kind == ElementKind::Module
+        )),
+        "the cell clause selects module `leaf`, not the configuration: {shared}"
+    );
+}
+
+#[test]
 fn an_instance_clause_starts_at_a_cell_of_the_design_statement() {
     clean(&resolve(&configuration(concat!(
         "  instance top.a liblist work;\n",
