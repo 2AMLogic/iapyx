@@ -589,4 +589,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    CORPUS.TIMED_PROCESS.install_cancellation_handlers()
     sys.exit(main())

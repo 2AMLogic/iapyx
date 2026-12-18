@@ -2,11 +2,23 @@
 runs it refuses, the table it validates and the rows it prints."""
 
 import json
+import os
+import signal
 import tomllib
 import unittest
 from pathlib import Path
 
-from support import ROOT_BENCHMARKS, BenchCase, design, digest_of, gate, load_script, recorded
+from support import (
+    ROOT_BENCHMARKS,
+    SCRIPT,
+    BenchCase,
+    design,
+    digest_of,
+    gate,
+    load_script,
+    recorded,
+)
+from testsupport import assert_cli_cancellation
 
 
 class Spans(BenchCase):
@@ -127,6 +139,21 @@ class Spans(BenchCase):
         self.assertAlmostEqual(record["end_to_end"]["median"], record["compile"] + record["wall"]["median"], places=3)
         self.assertGreaterEqual(record["serial"]["median"], record["wall"]["median"])
         self.assertEqual(record["checksum"], digest_of(4))
+
+    def test_external_cancellation_stops_all_parallel_simulators(self):
+        path = self.fetched(design())
+        environment = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("IAPYX_CORPUS_", "IAPYX_BENCH_"))
+        }
+        environment.update(IAPYX_CORPUS_HOME=str(self.home), IAPYX_CORPUS_SIM_BIN=str(self.sims))
+        assert_cli_cancellation(
+            self, SCRIPT, [
+                "run", "regression", "--manifest", str(path), "--benchmarks", str(self.table),
+                "--sim", "icarus", "--tests", "4", "--jobs", "2", "--repeat", "1",
+                "--warmup", "0", "--timeout", "30",
+            ], environment, self.sims, signal.SIGTERM, seeds=(1, 2),
+        )
 
     def test_the_regression_takes_its_test_count_from_the_benchmark(self):
         path = self.fetched(design())
