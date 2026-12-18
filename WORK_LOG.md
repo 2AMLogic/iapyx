@@ -10,6 +10,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-18
+
+- **PR #360**: fix(elab): print X or Z for a value with some unknown bits
+- **Issue #356** (closed): elab: the probe prints x for a value with some unknown bits where both references print X
+- **PR #361**: fix(typing): give a size cast the signedness of its operand
+- **Issue #355** (closed): typing: a size cast is typed unsigned, so a constant function reads a size cast of a signed operand as unsigned
+- **PR #354**: fix(elab): report a string operand of bit-vector queries as an error
+- **Issue #348** (closed): A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function
+- **PR #344**: feat(typing): read a replication in an assignment pattern
+- **PR #352**: fix(elab): ignore a zero-count replication inside a concatenation
+- **Issue #346** (closed): A zero-count replication inside a concatenation with other operands is rejected
+
 ### 2026-12-17
 
 - **PR #343**: feat(elab): evaluate $countbits in constant expressions
