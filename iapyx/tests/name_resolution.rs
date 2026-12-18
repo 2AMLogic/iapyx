@@ -6670,6 +6670,84 @@ fn an_override_value_does_not_pass_through_an_instance_the_configuration_binds()
 }
 
 #[test]
+fn a_top_qualified_override_value_does_not_pass_through_a_bound_instance() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); mid m(); endmodule\n",
+        "module mid; leaf b(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use empty; cell leaf use leaf.W(top.s.SIZE); endconfig\n",
+    );
+    for value in ["top.s.SIZE", "$root.top.s.SIZE"] {
+        an_error_at(
+            &program.replace("top.s.SIZE", value),
+            6,
+            value,
+            &["passes through the instance `s`"],
+        );
+    }
+    // A cell clause binds the instance alike, and an instance clause can
+    // carry the value.
+    let by_cell = program.replace("instance top.s use empty;", "cell sized use empty;");
+    an_error_at(
+        &by_cell,
+        6,
+        "top.s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    let by_instance = program.replace(
+        "cell leaf use leaf.W(top.s.SIZE)",
+        "instance top.a use .W(top.s.SIZE)",
+    );
+    an_error_at(
+        &by_instance,
+        6,
+        "top.s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    // Without the binding, the declared hierarchy is read.
+    clean(&resolve(&program.replace(" instance top.s use empty;", "")));
+}
+
+#[test]
+fn a_cell_override_reads_generate_blocks_only_of_instances_below_the_design() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); mid #(.EN(0)) m(); endmodule\n",
+        "module mid #(parameter EN=0) (); if (EN) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module unrelated; mid #(.EN(1)) u(); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    // The block is enabled only in an instance outside the design.
+    clean(&resolve(program));
+    // Enabled below the design, the same declaration is read.
+    error_at(
+        &program.replace("#(.EN(0)) m", "#(.EN(1)) m"),
+        5,
+        "SIZE)",
+        &["is a variable", "generate block `g`"],
+    );
+    // Two differently parameterized instances of one module: the enabled one counts.
+    let both = program.replace(
+        "mid #(.EN(0)) m();",
+        "mid #(.EN(0)) m(); mid #(.EN(1)) n();",
+    );
+    error_at(&both, 5, "SIZE)", &["is a variable", "generate block `g`"]);
+}
+
+#[test]
+fn an_instance_clause_that_keeps_the_declared_definition_binds_nothing() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use sized; instance top.a use .W(s.SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+}
+
+#[test]
 fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
     let program = concat!(
         "parameter UNIT_IDX = 1;\n",

@@ -963,31 +963,73 @@ struct Selection {
 struct Rebound {
     /// Cells a cell clause binds to another cell.
     cells: BTreeSet<ElementId>,
-    /// Names of instances an instance clause binds to another cell. An
-    /// instance clause names a path, and only its last name is kept.
+    /// Names of instances an instance clause binds to a cell other than the
+    /// one declared. An instance clause names a path, and only its last name
+    /// is kept.
     instances: BTreeSet<String>,
+    /// The design tops by name, where a hierarchical identifier starts.
+    tops: BTreeMap<String, ElementId>,
 }
 
-impl ConfigBindings {
-    fn rebound(&self) -> Rebound {
-        fn collect(rule: &InstanceRules, name: Option<&str>, found: &mut BTreeSet<String>) {
-            if let Some(name) = name.filter(|_| rule.selected && rule.bound.is_some()) {
-                found.insert(name.to_owned());
+impl Builder {
+    /// What `bindings` changes, compared with the declared hierarchy below
+    /// `tops` (§33.4.1). A clause that names the definition an instance
+    /// already has changes nothing.
+    fn rebound_of(&self, tops: &[ElementId], bindings: &ConfigBindings) -> Rebound {
+        fn collect(
+            this: &Builder,
+            declared: Option<ElementId>,
+            rule: &InstanceRules,
+            name: Option<&str>,
+            found: &mut BTreeSet<String>,
+        ) {
+            let mut effective = declared;
+            if rule.selected {
+                if let (Some(name), Some(bound)) = (name, rule.bound) {
+                    if declared != Some(bound) {
+                        found.insert(name.to_owned());
+                    }
+                }
+                effective = rule.bound.or(declared);
             }
             for (name, child) in &rule.children {
-                collect(child, Some(name), found);
+                // An instance written directly in the element; any other
+                // path is not known to keep its definition.
+                let child_declared = effective.and_then(|element| {
+                    let symbol = this.scopes[this.elements[element].scope]
+                        .symbols
+                        .get(name)?;
+                    match this.symbols[*symbol].kind {
+                        SymbolKind::Instance {
+                            target: Some(target),
+                            gate: false,
+                        } => Some(target),
+                        _ => None,
+                    }
+                });
+                collect(this, child_declared, child, Some(name), found);
             }
         }
         let mut instances = BTreeSet::new();
-        collect(&self.instances, None, &mut instances);
+        for (name, child) in &bindings.instances.children {
+            let top = tops
+                .iter()
+                .copied()
+                .find(|&top| self.elements[top].name == *name);
+            collect(self, top, child, Some(name), &mut instances);
+        }
         Rebound {
-            cells: self
+            cells: bindings
                 .cells
                 .iter()
                 .filter(|(declared, bound)| declared != bound)
                 .map(|(&declared, _)| declared)
                 .collect(),
             instances,
+            tops: tops
+                .iter()
+                .map(|&top| (self.elements[top].name.clone(), top))
+                .collect(),
         }
     }
 }
@@ -3672,7 +3714,7 @@ impl Builder {
         }
         // Names in override values are read once every clause is known: the
         // definition an instance has depends on all of them (§33.4.1).
-        let rebound = std::rc::Rc::new(bindings.rebound());
+        let rebound = std::rc::Rc::new(self.rebound_of(&tops, &bindings));
         for (bound, mut selected, use_clause) in instance_overrides {
             selected.rebound = rebound.clone();
             self.config_overrides(bound, selected, &use_clause, file, scope);
@@ -4054,10 +4096,9 @@ impl Builder {
         let hierarchical = |node: &SyntaxNode| {
             let parsed = path::parse(node);
             parsed.segments.len() > 1
-                && parsed
-                    .segments
-                    .first()
-                    .is_some_and(|first| !first.system && first.keyword.is_none())
+                && parsed.segments.first().is_some_and(|first| {
+                    (!first.system || first.text == "$root") && first.keyword.is_none()
+                })
         };
         if let Some(node) = paths.first().filter(|node| alone && hierarchical(node)) {
             self.config_path(scope, selected, file, node);
@@ -4272,10 +4313,43 @@ impl Builder {
             return None;
         }
         let (_, through) = parsed.segments.split_last()?;
-        let first = through.first()?;
-        let mut symbol = std::iter::successors(Some(read_in), |&id| self.scopes[id].parent)
-            .find_map(|id| self.scopes[id].symbols.get(&first.text).copied())?;
-        for (index, segment) in through.iter().enumerate() {
+        let root = through
+            .first()
+            .is_some_and(|segment| segment.system && segment.text == "$root");
+        let names = &through[usize::from(root)..];
+        let first = names.first()?;
+        let lexical = if root {
+            None
+        } else {
+            std::iter::successors(Some(read_in), |&id| self.scopes[id].parent)
+                .find_map(|id| self.scopes[id].symbols.get(&first.text).copied())
+        };
+        let Some(mut symbol) = lexical else {
+            // A name no scope declares starts at a design top
+            // (`top.s.SIZE`, `$root.top.s.SIZE`).
+            let mut element = *rebound.tops.get(&first.text)?;
+            if rebound.instances.contains(&first.text) || rebound.cells.contains(&element) {
+                return Some(first.text.clone());
+            }
+            for segment in &names[1..] {
+                let symbol = *self.scopes[self.elements[element].scope]
+                    .symbols
+                    .get(&segment.text)?;
+                let SymbolKind::Instance {
+                    target: Some(target),
+                    gate: false,
+                } = self.symbols[symbol].kind
+                else {
+                    return None;
+                };
+                if rebound.instances.contains(&segment.text) || rebound.cells.contains(&target) {
+                    return Some(segment.text.clone());
+                }
+                element = target;
+            }
+            return None;
+        };
+        for (index, segment) in names.iter().enumerate() {
             let SymbolKind::Instance {
                 target: Some(target),
                 gate: false,
@@ -4286,7 +4360,7 @@ impl Builder {
             if rebound.instances.contains(&segment.text) || rebound.cells.contains(&target) {
                 return Some(segment.text.clone());
             }
-            let next = parsed.segments.get(index + 1)?;
+            let next = names.get(index + 1).or_else(|| parsed.segments.last())?;
             symbol = *self.scopes[self.elements[target].scope]
                 .symbols
                 .get(&next.text)?;
@@ -4407,14 +4481,26 @@ impl Builder {
         }
     }
 
-    /// Whether `scope`, written in `owner`, is elaborated in an instance of
-    /// it: a generate block no conditional or case took, or a loop that
-    /// runs no iteration, has no instance in the static instance tree
+    /// Whether `scope`, written in `owner`, is elaborated: in `instance`
+    /// when the walk follows the static instance tree, else in any instance
+    /// of `owner`. A generate block no conditional or case took, or a loop
+    /// that runs no iteration, has no instance in the static instance tree
     /// (IEEE 1800 clause 27). An element no instance of the tree is of, as
     /// one only a configuration binds, has nothing to tell its scopes apart.
-    fn generate_scope_active(&self, owner: ElementId, scope: ScopeId) -> bool {
+    fn generate_scope_active(
+        &self,
+        owner: ElementId,
+        scope: ScopeId,
+        instance: Option<InstanceId>,
+    ) -> bool {
         let root = self.elements[owner].scope;
-        scope == root || self.sites_of[root].is_empty() || !self.sites_of[scope].is_empty()
+        if scope == root {
+            return true;
+        }
+        match instance {
+            Some(instance) => self.sites_of[scope].contains(&instance),
+            None => self.sites_of[root].is_empty() || !self.sites_of[scope].is_empty(),
+        }
     }
 
     /// The declaring scopes of instances of `cell` below the design tops,
@@ -4434,11 +4520,17 @@ impl Builder {
         let mut pending = Vec::new();
         for &top in tops {
             let path = bindings.instances.children.get(&self.elements[top].name);
-            pending.push((top, path, true));
+            // The static instance tree holds the top when nothing else
+            // instantiates it; the walk then follows the instances of the
+            // tree, which tell apart differently elaborated generate blocks.
+            let instance = self.instances.iter().position(|instance| {
+                instance.parent == Some(ROOT) && instance.element == Some(top)
+            });
+            pending.push((top, path, true, instance));
         }
         let mut parents = Vec::new();
         let mut instantiated = false;
-        while let Some((declared, path, active)) = pending.pop() {
+        while let Some((declared, path, active, instance)) = pending.pop() {
             let owner = if active {
                 bindings.effective(declared, path)
             } else {
@@ -4447,12 +4539,12 @@ impl Builder {
             if owner != declared {
                 // Remember instances removed by an ancestor binding. An
                 // override with every instance excluded has no value to read.
-                pending.push((declared, None, false));
+                pending.push((declared, None, false, instance));
             }
-            if path.is_none() && !seen.insert((owner, active)) {
+            if path.is_none() && !seen.insert((owner, active, instance)) {
                 continue;
             }
-            for symbol in &self.symbols {
+            for (id, symbol) in self.symbols.iter().enumerate() {
                 let SymbolKind::Instance {
                     target: Some(target),
                     gate: false,
@@ -4465,7 +4557,7 @@ impl Builder {
                 }
                 // An instance in a generate scope no instance of its element
                 // elaborates does not exist, nor do the instances below it.
-                if !self.generate_scope_active(owner, symbol.scope) {
+                if !self.generate_scope_active(owner, symbol.scope, instance) {
                     continue;
                 }
                 // Instance paths name instances directly in their element.
@@ -4478,7 +4570,12 @@ impl Builder {
                         parents.push(symbol.scope);
                     }
                 }
-                pending.push((target, child, active));
+                // Below an instance bound to another definition the tree no
+                // longer describes the walk.
+                let below = instance
+                    .filter(|_| owner == declared)
+                    .and_then(|parent| self.instance_children.get(&(parent, id)).copied());
+                pending.push((target, child, active, below));
             }
         }
         parents.sort_unstable_by_key(|&scope| (self.element_of(scope), scope));
