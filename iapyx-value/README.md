@@ -48,6 +48,11 @@ those widths and the expression's signedness. The rules the operators follow:
 - A conditional with an unknown condition merges its branches bit by bit,
   differing bits becoming `x` (§5.1.9).
 - An out-of-range part select reads `x`.
+- A real converted to an integral value ([`Vec4::from_real`]) rounds half
+  away from zero and is written in two's complement at any width, so a
+  negative value is sign extended and a value beyond 128 bits keeps every
+  bit (§4.8.2, §5.4.1). A NaN or an infinity names no integer: `x`, or `0`
+  as a two-state type takes it (IEEE 1800 §6.11.2).
 
 Where the standards leave a detail open, the crate follows both reference
 simulators and says so in the code: the self-determined width of `a ** b` is

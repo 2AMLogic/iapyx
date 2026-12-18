@@ -49,7 +49,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
 | 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
+| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
 | 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references` |
@@ -64,7 +64,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration`, `incompatible_assignment` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand; a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator` |
+| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand; a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`, `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`, `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`, `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
 | 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -885,10 +885,47 @@ Verilator alone in
 and `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`
 checks the same forms against the standard. Measured on 2026-12-18.
 
+### A real converted to an integral value
+
+IEEE 1364-2005 §4.8.2 rounds a real converted to an integer to the nearest
+integer, away from zero at a half, and §5.4.1 writes that integer in the
+target's width in two's complement; a size cast does the same in the cast's
+width (IEEE 1800-2017 §6.24.1). A negative real is extended with ones above
+bit 127 as below it, and a real beyond 128 bits keeps every bit of the
+integer it rounds to. For `localparam real R = -2.5;`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `200'(-2.5)` and `200'(R)` | refuses the size cast: `Cast base expression must be a vector type.` | `fffffffffffffffffffffffffffffffffffffffffffffffffd`, which is -3 |
+| `localparam [199:0] A = -2.5;` | the same bits | the same bits |
+| `200'(2.0**128)` | refuses the size cast | `00000000000000000100000000000000000000000000000000` |
+| `localparam [199:0] D = 2.0**128;` | the same bits | the same bits |
+| `200'(1e40)` | refuses the size cast | `00000000000000001d6329f1c35ca500000000000000000000` |
+| `localparam [199:0] F = 1e40;` | the same bits | the same bits |
+| `localparam [199:0] G = 1.0/0.0;` | `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` | `00000000000000000000000000000000000000000000000000` |
+| `localparam bit [199:0] H = 1.0/0.0;` | `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` | `00000000000000000000000000000000000000000000000000` |
+
+Icarus Verilog 13.0 refuses a size cast whose operand is a real, so a cast
+is compared with Verilator 5.054 alone; for the same real given to a
+parameter of the same width it prints the bits Verilator 5.054 prints, and
+both are compared there. For a NaN or an infinity the two references part
+ways. A NaN and an infinity name no integer to round to, so a four-state
+value is `x`, as Icarus Verilog 13.0 gives it, and a two-state type holds no
+`x` (IEEE 1800-2017 §6.11.2) and takes `0`, as Verilator 5.054 gives it.
+The standard decides, and this crate reads both so. The 88 cases of
+`tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`
+are 82 comparisons with Verilator 5.054 and 41 with Icarus Verilog 13.0,
+and `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`,
+`tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`
+and `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`
+check the same forms against the standard. Measured on 2026-12-18.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
 stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
+size cast of a real operand (`Cast base expression must be a vector
+type.`), a
 select after a concatenation or a replication, whose bracket it reports as
 a syntax error, a
 member of a struct parameter in a constant expression, the dimension
@@ -931,6 +968,11 @@ element of a multidimensional array that a variable index names, so a
   against this record, so an added case fails the test until the record is
   made again. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
+- On 2026-12-18, the 88 cases of `reals_converted_to_wide_values_match_the_references`,
+  a real converted to an integral value, made 123 comparisons with zero
+  mismatches: 82 with Verilator 5.054 and 41 with Icarus Verilog 13.0, which
+  refuses a size cast of a real and prints `x` where a two-state parameter
+  takes `0`.
 
 ## Out of the table
 
