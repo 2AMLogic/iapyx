@@ -52,10 +52,13 @@
 //! instantiation, and refuses an instance name that clashes with a name of
 //! the target. Where it differs from the standard, in
 //! `bind_disagreements_with_verilator_follow_the_standard`, the resolver
-//! follows the standard. Verilator refuses the forms that name target
-//! instances, `Unsupported: Bind with instance list` and a syntax error for
-//! a hierarchical identifier, and a directive in a program or a package as
-//! a syntax error; those the rule tests of `name_resolution.rs` cover.
+//! follows the standard. Of a directive that names its target by an
+//! instance it reads nothing: it accepts `bind c1 sub s(a)` and says
+//! nothing of the names, it refuses a list of target instances with
+//! `Unsupported: Bind with instance list` and a hierarchical identifier
+//! with a syntax error, and a directive in a program or a package is a
+//! syntax error to it; those the rule tests of `name_resolution.rs` cover
+//! and these programs hold it to what it says.
 //!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
@@ -3232,6 +3235,28 @@ fn bind_directives_agree_with_verilator() {
                 ours: &[],
             },
             Port {
+                name: "a_program_bound_into_one_instance",
+                program: concat!(
+                    "program fpu_props(input a, b, c); initial $display(\"hi\"); endprogram\n",
+                    "module cpu; logic a, b, c; endmodule\n",
+                    "module top; cpu cpu1(), cpu2();\n",
+                    "  bind cpu1 fpu_props fpu_rules_1(a, b, c);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_checker_bound_into_one_instance",
+                program: concat!(
+                    "checker c(logic a); a1: assert #0 (a == 0); endchecker\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c0(), c1(); bind c0 c ck(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
                 name: "two_instances_and_a_directive_before_its_target",
                 program: concat!(
                     "bind cpu sub s1(a), s2(a);\n",
@@ -3339,7 +3364,17 @@ fn bind_directives_agree_with_verilator() {
 /// or a checker (Syntax 23-9). Verilator 5.054 reads a declaration of
 /// `$unit` in a bind, a program and a package as a target scope, a module
 /// bound into an interface, and says nothing of a target scope that is not
-/// declared or that names a variable; the resolver reports each.
+/// declared or that names a variable; the resolver reports each. A
+/// directive that names target instances, "the bind_instantiation is only
+/// inserted into the specified instances of the target scope" and "all
+/// actual ports and parameters in the bind_instantiation refer to objects
+/// from the viewpoint of the bind_target_instance"; Verilator 5.054 refuses
+/// the list with `Unsupported: Bind with instance list` and a hierarchical
+/// identifier with a syntax error, and of the second form, `bind c1 sub
+/// s(a)`, it reads nothing at all: it accepts a target instance that is
+/// not declared or that names a variable, a name of the instantiation the
+/// instance does not declare, and an instance name that clashes there. The
+/// resolver follows the standard.
 #[test]
 fn bind_disagreements_with_verilator_follow_the_standard() {
     check_ports(
@@ -3389,10 +3424,12 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                     "bind nosuch sub s(a);\n",
                 ),
                 verilator: "",
-                ours: &["`nosuch` is not declared: a bind target scope shall be a module or an interface"],
+                ours: &[
+                    "`nosuch` is not declared: a bind shall name a target scope, a module or an interface, or a target instance",
+                ],
             },
             Port {
-                name: "a_variable_named_as_the_target_scope",
+                name: "a_variable_of_the_compilation_unit_named_as_the_target",
                 program: concat!(
                     "module sub(input x); endmodule\n",
                     "logic v;\n",
@@ -3400,7 +3437,7 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                     "bind v sub s(1);\n",
                 ),
                 verilator: "",
-                ours: &["`v` is a variable, not a module or an interface"],
+                ours: &["`v` is declared in the compilation unit"],
             },
             Port {
                 name: "a_module_bound_into_an_interface",
@@ -3412,6 +3449,77 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`sub` is a module: a bind into an interface shall instantiate an interface or a checker"],
+            },
+            Port {
+                name: "a_list_of_target_instances",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind cpu: c1, c2 sub s(a); endmodule\n",
+                ),
+                verilator: "Unsupported: Bind with instance list",
+                ours: &[],
+            },
+            Port {
+                name: "a_target_instance_named_by_a_hierarchical_identifier",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); endmodule\n",
+                    "bind $root.top.c1 sub s(a);\n",
+                ),
+                verilator: "syntax error",
+                ours: &[],
+            },
+            Port {
+                name: "a_target_instance_that_is_not_declared",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c9 sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`c9` is not declared: a bind shall name a target scope, a module or an interface, or a target instance"],
+            },
+            Port {
+                name: "a_target_instance_that_names_a_variable",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); logic q; bind q sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`q` is a variable, not an instance of a module or an interface"],
+            },
+            Port {
+                name: "a_name_of_the_scope_of_the_directive_in_a_bind_into_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c1(), c2(); logic q; bind c1 sub s(q); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+            },
+            Port {
+                name: "an_instance_name_that_clashes_in_the_target_of_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; logic s; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c1 sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`s` clashes with a variable in the module name space of `cpu`"],
+            },
+            Port {
+                name: "a_port_the_bound_element_does_not_declare_into_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c1 sub s(.y(a)); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["port `y` is not declared by `sub`"],
             },
         ],
     );

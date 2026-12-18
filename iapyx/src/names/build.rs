@@ -61,16 +61,56 @@ pub(super) struct PortSlot {
 }
 
 /// How the third pass reads a `bind` directive (IEEE 1800 §23.11).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum BindForm {
-    /// The directive names a target scope: its instances go into every
-    /// instance of that element.
-    Target(ElementId),
-    /// A form the resolver does not read yet, or a place the standard does
-    /// not allow the directive; the directive's message is reported there.
+    /// The directive is not read yet.
     Unread,
-    /// The target is reported where it is named; nothing else is read.
+    /// `bind scope instantiation ;` names a target scope: its instances go
+    /// into every instance of that element.
+    Scope(ElementId),
+    /// `bind scope : instance, ... instantiation ;`, with the target scope,
+    /// and `bind instance instantiation ;`, without: the instances of the
+    /// instantiation go into the instances the directive names and no
+    /// others. What each name denotes is read once the instance tree
+    /// stands.
+    Instances {
+        scope: Option<ElementId>,
+        targets: Vec<BindTarget>,
+    },
+    /// The directive is written where the standard does not allow it, or
+    /// names a target scope that is not a module or an interface: reported
+    /// where it is written or named, and nothing else is read.
     Rejected,
+}
+
+/// The instances of one element that a `bind` directive binds into (IEEE
+/// 1800 §23.11).
+pub(super) type BoundInstances = (ElementId, Vec<InstanceId>);
+
+/// The instances a `bind` directive binds into, by the element they
+/// instantiate.
+pub(super) type Placed = Vec<BoundInstances>;
+
+/// A `bind_target_instance` of a directive, and what it named once the
+/// instance tree stands.
+#[derive(Clone, Debug)]
+pub(super) struct BindTarget {
+    pub node: SyntaxNode,
+    pub reference: Option<Reference>,
+}
+
+/// What names of a `bind` directive are being read (IEEE 1800 §23.11). Its
+/// names do not see the declarations of the compilation unit, and the
+/// order of declarations does not apply to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InBind {
+    None,
+    /// The ports and the parameters of the instantiation, which refer to
+    /// objects from the viewpoint of the target: read in the target scope,
+    /// at the end of it, so a wildcard import is not made locally visible.
+    Target,
+    /// A target instance, which is read where the directive is written.
+    Instance,
 }
 
 /// A `bind` directive, with the scope it is written in and how it is read.
@@ -79,7 +119,9 @@ pub(super) struct PendingBind {
     pub file: FileId,
     pub node: SyntaxNode,
     pub form: BindForm,
-    pub message: Option<String>,
+    /// The instances the directive binds into, by the element they
+    /// instantiate, once they are placed.
+    pub placed: Placed,
 }
 
 pub(crate) struct Builder {
@@ -156,13 +198,17 @@ pub(crate) struct Builder {
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
     /// The instances a `bind` directive declares in the scope of its
-    /// target, which the elaboration plan does not repeat.
+    /// target, which the elaboration plan does not repeat and the walk of
+    /// the instance tree does not instantiate: each is placed by its
+    /// directive, under the instances it is bound into.
     pub(super) bound: BTreeSet<SymbolId>,
-    /// Whether names are being read inside a `bind` directive (IEEE 1800
-    /// §23.11): in the scope of its target, at the end of it, so the order
-    /// of declarations does not apply and a wildcard import is not made
-    /// locally visible; and the declarations of `$unit` are not seen.
-    pub(super) reading_bind: bool,
+    /// What names of a `bind` directive are being read (IEEE 1800 §23.11).
+    pub(super) in_bind: InBind,
+    /// The instances a directive that names target instances is bound
+    /// into, with the element they instantiate: while its instantiation is
+    /// read, a name is read in those instances of that element and in no
+    /// other (§23.11).
+    pub(super) bind_sites: Option<BoundInstances>,
     /// The scope the name of an instantiated checker is read in, when it
     /// is not the scope of the connections: where a `bind` directive is
     /// written, while its connections are read in its target (§17.3,
@@ -234,7 +280,8 @@ impl Builder {
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeSet::new(),
-            reading_bind: false,
+            in_bind: InBind::None,
+            bind_sites: None,
             checker_scope: None,
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
@@ -1144,7 +1191,7 @@ impl Builder {
                 file,
                 node,
                 form: BindForm::Unread,
-                message: None,
+                placed: Vec::new(),
             }),
             Item::Assign(_)
             | Item::Defparam(_)

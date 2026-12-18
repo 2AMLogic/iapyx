@@ -17,7 +17,10 @@ use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
-use super::build::{BindForm, Builder, PendingTarget, PendingType};
+use super::build::{
+    BindForm, BindTarget, BoundInstances, Builder, InBind, PendingTarget, PendingType, Placed,
+};
+use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
 use super::symbol::{
     Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
@@ -880,6 +883,19 @@ fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
         })
 }
 
+/// Why a name that a `bind` directive writes for its target and that
+/// nothing declares does not resolve (IEEE 1800 §23.11).
+const BIND_TARGET: &str = "a bind shall name a target scope, a module or an interface, or a target instance, an instance of a module or an interface visible from the directive (§23.11)";
+
+/// `a` or `an`, for a kind named without its article.
+fn article(kind: &str) -> String {
+    if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        format!("an {kind}")
+    } else {
+        format!("a {kind}")
+    }
+}
+
 fn join(names: &[&str]) -> String {
     match names.len() {
         0 => String::new(),
@@ -1038,7 +1054,7 @@ impl Builder {
             scopes: &self.scopes,
             elements: &self.elements,
             symbols: &self.symbols,
-            hide_unit: self.reading_bind,
+            hide_unit: self.in_bind != InBind::None,
         }
     }
 
@@ -1097,12 +1113,15 @@ impl Builder {
         }
         self.check_port_dimensions();
         self.resolve_type_members();
-        self.declare_bound_instances();
+        self.classify_binds();
         self.resolve_targets();
+        self.check_method_lifetimes();
+        // The tree of the design stands before the instances the `bind`
+        // directives declare are placed in it: a directive may name, as
+        // the instance it binds into, any instance of the design (§23.11).
+        self.build_instances();
         self.check_nested_binds();
         self.check_recursion();
-        self.check_method_lifetimes();
-        self.build_instances();
         for scope in other {
             self.resolve_names(scope);
         }
@@ -1584,9 +1603,10 @@ impl Builder {
     /// in the port list of a module header, whose names bind to the
     /// declarations of the body wherever those are written (§23.2.2.1),
     /// and in a `bind` directive, whose names are read at the end of its
-    /// target scope (§23.11).
+    /// target scope and whose target instance may be declared after it
+    /// (§23.11).
     fn used(&self, file: FileId, node: &SyntaxNode) -> Option<Use> {
-        (!self.binding_ports && !self.reading_bind).then(|| Use::at(file, node))
+        (!self.binding_ports && self.in_bind == InBind::None).then(|| Use::at(file, node))
     }
 
     /// The diagnostic of a name used before its declaration: what is
@@ -1615,10 +1635,12 @@ impl Builder {
         let range = node.text_range();
         match miss {
             Miss::NotFound => {
-                let message = if !self.reading_bind {
+                let message = if self.in_bind == InBind::None {
                     format!(
                         "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
                     )
+                } else if self.in_bind == InBind::Instance {
+                    format!("`{name}` is not declared: {BIND_TARGET}")
                 } else if self.scopes[self.unit].symbols.contains_key(name) {
                     format!(
                         "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"
@@ -2165,74 +2187,82 @@ impl Builder {
     fn resolve_targets(&mut self) {
         let targets = std::mem::take(&mut self.targets);
         for pending in targets {
-            let file = self.symbols[pending.symbol].file;
-            let Some(name) = path::identifier(&pending.node) else {
-                continue;
+            self.resolve_target(pending);
+        }
+    }
+
+    /// What one instantiation instantiates: the element, or the element of
+    /// the checker; `None` when that is reported where the name is written.
+    fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
+        let file = self.symbols[pending.symbol].file;
+        let name = path::identifier(&pending.node)?;
+        let node = pending.node.clone();
+        let mut element = None;
+        if let Some(&symbol) = self.definitions.get(&name) {
+            let SymbolKind::Element(named) = self.symbols[symbol].kind else {
+                unreachable!("a definition is a design element")
             };
-            let node = pending.node.clone();
-            if let Some(&symbol) = self.definitions.get(&name) {
-                let SymbolKind::Element(element) = self.symbols[symbol].kind else {
-                    unreachable!("a definition is a design element")
-                };
-                if self.elements[element].kind.is_instantiated()
-                    || self.elements[element].kind == ElementKind::Primitive
-                {
-                    if self.written_in_a_checker(pending.scope) {
-                        let what = self.elements[element].kind.with_article();
-                        self.error(
-                            file,
-                            node.text_range(),
-                            format!(
-                                "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
-                            ),
-                        );
-                    } else {
-                        self.symbols[pending.symbol].kind = SymbolKind::Instance {
-                            target: Some(element),
-                            gate: false,
-                        };
-                    }
-                    self.references.push(Reference {
-                        node: pending.node,
-                        scope: pending.scope,
-                        file,
-                        target: Some(Target::Symbol(symbol)),
-                        instance: None,
-                        sites: Vec::new(),
-                    });
-                } else {
-                    let what = self.elements[element].kind.with_article();
+            if self.elements[named].kind.is_instantiated()
+                || self.elements[named].kind == ElementKind::Primitive
+            {
+                if self.written_in_a_checker(pending.scope) {
+                    let what = self.elements[named].kind.with_article();
                     self.error(
                         file,
                         node.text_range(),
-                        format!("`{name}` is {what} and cannot be instantiated"),
+                        format!(
+                            "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
+                        ),
                     );
+                } else {
+                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                        target: Some(named),
+                        gate: false,
+                    };
+                    element = Some(named);
                 }
-            } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
-                // A checker is named where the instance is written, as any
-                // other name is (§17.3), and its instance is not in the
-                // static instance tree (§23.6).
-                let SymbolKind::Element(target) = self.symbols[declared].kind else {
-                    unreachable!("checker_named returns a design element")
-                };
-                self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
                 self.references.push(Reference {
                     node: pending.node,
                     scope: pending.scope,
                     file,
-                    target: Some(Target::Symbol(declared)),
+                    target: Some(Target::Symbol(symbol)),
                     instance: None,
                     sites: Vec::new(),
                 });
             } else {
+                let what = self.elements[named].kind.with_article();
                 self.error(
                     file,
                     node.text_range(),
-                    format!("unknown module type `{name}`"),
+                    format!("`{name}` is {what} and cannot be instantiated"),
                 );
             }
-            self.typed.push(node);
+        } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
+            // A checker is named where the instance is written, as any
+            // other name is (§17.3), and its instance is not in the
+            // static instance tree (§23.6).
+            let SymbolKind::Element(target) = self.symbols[declared].kind else {
+                unreachable!("checker_named returns a design element")
+            };
+            self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
+            element = Some(target);
+            self.references.push(Reference {
+                node: pending.node,
+                scope: pending.scope,
+                file,
+                target: Some(Target::Symbol(declared)),
+                instance: None,
+                sites: Vec::new(),
+            });
+        } else {
+            self.error(
+                file,
+                node.text_range(),
+                format!("unknown module type `{name}`"),
+            );
         }
+        self.typed.push(node);
+        element
     }
 
     /// The design element, by its symbol, that a checker instantiation
@@ -2271,167 +2301,582 @@ impl Builder {
         }
     }
 
-    /// The instances a `bind` directive of the first form declares (IEEE
-    /// 1800 §23.11). `bind scope instantiation ;` names a target scope,
-    /// which shall be a module or an interface, and the instantiation is
-    /// inserted into every instance of that element, as if it were present
-    /// at the very end of its scope: so each instance of the
-    /// instantiation is declared in that scope, and a name of the module
-    /// name space of the target it clashes with is reported there. An
-    /// interface is bound an interface or a checker only (Syntax 23-9).
-    /// The other ways of naming a target are not read yet: a list of
-    /// instances of the target scope, `bind scope : instance ...`, and the
-    /// second form, `bind instance ...`, which binds into the one instance
-    /// its hierarchical identifier names, and which a name that is both an
-    /// instance and a module names. A target that is neither a module nor
-    /// an interface is reported where it is named.
-    fn declare_bound_instances(&mut self) {
+    /// The names a `bind` directive writes before its instantiation: the
+    /// target scope, a target instance, or the target scope and the
+    /// instances of it that follow the `:` (§23.11).
+    fn bind_names(node: &SyntaxNode) -> Vec<SyntaxNode> {
+        node.children()
+            .take_while(|child| child.kind() != INSTANTIATION)
+            .filter(|child| child.kind() == PATH_EXPR)
+            .collect()
+    }
+
+    /// Says of each `bind` directive what it names (IEEE 1800 §23.11). The
+    /// directive can be specified in a module, an interface or the
+    /// compilation-unit scope; elsewhere it is reported where it is
+    /// written. `bind scope instantiation ;` names a target scope, which
+    /// shall be a module or an interface, reported where it is named when
+    /// it is another design element; its instances go into every instance
+    /// of that element. A simple name that a scope enclosing the directive
+    /// declares as an instance is the second form, `bind instance
+    /// instantiation ;`, and names that instance: "if the second form of
+    /// bind syntax is used and the bind_target_instance identifier resolves
+    /// to both an instance name and a module name, binding shall only occur
+    /// to the specified instance". So is a hierarchical name, `$root`
+    /// included. `bind scope : instance, ... instantiation ;` names
+    /// instances of the target scope. What a target instance denotes is
+    /// read once the instance tree stands ([`Self::place_bound_instances`]).
+    fn classify_binds(&mut self) {
         for bind in 0..self.binds.len() {
-            let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
-            let node = self.binds[bind].node.clone();
+            let scope = self.binds[bind].scope;
             if !self.bind_allowed_in(scope) {
                 self.binds[bind].form = BindForm::Rejected;
                 continue;
             }
-            let mut targets = node
-                .children()
-                .take_while(|child| child.kind() != INSTANTIATION);
-            let Some(first) = targets.next() else {
-                continue;
-            };
-            let listed = targets.next().is_some();
-            let parsed = path::parse(&first);
-            let simple = parsed.segments.len() == 1
-                && parsed.segments[0].selects.is_empty()
-                && !parsed.segments[0].system;
-            let name = parsed.text();
-            if listed || !simple || self.instance_in_scope(scope, &name) {
-                let what = if listed {
-                    "the instances of its target scope"
-                } else {
-                    "a target instance"
-                };
-                self.binds[bind].message = Some(format!(
-                    "a `bind` directive that names {what} is not resolved by name resolution yet"
-                ));
-                continue;
-            }
-            let target = match self.definitions.get(&name).copied() {
-                Some(symbol) => {
-                    let SymbolKind::Element(element) = self.symbols[symbol].kind else {
-                        unreachable!("a definition is a design element")
-                    };
-                    if matches!(
-                        self.elements[element].kind,
-                        ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
-                    ) {
-                        Some(element)
-                    } else {
-                        let what = self.elements[element].kind.with_article();
-                        self.error(
-                            file,
-                            first.text_range(),
-                            format!(
-                                "`{name}` is {what}: a bind target scope shall be a module or an interface (§23.11)"
-                            ),
-                        );
-                        None
-                    }
-                }
-                None => {
-                    let found = lookup(&self.tables(), scope, &name, None)
-                        .ok()
-                        .map(|(symbol, _)| symbol);
-                    let message = match found.map(|symbol| &self.symbols[symbol].kind) {
-                        Some(SymbolKind::Element(element)) => {
-                            let what = self.elements[*element].kind.with_article();
-                            format!("`{name}` is {what}, not a module or an interface: a bind target scope shall be one of them (§23.11)")
-                        }
-                        Some(kind) => format!(
-                            "`{name}` is {}, not a module or an interface: a bind target scope shall be one of them (§23.11)",
-                            kind.as_str()
-                        ),
-                        None => format!(
-                            "`{name}` is not declared: a bind target scope shall be a module or an interface, and a bind target instance an instance visible from the directive (§23.11)"
-                        ),
-                    };
-                    self.error(file, first.text_range(), message);
-                    None
-                }
-            };
-            let Some(element) = target else {
+            let names = Self::bind_names(&self.binds[bind].node);
+            let Some(first) = names.first() else {
                 self.binds[bind].form = BindForm::Rejected;
                 continue;
             };
-            self.binds[bind].form = BindForm::Target(element);
-            let Some(instantiation) = node.child_node(INSTANTIATION) else {
-                continue;
+            let parsed = path::parse(first);
+            let simple = parsed.segments.len() == 1
+                && parsed.segments[0].selects.is_empty()
+                && !parsed.segments[0].system;
+            let targets = |nodes: &[SyntaxNode]| {
+                nodes
+                    .iter()
+                    .map(|node| BindTarget {
+                        node: node.clone(),
+                        reference: None,
+                    })
+                    .collect::<Vec<_>>()
             };
-            let type_node = instantiation.child_node(PATH_EXPR);
-            if self.elements[element].kind == ElementKind::Interface {
-                let named = type_node.as_ref().and_then(|node| {
-                    let named = path::identifier(node)?;
-                    let symbol = self.definitions.get(&named).copied()?;
-                    Some((named, symbol, node.text_range()))
-                });
-                if let Some((named, symbol, range)) = named {
-                    if let SymbolKind::Element(instantiated) = self.symbols[symbol].kind {
-                        if self.elements[instantiated].kind != ElementKind::Interface {
-                            let what = self.elements[instantiated].kind.with_article();
-                            self.error(
-                                file,
-                                range,
-                                format!(
-                                    "`{named}` is {what}: a bind into an interface shall instantiate an interface or a checker (§23.11)"
-                                ),
-                            );
-                        }
+            if let Some((scope_name, listed)) =
+                names.split_first().filter(|(_, rest)| !rest.is_empty())
+            {
+                let scope = self.target_scope(scope, self.binds[bind].file, scope_name);
+                self.binds[bind].form = match scope {
+                    Some(element) => BindForm::Instances {
+                        scope: Some(element),
+                        targets: targets(listed),
+                    },
+                    None => BindForm::Rejected,
+                };
+                continue;
+            }
+            let name = parsed.text();
+            // A design element can only be a target scope.
+            let element = self.definitions.get(&name).copied().or_else(|| {
+                lookup(&self.tables(), scope, &name, None)
+                    .ok()
+                    .map(|(symbol, _)| symbol)
+                    .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+            });
+            if !simple || self.instance_in_scope(scope, &name) || element.is_none() {
+                self.binds[bind].form = BindForm::Instances {
+                    scope: None,
+                    targets: targets(&names),
+                };
+                continue;
+            }
+            self.binds[bind].form = match self.target_scope(scope, self.binds[bind].file, first) {
+                Some(element) => BindForm::Scope(element),
+                None => BindForm::Rejected,
+            };
+        }
+    }
+
+    /// The module or interface `node` names as the target scope of a
+    /// `bind` directive (IEEE 1800 §23.11): "a bind target scope shall be a
+    /// module or an interface". Another design element, another name and a
+    /// name nothing declares are reported where the scope is named.
+    fn target_scope(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<ElementId> {
+        let name = path::parse(node).text();
+        match self.definitions.get(&name).copied() {
+            Some(symbol) => {
+                let SymbolKind::Element(element) = self.symbols[symbol].kind else {
+                    unreachable!("a definition is a design element")
+                };
+                if matches!(
+                    self.elements[element].kind,
+                    ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
+                ) {
+                    Some(element)
+                } else {
+                    let what = self.elements[element].kind.with_article();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!(
+                            "`{name}` is {what}: a bind target scope shall be a module or an interface (§23.11)"
+                        ),
+                    );
+                    None
+                }
+            }
+            None => {
+                let found = lookup(&self.tables(), scope, &name, None)
+                    .ok()
+                    .map(|(symbol, _)| symbol);
+                let message = match found.map(|symbol| &self.symbols[symbol].kind) {
+                    Some(SymbolKind::Element(element)) => {
+                        let what = self.elements[*element].kind.with_article();
+                        format!("`{name}` is {what}, not a module or an interface: a bind target scope shall be one of them (§23.11)")
+                    }
+                    Some(kind) => format!(
+                        "`{name}` is {}, not a module or an interface: a bind target scope shall be one of them (§23.11)",
+                        kind.as_str()
+                    ),
+                    None => format!(
+                        "`{name}` is not declared: a bind target scope shall be a module or an interface, and a bind target instance an instance visible from the directive (§23.11)"
+                    ),
+                };
+                self.error(file, node.text_range(), message);
+                None
+            }
+        }
+    }
+
+    /// Places the instances the `bind` directives declare (IEEE 1800
+    /// §23.11), once the instance tree of the design stands: what a target
+    /// instance names is read from the directive, which needs the instances
+    /// it may name. A directive that names a target scope binds into every
+    /// instance of that element, and one that names target instances into
+    /// those alone. A directive binds where an instance reads it: one
+    /// written in an element that only a directive instantiates is placed
+    /// once the instance it is written in exists, and one that no instance
+    /// reads, as in a generate block that is not elaborated, binds nothing.
+    pub(super) fn place_bound_instances(&mut self, bodies: &BTreeMap<ElementId, ActiveBody>) {
+        let mut waiting: Vec<usize> = (0..self.binds.len()).collect();
+        while !waiting.is_empty() {
+            let before = self.instances.len();
+            let mut rest = Vec::new();
+            for &bind in &waiting {
+                if self
+                    .reference_sites(self.binds[bind].scope, &None)
+                    .is_empty()
+                {
+                    rest.push(bind);
+                } else {
+                    self.place_bound_bind(bind, bodies);
+                }
+            }
+            // A round that places nothing never will.
+            if self.instances.len() == before {
+                break;
+            }
+            waiting = rest;
+        }
+    }
+
+    /// Places the instances of one `bind` directive, under the instances it
+    /// binds into (IEEE 1800 §23.11).
+    fn place_bound_bind(&mut self, bind: usize, bodies: &BTreeMap<ElementId, ActiveBody>) {
+        let bound = self.instances_bound_into(bind);
+        let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) else {
+            self.binds[bind].placed = bound;
+            return;
+        };
+        for (element, parents) in &bound {
+            self.declare_bound_instances(bind, *element, parents, &instantiation, bodies);
+        }
+        self.binds[bind].placed = bound;
+    }
+
+    /// The instances the directive binds into, by the element they
+    /// instantiate (IEEE 1800 §23.11). One that names a target scope binds
+    /// into every instance of that element, unless the name is also an
+    /// instance the upward search finds from the directive, which then is
+    /// the instance bound: "if the second form of bind syntax is used and
+    /// the bind_target_instance identifier resolves to both an instance name
+    /// and a module name, binding shall only occur to the specified
+    /// instance". One that names target instances binds into those of them
+    /// it may bind into.
+    fn instances_bound_into(&mut self, bind: usize) -> Placed {
+        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        match self.binds[bind].form.clone() {
+            BindForm::Unread | BindForm::Rejected => Vec::new(),
+            BindForm::Scope(element) => {
+                let Some(first) = Self::bind_names(&self.binds[bind].node).into_iter().next()
+                else {
+                    return Vec::new();
+                };
+                let before = self.diagnostics.len();
+                let (found, reference) = self.instances_named(scope, file, &first);
+                let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
+                if found.is_empty() {
+                    // The name is the module or the interface alone.
+                    let parents = self
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, instance)| instance.element == Some(element))
+                        .map(|(id, _)| id)
+                        .collect();
+                    return vec![(element, parents)];
+                }
+                self.diagnostics.append(&mut reported);
+                self.binds[bind].form = BindForm::Instances {
+                    scope: None,
+                    targets: vec![BindTarget {
+                        node: first.clone(),
+                        reference,
+                    }],
+                };
+                let valid = self.instances_to_bind(&found, None, file, &first);
+                self.by_element(&valid)
+            }
+            BindForm::Instances {
+                scope: target,
+                ref targets,
+            } => {
+                let mut bound: BTreeMap<ElementId, Vec<InstanceId>> = BTreeMap::new();
+                let mut read = Vec::with_capacity(targets.len());
+                for named in targets {
+                    let (found, reference) = self.instances_named(scope, file, &named.node);
+                    read.push(BindTarget {
+                        node: named.node.clone(),
+                        reference,
+                    });
+                    let valid = self.instances_to_bind(&found, target, file, &named.node);
+                    for (element, instances) in self.by_element(&valid) {
+                        bound.entry(element).or_default().extend(instances);
+                    }
+                }
+                self.binds[bind].form = BindForm::Instances {
+                    scope: target,
+                    targets: read,
+                };
+                bound.into_iter().collect()
+            }
+        }
+    }
+
+    /// Declares each instance of the instantiation of the directive in the
+    /// scope of the target element, as if present at the very end of it,
+    /// and places it under each instance of the element the directive binds
+    /// into (IEEE 1800 §23.11). A name of the module name space of the
+    /// target an instance clashes with is reported at the instance name,
+    /// and an interface is bound an interface or a checker only (Syntax
+    /// 23-9).
+    fn declare_bound_instances(
+        &mut self,
+        bind: usize,
+        element: ElementId,
+        parents: &[InstanceId],
+        instantiation: &SyntaxNode,
+        bodies: &BTreeMap<ElementId, ActiveBody>,
+    ) {
+        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        let body = self.elements[element].scope;
+        let type_node = instantiation.child_node(PATH_EXPR);
+        if self.elements[element].kind == ElementKind::Interface {
+            let named = type_node.as_ref().and_then(|node| {
+                let named = path::identifier(node)?;
+                let symbol = self.definitions.get(&named).copied()?;
+                Some((named, symbol, node.text_range()))
+            });
+            if let Some((named, symbol, range)) = named {
+                if let SymbolKind::Element(instantiated) = self.symbols[symbol].kind {
+                    if self.elements[instantiated].kind != ElementKind::Interface {
+                        let what = self.elements[instantiated].kind.with_article();
+                        self.error(
+                            file,
+                            range,
+                            format!(
+                                "`{named}` is {what}: a bind into an interface shall instantiate an interface or a checker (§23.11)"
+                            ),
+                        );
                     }
                 }
             }
-            let body = self.elements[element].scope;
-            for instance in instantiation.child_nodes(INSTANCE) {
-                let parsed = ast::Instance::from_syntax(instance.clone());
-                let Some(name) = parsed.name().map(str::to_owned) else {
-                    continue;
-                };
-                if let Some(&clash) = self.scopes[body].symbols.get(&name) {
-                    let what = self.symbols[clash].kind.as_str();
-                    let target = self.elements[element].name.as_str();
-                    self.error(
-                        file,
-                        instance
-                            .child_node(NAME)
-                            .map_or_else(|| instance.text_range(), |node| node.text_range()),
-                        format!(
-                            "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
-                        ),
-                    );
-                    continue;
-                }
-                let Some(symbol) = self.declare(
-                    body,
-                    &name,
-                    SymbolKind::Instance {
-                        target: None,
-                        gate: false,
-                    },
-                    instance.clone(),
+        }
+        for instance in instantiation.child_nodes(INSTANCE) {
+            let parsed = ast::Instance::from_syntax(instance.clone());
+            let Some(name) = parsed.name().map(str::to_owned) else {
+                continue;
+            };
+            let at = instance
+                .child_node(NAME)
+                .map_or_else(|| instance.text_range(), |node| node.text_range());
+            if let Some(&clash) = self.scopes[body].symbols.get(&name) {
+                let what = self.symbols[clash].kind.as_str();
+                let target = self.elements[element].name.as_str();
+                self.error(
                     file,
-                ) else {
-                    continue;
-                };
-                self.symbols[symbol].array = parsed.array().is_some();
-                self.bound.insert(symbol);
-                if let Some(node) = &type_node {
-                    self.targets.push(PendingTarget {
-                        scope,
-                        symbol,
-                        node: node.clone(),
-                    });
-                }
+                    at,
+                    format!(
+                        "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
+                    ),
+                );
+                continue;
+            }
+            let Some(symbol) = self.declare(
+                body,
+                &name,
+                SymbolKind::Instance {
+                    target: None,
+                    gate: false,
+                },
+                instance.clone(),
+                file,
+            ) else {
+                continue;
+            };
+            self.symbols[symbol].array = parsed.array().is_some();
+            self.bound.insert(symbol);
+            if let Some(node) = &type_node {
+                self.resolve_target(PendingTarget {
+                    scope,
+                    symbol,
+                    node: node.clone(),
+                });
+            }
+            // A checker instance is not in the static instance tree (§23.6).
+            let SymbolKind::Instance {
+                target: Some(child),
+                gate: false,
+            } = self.symbols[symbol].kind
+            else {
+                continue;
+            };
+            let declaration = Declaration {
+                symbol: Some(symbol),
+                scope: body,
+                name: name.clone(),
+                array: self.symbols[symbol].array,
+            };
+            for &parent in parents {
+                let mut path = self.elements_above(parent);
+                self.instantiate(
+                    child,
+                    declaration.clone(),
+                    parent,
+                    &mut path,
+                    bodies.get(&child),
+                    bodies,
+                );
             }
         }
+    }
+
+    /// Among the instances a directive names, those it can bind into
+    /// (IEEE 1800 §23.11), each reported at `node` when it cannot: "a bind
+    /// target instance shall be an instance of a module or an interface";
+    /// an instance in the list of a directive is an instance of the target
+    /// scope it names; and no instantiation is bound underneath the scope
+    /// of another bind instantiation.
+    fn instances_to_bind(
+        &mut self,
+        found: &[InstanceId],
+        scope: Option<ElementId>,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Vec<InstanceId> {
+        let text = path::parse(node).text();
+        let mut valid = Vec::new();
+        for &instance in found {
+            let Some(element) = self.instances[instance].element else {
+                continue;
+            };
+            let kind = self.elements[element].kind;
+            if !matches!(
+                kind,
+                ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
+            ) {
+                let what = kind.with_article();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{text}` is an instance of {what}: a bind target instance shall be an instance of a module or an interface (§23.11)"
+                    ),
+                );
+                continue;
+            }
+            if let Some(target) = scope.filter(|target| *target != element) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{text}` is an instance of `{}`, not of `{}`, the target scope: an instance in the list of a bind directive shall be an instance of the target scope (§23.11)",
+                        self.elements[element].name, self.elements[target].name
+                    ),
+                );
+                continue;
+            }
+            if self.under_bound(instance) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    "a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)"
+                        .to_owned(),
+                );
+                continue;
+            }
+            valid.push(instance);
+        }
+        valid
+    }
+
+    /// The instances grouped by the element they instantiate.
+    fn by_element(&self, instances: &[InstanceId]) -> Placed {
+        let mut grouped: BTreeMap<ElementId, Vec<InstanceId>> = BTreeMap::new();
+        for &instance in instances {
+            if let Some(element) = self.instances[instance].element {
+                grouped.entry(element).or_default().push(instance);
+            }
+        }
+        grouped.into_iter().collect()
+    }
+
+    /// Whether `instance` is an instance a `bind` directive declares, or is
+    /// underneath one.
+    fn under_bound(&self, mut instance: InstanceId) -> bool {
+        while instance != ROOT {
+            let current = &self.instances[instance];
+            if current
+                .symbol
+                .is_some_and(|symbol| self.bound.contains(&symbol))
+            {
+                return true;
+            }
+            instance = current.parent.unwrap_or(ROOT);
+        }
+        false
+    }
+
+    /// The elements of the instances above `instance`, the top-level one
+    /// first: the path a placement of an instance under it continues.
+    fn elements_above(&self, mut instance: InstanceId) -> Vec<ElementId> {
+        let mut path = Vec::new();
+        while let Some(parent) = self.instances[instance].parent {
+            path.extend(self.instances[parent].element);
+            instance = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// The instances a `bind_target_instance` names (IEEE 1800 §23.11):
+    /// its hierarchical identifier is read where the directive is written,
+    /// in each instance of the element that holds it, as any hierarchical
+    /// name is (§23.6–§23.8), and names an instance. The reference of the
+    /// name is returned for the directive to record. A name that denotes
+    /// something else is reported where it is written, naming the instances
+    /// in which it does when the others name an instance.
+    fn instances_named(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> (Vec<InstanceId>, Option<Reference>) {
+        let parsed = path::parse(node);
+        let text = parsed.text();
+        // A name the parser could not read as a path is its own to report.
+        if parsed.links.len() + 1 != parsed.segments.len() {
+            return (Vec::new(), None);
+        }
+        let in_bind = self.in_bind;
+        self.in_bind = InBind::Instance;
+        let before = self.diagnostics.len();
+        let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
+        self.in_bind = in_bind;
+        let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
+        let Resolved {
+            target,
+            instance,
+            sites,
+            ..
+        } = resolved;
+        let reading = self.site(scope).unwrap_or(ROOT);
+        let read: Vec<(InstanceId, Option<Target>)> = if sites.is_empty() {
+            vec![(reading, target)]
+        } else {
+            sites
+                .iter()
+                .map(|site| (site.instance, site.target))
+                .collect()
+        };
+        let total = read.len();
+        let mut found = Vec::new();
+        let mut other: Vec<(String, Vec<InstanceId>)> = Vec::new();
+        for (reading, target) in read {
+            let what = match target {
+                Some(Target::Instance(ROOT)) => "the root of the instance tree, `$root`".to_owned(),
+                Some(Target::Instance(named)) => {
+                    found.push(named);
+                    continue;
+                }
+                Some(Target::Symbol(symbol)) => match &self.symbols[symbol].kind {
+                    SymbolKind::Instance { gate: true, .. } => "a gate instance".to_owned(),
+                    SymbolKind::Instance { target: None, .. } => {
+                        "an instance of an unknown type".to_owned()
+                    }
+                    kind => kind.as_str().to_owned(),
+                },
+                Some(Target::Scope(scope)) => {
+                    let kind = &self.scopes[scope];
+                    match &kind.name {
+                        Some(name) => format!("{} `{name}`", kind.kind.as_str()),
+                        None => article(kind.kind.as_str()),
+                    }
+                }
+                Some(Target::Member(_)) => "a member of a value".to_owned(),
+                Some(Target::Builtin) => "a system name".to_owned(),
+                None => continue,
+            };
+            match other.iter_mut().find(|(found, _)| *found == what) {
+                Some((_, readings)) => readings.push(reading),
+                None => other.push((what, vec![reading])),
+            }
+        }
+        // One name that no instance declares is reported in the words of
+        // the directive, not as the first name of a hierarchical one.
+        let single = parsed.segments.len() == 1 && parsed.segments[0].selects.is_empty();
+        if single && target.is_none() && found.is_empty() && other.is_empty() {
+            reported.clear();
+            let declared = self.scopes[self.unit].symbols.contains_key(&text);
+            let message = if declared {
+                format!(
+                    "`{text}` is declared in the compilation unit: a `bind` directive does not see the declarations of `$unit` (§23.11)"
+                )
+            } else {
+                format!("`{text}` is not declared: {BIND_TARGET}")
+            };
+            self.error(file, node.text_range(), message);
+        }
+        self.diagnostics.extend(reported);
+        for (what, mut readings) in other {
+            readings.sort_unstable();
+            let message = if readings.len() == total {
+                format!(
+                    "`{text}` is {what}, not an instance of a module or an interface: a bind target instance shall be one (§23.11)"
+                )
+            } else {
+                format!(
+                    "`{text}` is {what}, not an instance of a module or an interface {}: a bind target instance shall be one (§23.11)",
+                    self.among(&readings)
+                )
+            };
+            self.error(file, node.text_range(), message);
+        }
+        (
+            found,
+            Some(Reference {
+                node: node.clone(),
+                scope,
+                file,
+                target,
+                instance,
+                sites,
+            }),
+        )
     }
 
     /// Whether `name` is an instance declared in `scope` or in one that
@@ -2456,7 +2901,7 @@ impl Builder {
     /// The bind directive can be specified in a module, an interface or
     /// the compilation-unit scope (IEEE 1800 §23.11), a generate block of
     /// either included.
-    fn bind_allowed_in(&self, scope: ScopeId) -> bool {
+    pub(super) fn bind_allowed_in(&self, scope: ScopeId) -> bool {
         let mut at = Some(scope);
         while let Some(id) = at {
             match self.scopes[id].kind {
@@ -2507,7 +2952,7 @@ impl Builder {
             }
         }
         for bind in 0..self.binds.len() {
-            let BindForm::Target(element) = self.binds[bind].form else {
+            let BindForm::Scope(element) = self.binds[bind].form else {
                 continue;
             };
             if !under.contains(&element) {
@@ -2904,13 +3349,16 @@ impl Builder {
     }
 
     /// The names of a `bind` directive (IEEE 1800 §23.11). Its target is a
-    /// module or an interface, and the ports and the parameters of the
+    /// scope or instances, and the ports and the parameters of the
     /// instantiation are read from the viewpoint of the target, as if the
     /// instance were present at the very end of its scope: a name binds to
-    /// what that scope declares or imports, never to a declaration of the
-    /// scope the directive is written in; the declarations of `$unit` are
-    /// not seen; and a wildcard import of the target is visible without
-    /// the directive making it locally visible.
+    /// what that scope declares or imports and never to a declaration of
+    /// the scope the directive is written in; the declarations of `$unit`
+    /// are not seen; and a wildcard import of the target is visible without
+    /// the directive making it locally visible. A directive that names
+    /// target instances reads its names in those instances alone; one that
+    /// binds into instances of several elements reads them once in each,
+    /// and reports a name that fails the same way everywhere once.
     fn resolve_bind(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -2929,41 +3377,85 @@ impl Builder {
         }) else {
             return;
         };
-        if let Some(message) = self.binds[bind].message.clone() {
-            self.error(file, node.text_range(), message);
-        }
-        let BindForm::Target(element) = self.binds[bind].form else {
+        let (form, placed) = (
+            self.binds[bind].form.clone(),
+            self.binds[bind].placed.clone(),
+        );
+        if matches!(form, BindForm::Unread | BindForm::Rejected) {
             return;
-        };
-        let target = self.elements[element].scope;
-        if let Some(first) = node.child_node(PATH_EXPR) {
-            let declared =
-                path::identifier(&first).and_then(|name| self.definitions.get(&name).copied());
-            if let Some(declared) = declared {
-                self.references.push(Reference {
-                    node: first,
-                    scope,
-                    file,
-                    target: Some(Target::Symbol(declared)),
-                    instance: None,
-                    sites: Vec::new(),
-                });
+        }
+        // The name of a target scope is a definition; a target instance is
+        // recorded with what it named.
+        if matches!(
+            form,
+            BindForm::Scope(_) | BindForm::Instances { scope: Some(_), .. }
+        ) {
+            if let Some(first) = Self::bind_names(node).into_iter().next() {
+                let declared =
+                    path::identifier(&first).and_then(|name| self.definitions.get(&name).copied());
+                if let Some(declared) = declared {
+                    self.references.push(Reference {
+                        node: first,
+                        scope,
+                        file,
+                        target: Some(Target::Symbol(declared)),
+                        instance: None,
+                        sites: Vec::new(),
+                    });
+                }
             }
+        }
+        if let BindForm::Instances { targets, .. } = &form {
+            self.references
+                .extend(targets.iter().filter_map(|target| target.reference.clone()));
+        }
+        // Where the names of the instantiation are read: the scope of the
+        // target, and, for a directive that names target instances, the
+        // instances of the element it is bound into. Nothing is bound for
+        // a directive that no instance reads or that names no instance it
+        // can bind into, so nothing is read.
+        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &form {
+            BindForm::Scope(element) if placed.is_empty() => return,
+            BindForm::Scope(element) => vec![(self.elements[*element].scope, None)],
+            _ => placed
+                .iter()
+                .map(|(element, parents)| {
+                    (
+                        self.elements[*element].scope,
+                        Some((*element, parents.clone())),
+                    )
+                })
+                .collect(),
+        };
+        if reading.is_empty() {
+            return;
         }
         let Some(instantiation) = node.child_node(INSTANTIATION) else {
             return;
         };
-        self.reading_bind = true;
+        let before = self.diagnostics.len();
+        self.in_bind = InBind::Target;
         self.checker_scope = Some(scope);
-        self.check_connections(target, file, &instantiation);
-        for item in instantiation
-            .children()
-            .filter(|item| item.kind() != PATH_EXPR)
-        {
-            self.walk(target, file, &item);
+        for (target, sites) in reading {
+            self.bind_sites = sites;
+            self.check_connections(target, file, &instantiation);
+            for item in instantiation
+                .children()
+                .filter(|item| item.kind() != PATH_EXPR)
+            {
+                self.walk(target, file, &item);
+            }
         }
+        self.bind_sites = None;
         self.checker_scope = None;
-        self.reading_bind = false;
+        self.in_bind = InBind::None;
+        let mut reported = Vec::new();
+        for diagnostic in self.diagnostics.split_off(before) {
+            if !reported.contains(&diagnostic) {
+                reported.push(diagnostic);
+            }
+        }
+        self.diagnostics.extend(reported);
     }
 
     /// A module header. The name of a non-ANSI port and the expression of
@@ -3687,6 +4179,9 @@ impl Builder {
         }
     }
 
+    /// What a name resolves to. A path of one name is an ordinary
+    /// reference; a path of two names or more is hierarchical
+    /// ([`Self::resolve_hierarchical`]).
     fn resolve_path(
         &mut self,
         scope: ScopeId,
@@ -3753,6 +4248,25 @@ impl Builder {
                 },
             };
         }
+        self.resolve_hierarchical(scope, file, parsed, usage, site)
+    }
+
+    /// A path of two names or more: its first name is searched where the
+    /// name is written and then upward through the instances that enclose
+    /// it (§23.8), or starts from `$root`; the names after it are read from
+    /// where the first one got to. The target instance of a `bind` directive
+    /// is read this way with one name as well (§23.11).
+    fn resolve_hierarchical(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+    ) -> Resolved {
+        let Some(first) = parsed.segments.first() else {
+            return Resolved::single(None, None);
+        };
         let text = parsed.text();
         // An instance select is read where the name is written, in each
         // instance of its element that reads it (§23.6).
@@ -3763,16 +4277,19 @@ impl Builder {
             iterations: &[],
         };
         let mut head = match first.keyword {
-            Some("local") if parsed.links[0] == Link::Scope => {
+            Some("local") if parsed.links.first() == Some(&Link::Scope) => {
                 self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
             }
-            Some("this") if parsed.links[0] == Link::Member => {
+            Some("this") if parsed.links.first() == Some(&Link::Member) => {
                 Head::Lexical(self.class_context(scope, file, first, &text, false))
             }
-            Some("super") if parsed.links[0] == Link::Member => {
+            Some("super") if parsed.links.first() == Some(&Link::Member) => {
                 Head::Lexical(self.class_context(scope, file, first, &text, true))
             }
-            _ if first.system && first.text == "$unit" && parsed.links[0] == Link::Scope => {
+            _ if first.system
+                && first.text == "$unit"
+                && parsed.links.first() == Some(&Link::Scope) =>
+            {
                 Head::Lexical(Some(Cursor::Scope(self.unit, None)))
             }
             _ if first.system && first.text == "$root" => {
@@ -3789,7 +4306,7 @@ impl Builder {
                 );
                 return Resolved::single(None, None);
             }
-            _ if parsed.links[0] == Link::Scope => {
+            _ if parsed.links.first() == Some(&Link::Scope) => {
                 Head::Lexical(self.scope_link(scope, file, &text, first))
             }
             _ => self.head(scope, file, &text, first, site),
@@ -4277,8 +4794,16 @@ impl Builder {
         self.sites(scope).first().copied()
     }
 
-    /// Instances in which this lexical scope is active, in instance-tree order.
+    /// Instances in which this lexical scope is active, in instance-tree
+    /// order. While the instantiation of a directive that names target
+    /// instances is read, the scopes of the element those instances
+    /// instantiate are active in those instances alone (§23.11).
     fn sites(&self, scope: ScopeId) -> &[InstanceId] {
+        if let Some((element, instances)) = &self.bind_sites {
+            if self.element_of(scope) == Some(*element) {
+                return instances;
+            }
+        }
         self.sites_of.get(scope).map_or(&[], Vec::as_slice)
     }
 
@@ -5715,7 +6240,11 @@ impl Builder {
             .filter(|(_, found)| found.is_none())
             .map(|(site, _)| *site)
             .collect();
-        let reason = "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance";
+        let reason = if self.in_bind == InBind::Instance {
+            BIND_TARGET
+        } else {
+            "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance"
+        };
         let message = match miss {
             Miss::DeclaredLater(symbol) if missing.len() == sites.len() => {
                 Some(format!("{} ({text})", self.used_before(*symbol, file)))
@@ -6020,8 +6549,35 @@ impl Builder {
                     .element
                     .expect("only the root instance has no element");
                 let body = self.elements[element].scope;
+                let bound_here = |this: &mut Self, symbol: SymbolId| {
+                    match this.cursor_of(symbol, Some(id)) {
+                        // An instance a `bind` directive binds into the
+                        // instances it names is in no other one (§23.11).
+                        Some(Cursor::Symbol(declared))
+                            if this.bound.contains(&declared)
+                                && matches!(
+                                    this.symbols[declared].kind,
+                                    SymbolKind::Instance {
+                                        target: Some(_),
+                                        gate: false
+                                    }
+                                ) =>
+                        {
+                            this.error(
+                                file,
+                                segment.node.text_range(),
+                                format!(
+                                    "`{}` is not an instance in `{instance}`: a `bind` directive binds it into the instances it names ({text})",
+                                    segment.text
+                                ),
+                            );
+                            None
+                        }
+                        found => found,
+                    }
+                };
                 match self.scopes[body].symbols.get(&segment.text) {
-                    Some(&symbol) => self.cursor_of(symbol, Some(id)),
+                    Some(&symbol) => bound_here(self, symbol),
                     None => {
                         self.error(
                             file,
