@@ -232,7 +232,17 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "sv_assignments",
-            SV_UNREAD("module top; int x; initial begin x += 1; x++; --x; x <<= 2; end endmodule\n"),
+            Probe {
+                shown: Shown::Reported(Some(Section::SvExpressions)),
+                ..SV(concat!(
+                    "module top; int x, y;\n",
+                    "  initial begin\n",
+                    "    x += 1; x++; --x; x <<= 2;\n",
+                    "    for (x = 0; x < 4; x++) y = x++;\n",
+                    "  end\n",
+                    "endmodule\n",
+                ))
+            },
         ),
         (
             "processes",

@@ -606,6 +606,13 @@ impl Builder {
                 let checker = ast::CheckerDecl::from_syntax(node);
                 self.build_checker(element, scope, file, &checker);
             }
+            ElementKind::Config => {
+                // A configuration declares local parameters (IEEE 1800 §33.4.3).
+                let config = ast::ConfigDecl::from_syntax(node);
+                for param in config.localparams() {
+                    self.declare_params(scope, file, &param, false);
+                }
+            }
             _ => {}
         }
     }
