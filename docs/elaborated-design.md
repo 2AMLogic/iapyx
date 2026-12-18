@@ -171,11 +171,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   vector's type as two-state when every operand is two-state and four-state
   when any operand is four-state. The evaluator reads the type of each
   operand's expression: a named constant, a select of one, an operator over
-  two-state operands, or a nested concatenation or replication. A number
-  literal standing as an operand is four-state (§5.7), including when
-  selected by a min:typ:max expression. An operand is also four-state if
-  its type is unread or its evaluation produces an unknown bit that a
-  later operation may mask. Icarus Verilog 13.0 reads `x` for an out-of-range
+  two-state operands, or a nested concatenation or replication; a cast has
+  the state of the type it casts to, and a call the state of its result, an
+  `int` for `$bits`, `$clog2` and the bit counts and a constant function's
+  declared return type. A number literal standing as an operand is
+  four-state (§5.7), including when selected by a min:typ:max expression or
+  kept by a cast to a signing alone. An operand is also four-state if its
+  evaluation produces an unknown bit that a later operation may mask, or if
+  the scope reports its call, since its type is then not read. The typing
+  layer reads the same operands by the same rule, which
+  [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
+  states. Icarus Verilog 13.0 reads `x` for an out-of-range
   select of a two-state named constant too, and Verilator 5.054 stops with
   an internal error on a constant unknown index. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
