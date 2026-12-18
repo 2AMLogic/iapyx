@@ -4137,12 +4137,14 @@ fn configurations_agree_with_the_references() {
             Config {
                 name: "a_configuration_named_after_endconfig",
                 program: "config cfg;\n  design top;\nendconfig : cfg\n",
+                iverilog: "syntax error",
                 verilator: "",
                 ours: &[],
             },
             Config {
                 name: "a_label_after_endconfig_that_is_not_the_name_of_the_configuration",
                 program: "config cfg;\n  design top;\nendconfig : other\n",
+                iverilog: "syntax error",
                 verilator: "End label 'other' does not match begin label 'cfg'",
                 ours: &["`other` does not name the configuration `cfg` it closes"],
             },
@@ -4175,6 +4177,7 @@ fn configuration_parameters_follow_ieee_1800() {
                     "  instance top.a use child.W(P);\n",
                     "endconfig\n",
                 ),
+                iverilog: "syntax error",
                 verilator: "Unsupported: config localparam declaration",
                 ours: &[],
             },
@@ -4182,6 +4185,7 @@ fn configuration_parameters_follow_ieee_1800() {
                 name: "a_use_clause_overriding_a_parameter",
                 program:
                     "config cfg;\n  design top;\n  instance top.a use child.W(4);\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected '('",
                 ours: &[],
             },
@@ -4189,6 +4193,7 @@ fn configuration_parameters_follow_ieee_1800() {
                 name: "an_override_naming_no_parameter_of_the_cell",
                 program:
                     "config cfg;\n  design top;\n  instance top.a use child.NOSUCH(4);\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected '('",
                 ours: &["parameter `NOSUCH` is not declared by `child`"],
             },
@@ -4196,6 +4201,7 @@ fn configuration_parameters_follow_ieee_1800() {
                 name: "an_override_naming_a_local_parameter_of_the_cell",
                 program:
                     "config cfg;\n  design top;\n  instance top.a use child.L(4);\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected '('",
                 ours: &["local parameter `L` of `child` cannot be overridden"],
             },
@@ -4203,6 +4209,7 @@ fn configuration_parameters_follow_ieee_1800() {
                 name: "an_override_whose_value_names_nothing",
                 program:
                     "config cfg;\n  design top;\n  instance top.a use child.W(NOSUCH);\nendconfig\n",
+                iverilog: "syntax error",
                 verilator: "syntax error, unexpected '('",
                 ours: &["`NOSUCH` is not declared"],
             },

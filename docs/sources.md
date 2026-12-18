@@ -62,9 +62,11 @@ The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`. They include standards and manuals with no licence
 to read and Verilator, whose dual licence comes from its own notice. The rows
 dated 2026-12-15 were checked that day against GitHub's licence detection for
-the repository linked. The Verible row dated 2026-12-16 records when its
-licence file was read, with slang's, for the comparison of `randsequence`
-grammar in [`syntax.md`](syntax.md). The slang row dated 2026-12-18
+the repository linked. Verible's licence file was read on 2026-12-16, with
+slang's, for the comparison of `randsequence` grammar in
+[`syntax.md`](syntax.md). The Verible row dated 2026-12-18 records the
+later comparison of the configuration grammar in the same document.
+The slang row dated 2026-12-18
 records when its licence was read again, for the methods of a string that
 write it that [`typing-coverage.md`](typing-coverage.md) cites it on. The
 three rows with a revision record when the licence notices were read for
