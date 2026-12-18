@@ -2650,6 +2650,51 @@ fn the_top_modules_are_the_modules_nothing_instantiates() {
 }
 
 #[test]
+fn a_self_instantiation_does_not_remove_a_module_from_the_tops_which_keep_their_source_order() {
+    fn tops(found: &Elaborated) -> Vec<String> {
+        found
+            .design
+            .roots()
+            .iter()
+            .map(|root| found.design.instance_path(*root))
+            .collect()
+    }
+    fn children(found: &Elaborated, path: &str) -> Vec<String> {
+        found
+            .design
+            .children(instance(found, path))
+            .iter()
+            .map(|child| found.design.instance_path(*child))
+            .collect()
+    }
+
+    let found = plain(concat!(
+        "module z; leaf u(); endmodule\n",
+        "module s; leaf v(); s u(); endmodule\n",
+        "module a; wire w; endmodule\n",
+        "module leaf; wire w; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:23: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["z", "s", "a"]);
+    assert_eq!(children(&found, "s"), ["s.v"]);
+
+    let found = plain(concat!(
+        "module top; s u(); endmodule\n",
+        "module s; wire w; s u(); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:21: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["top"]);
+    assert_eq!(children(&found, "top"), ["top.u"]);
+    assert_eq!(names(&found, "top.u"), ["w"]);
+}
+
+#[test]
 fn an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported() {
     let looping = plain(concat!(
         "module a; wire w; top u(w); endmodule\n",
