@@ -28,7 +28,11 @@
 //! an interface and reads it in a program, where the standard is with
 //! Verilator. A seventh pins a real control bit of `$countbits`, which
 //! Icarus Verilog refuses and Verilator converts, and which elaboration
-//! refuses at the control bit.
+//! refuses at the control bit. An eighth pins a real operand of a size
+//! cast, which Icarus Verilog refuses and Verilator rounds, and which
+//! elaboration rounds as Verilator does. A ninth pins a `string` parameter
+//! given to `$signed`, which Icarus Verilog refuses and Verilator reads as
+//! 0, and which elaboration refuses at the argument.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -526,6 +530,43 @@ module top;
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "size casts and the signedness functions",
+        r#"module leaf; initial $display("%m"); endmodule
+module inner #(parameter V = 0); initial $display("%m V=%0d", V); endmodule
+module top;
+  localparam [7:0] A = 8'hAB;
+  localparam signed [7:0] S = -8'sd5;
+  localparam W = 4;
+  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);
+  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), MINUS = 4'(-3);
+  localparam FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx), TEXT = 16'("AB"), TEXT_LOW = 8'("ABC");
+  localparam CONCAT = 4'({A[7:4], S[7:4]}), SHIFT = 2'(A >> 4), ARITHMETIC = 12'(S >>> 1);
+  localparam [7:0] SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);
+  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), SIGNED_DIFFERENCE = 12'(4'sd8 - 4'sd5);
+  localparam SIGNED_A = $signed(A), UNSIGNED_S = $unsigned(S);
+  localparam SIGNED_CAST = $signed(4'(A)), UNSIGNED_CAST = $unsigned(4'(S));
+  localparam SIGNED_TEXT = $signed("AB"), SIGNED_PAIR = $signed({A, A});
+  localparam [8:0] SUM_OF_SIGNS = $signed(A) + $unsigned(S), SUM_OF_CASTS = 4'(A) + 4'(S);
+  localparam DIFFERENCE = $signed(S) - $unsigned(A), SHIFTED = $signed(A) >>> 2, NEGATED = -$unsigned(S);
+  localparam COMPARE = $signed(S) < A, SIGNED_COMPARE = $signed(S) < $signed(A);
+  leaf arr[4'(A)-1:0]();
+  inner #(4'(A)) u();
+  inner #(.V($signed(8'h80))) named();
+  inner d();
+  defparam d.V = 8'("ABC");
+  if (4'(S) == -5 && $unsigned(S) == 251 && $bits(4'(A)) == 4) begin : taken initial $display("%m"); end
+  initial $display("%m NARROW=%0d SIGNED_NARROW=%0d WIDE=%0d SIGNED_WIDE=%0d", NARROW, SIGNED_NARROW, WIDE, SIGNED_WIDE);
+  initial $display("%m BY_NAME=%0d PARENTHESIZED=%0d NESTED=%0d MINUS=%0d", BY_NAME, PARENTHESIZED, NESTED, MINUS);
+  initial $display("%m FILLED=%0d ZERO=%0d UNKNOWN=%0d TEXT=%0d TEXT_LOW=%0d", FILLED, ZERO, UNKNOWN, TEXT, TEXT_LOW);
+  initial $display("%m CONCAT=%0d SHIFT=%0d ARITHMETIC=%0d", CONCAT, SHIFT, ARITHMETIC);
+  initial $display("%m SUM=%0d CARRY=%0d PRODUCT=%0d SIGNED_SUM=%0d SIGNED_DIFFERENCE=%0d", SUM, CARRY, PRODUCT, SIGNED_SUM, SIGNED_DIFFERENCE);
+  initial $display("%m SIGNED_A=%0d UNSIGNED_S=%0d SIGNED_CAST=%0d UNSIGNED_CAST=%0d", SIGNED_A, UNSIGNED_S, SIGNED_CAST, UNSIGNED_CAST);
+  initial $display("%m SIGNED_TEXT=%0d SIGNED_PAIR=%0d SUM_OF_SIGNS=%0d SUM_OF_CASTS=%0d", SIGNED_TEXT, SIGNED_PAIR, SUM_OF_SIGNS, SUM_OF_CASTS);
+  initial $display("%m DIFFERENCE=%0d SHIFTED=%0d NEGATED=%0d COMPARE=%0d SIGNED_COMPARE=%0d", DIFFERENCE, SHIFTED, NEGATED, COMPARE, SIGNED_COMPARE);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -811,6 +852,21 @@ endmodule"#,
         ),
         "Icarus Verilog 13.0 rejects a constant function that reads a parameter declared after it (`Unable to bind wire/reg/memory `BIAS'`: `double' is being used as a constant function, so may only reference local variables; Check for declaration after use`); Verilator 5.054 elaborates the program and prints `D=7` and `D=11`",
     ),
+    (
+        "the signedness functions inside a constant function",
+        concat!(
+            "module top;\n",
+            "  localparam [7:0] A = 8'hAB;\n",
+            "  function automatic integer quotient(input [7:0] v); return $signed(v) / 3; endfunction\n",
+            "  function automatic integer remainder(input [7:0] v); return $signed(v) % 3; endfunction\n",
+            "  function automatic integer negative(input [7:0] v); return $signed(v) < 0; endfunction\n",
+            "  function automatic integer product(input [7:0] v); return $signed(v) * 3; endfunction\n",
+            "  localparam Q = quotient(A), R = remainder(A), N = negative(A), P = product(A);\n",
+            "  initial $display(\"%m Q=%0d R=%0d N=%0d P=%0d\", Q, R, N, P);\n",
+            "endmodule\n",
+        ),
+        "IEEE 1364-2005 §5.5.1 and §5.5.2 make an expression signed when each operand is, and `$signed(v)` is (§5.5.2). Verilator 5.054 and iapyx read `-28`, `-1`, `1` and `-255`. Icarus Verilog 13.0 divides, takes the remainder of and compares `$signed(v)` as unsigned inside a constant function, `1431655737`, `0` and `0`, where it reads `-28` for the same division outside one",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
@@ -910,6 +966,15 @@ const REJECTED: &[&str] = &[
     "module top; localparam N = $countbits(8'b1010_1010, '1,); endmodule\n",
     "module top; localparam N = $countbits(, '1); endmodule\n",
     "module top; localparam N = $countbits(8'b1010_1010, , '1); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = 0'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = (-4)'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = (2.5)'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam real W = 4.0; localparam X = W'(A); endmodule\n",
+    "module top; localparam X = $signed(1.5); endmodule\n",
+    "module top; localparam real R = 1.5; localparam X = $unsigned(R); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(A, A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(.x(A)); endmodule\n",
+    "module top; localparam type T = int; localparam X = 4'(T); endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -1796,6 +1861,150 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
             run_verilator(&source, &work, 0)
         };
         assert_eq!(lines(&result.unwrap()), ["top A=3"], "{tool}");
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// A real operand of a size cast is rounded to the nearest integer, away
+/// from zero at a half, and the result is signed (IEEE 1364-2005 §4.8.2;
+/// IEEE 1800 §6.24.1). Icarus Verilog 13.0 refuses a real operand and
+/// Verilator 5.054 rounds it, which is the disagreement
+/// `elaboration-coverage.md` records. Elaboration reads it as Verilator does.
+#[test]
+fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
+    let references = references();
+    let work = scratch_directory("size-cast-real");
+    let program = concat!(
+        "module top;\n",
+        "  localparam real R = -2.5;\n",
+        "  localparam A = 8'(1.5), B = 4'(2.5), C = 8'(R);\n",
+        "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
+        "endmodule\n",
+    );
+    // The references also print the values at elaboration; iapyx answers
+    // the probe alone.
+    let reference_program = program.replace(
+        "endmodule",
+        "  $info(\"A=%0d B=%0d C=%0d\", A, B, C);\nendmodule",
+    );
+    let source = work.join("case0.sv");
+    fs::write(&source, &reference_program).expect("the source");
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top A=2 B=3 C=-3"]
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference reads the program, and what it prints, so
+        // that a moved pin which changes either reading makes the record be
+        // written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "Cast base expression must be a vector type.",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                "A=2 B=3 C=-3",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// `$signed` and `$unsigned` take an integral argument (IEEE 1364-2005
+/// §5.5.2; IEEE 1800-2017 §11.7), and a parameter of the `string` type is
+/// none. Icarus Verilog 13.0 refuses the call and Verilator 5.054 reads 0,
+/// which is the disagreement `elaboration-coverage.md` records. Elaboration
+/// refuses it at the argument.
+#[test]
+fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = scratch_directory("sign-string");
+    let program = concat!(
+        "module top;\n",
+        "  parameter string S = \"A\";\n",
+        "  localparam X = $signed(S);\n",
+        "  initial $display(\"%m X=%0d\", X);\n",
+        "endmodule\n",
+    );
+    // Verilator also prints the value at elaboration; Icarus Verilog stops
+    // at the call, as iapyx does.
+    let reference_program = program.replace("endmodule", "  $info(\"X=%0d\", X);\nendmodule");
+    let source = work.join("case0.sv");
+    fs::write(&source, &reference_program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a `string` parameter given to `$signed`");
+    };
+    assert!(
+        error.contains(
+            "top.sv:3:26: error: `$signed` requires an integral argument, and this is a string"
+        ),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference reads the program, and what it prints, so
+        // that a moved pin which changes either reading makes the record be
+        // written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "The argument to $signed must be a vector type.",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                "X=0",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
     }
     fs::remove_dir_all(&work).ok();
 }

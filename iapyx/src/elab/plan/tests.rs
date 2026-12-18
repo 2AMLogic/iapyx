@@ -2499,3 +2499,29 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
     }
 }
+
+/// A constant expression read from a finished plan, as name resolution
+/// reads a constant index and a range bound, finds the parameters of the
+/// scope for the size of a size cast, and reads the cast as a parameter
+/// initializer does (IEEE 1800 §6.24.1).
+#[test]
+fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
+    let design = design("module top; localparam [7:0] A = 8'hAB; localparam W = 4; endmodule");
+    let scope = design.find("top").expect("the scope `top`");
+    let source = parse_systemverilog(
+        "module top; localparam X = W'(A), Y = 12'(A), Z = 4'(NOPE); endmodule",
+    );
+    let casts: Vec<_> = source
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::CAST_EXPR)
+        .collect();
+    assert_eq!(casts.len(), 3);
+    assert_eq!(
+        casts
+            .iter()
+            .map(|node| design.constant(scope, node))
+            .collect::<Vec<_>>(),
+        [Some(11), Some(171), None]
+    );
+}

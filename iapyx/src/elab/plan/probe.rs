@@ -228,6 +228,14 @@ impl Constants for Reader<'_> {
         }
     }
 
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        match named(self.design, self.scope, &super::simple_name(name)) {
+            Some(Named::Index(value)) => Some(Value::integer(value)),
+            Some(Named::Parameter(found)) => Some(found.value.clone()),
+            _ => None,
+        }
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
