@@ -421,17 +421,28 @@ impl Evaluator<'_> {
 
     /// Reads the index of a string. `Str[index]` is equivalent to `getc`
     /// (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an `int`
-    /// (§6.16.3): a two-state index is converted to 32 signed bits, so the
-    /// bits above the 32nd are dropped, as they are for `getc`.
+    /// (§6.16.3): the index is cut to 32 signed bits before it is read, so
+    /// the bits above the 32nd are dropped, known or not, and an unknown
+    /// bit among the 32 kept makes the index unknown. An unbased literal
+    /// (`'1`) takes the width of that `int`; any other index is
+    /// self-determined, as the index of a bit-select is (§11.6.1).
     fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
-        let mut evaluated = self.eval_element(&SyntaxElement::Node(node.clone()), SELF, want);
+        let unbased = node
+            .first_token()
+            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
+            && node.children_with_tokens().count() == 1;
+        let ctx = if unbased {
+            Context {
+                width: Some(32),
+                ..SELF
+            }
+        } else {
+            SELF
+        };
+        let mut evaluated = self.eval_element(&SyntaxElement::Node(node.clone()), ctx, want);
         if evaluated.ty.is_integral() {
-            if let Some(Value::Int(bits, _)) = &evaluated.value {
-                if bits.is_two_state() {
-                    evaluated.value = evaluated
-                        .value
-                        .map(|value| value.convert_to(&DataType::int()));
-                }
+            if let Some(Value::Int(bits, sign)) = &evaluated.value {
+                evaluated.value = Some(Value::Int(bits.resized(32, *sign), Sign::Signed));
             }
         }
         // An index of 32 bits is inside i128.

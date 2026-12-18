@@ -11767,6 +11767,14 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[64'hffff_ffff]", 0),
         ("S[64'h1_ffff_ffff]", 0),
         ("S[(129'h1 << 128) | 129'h1]", 98),
+        // Unknown bits above the 32nd are dropped with the rest; an unbased
+        // literal is as wide as that `int`, so `'1` is -1.
+        ("S[64'hxxxx_xxxx_0000_0001]", 98),
+        ("S[64'h0000_0001_xxxx_xxxx]", 0),
+        ("S['1]", 0),
+        ("S['0]", 97),
+        ("S[8'hff + 8'd2]", 98),
+        ("S[8'd128 << 1]", 97),
         ("A[1][0]", 99),
         ("A[0][1]", 98),
         ("S[S[1] - 97]", 98),
@@ -11790,6 +11798,8 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[-1]", "S.getc(-1)"),
         ("S[64'h1_0000_0001]", "S.getc(64'h1_0000_0001)"),
         ("S[64'h1_ffff_ffff]", "S.getc(64'h1_ffff_ffff)"),
+        ("S[64'hxxxx_xxxx_0000_0001]", "S.getc(64'hxxxx_xxxx_0000_0001)"),
+        ("S['1]", "S.getc('1)"),
         ("H[2]", "H.getc(2)"),
     ] {
         assert_eq!(typed_sv(&scope, index), typed_sv(&scope, getc), "{index}");

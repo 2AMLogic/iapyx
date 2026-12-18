@@ -2393,6 +2393,13 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
         "ns[64'h1_0000_0001]",
         "ns.getc(64'h1_0000_0001)",
         "ns[64'h1_0000_0001] == ns.getc(64'h1_0000_0001)",
+        // Bits above the 32nd are dropped before the rest are read, so
+        // unknown bits there do not make the index unknown; `'1` is an
+        // `int` of all ones, which is -1.
+        "ns[64'hxxxx_xxxx_0000_0001]",
+        "ns.getc(64'hxxxx_xxxx_0000_0001)",
+        "ns['1]",
+        "ns.getc('1)",
         "si_local()",
         "si_argument(ns, 1)",
         "si_argument(ns, 5)",

@@ -1408,7 +1408,16 @@ ASCII code at the given index", 0 for an index out of range, "semantically
 equivalent to `Str.getc(index)`" (§6.16.3). So an index of a string value,
 `S[1]` of `localparam string S = "ab"` or `v[n]` of `string v`, has the
 type `byte`, signed (§6.11.1), and the value `getc` gives: 98 for `S[1]`,
-and 0 for `S[2]`, for `S[-1]` and for an index with an `x`. The value is
+and 0 for `S[2]` and for `S[-1]`. The index is converted to an `int` as the
+argument of `getc` is (§6.16.3): it is cut to its low 32 bits as a signed
+number, an unbased literal (`'1`) is that wide and so is -1, and any other
+index is self-determined. Unknown bits above the 32nd are dropped, so
+`S[64'hxxxx_xxxx_0000_0001]` is 98; an index with an `x` among the 32 kept
+bits reads 0. `S[8'hff + 8'd2]` reads index 1, as Verilator 5.054 reads it,
+while the same expression as the argument of `getc` is context-determined
+(§11.6, §6.16.3) and reads index 257: the two spellings differ there by the
+width the standard gives the argument, and Verilator reads both as 1. The
+value is
 read where the string is a constant, a parameter, or a local, an argument,
 an element of an array or a member of a struct of a constant function; a
 variable has the type alone. A wider type takes the byte extended with its
@@ -1423,7 +1432,7 @@ A write through an index of a string, `s[i] = c;`, which §6.16.11 makes the
 equivalent of `s.putc(i, c)`, is not read in a constant function: it is
 reported as unsupported at the select.
 
-Verilator 5.054 reads the index as this crate does in the 20 calls of
+Verilator 5.054 reads the index as this crate does in the 24 calls of
 `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`:
 the byte of a string parameter, of the empty string and of an index outside
 the string, of a local, of an argument and of a local a loop indexes, in
@@ -1705,9 +1714,9 @@ compared with Verilator alone.
   5.054 alone (57 comparisons). Icarus Verilog 13.0 compares the characters
   as vectors, which can give a different order for strings of different
   lengths.
-- On 2026-12-18, the 20 calls of `an_index_of_a_string_matches_verilator`
+- On 2026-12-18, the 24 calls of `an_index_of_a_string_matches_verilator`
   that Verilator 5.054 reads as this crate does, an index of a string, made
-  20 comparisons with zero mismatches, with Verilator alone. The 4 calls
+  24 comparisons with zero mismatches, with Verilator alone. The 4 calls
   whose byte is at or above 0x80 are recorded with what Verilator prints and
   what this crate prints, and 3 plain indexes with what Icarus Verilog 13.0
   prints.
