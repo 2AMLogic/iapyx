@@ -2718,3 +2718,41 @@ fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
         [Some(11), Some(171), None]
     );
 }
+
+#[test]
+fn a_named_cast_width_uses_the_nearest_declaration() {
+    for (declaration, expected) in [
+        ("integer W;", None),
+        ("wire [3:0] W;", None),
+        ("event W;", None),
+        ("genvar W;", None),
+        ("localparam W = 2;", Some(3)),
+        ("localparam type W = byte;", Some(-85)),
+        ("", Some(11)),
+    ] {
+        let source = format!(
+            r#"module top;
+  localparam W = 4;
+  if (1) begin : g
+    {declaration}
+    initial $display("%m X=%0d", W'(8'hAB));
+  end
+endmodule"#
+        );
+        let design = design(&source);
+        let scope = design.find("top.g").unwrap();
+        let cast = design.scopes[scope].processes[0]
+            .descendants()
+            .find(|node| node.kind() == iapyx_syntax::SyntaxKind::CAST_EXPR)
+            .unwrap();
+        let probe = design.probe_lines();
+        match expected {
+            Some(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
+            None => assert_eq!(
+                probe.unwrap_err(),
+                "`W` does not name a parameter or a specparam of `top.g`"
+            ),
+        }
+        assert_eq!(design.constant(scope, &cast), expected, "{source}");
+    }
+}

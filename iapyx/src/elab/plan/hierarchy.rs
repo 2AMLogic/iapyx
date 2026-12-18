@@ -413,15 +413,10 @@ impl Constants for Context<'_> {
         self.find(name, None).map(|constant| constant.value)
     }
 
-    fn has_constant(&self, name: &str) -> bool {
-        use const_fn::Declaration;
-        matches!(
-            self.builder.declaration(self.design, self.scope, name),
-            Some((
-                _,
-                Declaration::Index(_) | Declaration::Parameter(_) | Declaration::Specparam { .. }
-            ))
-        )
+    fn has_value_name(&self, name: &str) -> bool {
+        self.builder
+            .declaration(self.design, self.scope, name)
+            .is_some_and(|(_, declaration)| declaration.is_value_name())
     }
 
     fn specparam_bits(

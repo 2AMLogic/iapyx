@@ -3010,6 +3010,37 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
 }
 
 #[test]
+fn a_nonconstant_cast_width_is_reported_before_the_operand() {
+    for declaration in ["integer W;", "wire [3:0] W;"] {
+        for width in ["@W", "(@W)"] {
+            let cast = format!("{width}'(NOPE)");
+            for (statement, error) in [
+                (
+                    format!("localparam X = {cast};"),
+                    "`W` does not name a parameter or a loop index variable in this scope",
+                ),
+                (
+                    format!("wire [{cast}:0] x;"),
+                    "`W` does not name a constant in this scope",
+                ),
+            ] {
+                let column = statement.find('@').unwrap() + 1;
+                let source = format!(
+                    "module top;\n{declaration}\n{}\nendmodule",
+                    statement.replace('@', "")
+                );
+                let found = systemverilog(&source);
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("top.sv:3:{column}: {error}")],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_specparam_cast_width_is_checked_at_the_name() {
     for width in ["@W", "(@W)"] {
         let cast = format!("{width}'(8'hAB)");

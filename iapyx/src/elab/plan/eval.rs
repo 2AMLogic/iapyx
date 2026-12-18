@@ -69,9 +69,9 @@ pub trait Constants {
         None
     }
 
-    /// Whether the canonical name denotes a parameter, specparam or loop index.
-    /// A specparam's value is checked separately at the use site.
-    fn has_constant(&self, name: &str) -> bool;
+    /// Whether a bare name can be a value expression. A named type parameter
+    /// is handled first. A width's constancy is checked at the use site.
+    fn has_value_name(&self, name: &str) -> bool;
 
     /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
     fn specparam_bits(
@@ -1682,8 +1682,8 @@ fn cast_size(cx: &impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
     if !iapyx_syntax::ast::is_expr(size) {
         return None;
     }
-    // A lone name that is no value of the scope names a type.
-    if single_name(size).is_some_and(|name| !cx.has_constant(&name)) {
+    // Leave a name without a value declaration to the type-cast path.
+    if single_name(size).is_some_and(|name| !cx.has_value_name(&name)) {
         return None;
     }
     Some(size.clone())
@@ -2227,7 +2227,7 @@ mod tests {
             None
         }
 
-        fn has_constant(&self, _name: &str) -> bool {
+        fn has_value_name(&self, _name: &str) -> bool {
             false
         }
 

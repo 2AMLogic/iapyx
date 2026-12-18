@@ -602,6 +602,10 @@ module top;
   inner d();
   defparam d.V = 8'("ABC");
   if (4'(S) == -5 && $unsigned(S) == 251 && $bits(4'(A)) == 4) begin : taken initial $display("%m"); end
+  if (1) begin : inner_width
+    localparam W = 2;
+    initial $display("%m X=%0d", W'(A));
+  end
   initial $display("%m NARROW=%0d SIGNED_NARROW=%0d WIDE=%0d SIGNED_WIDE=%0d", NARROW, SIGNED_NARROW, WIDE, SIGNED_WIDE);
   initial $display("%m BY_NAME=%0d PARENTHESIZED=%0d NESTED=%0d MINUS=%0d", BY_NAME, PARENTHESIZED, NESTED, MINUS);
   initial $display("%m FILLED=%0d ZERO=%0d UNKNOWN=%0d TEXT=%0d TEXT_LOW=%0d", FILLED, ZERO, UNKNOWN, TEXT, TEXT_LOW);
@@ -1074,6 +1078,9 @@ const REJECTED: &[&str] = &[
     "module top; localparam N = $countbits(8'b1010_1010, '1,); endmodule\n",
     "module top; localparam N = $countbits(, '1); endmodule\n",
     "module top; localparam N = $countbits(8'b1010_1010, , '1); endmodule\n",
+    r#"module top; localparam W=4; if (1) begin : g
+        integer W; initial $display("%m X=%0d", W'(8'hAB));
+    end endmodule"#,
     "module top; localparam [7:0] A = 8'hAB; localparam X = 0'(A); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = (-4)'(A); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = (2.5)'(A); endmodule\n",
