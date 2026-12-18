@@ -9472,10 +9472,16 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
          localparam pair_t A[2] = '{'{4'h3, 4'h4}, '{lo: 4'h6, hi: 4'h5}}; \
          localparam outer_t B[2] = '{O, '{q: 8, default: '{4'h7, 4'h8}}}; \
          localparam logic [3:0] V[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}}; \
+         localparam pair_t D[4] = '{2{4'h1, 4'h2}}; localparam pair_t E[2] = '{default: '{4'h7, 4'h8}}; \
+         typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+         localparam cell_t C[1:0] = '{'{4'h1, 4'h2}, '{4'h3, 4'h4}}; \
+         typedef enum logic [1:0] { RED, BLUE } color_t; \
+         typedef struct packed { color_t c; logic [3:0] v; } px_t; localparam px_t P = '{BLUE, 4'hA}; \
          pair_t W = '{4'h9, 4'hA}; logic [3:0] X = '{1'b1, 1'b1, 1'b0, 1'b1}; \
          function automatic int f(); pair_t L = '{4'h5, 4'h6}; return L.hi * 16 + L.lo; endfunction \
          function automatic int g(); int K = '{32{1'b1}}; return K; endfunction \
-         localparam int F = f(); localparam int G = g();",
+         function automatic int h(); pair_t L; L = '{lo: 4'h6, hi: 4'h5}; return L; endfunction \
+         localparam int F = f(); localparam int G = g(); localparam int H = h();",
     );
     let DataType::Array(ArrayType { element, .. }) = scope.get("A").unwrap().ty().unwrap() else {
         unreachable!("`A` is an array")
@@ -9491,8 +9497,18 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
         ("B[1].p", 0x78),
         ("V[0]", 0b1010),
         ("V[1]", 0b1111),
+        ("D[0]", 1),
+        ("D[1]", 2),
+        ("D[3]", 2),
+        ("E[0]", 0x78),
+        ("E[1]", 0x78),
+        ("C[0]", 0x34),
+        ("C[1].x", 1),
+        ("P", 0x1A),
+        ("P.c", 1),
         ("F", 0x56),
         ("G", -1),
+        ("H", 0x56),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),

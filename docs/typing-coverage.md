@@ -1001,8 +1001,16 @@ pattern` for an array or a vector, and for an unpacked array of a packed
 struct type it reads no name key inside the nested pattern
 (`Assignment pattern key 'lo' not found as member`). The 18 comparisons of
 `P` to `N` are made with both references, 4 of a vector of an ascending
-range with Icarus Verilog 13.0 alone, and 29 of the rest with Verilator
+range with Icarus Verilog 13.0 alone, and 39 of the rest with Verilator
 5.054 alone.
+
+A value narrower than an element of a packed struct type takes the
+conversion of an assignment (§10.8), as in any pattern. In a replication
+Verilator 5.054 reads it otherwise: for an array of four such elements and
+`'{2{4'h1, 4'h2}}` it reports `Assignment pattern missed initializing
+elements: 2` and `: 3`, where values as wide as an element give one per
+element in both. The narrow values are checked against the standard in
+`tests/typing_sv.rs` alone.
 
 A pattern shall give one value to each element, a bit included. Both
 references reject `logic [3:0] V = '{2'b11, 2'b00};` (`Packed array

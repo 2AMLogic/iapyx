@@ -1973,9 +1973,16 @@ const PACKED_KEYED: Fixture = Fixture {
         typedef struct packed { pk_t inner; logic [3:0] q; } pn_t; localparam pn_t N = '{'{4'h1, 4'h2}, 4'h3}; \
         localparam pk_t R[2] = '{'{4'h3, 4'h4}, '{4'h5, 4'h6}}; \
         typedef struct { pk_t p; int q; } po_t; localparam po_t O = '{'{4'h9, 4'hA}, 7}; \
-        localparam logic [3:0] VV[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}};",
+        localparam logic [3:0] VV[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}}; \
+        localparam pk_t RS[2] = '{2{'{4'h1, 4'h2}}}; localparam pk_t RD[4] = '{2{8'h11, 8'h22}}; \
+        localparam pk_t E[2] = '{default: '{4'h7, 4'h8}}; \
+        typedef struct packed { logic [3:0] x; logic [3:0] y; } pc_t; \
+        localparam pc_t RC[1:0] = '{'{4'h1, 4'h2}, '{4'h3, 4'h4}}; \
+        typedef enum logic [1:0] { PE0, PE1 } pe_t; \
+        typedef struct packed { pe_t c; logic [3:0] v; } pe_u_t; localparam pe_u_t F = '{PE1, 4'hA};",
     functions: "function automatic int pk_fn(); pk_t L = '{4'h5, 4'h6}; return L; endfunction \
-        function automatic int pk_rep(); int K = '{32{1'b1}}; return K; endfunction",
+        function automatic int pk_rep(); int K = '{32{1'b1}}; return K; endfunction \
+        function automatic int pk_whole(); pk_t L; L = '{4'hB, 4'hC}; return L; endfunction",
 };
 
 #[test]
@@ -2012,10 +2019,20 @@ fn keyed_and_replicated_patterns_of_packed_values_match_verilator() {
         "O.p",
         "O.p.b",
         "O.q",
+        "RS[0]",
+        "RS[1]",
+        "RD[0]",
+        "RD[3]",
+        "E[1]",
+        "RC[0]",
+        "RC[1].x",
+        "F",
+        "F.c",
         "VV[0]",
         "VV[1]",
         "pk_fn()",
         "pk_rep()",
+        "pk_whole()",
     ]);
     let dir = Scratch::new("iapyx-typing-differential", "packed-keyed");
     let source = module(&PACKED_KEYED, &cases);
