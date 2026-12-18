@@ -11287,3 +11287,159 @@ fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
         &["`X` is already a cross of this covergroup"],
     );
 }
+
+// ---- parameterized classes (§8.25, §8.25.1)
+
+#[test]
+fn a_member_of_a_value_whose_type_is_a_type_parameter_is_read_in_the_specialization() {
+    let design = resolve(concat!(
+        "class D; int m; endclass\n",
+        "class B #(int K = 1); int q; endclass\n",
+        "class F #(type V = D); V z; endclass\n",
+        "class C #(type T = int, int W = 1); T x; T y[2]; endclass\n",
+        "module top;\n",
+        "  C #(.T(D)) a;\n",
+        "  C #(D, 2) b;\n",
+        "  C #(B #(3)) c;\n",
+        "  typedef C #(D) CD_t;\n",
+        "  CD_t e;\n",
+        "  F f;\n",
+        "  initial $display(a.x.m, b.x.m, c.x.q, e.x.m, a.y[0].m, f.z.m);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for (path, owner, member) in [
+        ("a.x.m", "D", "m"),
+        ("b.x.m", "D", "m"),
+        ("c.x.q", "B", "q"),
+        ("e.x.m", "D", "m"),
+        ("a.y[0].m", "D", "m"),
+        ("f.z.m", "D", "m"),
+    ] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member);
+        assert_eq!(design.symbol(symbol).scope, body(&design, owner));
+    }
+}
+
+#[test]
+fn a_member_the_specialization_does_not_declare_is_reported_at_the_member() {
+    let design = resolve(concat!(
+        "class E; int n; endclass\n",
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(.T(E)) a; initial $display(a.x.m); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `m` (a.x.m)"],
+    );
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(int) b; initial $display(b.x.m); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `m` (b.x.m)"],
+    );
+}
+
+#[test]
+fn a_class_parameter_assignment_names_the_parameters_of_the_class() {
+    let head = concat!(
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "class K #(localparam int q = 1, type T = int); T x; endclass\n",
+    );
+    for (declaration, at, expected) in [
+        (
+            "C #(.X(1)) a;",
+            "X(1)",
+            "parameter `X` is not declared by `C`",
+        ),
+        (
+            "C #(.T(1)) b;",
+            "1)",
+            "a type parameter override requires a type",
+        ),
+        ("C #(.T(Q)) c;", "Q)", "`Q` is a parameter, not a type"),
+        (
+            "K #(.q(2)) d;",
+            "q(2)",
+            "local parameter `q` of `K` cannot be overridden",
+        ),
+    ] {
+        let program = format!("{head}module top; parameter Q = 1; {declaration} endmodule\n");
+        error_at(&program, 3, at, &[expected]);
+    }
+    let design = resolve(concat!(
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "module top; parameter Q = 2; C #(.W(Q), .T(int)) a; C #(int, Q) b; C #(C #(int), 1) c;\n",
+        "  C #() d; C e; initial $display(a.x, b.x, c.x, d.x, e.x); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_class_with_no_default_specialization_is_not_a_type_by_its_name_alone() {
+    let head = concat!(
+        "class D #(int p, int q = 1); int r; endclass\n",
+        "class E #(int s = 1); int t; endclass\n",
+    );
+    for (declaration, at) in [
+        ("D obj;", "D"),
+        ("D #() o2;", "D #()"),
+        ("D #(.q(2)) o3;", "D #(.q(2))"),
+        ("typedef D D_t;", "D"),
+    ] {
+        let program =
+            format!("{head}module top;\n  {declaration}\n  initial $display(1);\nendmodule\n");
+        error_at(
+            &program,
+            4,
+            at,
+            &["`D` has no default specialization: parameter `p` has no default value"],
+        );
+    }
+    let design = resolve(concat!(
+        "class D #(int p, int q = 1); int r; endclass\n",
+        "class E #(int s = 1); int t; endclass\n",
+        "module top; D #(2) a; D #(.p(2)) b; E c; E #() d; typedef E E_t; E_t e;\n",
+        "  initial $display(a.r, b.r, c.t, d.t, e.t); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator_outside_it() {
+    let class = concat!(
+        "class C #(int p = 1, type T = int); int x = C::p; T y;\n",
+        "  function int f(); return C::p + C::W; endfunction\n",
+        "  localparam int W = 5;\n",
+        "  extern function int g();\n",
+        "endclass\n",
+        "function int C::g(); return C::p; endfunction\n",
+    );
+    let design = resolve(&format!(
+        "{class}module top; int a = C#()::p; int b = C#(3)::p; typedef C C_t; int c = C_t::p; endmodule\n"
+    ));
+    clean(&design);
+    let class_scope = body(&design, "C");
+    assert_eq!(
+        target(&design, "C#(3)::p"),
+        Target::Symbol(design.symbols_of(class_scope)["p"])
+    );
+    assert_eq!(
+        target(&design, "C_t::p"),
+        Target::Symbol(design.symbols_of(class_scope)["p"])
+    );
+    let program = format!("{class}module top; int a = C::p; endmodule\n");
+    error_at(
+        &program,
+        7,
+        "C::p",
+        &[
+            "`C` is a parameterized class; outside the class, `::` needs a specialization, `C#()` or `C#(...)` (C::p)",
+        ],
+    );
+}

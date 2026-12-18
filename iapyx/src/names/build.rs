@@ -51,6 +51,21 @@ pub(super) struct PendingType {
     /// Every name declared with that type.
     pub symbols: Vec<SymbolId>,
     pub interface_candidate: bool,
+    /// The `class_type` the name is written in, with its parameter
+    /// assignment, when the type is one (IEEE 1800 §8.25).
+    pub class_type: Option<SyntaxNode>,
+}
+
+/// A named type as a declaration writes it (IEEE 1800 §8.25): the class, the
+/// typedef or the type parameter it names, and, for a class with a
+/// parameter assignment, what the assignment gives each of its type
+/// parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TypeRef {
+    /// The class, the typedef or the type parameter the type names.
+    pub named: SymbolId,
+    /// Each type parameter the assignment gives a type to, with that type.
+    pub arguments: Vec<(SymbolId, TypeRef)>,
 }
 
 /// The external name and local declaration at one position in an element header.
@@ -160,6 +175,10 @@ pub(crate) struct Builder {
     modport_items: Vec<(ElementId, SymbolId, ModportItem)>,
     pub(super) types: Vec<Vec<PendingType>>,
     pub(super) type_bindings: BTreeMap<SymbolId, SymbolId>,
+    /// What the named type of each declaration denotes, so that a member of
+    /// a value whose type is a type parameter is read in the specialization
+    /// of the parameterized class (IEEE 1800 §8.25).
+    pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
@@ -288,6 +307,7 @@ impl Builder {
             modport_items: Vec::new(),
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
+            named_types: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
             typed: Vec::new(),
@@ -936,6 +956,10 @@ impl Builder {
                 node,
                 symbols,
                 interface_candidate,
+                class_type: data_type
+                    .as_ref()
+                    .and_then(|ty| ty.class_type())
+                    .map(|class| class.syntax().clone()),
             });
         }
     }
@@ -1389,6 +1413,11 @@ impl Builder {
                 node: named,
                 symbols: vec![symbol],
                 interface_candidate: false,
+                class_type: node
+                    .child_node(DATA_TYPE)
+                    .and_then(DataType::cast)
+                    .and_then(|ty| ty.class_type())
+                    .map(|class| class.syntax().clone()),
             });
         }
     }
@@ -1533,6 +1562,7 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols,
                 interface_candidate: false,
+                class_type: ty.class_type().map(|class| class.syntax().clone()),
             });
         } else if let Some(members) = self.inline_members(scope, file, first, &ty) {
             for symbol in symbols {
@@ -1562,6 +1592,7 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
+                class_type: data_type.class_type().map(|class| class.syntax().clone()),
             });
         } else if let Some(members) = self.inline_members(scope, file, symbol, &data_type) {
             self.symbols[symbol].members = Some(members);

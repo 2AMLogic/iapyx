@@ -101,6 +101,23 @@ pub(crate) fn parse(node: &SyntaxNode) -> Path {
     path
 }
 
+/// The `#(...)` written after the name `segment` of a path, when the path
+/// writes one after that name.
+pub(crate) fn parameter_assignment(path: &SyntaxNode, segment: &Segment) -> Option<SyntaxNode> {
+    let mut after = false;
+    for element in path.children_with_tokens() {
+        match element {
+            SyntaxElement::Node(node) if node == segment.node => after = true,
+            SyntaxElement::Node(node) if after && node.kind() == PATH_NAME => return None,
+            SyntaxElement::Node(node) if after && node.kind() == PARAM_VALUE_ASSIGNMENT => {
+                return Some(node)
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Path {
     /// The name as written, without white space.
     pub(crate) fn text(&self) -> String {

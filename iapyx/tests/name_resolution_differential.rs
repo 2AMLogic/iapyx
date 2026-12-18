@@ -92,6 +92,17 @@
 //! `configuration_parameters_follow_ieee_1800` holds the references to
 //! what they say.
 //!
+//! The programs with a parameterized class (IEEE 1800 §8.25) have Verilator
+//! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
+//! class. It reads a member of a value whose declared type is a type
+//! parameter in the specialization that gives the parameter its type, and
+//! refuses the unadorned name of a class with no default specialization, a
+//! parameter the class does not declare, a local parameter overridden and a
+//! value given to a type parameter; the resolver agrees on each, which
+//! `parameterized_classes_agree_with_verilator` holds both to. The unadorned
+//! name before `::` outside the class (§8.25.1) it warns of and passes, so
+//! `name_resolution.rs` covers that rule alone.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -2430,6 +2441,134 @@ fn out_of_block_methods_agree_with_verilator() {
             (Ok(diagnostics), true) => diagnostics.is_empty(),
             (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("::"),
             (Err(_), _) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
+/// reference for a parameterized class (IEEE 1800 §8.25). It and the
+/// resolver accept a member of a value whose declared type is a type
+/// parameter, read in the specialization that gives the parameter its type:
+/// by name, by position, through a specialization of another parameterized
+/// class, through a typedef of a specialization and through the default
+/// type of the parameter. They refuse a member the specialization does not
+/// declare, the unadorned name of a class with no default specialization
+/// (§8.25), a parameter the class does not declare, a local parameter of
+/// the class and a value given to a type parameter. Outside the class, the
+/// unadorned name before `::` is illegal (§8.25.1): Verilator 5.054 warns,
+/// `%Warning-NONSTD`, and passes the program, so `name_resolution.rs` covers
+/// that rule alone.
+#[test]
+fn parameterized_classes_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class E; int n; endclass\n",
+        "class B #(int K = 1); int q; endclass\n",
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "class F #(type V = D); V z; endclass\n",
+        "class N #(int p, int r = 1); int s; endclass\n",
+        "class K #(localparam int q = 1, type T = int); T x; endclass\n",
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "member_through_a_named_type_parameter",
+            "module top; C #(.T(D)) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_positional_type_parameter",
+            "module top; C #(D, 2) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_specialization_of_a_parameterized_class",
+            "module top; C #(B #(3)) a; initial $display(a.x.q); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_typedef_of_a_specialization",
+            "module top; typedef C #(D) CD_t; CD_t a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_the_default_type_of_a_type_parameter",
+            "module top; F a; initial $display(a.z.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_the_specialization_does_not_declare",
+            "module top; C #(.T(E)) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m` (a.x.m)"],
+        ),
+        (
+            "class_with_no_default_specialization_used_by_its_name",
+            "module top; N a; initial $display(a.s); endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "parameter_the_class_does_not_declare",
+            "module top; C #(.X(1)) a; initial $display(1); endmodule\n",
+            &["Parameter not found: 'X'"],
+            &["parameter `X` is not declared by `C`"],
+        ),
+        (
+            "local_parameter_of_the_class_overridden",
+            "module top; K #(.q(2)) a; initial $display(1); endmodule\n",
+            &["it is a local parameter"],
+            &["local parameter `q` of `K` cannot be overridden"],
+        ),
+        (
+            "value_given_to_a_type_parameter",
+            "module top; C #(.T(1)) a; initial $display(1); endmodule\n",
+            &["Parameter type pin value isn't a type"],
+            &["a type parameter override requires a type"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "parameterized-classes");
+    let mut failures = Vec::new();
+    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
+        let program = format!("{classes}{body}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
         };
         if !as_expected {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
