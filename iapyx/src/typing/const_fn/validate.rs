@@ -214,8 +214,14 @@ fn walk(
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
                 if calls.is_some() && path.is_system() {
-                    // A system call names no declaration.
-                    check_system_call(&path, access)?;
+                    // A system call names no declaration, and a call tree
+                    // that is not run reads it for a value.
+                    check_system_call(
+                        path.name().unwrap_or_default(),
+                        path.syntax().text_range(),
+                        access,
+                        true,
+                    )?;
                 } else {
                     check_path(&node, access, &locals, scope)?;
                 }
@@ -464,9 +470,11 @@ fn call_children(
                 .map(|node| Visit::Node(node, Access::Names)),
         );
     } else if callee.is_system() {
-        if calls.is_some() {
-            check_system_call(&callee, access)?;
-        }
+        // The name is checked whether or not the statement runs. A constant
+        // value is required of a call tree that is not run; a body that is
+        // about to run is read by the evaluator, which reports a statement
+        // where the call reaches it.
+        check_system_call(name, call.syntax().text_range(), access, calls.is_some())?;
     } else {
         let binding = local(locals, name);
         let function = match binding {
@@ -519,18 +527,26 @@ fn call_children(
     Ok(())
 }
 
-fn check_system_call(path: &ast::PathExpr, access: Access) -> Result<(), BodyError> {
-    let name = path.name().unwrap_or_default();
-    let system_name = name.trim_start_matches('$');
-    // System function names are case-sensitive (IEEE 1800-2017 §5.6.3).
-    // A type query can read a runtime function's type, but a misspelt
-    // constant function is invalid even when only its type is needed.
-    if !crate::typing::system::is_constant_function(system_name)
-        && (access == Access::Read
-            || crate::typing::system::is_constant_function(&system_name.to_ascii_lowercase()))
+/// Checks a system function a statement names, at `range`. Its name shall
+/// resolve whether or not the statement runs (IEEE 1800-2017 §5.6.3). Its
+/// value shall be constant only where one is read, and only of a call tree
+/// that is not run (`values`), which reads every statement for one; a type
+/// query reads a runtime function's declared type.
+fn check_system_call(
+    name: &str,
+    range: TextRange,
+    access: Access,
+    values: bool,
+) -> Result<(), BodyError> {
+    if let Some(message) = crate::typing::system::misspelt_function(name) {
+        return Err(BodyError::Invalid(range, message));
+    }
+    if values
+        && access == Access::Read
+        && !crate::typing::system::is_constant_function(name.trim_start_matches('$'))
     {
         return Err(BodyError::Invalid(
-            path.syntax().text_range(),
+            range,
             format!("`{name}` is not a constant system function"),
         ));
     }

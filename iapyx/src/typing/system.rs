@@ -109,6 +109,20 @@ pub(super) fn is_constant_function(name: &str) -> bool {
     FUNCTIONS.contains(&name)
 }
 
+/// What a system function name in another case is reported as, when the
+/// name in lowercase is a constant function's. System function names are
+/// case-sensitive (IEEE 1800-2017 §5.6.3), so `$CLOG2` names no system
+/// function. The resolver of a call and the check of a function body a
+/// call does not run report the same words. `name` keeps its `$`.
+pub(super) fn misspelt_function(name: &str) -> Option<String> {
+    let written = name.trim_start_matches('$');
+    FUNCTIONS
+        .iter()
+        .copied()
+        .find(|function| *function != written && function.eq_ignore_ascii_case(written))
+        .map(|meant| format!("`{name}` is not a system function; did you mean `${meant}`?"))
+}
+
 /// Array inquiries read their first operand's type and an optional
 /// dimension number's value.
 pub(super) fn is_array_query(name: &str) -> bool {
@@ -364,11 +378,8 @@ impl Evaluator<'_> {
         }
         // System function names are case-sensitive (IEEE 1800-2017 §5.6.3),
         // and a constant one is matched as written.
-        if written_name.strip_prefix('$') != Some(name.as_str()) {
-            return self.error(
-                range,
-                format!("`{written_name}` is not a system function; did you mean `${name}`?"),
-            );
+        if let Some(message) = misspelt_function(written_name) {
+            return self.error(range, message);
         }
         let result = if let Some(query) = BitQuery::from_name(&name) {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {

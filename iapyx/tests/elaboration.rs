@@ -2756,7 +2756,7 @@ fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
         ("id($time)", "`$time` is not a constant system function"),
         (
             "with_bad_system()",
-            "`$CLOG2` is not a constant system function",
+            "`$CLOG2` is not a system function; did you mean `$clog2`?",
         ),
         ("with_default()", "`runtime_signal` is a variable"),
         ("id(with_default())", "`runtime_signal` is a variable"),
@@ -7472,7 +7472,9 @@ fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
 /// constant system function is matched as written, in every family, inside a
 /// constant function and directly in a constant expression, and a name in
-/// another case is rejected at the call with the spelling as written.
+/// another case is rejected at the call with the spelling as written, where
+/// the statement runs, where it does not, and where only the return type of
+/// the call is read.
 #[test]
 fn constant_system_functions_match_the_name_as_written() {
     for (call, written, meant) in [
@@ -7508,15 +7510,21 @@ fn constant_system_functions_match_the_name_as_written() {
             "{call}"
         );
 
-        // Reading only the return type still checks system function names,
-        // including calls inside a type query in a referenced body.
-        let expected = format!("`{written}` is not a constant system function");
+        // The same words where the statement is not run, and where only the
+        // return type is read: a call checks every statement of each body it
+        // references for its names, including inside a type query.
+        let expected = format!("`{written}` is not a system function; did you mean `{meant}`?");
         for body in [call.to_owned(), format!("$bits({call})")] {
-            for expression in ["1 ? 42 : f(V)", "0 ? f(V) : 42"] {
+            for (statement, expression) in [
+                (format!("if (0) return {body}; return 0;"), "f(V)"),
+                (format!("return {body};"), "1 ? 42 : f(V)"),
+                (format!("return {body};"), "0 ? f(V) : 42"),
+                (format!("if (0) return {body}; return 0;"), "1 ? 42 : f(V)"),
+            ] {
                 let found = systemverilog(&format!(
                     "module top;
                        localparam [7:0] V = 8'h42;
-                       function automatic int f(input [7:0] v); return {body}; endfunction
+                       function automatic int f(input [7:0] v); {statement} endfunction
                        localparam P = {expression};
                      endmodule"
                 ));
@@ -7524,7 +7532,7 @@ fn constant_system_functions_match_the_name_as_written() {
                     problems(&found, Severity::Error)
                         .iter()
                         .any(|error| error.contains(&expected)),
-                    "{body}, {expression}: {}",
+                    "{statement}, {expression}: {}",
                     found.render()
                 );
             }

@@ -10482,6 +10482,73 @@ fn an_unknown_name_in_an_index_is_reported_whatever_ends_the_path() {
     }
 }
 
+/// A system function name is case-sensitive (IEEE 1800-2017 §5.6.3), so a
+/// misspelt one resolves to nothing. It is reported in an index with the
+/// same words whether the statement runs or not, through a nested call too.
+#[test]
+fn a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs() {
+    let scope = scope_of_sv(
+        "function automatic int taken(); int c[2]; return c[$CLOG2(1)]; endfunction \
+         function automatic int untaken(); int c[2]; if (0) return c[$CLOG2(1)]; return 1; endfunction \
+         function automatic int nested(); return untaken(); endfunction \
+         function automatic int sized(); int c[2]; if (0) return c[$BITS(c)]; return 1; endfunction",
+    );
+    for (call, written, meant) in [
+        ("taken()", "$CLOG2", "$clog2"),
+        ("untaken()", "$CLOG2", "$clog2"),
+        ("nested()", "$CLOG2", "$clog2"),
+        ("sized()", "$BITS", "$bits"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("`{written}` is not a system function; did you mean `{meant}`?"),
+            "{call}"
+        );
+    }
+}
+
+/// A runtime system function resolves, and a statement a call does not run
+/// excuses its value: a type query reads the declared type of its operand,
+/// and a call in an index is accepted. Where the statement runs, the index
+/// reads the value, which is not constant.
+#[test]
+fn a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted() {
+    let scope = scope_of_sv(
+        "function automatic int query(); int c[2]; if (0) return c[$bits(c[$random()]) - 31]; \
+           return 1; endfunction \
+         function automatic int queried(); int c[2]; return c[$bits(c[$random()]) - 31]; endfunction \
+         function automatic int index(); int c[2]; if (0) return c[$random()]; return 1; endfunction \
+         function automatic int indexed(); int c[2]; return c[$random()]; endfunction",
+    );
+    for (call, value) in [("query()", 1), ("queried()", 0), ("index()", 1)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(value),
+            "{call}"
+        );
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "indexed()", &mut diagnostics), None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`$random` is not a constant system function")),
+        "{diagnostics:?}"
+    );
+}
+
 /// Where the statement runs, the evaluator reads the index, and a module
 /// variable there is reported as a bare read of it is. A type query reads
 /// the declared type alone.
