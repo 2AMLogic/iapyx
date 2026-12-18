@@ -989,11 +989,17 @@ fn is_top(kind: ElementKind) -> bool {
     )
 }
 
-/// Whether a configuration binds instances of the element: a module, a
-/// primitive, an interface or a program, or a configuration an instance is
-/// bound to (IEEE 1800 §33.4, §33.4.2).
+/// Whether a cell clause selects the instances of the element: a module, a
+/// primitive, an interface or a program (IEEE 1800 §33.4, §33.4.1.4).
+fn is_selectable(kind: ElementKind) -> bool {
+    is_top(kind) || matches!(kind, ElementKind::Primitive)
+}
+
+/// Whether a use clause binds instances to the element: what a cell clause
+/// selects, or a configuration an instance is bound to (IEEE 1800 §33.4,
+/// §33.4.1.6, §33.4.2).
 fn is_bindable(kind: ElementKind) -> bool {
-    is_top(kind) || matches!(kind, ElementKind::Primitive | ElementKind::Config)
+    is_selectable(kind) || matches!(kind, ElementKind::Config)
 }
 
 /// `1 dimension`, `2 dimensions`.
@@ -3485,7 +3491,7 @@ impl Builder {
                         }
                         let found = self.config_cell(&names, file, scope, false);
                         if let Some((last, cell)) = names.last().zip(found) {
-                            if !is_bindable(self.elements[cell].kind) {
+                            if !is_selectable(self.elements[cell].kind) {
                                 self.error(
                                     file,
                                     last.range,
