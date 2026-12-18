@@ -9103,6 +9103,29 @@ fn string_methods_read_a_constant_string() {
     assert_eq!(eval_sv(&scope, "Z.atoreal()"), real_value(0.0));
 }
 
+#[test]
+fn atoreal_scans_a_decimal_prefix() {
+    for (source, expected) in [
+        ("1e1_0", 10_000_000_000.0),
+        ("-1.2_5E+0_2tail", -125.0),
+        ("1.2e-3_", 0.0012),
+        ("1.2e_3", 1.2),
+        ("1.2e+", 1.2),
+        ("1.e2", 1.0),
+        ("2._5", 2.0),
+        (".5", 0.0),
+        (" 2.5", 0.0),
+        ("_1", 0.0),
+    ] {
+        let scope = scope_of_sv(&format!("localparam string S = \"{source}\";"));
+        assert_eq!(
+            eval_sv(&scope, "S.atoreal()"),
+            real_value(expected),
+            "{source}"
+        );
+    }
+}
+
 /// The methods of an enum value in a constant expression (IEEE 1800-2017
 /// §6.19.4): `first`, `last`, `next`, `prev`, `num` and `name`, written
 /// with or without parentheses. `next` and `prev` count names forward and
@@ -9215,10 +9238,63 @@ fn methods_are_read_in_constant_functions_and_typed_on_variables() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
-/// A method written wrongly is an error at the method or at its argument:
-/// a method of a string is called with parentheses and takes the arguments
-/// the standard gives it, a name that is no method is an error, and so is
-/// `next` or `prev` of a value the enum does not name.
+#[test]
+fn enum_queries_use_the_declared_type_of_the_receiver() {
+    let scope = scope_of_sv(
+        "typedef enum { A = 2, B = 4, C = 7 } e_t; e_t r; e_t a [2]; int i; \
+         typedef struct packed { e_t item; int num; } record_t; record_t v; \
+         localparam record_t P = record_t'({C, 32'd9}); \
+         localparam e_t F = r.first; localparam e_t L = r.last(); localparam int N = r.num();",
+    );
+    let ty = scope.get("r").unwrap().ty().unwrap();
+    assert_eq!(&typed_sv(&scope, "r.first()"), ty);
+    assert_eq!(&typed_sv(&scope, "r.last"), ty);
+    assert_eq!(typed_sv(&scope, "r.num"), DataType::int());
+    for (text, expected) in [
+        ("F", 2),
+        ("L", 7),
+        ("N", 3),
+        ("r.first()", 2),
+        ("r.last", 7),
+        ("r.num", 3),
+        ("a[i].first", 2),
+        ("a[i].last()", 7),
+        ("v.item.num()", 3),
+        ("P.num", 9),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for text in [
+        "r.name", "r.name()", "r.next", "r.next()", "r.prev", "r.prev()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(common::eval_sv_diags(&scope, text, &mut diagnostics), None);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("variable")),
+            "{text}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn escaped_method_and_enum_names_use_identifier_spelling() {
+    let scope = scope_of_sv(
+        r#"localparam string S = "abcd";
+           typedef enum { \idle , \run-state } e_t;
+           localparam e_t E = \idle ;
+           localparam e_t R = \run-state ;
+           localparam string N = E.\name ;"#,
+    );
+    assert_eq!(eval_sv(&scope, r"S.\len ()").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, r"E.\num ").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, r"E.\name ()").as_str(), Some("idle"));
+    assert_eq!(eval_sv(&scope, "N").as_str(), Some("idle"));
+    assert_eq!(eval_sv(&scope, "R.name").as_str(), Some("run-state"));
+}
+
 #[test]
 fn method_errors_point_at_the_method_or_its_argument() {
     let scope = scope_of_sv(
@@ -9233,6 +9309,12 @@ fn method_errors_point_at_the_method_or_its_argument() {
             2..6,
         ),
         ("S.substr(1)", "takes 2 arguments, not 1", 0..11),
+        ("S.substr(1,)", "takes no empty argument", 0..12),
+        ("S.substr(1, 2,)", "takes 2 arguments, not 3", 0..15),
+        ("S.getc(1,)", "takes 1 argument, not 2", 0..10),
+        ("S.getc(.bogus(1))", "takes no named argument", 7..16),
+        ("S.compare(T,)", "takes 1 argument, not 2", 0..13),
+        ("S.icompare(T,)", "takes 1 argument, not 2", 0..14),
         ("S.compare()", "takes 1 argument, not 0", 0..11),
         ("S.compare(T, 1)", "takes 1 argument, not 2", 0..15),
         ("S.icompare(T, 1)", "takes 1 argument, not 2", 0..16),
@@ -9258,6 +9340,9 @@ fn method_errors_point_at_the_method_or_its_argument() {
             2..7,
         ),
         ("N.next(1, 2)", "takes 0 or 1 arguments, not 2", 0..12),
+        ("N.next(1,)", "takes 0 or 1 arguments, not 2", 0..10),
+        ("N.prev(1,)", "takes 0 or 1 arguments, not 2", 0..10),
+        ("N.next(.N(1))", "takes no named argument", 7..12),
     ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();

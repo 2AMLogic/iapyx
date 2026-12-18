@@ -1,5 +1,5 @@
 //! The built-in methods of a string and of an enum value, read in a
-//! constant expression (IEEE 1800-2017 §6.16.3 to §6.16.12, §6.19.4).
+//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.10, §6.19.5).
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
@@ -10,13 +10,14 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
-use iapyx_value::{Sign, Vec4};
+use iapyx_value::Sign;
 
 use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
+use crate::typing::scope::identifier_key;
 use crate::typing::value::Value;
 
-/// A method of a string value (IEEE 1800-2017 §6.16.3 to §6.16.12).
+/// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringMethod {
     Len,
@@ -33,7 +34,7 @@ pub(crate) enum StringMethod {
     Atoreal,
 }
 
-/// A method of an enum value (IEEE 1800-2017 §6.19.4).
+/// A method of an enum value (IEEE 1800-2017 §6.19.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnumMethod {
     First,
@@ -106,11 +107,16 @@ impl EnumMethod {
             _ => return None,
         })
     }
+
+    pub(super) fn type_query(name: &str) -> Option<Self> {
+        Self::from_name(name)
+            .filter(|method| matches!(method, Self::First | Self::Last | Self::Num))
+    }
 }
 
 /// Whether `name` is a method of a string that gives no value: `putc`
-/// (IEEE 1800-2017 §6.16.4) or a method that writes its string into an
-/// argument, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa` (§6.16.13).
+/// (IEEE 1800-2017 §6.16.2) or a method that writes its string into an
+/// argument, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa` (§6.16.11 to §6.16.15).
 /// It is not read, and is reported as unsupported where it is written.
 pub(crate) fn unread_string_method(name: &str) -> bool {
     matches!(
@@ -161,8 +167,7 @@ impl Method {
     }
 
     /// The formal arguments, the optional ones last, and whether each may
-    /// be left out (IEEE 1800-2017 §6.16.5, §6.16.8, §6.16.9, §6.16.10,
-    /// §6.19.4).
+    /// be left out (IEEE 1800-2017 §6.16.3, §6.16.6 to §6.16.8, §6.19.5).
     fn formals(self) -> &'static [(Formal, bool)] {
         match self {
             Method::String(StringMethod::Getc) => &[(Formal::Int, false)],
@@ -175,9 +180,8 @@ impl Method {
         }
     }
 
-    /// The type of the result for a value of type `receiver` (§6.16.3 to
-    /// §6.16.12; §6.19.4): `first`, `last`, `next` and `prev` give a value
-    /// of the enum itself.
+    /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5).
+    /// `first`, `last`, `next` and `prev` return the receiver's enum type.
     fn result_type(self, receiver: &DataType) -> DataType {
         match self {
             Method::String(StringMethod::Getc) => {
@@ -202,12 +206,10 @@ impl Method {
 }
 
 impl Evaluator<'_> {
-    /// A method of a value (IEEE 1800-2017 §6.16, §6.19.4): `receiver` is
+    /// A method of a value (IEEE 1800-2017 §6.16, §6.19.5): `receiver` is
     /// the value the method is called on and `name` where the method is
     /// written. `call` is the call, with its arguments, when the method is
-    /// written with parentheses: a method of an enum may be written without
-    /// them, and takes its default argument then; a method of a string is
-    /// a function and is called.
+    /// written with parentheses. Omitting the list supplies no arguments.
     pub(crate) fn method_call(
         &mut self,
         receiver: Evaluated,
@@ -229,7 +231,12 @@ impl Evaluator<'_> {
                 format!("`{what}` is a method of a string: call it with parentheses"),
             );
         }
-        if !(required..=formals.len()).contains(&args.len()) {
+        // The parser represents a final omitted argument by its comma alone.
+        let trailing = call
+            .and_then(ast::Call::args)
+            .is_some_and(|list| list.has_trailing_comma());
+        let count = args.len() + usize::from(trailing);
+        if !(required..=formals.len()).contains(&count) {
             let takes = match (required, formals.len()) {
                 (_, 0) => "takes no arguments".to_owned(),
                 (required, total) if required == total => {
@@ -243,10 +250,15 @@ impl Evaluator<'_> {
             return self.error(
                 range,
                 format!(
-                    "the `{what}` method of {} {takes}, not {}",
-                    method.receiver(),
-                    args.len()
+                    "the `{what}` method of {} {takes}, not {count}",
+                    method.receiver()
                 ),
+            );
+        }
+        if trailing || args.iter().any(ast::Arg::is_empty) {
+            return self.error(
+                range,
+                format!("the `{what}` method takes no empty argument"),
             );
         }
         let mut values = Vec::with_capacity(args.len());
@@ -260,19 +272,19 @@ impl Evaluator<'_> {
         if !want {
             return Evaluated::new(ty, None);
         }
-        let Some(value) = receiver.value else {
-            return Evaluated::new(ty, None);
-        };
         let result = match method {
-            Method::String(string) => string_result(string, &text_of(&value), &values),
-            Method::Enum(enumeration_method) => {
-                let DataType::Enum(ty) = &receiver.ty else {
+            Method::String(string) => receiver
+                .value
+                .as_ref()
+                .map(|value| string_result(string, &text_of(value), &values)),
+            Method::Enum(method) => {
+                let DataType::Enum(enumeration) = &receiver.ty else {
                     return Self::poison();
                 };
-                return self.enum_result(&receiver.ty, ty, enumeration_method, &value, &values);
+                enum_result(enumeration, method, receiver.value.as_ref(), &values)
             }
         };
-        Evaluated::new(ty, Some(result))
+        Evaluated::new(ty, result)
     }
 
     /// One argument of a method, read in the type of its formal argument
@@ -285,6 +297,13 @@ impl Evaluator<'_> {
         argument: &ast::Arg,
         want: bool,
     ) -> Option<Option<Value>> {
+        if argument.name().is_some() {
+            self.diags.error(
+                argument.syntax().text_range(),
+                format!("the `{}` method takes no named argument", method.name()),
+            );
+            return None;
+        }
         let ty = formal.data_type();
         let evaluated = self.argument(argument, Context::of_target(&ty), want);
         if evaluated.ty == DataType::Error {
@@ -304,79 +323,64 @@ impl Evaluator<'_> {
         }
         Some(evaluated.value.map(|value| value.convert_to(&ty)))
     }
+}
 
-    /// The result of a method of an enum value (IEEE 1800-2017 §6.19.4):
-    /// `first`, `last`, `num` and `name` do not depend on where `value`
-    /// stands; `next` and `prev` count the given number of names forward
-    /// and backward from the name `value` writes, around at the end. A
-    /// value the enum does not name gives the default value of the base.
-    fn enum_result(
-        &mut self,
-        receiver: &DataType,
-        enumeration: &EnumType,
-        method: EnumMethod,
-        value: &Value,
-        args: &[Option<Value>],
-    ) -> Evaluated {
-        let of_enum = |bits: Vec4| {
-            Evaluated::new(receiver.clone(), Some(Value::Int(bits, enumeration.sign())))
-        };
-        let index = match value {
-            Value::Int(bits, _) => enumeration
-                .names
-                .iter()
-                .position(|member| &member.value == bits),
-            _ => None,
-        };
-        match method {
-            EnumMethod::Num => Evaluated::new(
-                DataType::int(),
-                Some(Value::int(
-                    enumeration.names.len() as i128,
-                    32,
-                    Sign::Signed,
-                )),
-            ),
-            EnumMethod::Name => Evaluated::new(
-                DataType::String,
-                Some(match index {
-                    Some(index) => Value::string(&enumeration.names[index].name),
-                    None => Value::Str(Vec::new()),
-                }),
-            ),
-            EnumMethod::First => of_enum(enumeration.names[0].value.clone()),
-            EnumMethod::Last => {
-                of_enum(enumeration.names[enumeration.names.len() - 1].value.clone())
-            }
-            EnumMethod::Next | EnumMethod::Prev => {
-                // A value the enum does not name has no name to count
-                // from: the result is the default initial value of the
-                // base type (§6.19.5.3, §6.19.5.4).
-                let Some(index) = index else {
-                    let bits = if enumeration.base.is_two_state() {
-                        Vec4::from_u128(enumeration.width(), 0)
-                    } else {
-                        Vec4::unknown(enumeration.width())
-                    };
-                    return of_enum(bits);
-                };
-                let count = enumeration.names.len() as u64;
-                // One step when the call gives no number; the formal is an
-                // `int unsigned` (§6.19.5.3).
-                let steps = args
-                    .first()
-                    .and_then(Option::as_ref)
-                    .map_or(1, |value| u64::from(value.to_i128().unwrap_or(0) as u32));
-                let steps = steps % count;
-                let moved = if method == EnumMethod::Prev {
-                    (index as u64 + count - steps) % count
-                } else {
-                    (index as u64 + steps) % count
-                };
-                of_enum(enumeration.names[moved as usize].value.clone())
-            }
+/// The result of an enum method (IEEE 1800-2017 §6.19.5). Only `name`,
+/// `next` and `prev` use the receiver's value.
+fn enum_result(
+    enumeration: &EnumType,
+    method: EnumMethod,
+    value: Option<&Value>,
+    args: &[Option<Value>],
+) -> Option<Value> {
+    let of_enum = |bits| Value::Int(bits, enumeration.sign());
+    match method {
+        EnumMethod::First => return Some(of_enum(enumeration.names.first()?.value.clone())),
+        EnumMethod::Last => return Some(of_enum(enumeration.names.last()?.value.clone())),
+        EnumMethod::Num => {
+            return Some(Value::int(
+                enumeration.names.len() as i128,
+                32,
+                Sign::Signed,
+            ));
         }
+        _ => {}
     }
+
+    let Value::Int(bits, _) = value? else {
+        return None;
+    };
+    let index = enumeration
+        .names
+        .iter()
+        .position(|member| &member.value == bits);
+    if method == EnumMethod::Name {
+        return Some(match index {
+            Some(index) => {
+                let name = identifier_key(&enumeration.names[index].name);
+                Value::string(name.strip_prefix('\\').unwrap_or(name).trim_end())
+            }
+            None => Value::Str(Vec::new()),
+        });
+    }
+
+    // An unnamed value gives the base type's default initial value.
+    let Some(index) = index else {
+        return Value::initial(&enumeration.base);
+    };
+    let count = enumeration.names.len() as u64;
+    // The default is one step, and the formal is an `int unsigned`.
+    let steps = args
+        .first()
+        .and_then(Option::as_ref)
+        .map_or(1, |value| u64::from(value.to_i128().unwrap_or(0) as u32))
+        % count;
+    let moved = if method == EnumMethod::Prev {
+        (index as u64 + count - steps) % count
+    } else {
+        (index as u64 + steps) % count
+    };
+    Some(of_enum(enumeration.names[moved as usize].value.clone()))
 }
 
 /// The bytes of a string value; an integral value assigned to a string is
@@ -438,7 +442,7 @@ fn second_int(args: &[Option<Value>]) -> i128 {
         .unwrap_or(0)
 }
 
-/// The byte at `index` of a string (IEEE 1800-2017 §6.16.5): 0 when the
+/// The byte at `index` of a string (IEEE 1800-2017 §6.16.3): 0 when the
 /// index is negative or past the end of the string.
 fn getc(bytes: &[u8], index: i128) -> u8 {
     usize::try_from(index)
@@ -447,8 +451,8 @@ fn getc(bytes: &[u8], index: i128) -> u8 {
         .unwrap_or(0)
 }
 
-/// A copy of the string with its ASCII letters in the other case (§6.16.6,
-/// §6.16.7); the bytes that are not letters stay as they are.
+/// A copy of the string with its ASCII letters in the other case
+/// (§6.16.4, §6.16.5).
 fn fold_case(bytes: &[u8], upper: bool) -> Vec<u8> {
     bytes
         .iter()
@@ -462,7 +466,7 @@ fn fold_case(bytes: &[u8], upper: bool) -> Vec<u8> {
         .collect()
 }
 
-/// The comparison of two strings (IEEE 1800-2017 §6.16.8, §6.16.9): at
+/// The comparison of two strings (IEEE 1800-2017 §6.16.6, §6.16.7): at
 /// the first byte that differs, the difference of the two, the byte of the
 /// first less the byte of the second, a byte past the end of a string
 /// being 0; 0 when no byte differs. The standard fixes the sign alone; the
@@ -487,7 +491,7 @@ fn compare(first: &[u8], second: &[u8], fold: bool) -> i32 {
 }
 
 /// The bytes from `first` through `last` of a string (IEEE 1800-2017
-/// §6.16.10). An index that is negative or past the end of the string, or
+/// §6.16.8). An index that is negative or past the end of the string, or
 /// a first past the last, gives the empty string.
 fn substr(bytes: &[u8], first: i128, last: i128) -> Vec<u8> {
     match (usize::try_from(first), usize::try_from(last)) {
@@ -528,64 +532,39 @@ fn digit_of(byte: u8, base: u32) -> Option<u32> {
     (digit < base).then_some(digit)
 }
 
-/// The real a string writes (IEEE 1800-2017 §6.16.12): white space, a
-/// sign, a mantissa of digits with a fractional part, and an exponent, up
-/// to the first byte that is not part of the number. A string that writes
-/// no number gives 0.
+/// A decimal digit followed by digits or underscores (Annex A.8.7).
+fn decimal_digits(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let suffix = bytes[start + 1..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit() || **byte == b'_')
+        .count();
+    Some(start + 1 + suffix)
+}
+
+/// Scan the longest decimal prefix, with an optional sign, fraction and
+/// exponent (IEEE 1800-2017 §6.16.10 and Annex A.8.7).
 fn atoreal(bytes: &[u8]) -> f64 {
-    let mut index = 0;
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    let start = index;
-    if bytes
-        .get(index)
-        .is_some_and(|byte| matches!(byte, b'+' | b'-'))
-    {
-        index += 1;
-    }
-    let mut digits = 0;
-    let mut read_digits = |index: &mut usize| {
-        while let Some(byte) = bytes.get(*index) {
-            if *byte == b'_' || byte.is_ascii_digit() {
-                digits += usize::from(byte.is_ascii_digit());
-                *index += 1;
-            } else {
-                break;
-            }
-        }
-    };
-    read_digits(&mut index);
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        read_digits(&mut index);
-    }
-    if digits == 0 {
+    let sign = |byte: &u8| matches!(byte, b'+' | b'-');
+    let start = usize::from(bytes.first().is_some_and(sign));
+    let Some(mut end) = decimal_digits(bytes, start) else {
         return 0.0;
+    };
+    if bytes.get(end) == Some(&b'.') {
+        end = decimal_digits(bytes, end + 1).unwrap_or(end);
     }
     if bytes
-        .get(index)
+        .get(end)
         .is_some_and(|byte| matches!(byte, b'e' | b'E'))
     {
-        let mut exponent = index + 1;
-        if bytes
-            .get(exponent)
-            .is_some_and(|byte| matches!(byte, b'+' | b'-'))
-        {
-            exponent += 1;
-        }
-        let digits_start = exponent;
-        while bytes
-            .get(exponent)
-            .is_some_and(|byte| byte.is_ascii_digit())
-        {
-            exponent += 1;
-        }
-        if exponent > digits_start {
-            index = exponent;
+        let exponent = end + 1 + usize::from(bytes.get(end + 1).is_some_and(sign));
+        if let Some(digits) = decimal_digits(bytes, exponent) {
+            end = digits;
         }
     }
-    let text: String = bytes[start..index]
+    let text: String = bytes[..end]
         .iter()
         .filter(|byte| **byte != b'_')
         .map(|byte| char::from(*byte))
@@ -595,7 +574,7 @@ fn atoreal(bytes: &[u8]) -> f64 {
 
 /// A call of a method on a value: the last name of the callee writes the
 /// method, and what precedes it in the callee names the value (IEEE
-/// 1800-2017 §6.16, §6.19.4). `Some` is the result, or the error of a
+/// 1800-2017 §6.16, §6.19.5). `Some` is the result, or the error of a
 /// receiver that was reported; `None` when the callee does not call a
 /// method of a string or an enum value, as `cfg.f()` on a struct `cfg`
 /// does not.
@@ -606,31 +585,16 @@ impl Evaluator<'_> {
         call: &ast::Call,
         want: bool,
     ) -> Option<Evaluated> {
-        let node = callee.syntax();
-        let names: Vec<SyntaxNode> = node
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
-            .collect();
-        let [.., method] = names.as_slice() else {
-            return None;
-        };
-        // The method is the last name of the callee: nothing follows it.
-        let last = node
-            .children_with_tokens()
-            .filter(|element| !element.is_trivia())
-            .last()
-            .and_then(|element| element.into_node());
-        if names.len() < 2 || last.as_ref() != Some(method) {
-            return None;
-        }
-        let receiver = self.path_before(callee, SELF, want, Some(method));
+        let method = dotted_method_name(callee)?;
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        let needs_value = EnumMethod::type_query(text).is_none();
+        let receiver = self.path_before(callee, SELF, want && needs_value, Some(&method));
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
         }
         if !matches!(receiver.ty, DataType::String | DataType::Enum(_)) {
             return None;
         }
-        let text = method.first_token_text().unwrap_or_default();
         if receiver.ty == DataType::String && unread_string_method(text) {
             return Some(self.unsupported(
                 method.text_range(),
@@ -638,7 +602,7 @@ impl Evaluator<'_> {
             ));
         }
         Some(match method_of(&receiver.ty, text) {
-            Some(found) => self.method_call(receiver, found, method, Some(call), want),
+            Some(found) => self.method_call(receiver, found, &method, Some(call), want),
             None => self.error(
                 method.text_range(),
                 format!(
@@ -650,8 +614,7 @@ impl Evaluator<'_> {
     }
 
     /// A method of a value of type `ty` named where a member would be,
-    /// without parentheses (IEEE 1800-2017 §6.19.4 lets the methods of an
-    /// enum be written so): `e.next`, `e.num`, `e.name`.
+    /// without parentheses (IEEE 1800-2017 Annex A.8.2).
     pub(crate) fn named_method(
         &mut self,
         ty: &DataType,
@@ -659,7 +622,7 @@ impl Evaluator<'_> {
         name: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        let text = name.first_token_text().unwrap_or_default();
+        let text = identifier_key(name.first_token_text().unwrap_or_default());
         if *ty == DataType::String && unread_string_method(text) {
             return self.unsupported(
                 name.text_range(),
@@ -674,4 +637,15 @@ impl Evaluator<'_> {
         };
         self.method_call(Evaluated::new(ty.clone(), value), found, name, None, want)
     }
+}
+
+/// The final dot name of a path, if it can name a method.
+pub(super) fn dotted_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    let (separator, name) = path
+        .syntax()
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia())
+        .fold((None, None), |(_, last), element| (last, Some(element)));
+    let name = name?.into_node()?;
+    (name.kind() == SyntaxKind::PATH_NAME && separator?.kind() == SyntaxKind::DOT).then_some(name)
 }

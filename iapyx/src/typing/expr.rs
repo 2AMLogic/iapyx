@@ -11,6 +11,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range,
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
+use crate::typing::methods::{dotted_method_name, EnumMethod, Method};
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
@@ -636,12 +637,38 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
+            return result;
+        }
         self.path_before(path, ctx, want, None)
+    }
+
+    /// An enum query can read the type of a receiver without evaluating it.
+    fn bare_enum_query(&mut self, path: &ast::PathExpr, ctx: Context) -> Option<Evaluated> {
+        let name = dotted_method_name(path)?;
+        let method = EnumMethod::type_query(identifier_key(name.first_token_text()?))?;
+        // A binding of the whole path takes precedence over a method.
+        if path.selects().next().is_none() {
+            let segments: Vec<_> = path.segments().collect();
+            let names: Vec<_> = segments.iter().map(String::as_str).collect();
+            if self.scope.lookup_type(&names).is_some() {
+                return None;
+            }
+        }
+        let receiver = self.path_before(path, SELF, false, Some(&name));
+        if receiver.ty == DataType::Error {
+            return Some(receiver);
+        }
+        if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
+            return None;
+        }
+        let result = self.method_call(receiver, Method::Enum(method), &name, None, true);
+        Some(self.leaf(result.ty, result.value, ctx))
     }
 
     /// [`Self::path`] with its selects read only up to `before`: a name of
     /// the path that the method called on what precedes it writes, as the
-    /// `len` of `s.len()` (IEEE 1800-2017 §6.16, §6.19.4).
+    /// `len` of `s.len()` (IEEE 1800-2017 §6.16, §6.19.5).
     pub(super) fn path_before(
         &mut self,
         path: &ast::PathExpr,
@@ -875,7 +902,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         // A name after a string or an enum value is a method of it, as
-        // `e.next` is (IEEE 1800-2017 §6.16, §6.19.4).
+        // `e.next` is (IEEE 1800-2017 §6.16, §6.19.5).
         if select.kind() == SyntaxKind::PATH_NAME
             && matches!(ty, DataType::String | DataType::Enum(_))
         {
