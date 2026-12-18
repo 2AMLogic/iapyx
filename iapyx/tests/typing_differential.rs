@@ -23,7 +23,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::read;
@@ -36,6 +36,9 @@ mod oracle_iverilog;
 
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
+
+#[path = "../../tools/oracle/verilator.rs"]
+mod oracle_verilator;
 
 use oracle_pin::have_reference;
 
@@ -1201,38 +1204,14 @@ fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
 }
 
 fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
-    let file = dir.0.join(format!("{name}.sv"));
-    fs::write(&file, source).unwrap();
-    let exe = format!("{name}_sim");
-    let out = Command::new("verilator")
-        .args([
-            "--binary",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--Mdir",
-        ])
-        .arg(dir.0.join(format!("{name}_obj")))
-        .arg("-o")
-        .arg(&exe)
-        .arg(&file)
-        .current_dir(&dir.0)
-        .output()
-        .expect("run verilator");
-    assert!(
-        out.status.success(),
-        "verilator failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = Command::new(dir.0.join(format!("{name}_obj")).join(exe))
-        .output()
-        .expect("run verilator model");
-    assert!(
-        out.status.success(),
-        "verilator model failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_verilator::run(
+        &dir.0,
+        name,
+        "sv",
+        source,
+        &dir.0.join(format!("{name}_obj")),
+        Path::new(&format!("{name}_sim")),
+    )
 }
 
 /// Whether the case has a real value, which the bits both references print
