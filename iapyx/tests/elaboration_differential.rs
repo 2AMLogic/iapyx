@@ -775,7 +775,12 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         r#"module top;
   localparam string S = "AB";
   localparam real R = S;
+  localparam string W = "L8g5ubbb";
+  localparam real LONG = W;
+  localparam CAST = real'(W);
   initial $display("%m r=%0d", R);
+  // Compare the binary64 encodings, retaining the low bit of precision.
+  initial $display("%m long=%0d cast=%0d", $realtobits(LONG), $realtobits(CAST));
 endmodule"#,
         "Icarus Verilog 13.0 reads the string as the unsigned constant it stands for; Verilator 5.054 stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument`. IEEE 1364-2005 §2.6.1.",
     ),

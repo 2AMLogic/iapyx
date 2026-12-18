@@ -2033,20 +2033,21 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         // as the unsigned constant it stands for (IEEE 1364-2005 §2.6.1,
         // §4.8.2; IEEE 1800 §6.24.1). An operand of another kind is an
         // error at the operand.
-        ("real", value @ (Value::Type(_) | Value::Array { .. }), _) => (
-            invalid(
-                cx.scope,
-                &inner,
-                &format!(
-                    "the operand of a cast to `real` shall be an integral value, a real or a \
-                     string (IEEE 1800 §6.24.1), and this is {}",
-                    kind(&value)
-                ),
-            ),
-            State::FOUR_STATE,
-        ),
         ("real", value, _) => (
-            real_of(&value).map_or(Value::Error, Value::Real),
+            real_of(&value).map_or_else(
+                || {
+                    invalid(
+                        cx.scope,
+                        &inner,
+                        &format!(
+                            "the operand of a cast to `real` shall be an integral value, a real or a \
+                             string (IEEE 1800 §6.24.1), and this is {}",
+                            kind(&value)
+                        ),
+                    )
+                },
+                Value::Real,
+            ),
             State::FOUR_STATE,
         ),
         ("string", value, _) => (
@@ -2761,7 +2762,7 @@ fn known_bits(bits: &Vec4) -> Vec4 {
 /// Verilog 13.0 and Verilator 5.054 read it (`$ln(8'hx1)` is the logarithm
 /// of 1, and `8'hx1 + 0.5` is 1.5). A real parameter and a cast to `real`
 /// read an integral value the same way.
-pub(super) fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
+fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     Value::Int(
         if bits.is_two_state() {
             bits.clone()
@@ -2778,8 +2779,10 @@ pub(super) fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
 /// integral value as [`real_of_bits`] reads it, as a system function, a
 /// real operator and a real conditional do; a real as it is; and a string
 /// by its bytes, the unsigned constant it stands for (IEEE 1364-2005
-/// §2.6.1). `None` for a value that is no number.
-fn real_of(value: &Value) -> Option<f64> {
+/// §2.6.1), rounded once from the whole magnitude. A real parameter and a
+/// cast to `real` use this same conversion. `None` for a value that is no
+/// number.
+pub(super) fn real_of(value: &Value) -> Option<f64> {
     match value {
         Value::Int(bits, sign) => Some(real_of_bits(bits, *sign)),
         Value::Real(real) => Some(*real),

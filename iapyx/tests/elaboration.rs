@@ -8636,6 +8636,25 @@ endmodule"#,
     }
 }
 
+/// A string's entire unsigned magnitude is rounded to a real once, as
+/// Icarus Verilog 13.0 reads it, in a parameter initializer and a cast.
+#[test]
+fn a_wide_string_is_rounded_once_when_read_as_a_real() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "L8g5ubbb";
+  localparam real R = S;
+  localparam T = real'(S);
+  localparam real L = "L8g5ubbb";
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let expected = f64::from_bits(0x43d3_0e19_cd5d_5899);
+    for name in ["R", "T", "L"] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
 /// A cast to `real` of an operand that is no number is an error at the
 /// operand, as Verilator 5.054 refuses it.
 #[test]
