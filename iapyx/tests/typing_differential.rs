@@ -21,9 +21,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use common::read;
@@ -39,10 +37,14 @@ mod oracle_iverilog;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 #[path = "../../tools/oracle/verilator.rs"]
 mod oracle_verilator;
 
 use oracle_pin::have_reference;
+use oracle_scratch::Scratch;
 
 /// A deterministic generator so a failing run can be repeated.
 struct Rng(u64);
@@ -1160,31 +1162,6 @@ fn compare(
     (mismatches, checked)
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = env::temp_dir().join(format!(
-            "iapyx-typing-differential-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch directory");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
-        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
 fn version(binary: &str, arg: &str) -> String {
     Command::new(binary)
         .arg(arg)
@@ -1202,16 +1179,16 @@ fn version(binary: &str, arg: &str) -> String {
 }
 
 fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
-    oracle_iverilog::run(&dir.0, name, source, 400)
+    oracle_iverilog::run(dir.path(), name, source, 400)
 }
 
 fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
     oracle_verilator::run(
-        &dir.0,
+        dir.path(),
         name,
         "sv",
         source,
-        &dir.0.join(format!("{name}_obj")),
+        &dir.path().join(format!("{name}_obj")),
         Path::new(&format!("{name}_sim")),
     )
 }
@@ -1579,7 +1556,7 @@ fn array_element_assignments_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("elements");
+    let dir = Scratch::new("iapyx-typing-differential", "elements");
     let cases = element_write_cases();
     let source = module(&ELEMENT_WRITES, &cases);
     let mut mismatches = Vec::new();
@@ -1614,7 +1591,7 @@ fn struct_member_assignments_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("members");
+    let dir = Scratch::new("iapyx-typing-differential", "members");
     let cases = member_write_cases();
     let source = module(&MEMBER_WRITES, &cases);
     let mut mismatches = Vec::new();
@@ -1649,7 +1626,7 @@ fn foreach_loops_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("foreach");
+    let dir = Scratch::new("iapyx-typing-differential", "foreach");
     let cases = foreach_loop_cases();
     let source = module(&FOREACH_LOOPS, &cases);
     let mut mismatches = Vec::new();
@@ -1684,7 +1661,7 @@ fn foreach_loops_of_several_dimensions_match_verilator() {
     ) {
         return;
     }
-    let dir = Scratch::new("foreachdimensions");
+    let dir = Scratch::new("iapyx-typing-differential", "foreachdimensions");
     let cases = foreach_dimension_cases();
     let source = module(&FOREACH_DIMENSIONS, &cases);
     let output = run_verilator(&dir, "foreachdimensions", &source);
@@ -1749,7 +1726,7 @@ fn type_reference_declarations_match_verilator() {
         text: text.to_owned(),
     })
     .collect();
-    let dir = Scratch::new("type-reference");
+    let dir = Scratch::new("iapyx-typing-differential", "type-reference");
     let source = module(&fixture, &cases);
     let output = run_verilator(&dir, "type_reference", &source);
     let (mismatches, count) = compare("verilator", &fixture, &cases, &source, &output, true);
@@ -1765,7 +1742,7 @@ fn size_casts_in_constant_functions_match_verilator() {
     ) {
         return;
     }
-    let dir = Scratch::new("sizecasts");
+    let dir = Scratch::new("iapyx-typing-differential", "sizecasts");
     let cases = size_cast_function_cases();
     let source = module(&SIZE_CAST_FUNCTIONS, &cases);
     let output = run_verilator(&dir, "sizecasts", &source);
@@ -1800,7 +1777,7 @@ fn constant_expressions_match_icarus_verilog() {
         return;
     }
     let cases = comparable(&generate(600, 2, false, 0x5eed_0001));
-    let dir = Scratch::new("iverilog");
+    let dir = Scratch::new("iapyx-typing-differential", "iverilog");
     let source = module(&VERILOG, &cases);
     let output = run_iverilog(&dir, "four", &source);
     let (mismatches, checked) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
@@ -1829,7 +1806,7 @@ fn known_expressions_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("known");
+    let dir = Scratch::new("iapyx-typing-differential", "known");
     eprintln!("iverilog: {}", version("iverilog", "-V"));
     eprintln!("verilator: {}", version("verilator", "--version"));
     let mut mismatches = Vec::new();
@@ -2229,7 +2206,7 @@ fn reals_converted_to_wide_values_match_the_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("widereals");
+    let dir = Scratch::new("iapyx-typing-differential", "widereals");
     let cases = wide_real_cases();
     let read_by = |flag: fn(&WideReal) -> bool| -> Vec<WideReal> {
         cases.iter().filter(|case| flag(case)).cloned().collect()
