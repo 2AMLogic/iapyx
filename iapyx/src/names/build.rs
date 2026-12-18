@@ -380,6 +380,7 @@ impl Builder {
             ElementKind::Program => ScopeKind::Program,
             ElementKind::Package => ScopeKind::Package,
             ElementKind::Class => ScopeKind::Class,
+            ElementKind::Checker => ScopeKind::Checker,
             _ => ScopeKind::Block,
         };
         let id = self.elements.len();
@@ -485,7 +486,59 @@ impl Builder {
                 }
             }
             ElementKind::Class => self.build_class(scope, &ClassDecl::from_syntax(node)),
+            ElementKind::Checker => {
+                let checker = ast::CheckerDecl::from_syntax(node);
+                self.build_checker(element, scope, file, &checker);
+            }
             _ => {}
+        }
+    }
+
+    /// A checker is a scope (IEEE 1800 §17.2): its formal arguments and what
+    /// its body declares are its names. An omitted direction inherits from
+    /// the previous formal and defaults to input for the first formal.
+    /// When neither direction nor type is written, the formal inherits the
+    /// previous type and defaults to untyped for the first formal. An
+    /// explicit direction requires a type. Each formal is a port an
+    /// instantiation connects (§17.3).
+    fn build_checker(
+        &mut self,
+        element: ElementId,
+        scope: ScopeId,
+        file: FileId,
+        checker: &ast::CheckerDecl,
+    ) {
+        if let Some(ports) = checker.ports() {
+            let mut direction = Direction::Input;
+            let mut ty = None;
+            let mut symbols = Vec::new();
+            for port in ports.ports() {
+                let header = port
+                    .syntax()
+                    .children_with_tokens()
+                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
+                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                    self.bind_declared_type(scope, file, ty.take(), std::mem::take(&mut symbols));
+                    ty = port.child(DATA_TYPE).and_then(DataType::cast);
+                }
+                if let Some(written) = port.direction().and_then(Direction::parse) {
+                    direction = written;
+                }
+                let node = port.syntax().clone();
+                let Some(symbol) = port.name().and_then(|name| {
+                    self.declare(scope, name, SymbolKind::Port { direction }, node, file)
+                }) else {
+                    continue;
+                };
+                let name = self.symbols[symbol].name.clone();
+                self.elements[element].ports.insert(name, symbol);
+                self.push_port_slot(element, Some(symbol), None);
+                symbols.push(symbol);
+            }
+            self.bind_declared_type(scope, file, ty, symbols);
+        }
+        for item in checker.items() {
+            self.declare_item(scope, file, Item::from_node(item.syntax().clone()));
         }
     }
 
@@ -1019,13 +1072,14 @@ impl Builder {
             Item::Checker(_) => {
                 let checker = ast::CheckerDecl::from_syntax(item.syntax().clone());
                 let name = checker.name().unwrap_or_default();
-                self.new_element(
+                let element = self.new_element(
                     ElementKind::Checker,
                     name,
                     scope,
                     checker.syntax().clone(),
                     file,
                 );
+                self.build_checker(element, self.elements[element].scope, file, &checker);
             }
             Item::Specify(block) => {
                 for item in block.items() {
@@ -1585,7 +1639,12 @@ impl Builder {
                 }
                 item => self.declare_item(scope, file, item),
             },
-            GenerateKind::CheckerItem(_) => {}
+            // What a generate construct of a checker repeats is a checker
+            // item (§A.4.2), declared in the scope of the iteration or of
+            // the branch as any other.
+            GenerateKind::CheckerItem(item) => {
+                self.declare_item(scope, file, Item::from_node(item.syntax().clone()))
+            }
         }
     }
 
@@ -1683,6 +1742,22 @@ impl Builder {
             }
             if let Some(element) = owner {
                 self.elements[element].scopes.push(scope);
+                // The scopes of a checker exist in each instance of the
+                // element it is declared in too: its names are resolved from
+                // there (§17.2), an upward hierarchical name included.
+                let mut checker = Some(element);
+                while let Some(declared) =
+                    checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
+                {
+                    let around = self.scopes[self.elements[declared].scope]
+                        .parent
+                        .and_then(|parent| element_of(self, parent));
+                    let Some(around) = around else {
+                        break;
+                    };
+                    self.elements[around].scopes.push(scope);
+                    checker = Some(around);
+                }
             }
         }
     }
