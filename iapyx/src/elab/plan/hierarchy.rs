@@ -1977,26 +1977,10 @@ impl Builder {
             );
             return;
         }
+        // IEEE 1800-2017 §7.4.2: a dimension written as a size starts
+        // at zero. A range instead uses its two explicit bounds.
         let mut bounds = ast::exprs(&array);
-        let left = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let right = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let (Some(left), Some(right)) = (left, right) else {
+        let Some(first) = bounds.next() else {
             self.report(
                 &array,
                 file,
@@ -2004,20 +1988,41 @@ impl Builder {
             );
             return;
         };
-        let (Some(left), Some(right)) = (left.to_i128(), right.to_i128()) else {
-            if !matches!(left, Value::Error) && !matches!(right, Value::Error) {
-                self.report(
-                    &array,
-                    file,
-                    "an instance array whose bounds are not constant integers".to_owned(),
-                );
-            }
-            return;
+        let mut cx = Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: false,
         };
-        let (low, high) = if left <= right {
-            (left, right)
-        } else {
-            (right, left)
+        let first = eval::eval(&mut cx, &first);
+        let second = bounds.next().map(|bound| eval::eval(&mut cx, &bound));
+        let extent = match second {
+            Some(second) => match (first.to_i128(), second.to_i128()) {
+                (Some(left), Some(right)) => Some((left.min(right), left.max(right))),
+                _ if matches!(first, Value::Error) || matches!(second, Value::Error) => return,
+                _ => None,
+            },
+            None => match first.to_i128() {
+                Some(size) if size > 0 => Some((0, size - 1)),
+                Some(_) => {
+                    self.report(
+                        &array,
+                        file,
+                        "an instance array whose size is not positive".to_owned(),
+                    );
+                    return;
+                }
+                None if matches!(first, Value::Error) => return,
+                None => None,
+            },
+        };
+        let Some((low, high)) = extent else {
+            self.report(
+                &array,
+                file,
+                "an instance array whose bounds are not constant integers".to_owned(),
+            );
+            return;
         };
         match high
             .checked_sub(low)

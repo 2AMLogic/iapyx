@@ -188,8 +188,9 @@ enum Cursor {
 pub(super) enum PathUse {
     Value,
     Call,
-    /// The actual of an array of interface ports.
-    ArrayPort,
+    /// An interface actual that may supply an array (to an array port or
+    /// to an array of instances).
+    ArrayActual,
     /// The actual of one interface port.
     InterfaceActual,
     /// The value of a parameter override of a use clause of a configuration,
@@ -200,7 +201,7 @@ pub(super) enum PathUse {
 
 impl PathUse {
     fn is_actual(self) -> bool {
-        matches!(self, Self::ArrayPort | Self::InterfaceActual)
+        matches!(self, Self::ArrayActual | Self::InterfaceActual)
     }
 
     /// Whether a path with this use records the arrayed instance or the
@@ -432,12 +433,25 @@ enum ProblemKind {
     /// interface ports it is connected to; the number that remain after
     /// its single indices.
     Dimensions(usize),
+    /// The actual has neither the port's rank nor the rank required to
+    /// distribute it across the array of instances (§23.3.3.5).
+    DistributionRank {
+        instance: SymbolId,
+        actual: usize,
+    },
+    /// The leading actual dimensions must match the instance array.
+    InstanceSize {
+        instance: SymbolId,
+        expected: Vec<i128>,
+        actual: Vec<i128>,
+    },
     /// A dimension of the expression has another size than the dimension
     /// of the array of interface ports it corresponds to (§23.3.3.5): the
     /// sizes of the port's dimensions and of the expression's.
     Size {
         port: Vec<i128>,
         actual: Vec<i128>,
+        distributed_by: Option<SymbolId>,
     },
 }
 
@@ -586,14 +600,14 @@ fn range_size(
     }
 }
 
-/// `2 elements`, `2x3 elements`: the size of each dimension of an array.
-fn elements(sizes: &[i128]) -> String {
+/// `2 elements`, `2x3 instances`: the size of each array dimension.
+fn shape(sizes: &[i128], unit: &str) -> String {
     let sizes: Vec<_> = sizes.iter().map(i128::to_string).collect();
     let sizes = sizes.join("x");
     if sizes == "1" {
-        "1 element".to_owned()
+        format!("1 {unit}")
     } else {
-        format!("{sizes} elements")
+        format!("{sizes} {unit}s")
     }
 }
 
@@ -6387,8 +6401,8 @@ impl Builder {
                 .as_ref()
                 .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
             {
-                // An array port may take a modport of the remaining subarray (§25.3, §25.5).
-                if usage == PathUse::ArrayPort
+                // An array actual may name the modport of a subarray (§25.3, §25.5).
+                if usage == PathUse::ArrayActual
                     && index + 1 == parsed.segments.len()
                     && parsed.links[index - 1] == Link::Member
                     && matches!(problem, IndexProblem::Missing(_))
@@ -6866,7 +6880,7 @@ impl Builder {
         })
     }
 
-    /// At the end of an array-port actual, a single index can select a
+    /// At the end of an array actual, a single index can select a
     /// subarray and a range can keep its dimension (§25.3).
     fn outside_last(
         &self,
@@ -6882,7 +6896,7 @@ impl Builder {
         match self.indexed(cursor, last, text) {
             None => {}
             Some(IndexProblem::Missing(_) | IndexProblem::Range(..))
-                if usage == PathUse::ArrayPort => {}
+                if usage == PathUse::ArrayActual => {}
             Some(_) => return None,
         }
         self.outside(cursor, last, text, read_in)
@@ -7587,8 +7601,12 @@ impl Builder {
         // Its own reference reports any name-resolution diagnostics.
         let enclosing = self.instances[site].parent;
         let before = self.diagnostics.len();
-        let usage = if self.hierarchy_rank(port) > 0 {
-            PathUse::ArrayPort
+        let usage = if self.hierarchy_rank(port) > 0
+            || self.instances[site]
+                .symbol
+                .is_some_and(|id| self.hierarchy_rank(id) > 0)
+        {
+            PathUse::ArrayActual
         } else {
             PathUse::InterfaceActual
         };
@@ -7830,11 +7848,10 @@ impl Builder {
     /// does not resolve through an arrayed instance or a generate block to
     /// reach (§25.3): the port declares that interface, or, being generic,
     /// declares no modport the interface lacks (§25.3.3). An array is
-    /// connected by one single index per dimension, unless the port is an
-    /// array of interface ports itself, which takes an actual with as many
-    /// dimensions as it declares, each of the size of the dimension of the
-    /// port it corresponds to (§23.3.3.5). `at` is where the expression was
-    /// read and the port connected.
+    /// connected according to its shape: the actual matches the port's
+    /// dimensions, or supplies one leading dimension for each dimension of
+    /// the instance array before the port dimensions (§23.3.3.5). `at` is
+    /// where the expression was read and the port connected.
     fn suits(
         &self,
         port: SymbolId,
@@ -7859,10 +7876,16 @@ impl Builder {
                 kind,
             })
         };
+        let port_rank = self.hierarchy_rank(port);
+        let instance_array = self.instances[at.site]
+            .symbol
+            .filter(|&id| self.hierarchy_rank(id) > 0);
         if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
             // An array actual may be a subarray or slice, but every supplied
             // select still needs a dimension on the declaration.
-            if matches!(problem, IndexProblem::Excess(..)) || self.hierarchy_rank(port) == 0 {
+            if matches!(problem, IndexProblem::Excess(..))
+                || (port_rank == 0 && instance_array.is_none())
+            {
                 let (at, message) = problem.diagnostic(last);
                 return wrong(at, ProblemKind::Unindexed(message));
             }
@@ -7887,25 +7910,33 @@ impl Builder {
                 );
             }
         }
-        // An array of interface ports takes an actual with as many dimensions
-        // as it declares, each of the size of the dimension of the port it
-        // corresponds to (§23.3.3.5).
         if let Some(array) = array {
             let remaining = array.remaining();
-            if remaining != self.hierarchy_rank(port) {
-                return wrong(last.node.text_range(), ProblemKind::Dimensions(remaining));
-            }
-            if remaining > 0 {
-                if let Some((port_sizes, actual_sizes)) =
-                    self.different_sizes(port, &denoted.cursor, &array, at)
-                {
+            // IEEE 1800-2017 §23.3.3.5 and §25.3: an actual matching the
+            // port is shared by every instance. Otherwise its leading
+            // dimensions must match the instance array and the suffix
+            // must match the port.
+            let distribution = if remaining == port_rank {
+                None
+            } else if let Some(instance) = instance_array {
+                if remaining != self.hierarchy_rank(instance) + port_rank {
                     return wrong(
                         last.node.text_range(),
-                        ProblemKind::Size {
-                            port: port_sizes,
-                            actual: actual_sizes,
+                        ProblemKind::DistributionRank {
+                            instance,
+                            actual: remaining,
                         },
                     );
+                }
+                Some(instance)
+            } else {
+                return wrong(last.node.text_range(), ProblemKind::Dimensions(remaining));
+            };
+            if remaining > 0 {
+                if let Some(problem) =
+                    self.different_sizes(port, &denoted.cursor, &array, at, distribution)
+                {
+                    return wrong(last.node.text_range(), problem);
                 }
             }
         }
@@ -7929,16 +7960,10 @@ impl Builder {
         Connection::Interface(denoted.binding)
     }
 
-    /// The sizes of the dimensions of the port and of the actual when a
-    /// dimension of the actual has another size than the dimension of the
-    /// port it corresponds to (IEEE 1800 §23.3.3.5): `cursor` is what the
-    /// actual's path ended at, and `array` the dimensions of the interface
-    /// array on that path with its selects; `at` is where the expression was
-    /// read and the port connected. The dimensions that remain were
-    /// counted to be as many as the port declares. `None` when every
-    /// dimension agrees, and when a size is not read: it is the value of a
-    /// constant expression, which the elaboration plan gives in each scope
-    /// that elaborates the expression in, and nowhere else.
+    /// Compare the actual's remaining dimensions with the dimensions it
+    /// supplies, using the elaborated scopes to evaluate their constant
+    /// expressions (IEEE 1800 §23.3.3.5). A distributed actual supplies
+    /// the instance array's shape followed by the port's shape.
     ///
     /// A loop that repeats the instantiation may give the port one size in
     /// an iteration and another in the next, the actual likewise, so the
@@ -7951,7 +7976,8 @@ impl Builder {
         cursor: &Cursor,
         array: &Array,
         at: At,
-    ) -> Option<(Vec<i128>, Vec<i128>)> {
+        distribution: Option<SymbolId>,
+    ) -> Option<ProblemKind> {
         let plan = self.plan.as_ref()?;
         let (declared, written_in) = self.declaration_of(cursor, at.read_in)?;
         let parent = self.instances[at.site].parent?;
@@ -7964,16 +7990,14 @@ impl Builder {
             return None;
         }
         let port_dimensions = self.dimensions_of(port);
+        let instance_dimensions = distribution
+            .map(|instance| self.dimensions_of(instance))
+            .unwrap_or_default();
         let dimensions = self.dimensions_of(declared);
         // A single index consumes a dimension; a range keeps its dimension,
         // of the size the range selects, which is written at the connection.
         let unselected = array.selected + array.ranges.len();
-        let mut mismatched = None;
         for scope in &scopes.port {
-            let port_sizes = port_dimensions
-                .iter()
-                .map(|dimension| dimension_size(plan, *scope, dimension))
-                .collect::<Option<Vec<_>>>()?;
             let connection = scopes
                 .connection
                 .iter()
@@ -7990,22 +8014,46 @@ impl Builder {
                     within(plan, *declared, connection)
                 }
             })?;
-            let mut actual = Vec::with_capacity(port_sizes.len());
+            let mut actual = Vec::with_capacity(array.remaining());
             for select in &array.ranges {
                 actual.push(range_size(plan, connection, select));
             }
             for dimension in dimensions.iter().skip(unselected) {
                 actual.push(dimension_size(plan, enclosing, dimension));
             }
-            // A size the plan does not read leaves the comparison to the
-            // elaboration; an iteration that differs is reported.
-            if let Some(actual) = actual.into_iter().collect::<Option<Vec<_>>>() {
-                if actual != port_sizes {
-                    mismatched = mismatched.or(Some((port_sizes, actual)));
+            // A size the plan cannot read leaves that comparison to
+            // elaboration. Each iteration uses its own connection scope.
+            let Some(actual) = actual.into_iter().collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let prefix = instance_dimensions.len();
+            let (leading, trailing) = actual.split_at_checked(prefix)?;
+            if let Some(instance) = distribution {
+                let expected = instance_dimensions
+                    .iter()
+                    .map(|dimension| dimension_size(plan, connection, dimension))
+                    .collect::<Option<Vec<_>>>()?;
+                if leading != expected {
+                    return Some(ProblemKind::InstanceSize {
+                        instance,
+                        expected,
+                        actual: leading.to_vec(),
+                    });
                 }
             }
+            let port_sizes = port_dimensions
+                .iter()
+                .map(|dimension| dimension_size(plan, *scope, dimension))
+                .collect::<Option<Vec<_>>>()?;
+            if trailing != port_sizes {
+                return Some(ProblemKind::Size {
+                    port: port_sizes,
+                    actual,
+                    distributed_by: distribution,
+                });
+            }
         }
-        mismatched
+        None
     }
 
     /// The declaration whose dimensions give the actual its own, and the
@@ -8118,11 +8166,13 @@ impl Builder {
             .and_then(connection_path)
         {
             // The reference walk reads the expression as the actual of the
-            // port: an array port may name a modport of a subarray (§25.3,
+            // port: an array actual may name a modport of a subarray (§25.3,
             // §25.5), and no actual resolves through an arrayed instance or
             // a generate block (§25.3).
-            let usage = if self.hierarchy_rank(self.backing_port(formal)) > 0 {
-                PathUse::ArrayPort
+            let usage = if self.hierarchy_rank(self.backing_port(formal)) > 0
+                || instance.child_node(DIMENSION).is_some()
+            {
+                PathUse::ArrayActual
             } else {
                 PathUse::InterfaceActual
             };
@@ -8225,15 +8275,57 @@ impl Builder {
                     dimensions(self.hierarchy_rank(port))
                 )
             }
+            ProblemKind::DistributionRank { instance, actual } => {
+                let instance_name = &self.symbols[*instance].name;
+                let port_rank = self.hierarchy_rank(port);
+                let port_shape = if port_rank == 0 {
+                    "none".to_owned()
+                } else {
+                    dimensions(port_rank)
+                };
+                let actual_shape = if *actual == 0 {
+                    "is not an array".to_owned()
+                } else {
+                    format!("is an array of {}", dimensions(*actual))
+                };
+                format!(
+                    "`{}` {actual_shape}; the instance array `{instance_name}` of `{owner}` takes {} and the port `{name}` of `{owner}` takes {port_shape} ({written})",
+                    problem.written,
+                    dimensions(self.hierarchy_rank(*instance))
+                )
+            }
+            ProblemKind::InstanceSize {
+                instance,
+                expected,
+                actual,
+            } => {
+                let instance_name = &self.symbols[*instance].name;
+                let count = shape(expected, "instance");
+                format!(
+                    "`{}` is an array of {}; the instance array `{instance_name}` of `{owner}` has {count} ({written})",
+                    problem.written,
+                    shape(actual, "element"),
+                )
+            }
             ProblemKind::Size {
                 port: port_sizes,
                 actual,
-            } => format!(
-                "`{}` is an array of {}; the port `{name}` of `{owner}` is an array of interface ports with {} ({written})",
-                problem.written,
-                elements(actual),
-                elements(port_sizes)
-            ),
+                distributed_by,
+            } => {
+                let prefix = distributed_by.map_or_else(String::new, |instance| {
+                    format!(
+                        ", of which the instance array `{}` of `{owner}` takes {}",
+                        self.symbols[instance].name,
+                        dimensions(self.hierarchy_rank(instance))
+                    )
+                });
+                format!(
+                    "`{}` is an array of {}{prefix}; the port `{name}` of `{owner}` is an array of interface ports with {} ({written})",
+                    problem.written,
+                    shape(actual, "element"),
+                    shape(port_sizes, "element")
+                )
+            }
         };
         super::Diagnostic {
             file,
