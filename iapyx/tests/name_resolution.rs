@@ -11633,3 +11633,41 @@ fn a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported()
         &["t.sv:3:32: error: instance array `a` requires an index (a)"],
     );
 }
+
+#[test]
+fn a_hierarchical_interface_array_is_sized_in_its_declaring_instance() {
+    for (actual, declaration) in [
+        ("top.a", "bus a[N]();"),
+        ("top.h.a", "holder #(.N(N)) h();"),
+    ] {
+        let program = |count| {
+            format!(
+                "interface bus; wire x; endinterface\n\
+                 module leaf(bus p); wire w = p.x; endmodule\n\
+                 module holder #(parameter N = 1); bus a[N](); endmodule\n\
+                 module mid; localparam N = {count}; leaf u[N]({actual}); endmodule\n\
+                 module top; localparam N = 4; {declaration} mid m(); endmodule"
+            )
+        };
+        one_error_at(&program(3), 4, "a);", &[format!(
+            "`{actual}` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances ({actual})"
+        )]);
+        clean(&resolve(&program(4)));
+    }
+    // One static sibling declaration has a different parameter value in
+    // each generate iteration. Pair each connection with its own sibling.
+    let program = |width| {
+        format!(
+            "interface bus; wire x; endinterface\n\
+             module leaf(bus p); wire w = p.x; endmodule\n\
+             module holder #(parameter N); bus a[N](); endmodule\n\
+             module mid #(parameter N); leaf u[N](h.a); endmodule\n\
+             module pair #(parameter N); holder #(.N(N)) h(); mid #(.N({width})) m(); endmodule\n\
+             module top; for (genvar i = 3; i <= 4; i++) begin : g pair #(.N(i)) v(); end endmodule"
+        )
+    };
+    clean(&resolve(&program("N")));
+    one_error_at(&program("3"), 4, "a);", &[
+        "`h.a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (h.a)".into()
+    ]);
+}

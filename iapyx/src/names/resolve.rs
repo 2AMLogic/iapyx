@@ -631,6 +631,32 @@ struct Scopes {
     declared: Vec<crate::elab::plan::ScopeId>,
 }
 
+impl Scopes {
+    /// The declaration reached from this connection. When elaboration repeats
+    /// the declaration, the matching copy shares the innermost enclosing
+    /// instance or generate iteration with the connection.
+    fn declaration_at(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        connection: crate::elab::plan::ScopeId,
+    ) -> Option<crate::elab::plan::ScopeId> {
+        if let [only] = self.declared.as_slice() {
+            return Some(*only);
+        }
+        for ancestor in std::iter::successors(Some(connection), |&id| plan.scopes[id].parent) {
+            let mut candidates = self
+                .declared
+                .iter()
+                .copied()
+                .filter(|&id| within(plan, id, ancestor));
+            if let Some(scope) = candidates.next() {
+                return candidates.next().is_none().then_some(scope);
+            }
+        }
+        None
+    }
+}
+
 /// The generate scopes of the plan below the scopes `under`, reached through
 /// generate scopes only, whose construct stands at `construct`: the block a
 /// conditional took there, or the iterations of a loop. A loop that is the
@@ -7967,9 +7993,8 @@ impl Builder {
     ///
     /// A loop that repeats the instantiation may give the port one size in
     /// an iteration and another in the next, the actual likewise, so the
-    /// two are read in the scopes the plan elaborates together: the scope of
-    /// the connection and that of the actual's declaration are the ones
-    /// enclosing the scope of the port's instance.
+    /// port is read in the receiving instance, selects at the connection,
+    /// and the actual's declared dimensions where its path resolves.
     fn different_sizes(
         &self,
         port: SymbolId,
@@ -8003,23 +8028,15 @@ impl Builder {
                 .iter()
                 .copied()
                 .find(|connection| within(plan, *scope, *connection))?;
-            // The declaration is written in the scope that encloses the
-            // connection when the actual is the instantiating element's own,
-            // and in one that the connection's scope encloses when the
-            // actual is declared in an instance below it.
-            let enclosing = scopes.declared.iter().copied().find(|declared| {
-                if written_in == parent {
-                    within(plan, connection, *declared)
-                } else {
-                    within(plan, *declared, connection)
-                }
-            })?;
+            let Some(declaration) = scopes.declaration_at(plan, connection) else {
+                continue;
+            };
             let mut actual = Vec::with_capacity(array.remaining());
             for select in &array.ranges {
                 actual.push(range_size(plan, connection, select));
             }
             for dimension in dimensions.iter().skip(unselected) {
-                actual.push(dimension_size(plan, enclosing, dimension));
+                actual.push(dimension_size(plan, declaration, dimension));
             }
             // A size the plan cannot read leaves that comparison to
             // elaboration. Each iteration uses its own connection scope.
