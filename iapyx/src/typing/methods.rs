@@ -1,23 +1,24 @@
 //! The built-in methods of a string and of an enum value, read in a
-//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.10, §6.19.5).
+//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5).
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
 //! argument and converted to it, as an argument of a function is. The
-//! methods that change their string, `putc` and the `itoa`, `hextoa`,
-//! `octtoa`, `bintoa` and `realtoa` methods, give no value and are not
-//! read.
+//! methods that write their string, `putc` and the `itoa`, `hextoa`,
+//! `octtoa`, `bintoa` and `realtoa` methods, give no value: a constant
+//! function calls one as a statement, and it gives the string it is called
+//! on its new value (`Frame::string_method` in `const_fn.rs`).
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
-use iapyx_value::Sign;
+use iapyx_value::{Bit, Sign};
 
 use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::scope::identifier_key;
 use crate::typing::value::Value;
 
-/// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.10).
+/// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringMethod {
     Len,
@@ -32,6 +33,15 @@ pub(crate) enum StringMethod {
     Atooct,
     Atobin,
     Atoreal,
+    /// `putc` (§6.16.2).
+    Putc,
+    /// `itoa`, `hextoa`, `octtoa` and `bintoa` (§6.16.11 to §6.16.14).
+    Itoa,
+    Hextoa,
+    Octtoa,
+    Bintoa,
+    /// `realtoa` (§6.16.15).
+    Realtoa,
 }
 
 /// A method of an enum value (IEEE 1800-2017 §6.19.5).
@@ -56,6 +66,13 @@ pub(crate) enum Method {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Formal {
     Int,
+    /// The `integer` of the methods that write an integer (§6.16.11 to
+    /// §6.16.14).
+    Integer,
+    /// The `byte` of `putc` (§6.16.2).
+    Byte,
+    /// The `real` of `realtoa` (§6.16.15).
+    Real,
     String,
 }
 
@@ -63,6 +80,9 @@ impl Formal {
     fn data_type(self) -> DataType {
         match self {
             Formal::Int => DataType::int(),
+            Formal::Integer => DataType::integer(),
+            Formal::Byte => DataType::Vector(VectorType::scalar(ElementType::Byte)),
+            Formal::Real => DataType::real(),
             Formal::String => DataType::String,
         }
     }
@@ -70,6 +90,9 @@ impl Formal {
     fn name(self) -> &'static str {
         match self {
             Formal::Int => "an `int`",
+            Formal::Integer => "an `integer`",
+            Formal::Byte => "a `byte`",
+            Formal::Real => "a `real`",
             Formal::String => "a `string`",
         }
     }
@@ -90,8 +113,23 @@ impl StringMethod {
             "atooct" => Self::Atooct,
             "atobin" => Self::Atobin,
             "atoreal" => Self::Atoreal,
+            "putc" => Self::Putc,
+            "itoa" => Self::Itoa,
+            "hextoa" => Self::Hextoa,
+            "octtoa" => Self::Octtoa,
+            "bintoa" => Self::Bintoa,
+            "realtoa" => Self::Realtoa,
             _ => return None,
         })
+    }
+
+    /// Whether the method writes the string it is called on and gives no
+    /// value of its own (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+    pub(crate) fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Putc | Self::Itoa | Self::Hextoa | Self::Octtoa | Self::Bintoa | Self::Realtoa
+        )
     }
 }
 
@@ -114,15 +152,15 @@ impl EnumMethod {
     }
 }
 
-/// Whether `name` is a method of a string that gives no value: `putc`
-/// (IEEE 1800-2017 §6.16.2) or a method that writes its string into an
-/// argument, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa` (§6.16.11 to §6.16.15).
-/// It is not read, and is reported as unsupported where it is written.
-pub(crate) fn unread_string_method(name: &str) -> bool {
-    matches!(
-        name,
-        "putc" | "itoa" | "hextoa" | "octtoa" | "bintoa" | "realtoa"
-    )
+/// The method of a string that `name` writes, when it is one that writes
+/// the string it is called on and gives no value: `putc` (IEEE 1800-2017
+/// §6.16.2) or `itoa`, `hextoa`, `octtoa`, `bintoa` or `realtoa` (§6.16.11
+/// to §6.16.15). Its name alone tells it, so a statement of a constant
+/// function finds it before the type of the string it is called on is read.
+pub(crate) fn writing_method(name: &str) -> Option<Method> {
+    Some(Method::String(
+        StringMethod::from_name(name).filter(|method| method.writes())?,
+    ))
 }
 
 /// The method of a value of type `ty` that `name` writes, when it is one.
@@ -149,6 +187,12 @@ impl Method {
             Method::String(StringMethod::Atooct) => "atooct",
             Method::String(StringMethod::Atobin) => "atobin",
             Method::String(StringMethod::Atoreal) => "atoreal",
+            Method::String(StringMethod::Putc) => "putc",
+            Method::String(StringMethod::Itoa) => "itoa",
+            Method::String(StringMethod::Hextoa) => "hextoa",
+            Method::String(StringMethod::Octtoa) => "octtoa",
+            Method::String(StringMethod::Bintoa) => "bintoa",
+            Method::String(StringMethod::Realtoa) => "realtoa",
             Method::Enum(EnumMethod::First) => "first",
             Method::Enum(EnumMethod::Last) => "last",
             Method::Enum(EnumMethod::Next) => "next",
@@ -156,6 +200,19 @@ impl Method {
             Method::Enum(EnumMethod::Num) => "num",
             Method::Enum(EnumMethod::Name) => "name",
         }
+    }
+
+    /// The method of a string that writes its string, when it is one.
+    pub(crate) fn writes(self) -> Option<StringMethod> {
+        match self {
+            Method::String(method) if method.writes() => Some(method),
+            _ => None,
+        }
+    }
+
+    /// Whether the method has a formal argument that may not be left out.
+    fn takes_arguments(self) -> bool {
+        self.formals().iter().any(|(_, optional)| !optional)
     }
 
     /// What the method is called on, for the diagnostics.
@@ -167,7 +224,8 @@ impl Method {
     }
 
     /// The formal arguments, the optional ones last, and whether each may
-    /// be left out (IEEE 1800-2017 §6.16.3, §6.16.6 to §6.16.8, §6.19.5).
+    /// be left out (IEEE 1800-2017 §6.16.2, §6.16.3, §6.16.6 to §6.16.8,
+    /// §6.16.11 to §6.16.15, §6.19.5).
     fn formals(self) -> &'static [(Formal, bool)] {
         match self {
             Method::String(StringMethod::Getc) => &[(Formal::Int, false)],
@@ -175,15 +233,25 @@ impl Method {
                 &[(Formal::String, false)]
             }
             Method::String(StringMethod::Substr) => &[(Formal::Int, false); 2],
+            Method::String(StringMethod::Putc) => &[(Formal::Int, false), (Formal::Byte, false)],
+            Method::String(
+                StringMethod::Itoa
+                | StringMethod::Hextoa
+                | StringMethod::Octtoa
+                | StringMethod::Bintoa,
+            ) => &[(Formal::Integer, false)],
+            Method::String(StringMethod::Realtoa) => &[(Formal::Real, false)],
             Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
             _ => &[],
         }
     }
 
     /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5).
-    /// `first`, `last`, `next` and `prev` return the receiver's enum type.
+    /// `first`, `last`, `next` and `prev` return the receiver's enum type,
+    /// and a method that writes its string returns `void`.
     fn result_type(self, receiver: &DataType) -> DataType {
         match self {
+            Method::String(method) if method.writes() => DataType::Void,
             Method::String(StringMethod::Getc) => {
                 DataType::Vector(VectorType::scalar(ElementType::Byte))
             }
@@ -218,57 +286,44 @@ impl Evaluator<'_> {
         call: Option<&ast::Call>,
         want: bool,
     ) -> Evaluated {
-        let args = call.map_or_else(Vec::new, Self::arguments);
-        let range = call.map_or_else(|| name.text_range(), |call| call.syntax().text_range());
-        let what = method.name();
-        let formals = method.formals();
-        let required = formals.iter().filter(|(_, optional)| !optional).count();
+        let ty = method.result_type(&receiver.ty);
+        // A method that writes its string gives no value (IEEE 1800-2017
+        // §6.16.2, §6.16.11 to §6.16.15): a constant function calls it as
+        // a statement, which reads its arguments and gives the string it
+        // is called on its new value. Where no value is asked for, its type
+        // is `void`, as that of a function declared `void` is (§13.4).
+        if method.writes().is_some() {
+            let what = method.name();
+            return match call.map(|call| self.method_arguments(method, call, want)) {
+                Some(Err(reported)) => reported,
+                Some(Ok(_)) | None if want => self.error(
+                    name.text_range(),
+                    format!(
+                        "the `{what}` method of a string gives no value: it writes the string \
+                         it is called on, and is called as a statement"
+                    ),
+                ),
+                _ => Evaluated::new(ty, None),
+            };
+        }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
-        if call.is_none() && matches!(method, Method::String(_)) && required > 0 {
+        if call.is_none() && matches!(method, Method::String(_)) && method.takes_arguments() {
             return self.error(
                 name.text_range(),
-                format!("`{what}` is a method of a string: call it with parentheses"),
-            );
-        }
-        // The parser represents a final omitted argument by its comma alone.
-        let trailing = call
-            .and_then(ast::Call::args)
-            .is_some_and(|list| list.has_trailing_comma());
-        let count = args.len() + usize::from(trailing);
-        if !(required..=formals.len()).contains(&count) {
-            let takes = match (required, formals.len()) {
-                (_, 0) => "takes no arguments".to_owned(),
-                (required, total) if required == total => {
-                    format!(
-                        "takes {required} argument{}",
-                        if required == 1 { "" } else { "s" }
-                    )
-                }
-                (required, total) => format!("takes {required} or {total} arguments"),
-            };
-            return self.error(
-                range,
                 format!(
-                    "the `{what}` method of {} {takes}, not {count}",
-                    method.receiver()
+                    "`{}` is a method of a string: call it with parentheses",
+                    method.name()
                 ),
             );
         }
-        if trailing || args.iter().any(ast::Arg::is_empty) {
-            return self.error(
-                range,
-                format!("the `{what}` method takes no empty argument"),
-            );
-        }
-        let mut values = Vec::with_capacity(args.len());
-        for (argument, (formal, _)) in args.iter().zip(formals) {
-            let Some(value) = self.method_argument(method, *formal, argument, want) else {
-                return Self::poison();
-            };
-            values.push(value);
-        }
-        let ty = method.result_type(&receiver.ty);
+        let values = match call {
+            Some(call) => match self.method_arguments(method, call, want) {
+                Ok(values) => values,
+                Err(reported) => return reported,
+            },
+            None => Vec::new(),
+        };
         if !want {
             return Evaluated::new(ty, None);
         }
@@ -285,6 +340,60 @@ impl Evaluator<'_> {
             }
         };
         Evaluated::new(ty, result)
+    }
+
+    /// The arguments of the call `call` of `method`, each read in the type
+    /// of the formal argument it is passed to and converted to it: checked
+    /// for their count, that none is empty or named, and for its type.
+    /// A value is `None` when the argument has none. `Err` is what was
+    /// reported.
+    pub(crate) fn method_arguments(
+        &mut self,
+        method: Method,
+        call: &ast::Call,
+        want: bool,
+    ) -> Result<Vec<Option<Value>>, Evaluated> {
+        let node = call.syntax();
+        let what = method.name();
+        let args = Self::arguments(call);
+        let formals = method.formals();
+        let required = formals.iter().filter(|(_, optional)| !optional).count();
+        // The parser represents a final omitted argument by its comma alone.
+        let trailing = call.args().is_some_and(|list| list.has_trailing_comma());
+        let count = args.len() + usize::from(trailing);
+        if !(required..=formals.len()).contains(&count) {
+            let takes = match (required, formals.len()) {
+                (_, 0) => "takes no arguments".to_owned(),
+                (required, total) if required == total => {
+                    format!(
+                        "takes {required} argument{}",
+                        if required == 1 { "" } else { "s" }
+                    )
+                }
+                (required, total) => format!("takes {required} or {total} arguments"),
+            };
+            return Err(self.error(
+                node.text_range(),
+                format!(
+                    "the `{what}` method of {} {takes}, not {count}",
+                    method.receiver()
+                ),
+            ));
+        }
+        if trailing || args.iter().any(ast::Arg::is_empty) {
+            return Err(self.error(
+                node.text_range(),
+                format!("the `{what}` method takes no empty argument"),
+            ));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (argument, (formal, _)) in args.iter().zip(formals) {
+            let Some(value) = self.method_argument(method, *formal, argument, want) else {
+                return Err(Self::poison());
+            };
+            values.push(value);
+        }
+        Ok(values)
     }
 
     /// One argument of a method, read in the type of its formal argument
@@ -408,6 +517,14 @@ fn int_of(args: &[Option<Value>]) -> i128 {
 /// The result of a method of a string.
 fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> Value {
     match method {
+        // These give no value: a statement of a constant function reads
+        // them (`Frame::string_method` in `const_fn.rs`).
+        StringMethod::Putc
+        | StringMethod::Itoa
+        | StringMethod::Hextoa
+        | StringMethod::Octtoa
+        | StringMethod::Bintoa
+        | StringMethod::Realtoa => unreachable!("a method that writes its string gives no value"),
         StringMethod::Len => Value::int(bytes.len() as i128, 32, Sign::Signed),
         StringMethod::Getc => Value::int(i128::from(getc(bytes, int_of(args))), 8, Sign::Signed),
         StringMethod::Toupper => Value::Str(fold_case(bytes, true)),
@@ -596,12 +713,6 @@ impl Evaluator<'_> {
         if !matches!(receiver.ty, DataType::String | DataType::Enum(_)) {
             return None;
         }
-        if receiver.ty == DataType::String && unread_string_method(text) {
-            return Some(self.unsupported(
-                method.text_range(),
-                format!("the `{text}` method of a string"),
-            ));
-        }
         Some(match method_of(&receiver.ty, text) {
             Some(found) => self.method_call(receiver, found, &method, Some(call), want),
             None => self.error(
@@ -624,12 +735,6 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let text = identifier_key(name.first_token_text().unwrap_or_default());
-        if *ty == DataType::String && unread_string_method(text) {
-            return self.unsupported(
-                name.text_range(),
-                format!("the `{text}` method of a string"),
-            );
-        }
         let Some(found) = method_of(ty, text) else {
             return self.error(
                 name.text_range(),
@@ -649,4 +754,168 @@ pub(super) fn dotted_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
         .fold((None, None), |(_, last), element| (last, Some(element)));
     let name = name?.into_node()?;
     (name.kind() == SyntaxKind::PATH_NAME && separator?.kind() == SyntaxKind::DOT).then_some(name)
+}
+
+/// The string a method that writes its string gives the string `bytes` it
+/// is called on, from its arguments, each read in the type of its formal
+/// argument (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). A method that
+/// gives a value leaves the string as it is.
+pub(crate) fn string_written(
+    method: StringMethod,
+    bytes: &[u8],
+    args: &[Option<Value>],
+) -> Vec<u8> {
+    let argument = |index: usize| args.get(index).and_then(Option::as_ref);
+    match method {
+        StringMethod::Putc => putc(bytes, argument(0), argument(1)),
+        StringMethod::Itoa | StringMethod::Hextoa | StringMethod::Octtoa | StringMethod::Bintoa => {
+            match argument(0) {
+                Some(value) => integer_text(
+                    value,
+                    match method {
+                        StringMethod::Hextoa => 16,
+                        StringMethod::Octtoa => 8,
+                        StringMethod::Bintoa => 2,
+                        _ => 10,
+                    },
+                ),
+                None => bytes.to_vec(),
+            }
+        }
+        StringMethod::Realtoa => argument(0)
+            .and_then(Value::as_real)
+            .map_or_else(|| bytes.to_vec(), real_text),
+        _ => bytes.to_vec(),
+    }
+}
+
+/// The string after `putc` writes the byte `byte` where the index `index`
+/// names (IEEE 1800-2017 §6.16.2). A character that is 0, a negative index
+/// and an index at or past the end of the string leave the string
+/// unchanged, as slang and the pinned Verilator read the clause. The index
+/// and the byte are read in the two-state types of the formal arguments,
+/// so a bit that is not known is 0 in them.
+fn putc(bytes: &[u8], index: Option<&Value>, byte: Option<&Value>) -> Vec<u8> {
+    let (Some(index), Some(byte)) = (
+        index.and_then(Value::to_i128),
+        byte.and_then(Value::to_i128),
+    ) else {
+        return bytes.to_vec();
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return bytes.to_vec();
+    };
+    let byte = byte as u8;
+    if byte == 0 || index >= bytes.len() {
+        return bytes.to_vec();
+    }
+    let mut written = bytes.to_vec();
+    written[index] = byte;
+    written
+}
+
+/// The text of an integral value in `base`, 2, 8, 10 or 16, without
+/// leading zeros, as `itoa`, `hextoa`, `octtoa` and `bintoa` write an
+/// `integer` (IEEE 1800-2017 §6.16.11 to §6.16.14): the decimal is signed,
+/// and the other bases write the bits of the value, so a negative value
+/// is its two's complement, as slang and the pinned Verilator write it.
+/// A decimal with a bit that is not known is `x`. In another base, a
+/// digit with such a bit is `x`, or `z` when each of its bits is `z`.
+fn integer_text(value: &Value, base: u32) -> Vec<u8> {
+    let Some(bits) = value.bits() else {
+        return Vec::new();
+    };
+    if base == 10 {
+        return value
+            .to_i128()
+            .map_or_else(|| b"x".to_vec(), |number| number.to_string().into_bytes());
+    }
+    let per = base.ilog2() as usize;
+    let width = bits.width() as usize;
+    let mut text = Vec::new();
+    for digit in (0..width.div_ceil(per)).rev() {
+        let low = digit * per;
+        let high = ((digit + 1) * per).min(width);
+        let mut value = 0u32;
+        let (mut unknown, mut impedance) = (false, true);
+        for bit in low..high {
+            match bits.bit(bit as u32) {
+                Bit::Zero => impedance = false,
+                Bit::One => {
+                    value |= 1 << (bit - low);
+                    impedance = false;
+                }
+                Bit::X => {
+                    unknown = true;
+                    impedance = false;
+                }
+                Bit::Z => unknown = true,
+            }
+        }
+        let character = match (unknown, impedance, value) {
+            (true, true, _) => b'z',
+            (true, false, _) => b'x',
+            (false, _, value) if value < 10 => b'0' + value as u8,
+            (false, _, value) => b'a' + (value - 10) as u8,
+        };
+        // A zero before every other digit is a leading zero.
+        if text.is_empty() && character == b'0' {
+            continue;
+        }
+        text.push(character);
+    }
+    if text.is_empty() {
+        text.push(b'0');
+    }
+    text
+}
+
+/// The text of a real, as `realtoa` writes it (IEEE 1800-2017 §6.16.15):
+/// the fewest digits that `atoreal` reads back as the same value, since
+/// the clause makes the method the inverse of `atoreal` (§6.16.10). The
+/// clause says nothing of the notation, so it is the pinned Verilator's,
+/// the C format `%g` with six significant digits: exponential below 1e-4
+/// and from one million, with a signed exponent of two digits at least,
+/// and decimal in between. A real with more than six digits of its own
+/// keeps them all, where Verilator rounds to six.
+fn real_text(real: f64) -> Vec<u8> {
+    if !real.is_finite() {
+        return real.to_string().into_bytes();
+    }
+    // The shortest digits that read back as the value: `-1.25e-3` is
+    // `-1.25` times ten to the power of `-3`.
+    let shown = format!("{real:e}");
+    let (sign, rest) = match shown.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", shown.as_str()),
+    };
+    let Some((mantissa, exponent)) = rest.split_once('e') else {
+        return shown.into_bytes();
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return shown.into_bytes();
+    };
+    let digits: String = mantissa.chars().filter(|&digit| digit != '.').collect();
+    let count = digits.len();
+    let precision = (count as i64).max(6);
+    let text = if !(-4..precision).contains(&(exponent as i64)) {
+        let mut text = format!("{sign}{}", &digits[..1]);
+        if count > 1 {
+            text.push('.');
+            text.push_str(&digits[1..]);
+        }
+        text.push('e');
+        text.push_str(&format!("{exponent:+03}"));
+        text
+    } else if exponent >= count as i32 - 1 {
+        let zeros = "0".repeat(exponent as usize - (count - 1));
+        format!("{sign}{digits}{zeros}")
+    } else if exponent >= 0 {
+        let split = exponent as usize;
+        format!("{sign}{}.{}", &digits[..=split], &digits[split + 1..])
+    } else {
+        let zeros = "0".repeat(-exponent as usize - 1);
+        format!("{sign}0.{zeros}{digits}")
+    };
+    text.into_bytes()
 }

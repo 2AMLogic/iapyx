@@ -19,9 +19,10 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::declaration::bind_typedef;
-use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator};
+use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped};
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::methods::{dotted_method_name, string_written, writing_method, Method};
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
@@ -920,6 +921,13 @@ impl Frame {
                 "a procedural continuous assignment in a constant function",
             ),
             ast::StmtKind::Task(task) => {
+                // A method of a string that writes it is called as a
+                // statement (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+                if let Some(call) = task.call() {
+                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                }
                 let name = task
                     .syntax()
                     .first_token_text()
@@ -937,7 +945,14 @@ impl Frame {
                     .unsupported(range, "a text macro in a constant function");
                 Err(())
             }
-            ast::StmtKind::Expr(_) => {
+            ast::StmtKind::Expr(statement) => {
+                // `void'(s.itoa(5));` calls the method as a statement does
+                // (IEEE 1800-2017 §6.24, §13.4).
+                if let Some(call) = void_call(statement) {
+                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                }
                 evaluator
                     .diags
                     .unsupported(range, "an expression as a statement of a constant function");
@@ -1278,6 +1293,20 @@ impl Frame {
             );
             return Err(());
         };
+        self.variable_of(evaluator, &path)
+    }
+
+    /// The variable of the frame a path names, and the selects and member
+    /// names after the variable's own name, in source order. Only a
+    /// variable of the function, its name or a member or an element of one
+    /// can be written; a hierarchical name is not read, and a constant of
+    /// the scope is not the function's to assign.
+    fn variable_of(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        path: &ast::PathExpr,
+    ) -> Result<(String, Vec<SyntaxNode>), ()> {
+        let at = path.syntax().text_range();
         let segments: Vec<String> = path.segments().collect();
         let name = match segments.as_slice() {
             [name] => name,
@@ -1294,7 +1323,7 @@ impl Frame {
             _ => {
                 return report(
                     evaluator,
-                    expression.text_range(),
+                    at,
                     "a constant function shall not assign a hierarchical name",
                 );
             }
@@ -1303,7 +1332,7 @@ impl Frame {
             self.bindings.get(identifier_key(name)),
             Some(Local::Variable(..) | Local::FunctionResult(..))
         ) {
-            return report(evaluator, expression.text_range(), invalid_target(name));
+            return report(evaluator, at, invalid_target(name));
         }
         // The selects and member names after the variable's own name.
         let steps = value_selections(path.syntax(), 1)
@@ -1372,6 +1401,64 @@ impl Frame {
         } else {
             Ok(Flow::Next)
         }
+    }
+
+    /// A statement that calls a method of a string that writes the string
+    /// it is called on: `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` or
+    /// `realtoa` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). The string
+    /// is the variable the call names, or an element of one of its arrays
+    /// or a member of one of its structs, and it takes the text the method
+    /// writes. The arguments are read as those of any method are. A
+    /// receiver that is no variable of the function is reported as the
+    /// left-hand side of an assignment is, and an index that names no
+    /// element gives nothing a value, after the arguments are read.
+    /// `Ok(None)` when the call is not one.
+    fn string_method(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(method) = dotted_method_name(&callee) else {
+            return Ok(None);
+        };
+        let Some(Method::String(writing)) = writing_method(identifier_key(
+            method.first_token_text().unwrap_or_default(),
+        )) else {
+            return Ok(None);
+        };
+        // What stands before the method's own name names the string.
+        let (name, mut steps) = self.variable_of(evaluator, &callee)?;
+        steps.pop();
+        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        if ty != DataType::String {
+            return report(
+                evaluator,
+                method.text_range(),
+                format!(
+                    "`{}` is not a method of a value of type `{ty}`",
+                    method.text()
+                ),
+            );
+        }
+        let at = callee.syntax().text_range();
+        let args = self
+            .read(evaluator, |inner| {
+                inner.method_arguments(Method::String(writing), call, true)
+            })
+            .map_err(|_| ())?;
+        if !path.reaches() {
+            return Ok(Some(Flow::Next));
+        }
+        let current = self.selected_value(evaluator, &name, &path, at)?;
+        let Value::Str(bytes) = &current else {
+            return Err(());
+        };
+        let written = Value::Str(string_written(writing, bytes, &args));
+        self.store(evaluator, &name, &path, written, at)
+            .map(|_| Some(Flow::Next))
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -1758,6 +1845,26 @@ impl Target {
 
 fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
+}
+
+/// The call a statement `void'( call );` makes: the expression of the
+/// statement is a cast to `void` of a call, whose value is done without
+/// (IEEE 1800-2017 §6.24, §13.4). `None` for any other expression.
+fn void_call(statement: &ast::ExprStmt) -> Option<ast::Call> {
+    let cast = ast::CastExpr::cast(
+        statement
+            .syntax()
+            .child_node(SyntaxKind::EXPR)?
+            .child_node(SyntaxKind::CAST_EXPR)?,
+    )?;
+    if cast.type_text() != Some("void") {
+        return None;
+    }
+    let paren = cast.expression()?;
+    let Unwrapped::Node(inner) = Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) else {
+        return None;
+    };
+    ast::Call::cast(inner)
 }
 
 /// Reports and fails.

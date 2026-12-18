@@ -206,6 +206,12 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+A statement that calls a method of a string that writes it, `s.putc(i, c);`
+or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
+gives the string it names, a variable of the function, an argument it
+received, or an element or a member of one, the text the method writes.
+Such a method gives no value: read where a value is needed, it is an
+error, and its type is `void`, as the cast `void'(expression)` is.
 
 ## What is not read yet
 
@@ -216,9 +222,9 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
-constants and `foreach` loops of dynamic, associative and queue types, the
-methods of a string that write into an argument (`putc`, `itoa` and the
-like), classes, interfaces, tagged unions, randomize, and any name or type
+constants and `foreach` loops of dynamic, associative and queue types, a
+string as an operand of a concatenation,
+classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 
 ## Tests

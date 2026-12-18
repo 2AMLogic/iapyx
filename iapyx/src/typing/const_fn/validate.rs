@@ -7,7 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
-use crate::typing::methods::{dotted_method_name, EnumMethod};
+use crate::typing::methods::{dotted_method_name, writing_method, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 
 pub(super) enum BodyError {
@@ -460,6 +460,13 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
+        // A method that writes the string it is called on assigns to what
+        // precedes it in the callee, as the left-hand side of an assignment
+        // does (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Its name
+        // alone tells it, whatever the type of the receiver is.
+        let writes = dotted_method_name(&callee)
+            .is_some_and(|method| method.first_token_text().and_then(writing_method).is_some());
+        let access = if writes { Access::Write } else { access };
         check_path(callee.syntax(), access, locals, scope)?;
         // A name in an index of the receiver is checked even when the branch
         // is not run; the value of the index is required only where the

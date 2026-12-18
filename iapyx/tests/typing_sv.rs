@@ -11189,6 +11189,507 @@ fn method_errors_point_at_the_method_or_its_argument() {
     }
 }
 
+/// The methods of a string that write it are read as a statement of a
+/// constant function (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15):
+/// `putc` writes a byte where its index names, `itoa`, `hextoa`, `octtoa`
+/// and `bintoa` write an `integer`, and `realtoa` a `real`. The string is
+/// a local of the function or an argument it receives, and what it holds
+/// after the statement is read as any string is. A character that is 0, a
+/// negative index and an index at or past the end of the string change
+/// nothing; `itoa` writes a decimal with its sign, and the others the bits
+/// of the value without leading zeros, so a negative value is its two's
+/// complement; a value with a bit that is not known is written with `x`
+/// for a decimal, and per digit in another base. The statement is a call,
+/// or a cast to `void` of one.
+#[test]
+fn string_methods_that_write_their_string_write_a_variable_of_a_constant_function() {
+    let scope = scope_of_sv(
+        "function automatic int at_putc(input int i, input byte c); string s = \"abc\"; s.putc(i, c); \
+           return s.len() * 10 + (s == \"aXc\"); endfunction \
+         function automatic int wrapped(); string s = \"abc\"; s.putc(1, 321); return s.getc(1); endfunction \
+         function automatic int nul(); string s = \"abc\"; s.putc(1, 0); return (s == \"abc\") * 10 + s.getc(1); endfunction \
+         function automatic int empty(); string s; s.putc(0, \"X\"); return s.len() * 10 + (s == \"\"); endfunction \
+         function automatic int twice(); string s = \"abc\"; s.putc(0, \"X\"); s.putc(2, \"Z\"); \
+           return (s == \"XbZ\") * 10 + s.len(); endfunction \
+         function automatic int in_loop(); string s = \"    \"; \
+           for (int i = 0; i < 4; i++) s.putc(i, \"a\" + i); return (s == \"abcd\") * 10 + s.len(); endfunction \
+         function automatic int unknown_index(); string s = \"abc\"; integer i; i = 'x; s.putc(i, \"X\"); \
+           return (s == \"Xbc\") * 10 + s.len(); endfunction \
+         function automatic int on_argument(input string a, input int i); a.putc(i, \"G\"); \
+           return a.len() * 10 + (a == \"Gello\"); endfunction \
+         function automatic int itoa(input integer n); string s = \"keep\"; s.itoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int hextoa(input integer n); string s = \"keep\"; s.hextoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int octtoa(input integer n); string s = \"keep\"; s.octtoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int bintoa(input integer n); string s = \"keep\"; s.bintoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int realtoa(input real r); string s = \"keep\"; s.realtoa(r); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int voided(); string s = \"keep\"; void'(s.itoa(7)); return s.len() * 10 + (s == \"7\"); endfunction \
+         function automatic int unknown_decimal(); string s = \"keep\"; integer n; n = 'x; s.itoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int unknown_hex(); string s = \"keep\"; s.hextoa(32'h0000_0x01); return (s == \"x01\") * 10 + s.len(); endfunction \
+         function automatic int unknown_bits(); string s = \"keep\"; s.bintoa(4'bzz01); return (s == \"zz01\") * 10 + s.len(); endfunction \
+         function automatic int branch(input int take); string s = \"abc\"; if (take) s.putc(1, \"X\"); \
+           return (s == \"aXc\") * 10 + s.len(); endfunction",
+    );
+    for (call, expected) in [
+        ("at_putc(1, \"X\")", 31),
+        ("at_putc(0, \"Y\")", 30),
+        ("at_putc(3, \"d\")", 30),
+        ("at_putc(9, \"d\")", 30),
+        ("at_putc(-1, \"q\")", 30),
+        ("wrapped()", 65),
+        ("nul()", 108),
+        ("empty()", 1),
+        ("twice()", 13),
+        ("in_loop()", 14),
+        ("unknown_index()", 13),
+        ("on_argument(\"hello\", 0)", 51),
+        ("on_argument(\"hello\", 4)", 50),
+        ("on_argument(\"hello\", 5)", 50),
+        ("itoa(42)", 252),
+        ("itoa(-42)", 345),
+        ("itoa(0)", 148),
+        ("itoa(2147483647)", 1050),
+        ("itoa(-2147483648)", 1145),
+        ("hextoa(255)", 302),
+        ("hextoa(0)", 148),
+        ("hextoa(-1)", 902),
+        ("hextoa(65535)", 502),
+        ("octtoa(8)", 249),
+        ("octtoa(0)", 148),
+        ("octtoa(-8)", 1151),
+        ("bintoa(5)", 349),
+        ("bintoa(0)", 148),
+        ("bintoa(-2)", 3249),
+        ("realtoa(3.5)", 351),
+        ("realtoa(-0.25)", 545),
+        ("realtoa(0.1)", 348),
+        ("realtoa(0.0)", 148),
+        ("realtoa(1.0)", 149),
+        ("realtoa(100000.0)", 649),
+        ("realtoa(1000000.0)", 549),
+        ("realtoa(1.0e10)", 549),
+        ("realtoa(-1.5e-7)", 845),
+        ("realtoa(123456789.0)", 949),
+        ("voided()", 11),
+        ("branch(1)", 13),
+        ("branch(0)", 3),
+        ("unknown_decimal()", 220),
+        ("unknown_hex()", 13),
+        ("unknown_bits()", 14),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // An argument is converted to the type of the formal one, as an
+    // assignment converts it: a `longint` keeps its low 32 bits, and a real
+    // is rounded away from zero at a half.
+    let scope = scope_of_sv(
+        "function automatic int of_long(input longint n); string s; s.itoa(n); return s.len() * 100 + s.getc(0); endfunction \
+         function automatic int of_real(input real r); string s; s.itoa(r); return s.len() * 100 + s.getc(0); endfunction",
+    );
+    assert_eq!(
+        eval_sv(&scope, "of_long(64'h1_0000_0005)").to_i128(),
+        Some(153)
+    );
+    assert_eq!(eval_sv(&scope, "of_real(2.5)").to_i128(), Some(151));
+}
+
+/// A string that an element of an array local or a member of a struct
+/// local holds takes the text the method writes, through the index and the
+/// member names (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.14). An index
+/// outside the declared range, or one with an `x`, names no element, and
+/// writes nothing. Verilator 5.054 reports an internal error for a
+/// receiver behind a select, so these are checked against the standard
+/// alone.
+#[test]
+fn string_methods_write_an_element_of_an_array_and_a_member_of_a_struct() {
+    let scope = scope_of_sv(
+        "typedef struct { string s; int n; } st_t; \
+         function automatic int element(); string names[2] = '{\"ab\", \"cdef\"}; names[1].putc(0, \"Q\"); \
+           return (names[1] == \"Qdef\") * 100 + names[0].len() * 10 + names[1].len(); endfunction \
+         function automatic int element_itoa(input int i); string names[2] = '{\"ab\", \"cdef\"}; names[i].itoa(42); \
+           return (names[i] == \"42\") * 100 + names[1 - i].len() * 10 + names[i].len(); endfunction \
+         function automatic int member(); st_t st; st.s = \"xy\"; st.s.itoa(1234); return (st.s == \"1234\") * 100 + st.s.len(); endfunction \
+         function automatic int member_hex(); st_t st; st.s = \"xy\"; st.n = 7; st.s.hextoa(255); \
+           return (st.s == \"ff\") * 1000 + st.n * 10 + st.s.len(); endfunction \
+         function automatic int nested(); st_t rows[2]; rows[1].s = \"ab\"; rows[1].n = 5; rows[1].s.putc(0, \"Z\"); \
+           return (rows[1].s == \"Zb\") * 100 + rows[1].n * 10 + rows[1].s.len(); endfunction \
+         function automatic int outside(); string names[2] = '{\"ab\", \"cdef\"}; names[7].putc(0, \"Q\"); \
+           return names[1].len() * 10 + names[0].len(); endfunction \
+         function automatic int unknown(); string names[2] = '{\"ab\", \"cdef\"}; integer i; i = 'x; names[i].putc(0, \"Q\"); \
+           return (names[0] == \"ab\") * 100 + names[1].len() * 10 + names[0].len(); endfunction",
+    );
+    for (call, expected) in [
+        ("element()", 124),
+        ("element_itoa(1)", 122),
+        ("element_itoa(0)", 142),
+        ("member()", 104),
+        ("member_hex()", 1072),
+        ("nested()", 152),
+        ("outside()", 42),
+        ("unknown()", 142),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{call}"
+        );
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+    }
+}
+
+/// `realtoa` writes the fewest digits that `atoreal` reads back as the
+/// same value (IEEE 1800-2017 §6.16.15, §6.16.10), at any magnitude and
+/// with any number of digits. The clause says nothing of the notation, so
+/// it is the pinned Verilator's: exponential below 1e-4 and from one
+/// million, with an exponent of two digits at least.
+#[test]
+fn realtoa_writes_what_atoreal_reads_back() {
+    let scope = scope_of_sv(
+        "function automatic real round(input real r); string s = \"keep\"; s.realtoa(r); return s.atoreal(); endfunction \
+         function automatic int text(input real r); string s; s.realtoa(r); return s.len() * 100 + s.getc(0); endfunction",
+    );
+    let literal = |real: f64| format!("{real:e}");
+    for real in [
+        0.0,
+        -0.0,
+        1.0,
+        0.5,
+        0.1,
+        -0.25,
+        3.5,
+        42.125,
+        999999.0,
+        100000.0,
+        0.0001,
+        123456789.0,
+        1.0e10,
+        1234560.0,
+        -1.5e-7,
+        0.1 + 0.2,
+        -1.0 / 3.0,
+        std::f64::consts::PI,
+        1.5e300,
+        -2.5e-300,
+        f64::MAX,
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("round({})", literal(real))),
+            real_value(real),
+            "{real}"
+        );
+    }
+    for (real, length, first) in [
+        (1.0e10, 5, b'1'),
+        (100000.0, 6, b'1'),
+        (1234567.0, 7, b'1'),
+        (1.5e300, 8, b'1'),
+        (-2.5e-300, 9, b'-'),
+        (f64::MAX, 23, b'1'),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("text({})", literal(real))).to_i128(),
+            Some(length as i128 * 100 + i128::from(first)),
+            "{real}"
+        );
+    }
+}
+
+/// A method that writes its string is called as a statement and gives no
+/// value (IEEE 1800-2017 §6.16.2, §13.4). Read for a value, it is an error
+/// at the method. The string it writes is the function's to assign, as the
+/// left-hand side of an assignment is, on a branch that is not taken too;
+/// its arguments are checked as those of any method are, at the call or at
+/// the argument; and a receiver of another type is an error at the method.
+#[test]
+fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments() {
+    let decls = "localparam string S = \"ab\"; function void nothing(); endfunction";
+    for (locals, statement, target, message) in [
+        (
+            "string s = \"abc\"; int x;",
+            "x = s.putc(0, 65);",
+            "putc",
+            "gives no value",
+        ),
+        (
+            "string s = \"abc\";",
+            "return s.itoa(5);",
+            "itoa",
+            "gives no value",
+        ),
+        (
+            "int i;",
+            "i.putc(0, \"Q\");",
+            "putc",
+            "`putc` is not a method of a value of type `int`",
+        ),
+        (
+            "string s = \"abc\";",
+            "S.putc(0, 65);",
+            "S.putc",
+            "`S` is none of them",
+        ),
+        (
+            "string s = \"abc\";",
+            "if (0) S.itoa(5);",
+            "S.itoa",
+            "`S` is none of them",
+        ),
+        (
+            "const string s = \"abc\";",
+            "s.putc(0, 65);",
+            "s.putc",
+            "cannot assign to const variable `s`",
+        ),
+        (
+            "const string s = \"abc\";",
+            "if (0) s.itoa(5);",
+            "s.itoa",
+            "cannot assign to const variable `s`",
+        ),
+        (
+            "string s = \"abc\";",
+            "u.s.putc(0, 65);",
+            "u.s.putc",
+            "shall not assign a hierarchical name",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.putc(1);",
+            "s.putc(1)",
+            "takes 2 arguments, not 1",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.putc(1,);",
+            "s.putc(1,)",
+            "takes no empty argument",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.putc(.i(1), 2);",
+            ".i(1)",
+            "takes no named argument",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.itoa();",
+            "s.itoa()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.itoa(1, 2);",
+            "s.itoa(1, 2)",
+            "takes 1 argument, not 2",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.putc(S, 1);",
+            "S",
+            "the argument of `putc` is a value of type `string`, and the method takes an `int`",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.putc(0, S);",
+            "S",
+            "the argument of `putc` is a value of type `string`, and the method takes a `byte`",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.realtoa(S);",
+            "S",
+            "the argument of `realtoa` is a value of type `string`, and the method takes a `real`",
+        ),
+        (
+            "string s = \"abc\";",
+            "s.itoa(S);",
+            "S",
+            "the argument of `itoa` is a value of type `string`, and the method takes an `integer`",
+        ),
+        (
+            "string s = \"abc\";",
+            "nothing();",
+            "nothing();",
+            "a call of `nothing` in a constant function",
+        ),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; {decls} function automatic int f(); {open} {locals} {statement} \
+                 return 1; {close} endfunction localparam int R = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+            assert!(error.message.contains(message), "{source}: {error:?}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&parse.source()[start..end], target, "{source}: {error:?}");
+        }
+    }
+
+    // A statement that is an expression of another kind is still not read,
+    // and a call that gives no value in a context that needs none is typed.
+    let source = "module m; function automatic int f(); string s = \"ab\"; void'(nothing()); return s.len(); endfunction \
+                  function void nothing(); endfunction localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert_eq!(
+        unsupported.message,
+        "an expression as a statement of a constant function is not supported yet"
+    );
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A method that writes its string gives no value (IEEE 1800-2017 §6.16.2,
+/// §13.4): read for a value in a constant expression, it is an error of
+/// the language at the method, and not a construct iapyx does not read.
+/// Where no value is read, its type is `void`, as that of a function
+/// declared `void` is.
+#[test]
+fn a_method_that_writes_its_string_gives_no_value() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; localparam real R = 1.5;");
+    for (text, at) in [
+        ("S.putc(0, 65)", 2..6),
+        ("S.itoa(5)", 2..6),
+        ("S.hextoa(5)", 2..8),
+        ("S.octtoa(5)", 2..8),
+        ("S.bintoa(5)", 2..8),
+        ("S.realtoa(R)", 2..9),
+        ("S.putc", 2..6),
+    ] {
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{text}");
+        let messages = diagnostics.messages();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("gives no value")),
+            "{text}: {:?}",
+            messages
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+        let start = node.text_range().start.as_usize();
+        let range = diagnostics.errors()[0].range;
+        assert_eq!(
+            (range.start.as_usize() - start)..(range.end.as_usize() - start),
+            at,
+            "{text}: {}",
+            diagnostics.errors()[0].message
+        );
+    }
+    for text in ["S.putc(0, 65)", "S.itoa(5)", "S.putc"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Void,
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // Its arguments are checked where no value is read.
+    for (text, expected) in [
+        ("S.putc(1)", "takes 2 arguments, not 1"),
+        ("S.itoa(1, 2)", "takes 1 argument, not 2"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(expected)),
+            "{text}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// A cast to `void` reads its operand and gives no value, as a function
+/// declared `void` does (IEEE 1800-2017 §6.24, §13.4): it has the type
+/// `void`, and a value of that type gives no parameter a value.
+#[test]
+fn a_void_cast_has_the_type_and_no_value() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; function void nothing(); endfunction");
+    for text in ["void'(nothing())", "void'(S.len())", "void'(1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Void
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{text}");
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    let node = expr_sv("void'(1)");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, Some(&DataType::int()))
+        }),
+        None
+    );
+    // A parameter of another type takes its value from neither, as from
+    // no call of a function declared `void`.
+    for text in ["void'(1)", "nothing()"] {
+        let source = format!(
+            "module m; function void nothing(); endfunction localparam int P = {text}; endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").and_then(Binding::value).is_none(), "{text}");
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("`{text}` is a value of type `void`, and the target has type `int`")
+        );
+        assert_eq!(
+            &parse.source()[error.range.start.as_usize()..error.range.end.as_usize()],
+            text
+        );
+    }
+}
+
 /// A parameter of the string type as an operand of a concatenation is a
 /// form both references read as its characters and iapyx has yet to read:
 /// reported as unsupported at the operand, as elaboration reports it, and
@@ -11391,22 +11892,15 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
     );
 }
 
-/// The methods of a string that give no value are not read yet, `putc`
-/// and the methods that write their string into an argument, and are
-/// reported as unsupported where the method is named. The methods of a
-/// value of another type are not read either.
+/// The methods of a value of another type than a string or an enum are
+/// not read, and are reported as unsupported where they are called. The
+/// diagnostic names the call, not the whole expression.
 #[test]
 fn methods_of_values_are_not_read_yet() {
     let scope = scope_of_sv(
         "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5; localparam int A[2] = '{1, 2};",
     );
-    for text in [
-        "S.putc(0, 1)",
-        "S.itoa(5)",
-        "S.realtoa(R)",
-        "R.num",
-        "A.size()",
-    ] {
+    for text in ["R.num", "A.size()"] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
@@ -11418,8 +11912,7 @@ fn methods_of_values_are_not_read_yet() {
             unsupported[0]
                 .message
                 .starts_with("a method of a value of type")
-                || unsupported[0].message.starts_with("a method call on")
-                || unsupported[0].message.starts_with("the `"),
+                || unsupported[0].message.starts_with("a method call on"),
             "{text}: {}",
             unsupported[0].message
         );
@@ -11429,15 +11922,14 @@ fn methods_of_values_are_not_read_yet() {
             diagnostics.messages()
         );
     }
-    // The diagnostic names the method, not the whole expression.
-    let node = expr_sv("S.itoa(5)");
+    let node = expr_sv("1 + A.size()");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
     });
     let range = diagnostics.unsupported_constructs()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
-    assert_eq!(&node.text()[offset..offset + range.len()], "itoa");
+    assert_eq!(&node.text()[offset..offset + range.len()], "A.size()");
 }
 
 // ---- regressions from review of the typing increment ------------------------------

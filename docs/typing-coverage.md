@@ -60,11 +60,11 @@ reported as unsupported where it is written.
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
 | 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. Method arguments are positional values, with empty arguments and type names diagnosed | partial | `putc`, the methods that write their string into an argument, as `itoa`, and `a string operand of a concatenation` | `comparison`, `incompatible_assignment`, `concat`, `method_call`, `string_result`, `compare`, `substr`, `atoi`, `atoreal` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::a_string_operand_of_a_concatenation_is_not_read_yet`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
+| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. Method arguments are positional values, with empty arguments and type names diagnosed. The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and `realtoa` the fewest digits that `atoreal` reads back as the same value; the string is a variable of the function, an argument it receives, or an element or a member of one. Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for | partial | `a string operand of a concatenation` | `comparison`, `incompatible_assignment`, `concat`, `method_call`, `method_arguments`, `string_result`, `string_written`, `putc`, `integer_text`, `real_text`, `string_method`, `compare`, `substr`, `atoi`, `atoreal` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::a_string_operand_of_a_concatenation_is_not_read_yet`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`, `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`, `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`, `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`, `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`, `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses. `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope. `name` returns the identifier spelling without escape delimiters. `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum; a value the enum does not name has an empty name, and `next` and `prev` give the default value of the base type, the step count being an `int unsigned` | partial | a `range` on an enum name | `enumeration`, `incompatible_assignment`, `method_call`, `enum_result` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`, `tests/typing_sv.rs::enum_queries_use_the_declared_type_of_the_receiver`, `tests/typing_sv.rs::enum_queries_read_declared_types_in_constant_functions`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand and reads a real operand signed; a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`, `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`, `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`, `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`, `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator` |
+| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand and reads a real operand signed; a signing, a named type, `const'`; and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`, `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`, `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`, `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`, `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`, `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
 | 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -1190,6 +1190,65 @@ Where the references and the standard part:
 
 Measured on 2026-12-18.
 
+### The methods of a string that write it
+
+`putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa` give no
+value: each writes the string it is called on (IEEE 1800-2017 §6.16.2,
+§6.16.11 to §6.16.15). This crate reads them as a statement of a constant
+function, `s.putc(i, c);` or `void'(s.itoa(n));`, where the string is a
+variable of the function, an argument it received, or an element or a
+member of one. Read where a value is needed, the call is an error at the
+method, and its type is `void` where none is asked for. The string is the
+function's to assign: a constant of the scope, a hierarchical name or a
+local declared `const` is reported at the receiver as the left-hand side
+of an assignment is, on a branch the call does not run too.
+
+- `putc` takes an `int` and a `byte`, and the byte replaces the character
+  at the index. A character that is 0, a negative index and an index at or
+  past the end of the string leave it unchanged: the clause says nothing
+  of these, and slang (`master` at `93c005b`) and Verilator 5.054 read it
+  so. An index of the receiver's own path that is outside the declared
+  range or has an `x` names no element, as in an assignment, and writes
+  nothing.
+- `itoa`, `hextoa`, `octtoa` and `bintoa` take an `integer`, 32 bits and
+  signed, and write it without leading zeros: `itoa` in decimal with a
+  sign, and the others as the bits of the value, so a negative value is
+  its two's complement, `ffffffff` for -1 in `hextoa` and `37777777770`
+  for -8 in `octtoa`, as slang and Verilator 5.054 write it. An argument
+  takes the conversion to the type of the formal one, as an assignment
+  converts it: a `longint` keeps its low 32 bits, and a real is rounded,
+  away from zero at a half. The standard and both references are silent
+  on a value with an unknown bit; this crate writes `x` for a decimal,
+  and `x` for a digit with such a bit, or `z` where every bit of the
+  digit is `z`.
+- `realtoa` takes a `real`. IEEE 1800-2017 §6.16.15 makes it the inverse
+  of `atoreal`, as slang reads the clause, so this crate writes the fewest
+  digits that `atoreal` reads back as the same value. The clause says
+  nothing of the notation, and this crate takes the pinned Verilator's:
+  exponential below 1e-4 and from one million, with a signed exponent of
+  two digits at least, and decimal in between (`0.0001`, `1.5`, `-0.25`,
+  `100000`, `1e+06`, `1.5e-07`).
+
+Icarus Verilog 13.0 reads none of the six: `s.putc(i, c)` as a statement
+is `Enable of unknown task`, and `s.itoa(n)` in a constant function
+aborts on an assertion. Verilator 5.054 reads all six in a constant
+function, and the 47 calls of
+`tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`
+are compared with it alone. It reports an internal error for a receiver
+behind a select, as `names[1].putc(0, "Q")` or `st.s.itoa(5)`, which this
+crate reads; those are in `tests/typing_sv.rs` alone. It keeps six
+significant digits in `realtoa`, so `realtoa(123456789.0)` gives
+`1.23457e+08` there, which `atoreal` reads as 123457000, where this crate
+writes `123456789`, as §6.16.15 asks; that case is in `tests/typing_sv.rs`
+alone too.
+
+A cast to `void` has the type `void` and gives no value (§6.24):
+`void'(s.itoa(5));` is one statement, and a value of that type initializes
+no parameter of another type, as the call of a function declared `void`
+does not (§13.4).
+
+Measured on 2026-12-18.
+
 ### An index of a path in a statement a constant call does not run
 
 IEEE 1800-2017 §13.4.3 has a constant function call evaluated during
@@ -1379,7 +1438,11 @@ one: it prints the flat bounds and zero values, and for an `int` element it
 aborts on an assertion. The elements and dimensions of such arrays are
 compared with Verilator alone. In a constant function it aborts on an
 element of a multidimensional array that a variable index names, so a
-`foreach` of several dimensions is compared with Verilator alone too.
+`foreach` of several dimensions is compared with Verilator alone too. Of
+the methods of a string that write it, it reads none: `s.putc(i, c)` as a
+statement is `Enable of unknown task`, and `s.itoa(n)` in a constant
+function aborts on an assertion, so those calls are compared with
+Verilator alone.
 
 ## How the table is kept true
 
@@ -1414,6 +1477,11 @@ element of a multidimensional array that a variable index names, so a
   a comparison of two type references, made 55 comparisons with zero
   mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 does not parse
   a type reference.
+- On 2026-12-18, the 47 calls of
+  `string_methods_that_write_their_string_match_verilator`, the methods of
+  a string that write it in a constant function, made 47 comparisons with
+  zero mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 reads
+  none of those methods.
 
 ## Out of the table
 
