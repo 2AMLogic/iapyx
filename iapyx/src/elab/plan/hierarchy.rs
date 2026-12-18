@@ -1402,18 +1402,8 @@ impl Builder {
                     in_specparam: false,
                 };
                 let selector = eval::eval(&mut cx, &selector_node);
-                match selector {
-                    Value::Error => return Err(selector_node.text_range()),
-                    Value::Real(_) => {
-                        self.unsupported(
-                            &selector_node,
-                            file,
-                            Section::Generate,
-                            "not supported yet: a real generate case selector",
-                        );
-                        return Err(selector_node.text_range());
-                    }
-                    _ => {}
+                if matches!(selector, Value::Error) {
+                    return Err(selector_node.text_range());
                 }
                 let mut chosen = None;
                 let mut default = None;
@@ -1444,6 +1434,14 @@ impl Builder {
                             (string @ Value::Str(_), Value::Int(bits, _))
                             | (Value::Int(bits, _), string @ Value::Str(_)) => {
                                 Value::string_from_bits(bits).as_ref() == Some(string)
+                            }
+                            _ if matches!(&selector, Value::Real(_) | Value::Int(..))
+                                && matches!(&item, Value::Real(_) | Value::Int(..)) =>
+                            {
+                                selector
+                                    .to_f64()
+                                    .zip(item.to_f64())
+                                    .is_some_and(|(a, b)| a == b)
                             }
                             (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
@@ -1483,7 +1481,7 @@ impl Builder {
         let file = self.file(scope);
         let generate = ast::GenerateFor::from_syntax(node.clone());
         let spec = generate.spec().ok_or(node.text_range())?;
-        let mut parts = spec.children();
+        let mut parts = spec.children().filter(|part| part.kind() != ERROR);
         let (Some(init), Some(condition), Some(step)) = (parts.next(), parts.next(), parts.next())
         else {
             self.report(
@@ -1521,11 +1519,12 @@ impl Builder {
             return Err(spec.text_range());
         }
         if parts.next().is_some() {
-            self.unsupported(
-                node,
+            self.report(
+                &spec,
                 file,
-                Section::Generate,
-                "not supported yet: multiple assignments in a loop generate header",
+                "a loop generate construct takes one assignment in its initialization and one in \
+                 its step (IEEE 1364-2005 §12.4.1; IEEE 1800 §27.4)"
+                    .to_owned(),
             );
             return Err(spec.text_range());
         }

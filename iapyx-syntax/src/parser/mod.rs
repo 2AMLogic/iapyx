@@ -2207,9 +2207,13 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `case (expr) expr : generate_item ... endcase` (§12.4.4).
+    /// `case (expr) expr : generate_item ... endcase` (§12.4.3). A.4.2
+    /// takes `case` alone: `casez` and `casex` are reported and read on.
     fn generate_case(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_CASE);
+        if self.at_any(&[KW_casez, KW_casex]) {
+            self.error(format!("expected `case`, found {}", self.found()));
+        }
         self.bump();
         self.expect(LPAREN);
         self.expr();
@@ -2220,7 +2224,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `for (genvar = expr; expr; genvar = expr) generate_block`
-    /// (§12.4.2).
+    /// (§12.4.1). The initialization and the step are one assignment each
+    /// (A.4.2 `genvar_assignment`, `genvar_initialization`,
+    /// `genvar_iteration`).
     fn generate_for(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_FOR);
         self.bump();
@@ -2229,19 +2235,39 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.generate_init();
         } else {
-            self.for_clause();
+            self.for_assignment();
         }
+        self.skip_assignment_list("the initialization", SEMI);
         self.expect(SEMI);
         self.expr();
         self.expect(SEMI);
         if self.is_sv() {
-            self.for_step();
+            self.for_step_assignment();
         } else {
-            self.for_clause();
+            self.for_assignment();
         }
+        self.skip_assignment_list("the step", RPAREN);
         self.complete(spec);
         self.expect(RPAREN);
         self.generate_block(context);
+        self.complete(mark);
+    }
+
+    /// The rest of a list of assignments after the one a loop generate
+    /// construct takes in a clause of its header: reported at the comma and
+    /// skipped to the `end` of the clause inside an `ERROR` node.
+    fn skip_assignment_list(&mut self, clause: &str, end: SyntaxKind) {
+        if !self.at(COMMA) {
+            return;
+        }
+        self.error(format!(
+            "{clause} of a loop generate construct takes one assignment, found {}",
+            self.found()
+        ));
+        let mark = self.start(ERROR);
+        while !self.at_any(&[end, EOF]) {
+            self.bump();
+        }
         self.complete(mark);
     }
 
@@ -3126,18 +3152,24 @@ impl<'s> Parser<'s> {
         self.complete(error);
     }
 
-    /// One assignment of a `for` header, `name = expr {, name = expr}`.
+    /// The assignments of a `for` header of Verilog-2005,
+    /// `name = expr {, name = expr}`.
     fn for_clause(&mut self) {
         loop {
-            let assign = self.start(BLOCKING_ASSIGN);
-            self.lvalue();
-            self.expect(EQ);
-            self.expr();
-            self.complete(assign);
+            self.for_assignment();
             if !self.eat(COMMA) {
                 break;
             }
         }
+    }
+
+    /// One assignment of a `for` header, `name = expr`.
+    fn for_assignment(&mut self) {
+        let assign = self.start(BLOCKING_ASSIGN);
+        self.lvalue();
+        self.expect(EQ);
+        self.expr();
+        self.complete(assign);
     }
 
     /// `( expression )` as a node of its own, `PAREN_EXPR`: the value of a

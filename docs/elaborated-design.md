@@ -420,6 +420,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
+- **Generate constructs.** The initialization and the step of a loop
+  generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
+  A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2
+  `genvar_initialization`, `genvar_iteration`): a second assignment is a
+  syntax error at its comma, which both references make too. A case
+  generate construct takes `case` alone, and `casez` or `casex` there is a
+  syntax error at the keyword, which both references make too. It compares
+  its selector and each item with the case equality (IEEE 1364-2005
+  §12.4.3), a real selector or item by its value.
+  Icarus Verilog 13.0 refuses a real there and Verilator 5.054 selects by
+  it, which elaboration follows;
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records both.
 
 ## What is reported
 
