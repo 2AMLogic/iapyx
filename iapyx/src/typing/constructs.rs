@@ -1,0 +1,1824 @@
+//! The constructs of IEEE 1800 that are not operators: calls, casts, the
+//! `inside` operator, the streaming concatenation and the assignment
+//! patterns, and how each reports what iapyx does not read yet.
+
+use iapyx_syntax::ast::{self, all_exprs, AstNode};
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign, Vec4};
+
+use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
+use crate::typing::evaluator::{
+    checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
+};
+use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
+use crate::typing::literal::MAX_WIDTH;
+use crate::typing::scope::Binding;
+use crate::typing::value::Value;
+
+/// A one-bit result: the type of a comparison, a reduction or a logical
+/// operator, unsigned. It is `bit` when each operand gives a two-state type
+/// to the result and `logic` otherwise (IEEE 1800-2017 §6.11.2). The result
+/// gives a two-state type to the expression it stands in when each operand
+/// does and its own value holds no unknown bit.
+pub(crate) fn flag(value: Option<Bit>, two_state: bool) -> Evaluated {
+    let known = value.is_none_or(|bit| !bit.is_unknown());
+    Evaluated::new(DataType::flag_of(two_state), value.map(Value::from_bit))
+        .computed(two_state && known)
+}
+
+/// The logical `or` of two bits, `x` when the first does not settle it.
+pub(crate) fn bit_or(first: Bit, second: Bit) -> Bit {
+    match (first, second) {
+        (Bit::One, _) | (_, Bit::One) => Bit::One,
+        (Bit::Zero, Bit::Zero) => Bit::Zero,
+        _ => Bit::X,
+    }
+}
+
+impl Evaluator<'_> {
+    /// A call: of a system function, of a function the scope knows, or of
+    /// a method of a string or an enum value (IEEE 1800-2017 §6.16,
+    /// §6.19.5).
+    pub(crate) fn call(&mut self, call: &ast::Call, want: bool) -> Evaluated {
+        let node = call.syntax();
+        let Some(callee) = call.callee() else {
+            return self.error(node.text_range(), "the call names nothing");
+        };
+        if callee.is_system() {
+            return self.system_function(&callee, Some(call), want);
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if let Some(function) = self.scope.function(&names) {
+            if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {
+                return error;
+            }
+            return self.call_function(call, &function, want);
+        }
+        match self.scope.lookup_type(&names) {
+            Some(Binding::Value { ty, .. }) => self.error(
+                node.text_range(),
+                format!(
+                    "`{}` is a value of type `{ty}`, not a function",
+                    segments.join(".")
+                ),
+            ),
+            Some(Binding::Type(ty)) => self.error(
+                node.text_range(),
+                format!("`{ty}` is a type: a cast is written `{ty}'(expression)`"),
+            ),
+            Some(Binding::Function(_)) => unreachable!("a function is called above"),
+            None => {
+                // A method call on a value, `s.len()`: the start of the
+                // callee names a value, not a function.
+                let prefix = (1..names.len()).rev().find_map(|len| {
+                    self.scope
+                        .lookup_type(&names[..len])
+                        .filter(|binding| binding.ty().is_some())
+                        .map(|_| names[..len].join("."))
+                });
+                match prefix {
+                    Some(prefix) => match self.method_call_on(&callee, call, want) {
+                        Some(evaluated) => evaluated,
+                        None => self
+                            .unsupported(node.text_range(), format!("a method call on `{prefix}`")),
+                    },
+                    None => self
+                        .hierarchical_type_reference(callee.syntax())
+                        .unwrap_or_else(|| {
+                            self.error(
+                                node.text_range(),
+                                format!(
+                                    "`{}` is not a function this scope knows",
+                                    segments.join(".")
+                                ),
+                            )
+                        }),
+                }
+            }
+        }
+    }
+
+    /// The arguments of a call, as written.
+    pub(crate) fn arguments(call: &ast::Call) -> Vec<ast::Arg> {
+        call.args()
+            .map(|args| args.args().collect())
+            .unwrap_or_default()
+    }
+
+    /// Reads one argument of a call in a context.
+    pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+        match argument.expr() {
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
+            Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
+            Some(ast::Expr::Token(token)) => self.token(&token, ctx),
+            None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
+        }
+    }
+
+    /// A cast `type'(expression)`: the operand is self-determined and its
+    /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
+    /// `L(casting_type)`).
+    pub(crate) fn cast(&mut self, cast: &ast::CastExpr, want: bool) -> Evaluated {
+        let node = cast.syntax();
+        let Some(expression) = cast.expression() else {
+            return self.error(node.text_range(), "the cast has no operand");
+        };
+        let inner = ast::ParenExpr::cast(expression.clone())
+            .and_then(|paren| paren.inner())
+            .unwrap_or(expression);
+        let typed = self.value_of_node(&inner, SELF, false);
+        if typed.ty == DataType::Error {
+            return Self::poison();
+        }
+        let (cast_type, signing) = self.cast_type(node, &typed.ty);
+        if cast_type == DataType::Error {
+            return Self::poison();
+        }
+        // A cast to `void` does without the value of its operand (IEEE
+        // 1800-2017 §6.24): the operand is read as it would be, and the
+        // cast gives no value, as a function declared `void` does.
+        if cast_type == DataType::Void {
+            if want {
+                self.value_of_node(&inner, SELF, true);
+            }
+            return Evaluated::new(DataType::Void, None);
+        }
+        // Streaming an aggregate into another type is not read yet; it
+        // would otherwise keep its aggregate value under the scalar type.
+        if typed.ty.is_aggregate() {
+            return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
+        }
+        if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
+            return self.error(
+                node.text_range(),
+                format!("a value cannot be cast to `{cast_type}`"),
+            );
+        }
+        // The operand is self-determined, at the width of the cast's type: an
+        // unbased literal fills it, as `32'('1)` is all ones.
+        let at = Context {
+            width: cast_type.bit_width(),
+            sign: None,
+            zero_replication: false,
+        };
+        let evaluated = self.value_of_node(&inner, at, want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if let Some(sign) = signing {
+            // A signing cast preserves the operand's bits and the state it
+            // would give a concatenation, including a bare literal's state.
+            let two_state = evaluated.concatenated_two_state();
+            let value = evaluated.value.map(|value| match value {
+                Value::Int(bits, _) => Value::Int(bits, sign),
+                other => other.convert_to(&cast_type),
+            });
+            return Evaluated::new(cast_type, value).computed(two_state);
+        }
+        let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+        Evaluated::new(cast_type, value)
+    }
+
+    /// Integral set membership (IEEE 1800-2017 §11.4.13). Size the operands
+    /// before evaluating them, including expressions inside a range.
+    pub(crate) fn inside(&mut self, inside: &ast::InsideExpr, want: bool) -> Evaluated {
+        let Some(operand) = inside.operand() else {
+            return self.error(inside.syntax().text_range(), "`inside` has no operand");
+        };
+        let mut items = Vec::new();
+        for item in inside.values() {
+            if let Some(range) = ast::ValueRange::cast(item.clone()) {
+                let mut bounds = range.bounds();
+                let (Some(low), Some(high)) = (bounds.next(), bounds.next()) else {
+                    return self.error(item.text_range(), "a range of `inside` is `[low:high]`");
+                };
+                items.push((low, Some(high)));
+            } else {
+                items.push((item, None));
+            }
+        }
+        let mut width = 0;
+        let mut sign = Sign::Signed;
+        let members = items
+            .iter()
+            .flat_map(|(low, high)| std::iter::once(low).chain(high));
+        for node in std::iter::once(&operand).chain(members) {
+            let ty = self.value_of_node(node, SELF, false).ty;
+            let Some(bits) = ty.bit_width() else {
+                if ty == DataType::Error {
+                    return Self::poison();
+                }
+                return self.error(
+                    node.text_range(),
+                    format!("an operand of `inside` shall be integral, and this is a {ty}"),
+                );
+            };
+            width = width.max(bits);
+            sign = signs_together(sign, ty.sign().unwrap_or_default());
+        }
+        if !want {
+            return flag(None, false);
+        }
+        if let Err(message) = checked_width(width, "the comparison") {
+            return self.error(inside.syntax().text_range(), message);
+        }
+        let at = Context {
+            width: Some(width),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let mut bits = |node: &SyntaxNode| {
+            self.value_of_node(node, at, true)
+                .value
+                .as_ref()
+                .and_then(integral_bits)
+                .map(|bits| bits.resized(width, sign))
+        };
+        let Some(value) = bits(&operand) else {
+            return Self::poison();
+        };
+        let mut result = Bit::Zero;
+        for (low, high) in items {
+            let Some(low) = bits(&low) else {
+                return Self::poison();
+            };
+            let matched = if let Some(high) = high {
+                let Some(high) = bits(&high) else {
+                    return Self::poison();
+                };
+                match (value.ge(&low, sign), value.le(&high, sign)) {
+                    (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
+                    (Bit::One, Bit::One) => Bit::One,
+                    _ => Bit::X,
+                }
+            } else {
+                wildcard_eq(&value, &low)
+            };
+            result = bit_or(result, matched);
+        }
+        flag(Some(result), false)
+    }
+
+    /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
+    /// every operand is self-determined and the width is their sum; `<<`
+    /// reverses the order of the slices and `>>` keeps it (IEEE 1800-2017
+    /// §11.4.14).
+    pub(crate) fn streaming(&mut self, streaming: &ast::StreamConcat, want: bool) -> Evaluated {
+        let node = streaming.syntax();
+        let slice = match streaming.slice_size() {
+            Some(size) => {
+                let exprs: Vec<SyntaxNode> = ast::exprs(&size).collect();
+                match exprs.first() {
+                    Some(width) => match self.index(width) {
+                        Index::Known { number, .. } if number > 0 && number <= u32::MAX as i128 => {
+                            number as u32
+                        }
+                        Index::Known { number, .. } if number > 0 => {
+                            return self.error(
+                                size.text_range(),
+                                format!(
+                                    "the slice size of a streaming concatenation is {number}, which is too wide: the widest is {}",
+                                    u32::MAX
+                                ),
+                            );
+                        }
+                        _ => {
+                            return self.error(
+                                size.text_range(),
+                                "the slice size of a streaming concatenation shall be a positive constant",
+                            );
+                        }
+                    },
+                    None => {
+                        return self.unsupported(
+                            size.text_range(),
+                            "a type as the slice size of a streaming concatenation",
+                        );
+                    }
+                }
+            }
+            None => 1,
+        };
+        let mut stream = Vec4::zero(0);
+        for expression in streaming.expressions() {
+            if expression.kind() == SyntaxKind::WITH_CLAUSE {
+                return self.unsupported(
+                    expression.text_range(),
+                    "a `with` clause of a streaming concatenation",
+                );
+            }
+            let evaluated = self.value_of_node(&expression, SELF, want);
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            let Some(width) = evaluated.ty.bit_width() else {
+                return self.error(
+                    expression.text_range(),
+                    format!(
+                        "an operand of a streaming concatenation shall be integral, and this is a {}",
+                        evaluated.ty
+                    ),
+                );
+            };
+            let part = integral_bits(
+                &evaluated
+                    .value
+                    .unwrap_or(Value::unknown(width, Sign::Unsigned)),
+            )
+            .unwrap_or_else(|| Vec4::unknown(width));
+            stream = Vec4::concat(&[&stream, &part]);
+        }
+        let total = stream.width();
+        let Ok(_) = checked_width(total, "the streaming concatenation") else {
+            return self.error(node.text_range(), "the streaming concatenation is too wide");
+        };
+        // `>>` keeps the order of the slices, so the stream is the result. `<<`
+        // takes slices from the right: the first is the least significant, and
+        // the last, the most significant, is short when the width is not a
+        // multiple of the slice size (IEEE 1800-2017 §11.4.14.1).
+        let value = if streaming.operator() == Some(">>") {
+            stream
+        } else {
+            let slices: Vec<Vec4> = (0..total.div_ceil(slice))
+                .map(|index| {
+                    let lsb = index * slice;
+                    let msb = (lsb + slice - 1).min(total - 1);
+                    stream.part_select(msb, lsb).expect("inside the stream")
+                })
+                .collect();
+            let references: Vec<&Vec4> = slices.iter().collect();
+            Vec4::concat(&references)
+        };
+        Evaluated::new(
+            DataType::vector(total, Sign::Unsigned),
+            want.then_some(Value::Int(value, Sign::Unsigned)),
+        )
+    }
+
+    // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
+
+    /// An assignment pattern `'{ ... }`, typed by the target an
+    /// assignment-like context gives it: an initializer, or the element or
+    /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
+    /// A positional
+    /// pattern gives a fixed-size unpacked array or an unpacked struct one
+    /// value per element or member, in order, a replication `N { ... }`
+    /// giving the values of its list `N` times over, and a keyed pattern a
+    /// fixed-size unpacked array the value of each `index: value` entry at
+    /// the element the index names, of the last matching `type: value`
+    /// entry at every other element and the value of a `default` entry
+    /// everywhere else, or an unpacked struct the value of each `member:
+    /// value` entry at the member it names, of the last matching type key
+    /// at each member without a name key, and of a `default`
+    /// entry at every other member; each value is converted to the type the
+    /// declaration gives it. A type key and a `default` that match no
+    /// element or member as a whole reach into it part by part, at every
+    /// depth. A packed struct, a packed array, a vector and an integer atom
+    /// type take the same patterns, one value per member, per element of the
+    /// first packed dimension or per bit of the atom (§6.3.2, §7.4), and the
+    /// parts are assembled into one packed value. A pattern for a value of
+    /// another type, and the other forms of pattern, are reported as
+    /// unsupported where they are written.
+    pub(crate) fn assign_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let Some(target) = target.filter(|target| **target != DataType::Error) else {
+            return self.unsupported(node.text_range(), "an assignment pattern");
+        };
+        // The checks of the form and the path that reads the entries share
+        // one list of them.
+        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        match target {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    let Some(count) = range.checked_len() else {
+                        return self.error(node.text_range(), "the array has too many elements");
+                    };
+                    let element = array.element_type();
+                    match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => {
+                            self.keyed_pattern(pattern, target, *range, &element, &items, want)
+                        }
+                        Ok(false) => self.positional_pattern(
+                            pattern,
+                            target,
+                            count,
+                            std::iter::repeat(&element),
+                            &items,
+                            want,
+                        ),
+                    }
+                }
+                Some(ArrayDimension::Dynamic) => self.unsupported(
+                    node.text_range(),
+                    "an assignment pattern for a dynamic array",
+                ),
+                Some(ArrayDimension::Queue { .. }) => {
+                    self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                }
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => self
+                    .unsupported(
+                        node.text_range(),
+                        "an assignment pattern for an associative array",
+                    ),
+            },
+            DataType::Struct(record) if record.union => {
+                self.unsupported(node.text_range(), "an assignment pattern for a union")
+            }
+            DataType::Struct(record) => match self.keyed_form(&items) {
+                Err(reported) => reported,
+                Ok(true) => self.member_pattern(pattern, target, record, &items, want),
+                Ok(false) => self.positional_pattern(
+                    pattern,
+                    target,
+                    record.members.len() as u128,
+                    record.members.iter().map(|member| &member.ty),
+                    &items,
+                    want,
+                ),
+            },
+            integral @ (DataType::Vector(_) | DataType::PackedArray(_)) => {
+                match packed_dimension(integral) {
+                    Some((range, element)) => match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => {
+                            self.keyed_pattern(pattern, target, range, &element, &items, want)
+                        }
+                        Ok(false) => {
+                            let Some(count) = range.checked_len() else {
+                                return self
+                                    .error(node.text_range(), "the type has too many elements");
+                            };
+                            self.positional_pattern(
+                                pattern,
+                                target,
+                                count,
+                                std::iter::repeat(&element),
+                                &items,
+                                want,
+                            )
+                        }
+                    },
+                    None => self.unsupported(
+                        node.text_range(),
+                        format!("an assignment pattern for a value of type `{integral}`"),
+                    ),
+                }
+            }
+            other => self.unsupported(
+                node.text_range(),
+                format!("an assignment pattern for a value of type `{other}`"),
+            ),
+        }
+    }
+
+    /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
+    /// positional throughout (`Ok(false)`), or of a form that is not read
+    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
+    /// data type as a key is a keyed entry, for a fixed-size array as for
+    /// an unpacked struct. `Err` is what was reported.
+    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
+        let keyed = items
+            .first()
+            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
+        for item in items {
+            let mixed = match key_of(item) {
+                Key::Positional => keyed,
+                Key::Default | Key::Expression(_) | Key::Type => !keyed,
+            };
+            if mixed {
+                return Err(self.unsupported(item.syntax().text_range(), MIXED));
+            }
+        }
+        Ok(keyed)
+    }
+
+    /// A keyed assignment pattern for a fixed-size unpacked array, a
+    /// packed array, a vector or an integer atom type (IEEE 1800-2017
+    /// §10.9): an `index: value` entry gives its value to the
+    /// element the index names in the declared range, the last `type:
+    /// value` entry whose type matches the element type gives its value to
+    /// every element no index names, and a `default: value` entry to every
+    /// element no other entry names. Each value is read in the element
+    /// type, as a positional pattern reads it, and the parts of a packed
+    /// type are assembled into one value. A key shall be a constant,
+    /// known index inside the range, or a name that names a type here; an
+    /// index shall be named once and a `default` written once. An entry
+    /// that breaks a rule is an error at the entry, and elements that no
+    /// entry and no `default` give a value are an error at the pattern.
+    /// The entries are read by the scan a struct's pattern shares, each key
+    /// resolved to the element it names or to its type.
+    fn keyed_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        range: Range,
+        element: &DataType,
+        items: &[ast::PatternItem],
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        // Every element is held, so the count is bounded as the bits of a
+        // constant are.
+        let count = range
+            .checked_len()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count <= MAX_WIDTH as usize);
+        let Some(count) = count else {
+            return self.error(node.text_range(), "the array has too many elements");
+        };
+        let mut keyed = match self.keyed_entries(pattern, target, items, count, want, |this, key, named| {
+            // A name that names a type here is a type key; every other key
+            // is an index.
+            if let Some(Binding::Type(ty)) =
+                member_key(key).and_then(|name| this.scope.lookup(&[name]))
+            {
+                return Ok(ResolvedKey::Type(ty));
+            }
+            let number = match this.pattern_key(key) {
+                Index::Known { number } => number,
+                Index::Unknown => {
+                    return Err(this.error(
+                        key.text_range(),
+                        format!(
+                            "the index `{}` of an entry of an assignment pattern has an `x` or a `z`",
+                            key.text()
+                        ),
+                    ));
+                }
+                Index::Broken => return Err(Self::poison()),
+            };
+            let Some(position) = range.position(number) else {
+                return Err(this.error(
+                    key.text_range(),
+                    format!(
+                        "the index `{number}` is outside `{range}`, the declared range of `{target}`"
+                    ),
+                ));
+            };
+            if named[position] {
+                return Err(this.error(
+                    key.text_range(),
+                    format!(
+                        "two entries of the assignment pattern give a value to element `{number}` of `{target}`"
+                    ),
+                ));
+            }
+            Ok(ResolvedKey::Slot(position, element))
+        }) {
+            Ok(keyed) => keyed,
+            Err(reported) => return reported,
+        };
+        if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, |_| element) {
+            return reported;
+        }
+        // A default can initialize a whole element by assignment conversion,
+        // including a packed value or an unpacked row with different bounds;
+        // one that does not, and a type key that matches no element as a
+        // whole, reach into the element part by part.
+        let at = &element;
+        let (missing, reached) = match self.fill_from_keys(
+            node,
+            &mut keyed,
+            move |slot| {
+                (
+                    at,
+                    format!(
+                        "[{}]",
+                        range.index_at(slot).expect("a position of the range")
+                    ),
+                )
+            },
+            accepts_array_default,
+            |plain| missing_message(plain, range, target),
+            want,
+        ) {
+            Ok((missing, reached)) => (missing, reached),
+            Err(reported) => return reported,
+        };
+        let mut values = keyed.values;
+        let mut bits = keyed.bits;
+        if let Some(item) = keyed.default {
+            // A default that reached into the elements was typed as it was
+            // applied; nothing else is read for it when no element is left.
+            let value = if reached && missing.is_empty() {
+                None
+            } else {
+                match keyed
+                    .cache
+                    .read(self, item, element, want && !missing.is_empty())
+                {
+                    Ok(value) => value,
+                    Err(reported) => return reported,
+                }
+            };
+            if let Some(value) = value {
+                bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+                for position in missing {
+                    values[position] = Some(value.clone());
+                }
+            }
+        } else if !missing.is_empty() {
+            return self.error(node.text_range(), missing_message(&missing, range, target));
+        }
+        let values = want.then(|| {
+            values
+                .into_iter()
+                .map(|element| element.expect("every element has a value"))
+                .collect()
+        });
+        Evaluated::new(target.clone(), assembled(target, values))
+    }
+
+    /// A keyed assignment pattern for a struct, packed or not (§10.9.2). Use
+    /// the explicit member name first, then the last matching type key,
+    /// then the default. Each winning expression is read in the destination
+    /// type and shared among the members it initializes.
+    fn member_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        record: &StructType,
+        items: &[ast::PatternItem],
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let mut keyed = match self.keyed_entries(pattern, target, items, record.members.len(), want, |this, key, named| {
+            if let Some(index) = member_key(key).and_then(|name| record.member_index(name)) {
+                if named[index] {
+                    return Err(this.error(
+                        key.text_range(),
+                        format!(
+                            "two entries of the assignment pattern give a value to member `{}` of `{target}`",
+                            record.members[index].name
+                        ),
+                    ));
+                }
+                return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
+            }
+            let Some(Binding::Type(ty)) = member_key(key).and_then(|name| this.scope.lookup(&[name])) else {
+                return Err(this.error(
+                    key.text_range(),
+                    format!("`{}` does not name a member of `{target}`", key.text()),
+                ));
+            };
+            Ok(ResolvedKey::Type(ty))
+        }) {
+            Ok(keyed) => keyed,
+            Err(reported) => return reported,
+        };
+        let member_type = |index: usize| &record.members[index].ty;
+        if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, member_type) {
+            return reported;
+        }
+        // A `default` gives a member of aggregate type a value as a whole
+        // only when it is of that member's type; otherwise it, and a type
+        // key that matches no member as a whole, reach into the member.
+        let missing = match self.fill_from_keys(
+            node,
+            &mut keyed,
+            |slot| (&record.members[slot].ty, record.members[slot].name.clone()),
+            DataType::matches_type,
+            |plain| missing_members(plain, record, target),
+            want,
+        ) {
+            Ok((missing, _)) => missing,
+            Err(reported) => return reported,
+        };
+        let mut members = keyed.values;
+        let mut bits = keyed.bits;
+        if let Some(item) = keyed.default {
+            // Members of one type read the default once, and each of them
+            // takes its value; the bytes of every string are counted before
+            // any is copied.
+            let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
+            for index in &missing {
+                let ty = &record.members[*index].ty;
+                match groups.iter_mut().find(|(seen, _)| seen.matches_type(ty)) {
+                    Some((_, indices)) => indices.push(*index),
+                    None => groups.push((ty, vec![*index])),
+                }
+            }
+            let mut given = Vec::new();
+            for (ty, indices) in &groups {
+                match keyed.cache.read(self, item, ty, want) {
+                    Ok(Some(value)) => {
+                        bits += value.additional_string_bits(keyed.included_bytes)
+                            * indices.len() as u128;
+                        given.push((indices, value.clone()));
+                    }
+                    Ok(None) => {}
+                    Err(reported) => return reported,
+                }
+            }
+            if let Err(message) = checked_total(bits, "the constant") {
+                return self.error(node.text_range(), message);
+            }
+            for (indices, value) in given {
+                for index in indices {
+                    members[*index] = Some(value.clone());
+                }
+            }
+        } else if !missing.is_empty() {
+            return self.error(node.text_range(), missing_members(&missing, record, target));
+        }
+        let values = want.then(|| {
+            members
+                .into_iter()
+                .map(|member| member.expect("every member has a value"))
+                .collect()
+        });
+        Evaluated::new(target.clone(), assembled(target, values))
+    }
+
+    /// Reads the entries of a keyed assignment pattern, `'{ ... }` at
+    /// `pattern`, for a value of `target` with `count` slots, in the order
+    /// they are written (IEEE 1800-2017 §10.9). `resolve` identifies the
+    /// slot and destination type for an index or member name, or the type
+    /// for a typedef key. Explicit slot values are checked and charged as
+    /// they are read. The default and type-key values are deferred until
+    /// their destinations are known.
+    fn keyed_entries<'i, 't>(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        items: &'i [ast::PatternItem],
+        count: usize,
+        want: bool,
+        mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
+    ) -> Result<Keyed<'i>, Evaluated> {
+        let node = pattern.syntax();
+        let declared_bits = target.value_bits();
+        let bits = declared_bits.unwrap_or(0);
+        if let Err(message) = checked_total(bits, "the constant") {
+            return Err(self.error(node.text_range(), message));
+        }
+        let mut keyed = Keyed {
+            named: vec![false; count],
+            // Only a value asks for the slots to be held.
+            values: if want { vec![None; count] } else { Vec::new() },
+            default: None,
+            typed: Vec::new(),
+            cache: EntryCache::default(),
+            target: target.clone(),
+            bits,
+            // The declared width already reserves one byte for each string.
+            included_bytes: usize::from(declared_bits.is_some()),
+        };
+        for item in items {
+            match key_of(item) {
+                Key::Default => {
+                    if keyed.default.replace(item).is_some() {
+                        return Err(self.error(
+                            item.syntax().text_range(),
+                            "the assignment pattern has a `default` entry already",
+                        ));
+                    }
+                }
+                Key::Expression(key) => {
+                    let (slot, ty) = match resolve(self, &key, &keyed.named)? {
+                        ResolvedKey::Slot(slot, ty) => (slot, ty),
+                        ResolvedKey::Type(ty) => {
+                            keyed.typed.push((ty, item));
+                            continue;
+                        }
+                    };
+                    let evaluated = self.pattern_value(item, ty, want);
+                    if evaluated.ty == DataType::Error {
+                        return Err(evaluated);
+                    }
+                    keyed.named[slot] = true;
+                    if let Some(value) = evaluated.value {
+                        keyed.bits += value.additional_string_bits(keyed.included_bytes);
+                        if let Err(message) = checked_total(keyed.bits, "the constant") {
+                            return Err(self.error(node.text_range(), message));
+                        }
+                        keyed.values[slot] = Some(value);
+                    }
+                }
+                Key::Type => {
+                    let ty = self.type_key(item.syntax(), type_key_range(item));
+                    if ty == DataType::Error {
+                        return Err(Self::poison());
+                    }
+                    keyed.typed.push((ty, item));
+                }
+                Key::Positional => unreachable!("the form of the pattern was read"),
+            }
+        }
+        Ok(keyed)
+    }
+
+    /// Gives the slots no entry names a value from the type keys of
+    /// `keyed` (IEEE 1800-2017 §10.9.2): of the keys whose type matches a
+    /// slot's type under §6.22.1, the last written wins, so the keys are
+    /// read backwards and each winning entry is read once, in the type of
+    /// its key, and shared by the slots it initializes. A key no slot takes
+    /// is not read. `Err` is what was reported.
+    fn type_keyed_slots<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        keyed: &mut Keyed<'_>,
+        want: bool,
+        slot_type: impl Fn(usize) -> &'t DataType,
+    ) -> Result<(), Evaluated> {
+        // Walk backwards so only the last matching type key supplies a
+        // value. Evaluate each winning entry once and budget all copies.
+        for (ty, item) in keyed.typed.iter().rev() {
+            let of_type: Vec<usize> = (0..keyed.named.len())
+                .filter(|&slot| !keyed.named[slot] && slot_type(slot).matches_type(ty))
+                .collect();
+            if of_type.is_empty() {
+                continue;
+            }
+            let value = keyed.cache.read(self, item, ty, want)?;
+            for &slot in &of_type {
+                keyed.named[slot] = true;
+            }
+            if let Some(value) = value {
+                keyed.bits +=
+                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
+                if let Err(message) = checked_total(keyed.bits, "the constant") {
+                    return Err(self.error(node.text_range(), message));
+                }
+                for slot in of_type {
+                    keyed.values[slot] = Some(value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives each slot no entry names, whose type has pattern subparts and
+    /// which the `default` does not take as a whole, a value from the type
+    /// keys and the `default` of the pattern, applied part by part (IEEE
+    /// 1800-2017 §10.9.2). `of_slot` gives the type of a slot and its path
+    /// in the value of the target. The slots returned are those left for
+    /// the `default` to fill as a whole or, without one, to be reported: a
+    /// slot of a type without subparts, and one the `default` takes as a
+    /// whole. The flag says whether a slot was filled from the keys, so
+    /// that the `default` was typed as it was applied. `Err` is what was
+    /// reported.
+    fn fill_from_keys<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        keyed: &mut Keyed<'_>,
+        of_slot: impl Fn(usize) -> (&'t DataType, String),
+        accepts_default: fn(&DataType, &DataType) -> bool,
+        plain_missing: impl FnOnce(&[usize]) -> String,
+        want: bool,
+    ) -> Result<(Vec<usize>, bool), Evaluated> {
+        let missing = keyed.missing();
+        let reaches = missing
+            .iter()
+            .any(|&slot| of_slot(slot).0.has_pattern_subparts());
+        if !reaches || (keyed.default.is_none() && keyed.typed.is_empty()) {
+            return Ok((missing, false));
+        }
+        let default = match keyed.default {
+            None => Fallback::None,
+            Some(item) => match item.value() {
+                Some(value) if is_pattern(&value) => Fallback::Pattern(item),
+                Some(expr) => {
+                    let ty = self.pattern_expr(&expr, SELF, false).ty;
+                    if ty == DataType::Error {
+                        return Err(Self::poison());
+                    }
+                    Fallback::Typed(item, ty)
+                }
+                None => {
+                    return Err(self.error(
+                        item.syntax().text_range(),
+                        "an element of an assignment pattern has no value",
+                    ));
+                }
+            },
+        };
+        let mut keys = Keys {
+            typed: &keyed.typed,
+            default,
+            bits: keyed.bits,
+            included_bytes: keyed.included_bytes,
+            cache: &mut keyed.cache,
+        };
+        let mut rest = Vec::new();
+        let mut filled = Vec::new();
+        for &slot in &missing {
+            let (ty, path) = of_slot(slot);
+            // A slot without subparts takes the `default` as a whole.
+            if !ty.has_pattern_subparts() || keys.takes_whole(ty, accepts_default) {
+                rest.push(slot);
+                continue;
+            }
+            match self.filled_from_keys(node, ty, &mut keys, accepts_default, want) {
+                Err(reported) => return Err(reported),
+                Ok(Filled::Missing) => {
+                    return Err(self.missing_part(
+                        node,
+                        ty,
+                        &keyed.target,
+                        path,
+                        slot,
+                        &missing,
+                        keys.typed,
+                        &of_slot,
+                        plain_missing,
+                    ));
+                }
+                Ok(Filled::Given(value)) => filled.push((slot, value)),
+            }
+        }
+        keyed.bits = keys.bits;
+        let reached = !filled.is_empty();
+        if want {
+            for (slot, value) in filled {
+                keyed.values[slot] = value;
+            }
+        }
+        Ok((rest, reached))
+    }
+
+    /// The value of a slot of type `ty` that no entry names, from the type
+    /// keys and the `default` of the pattern (IEEE 1800-2017 §10.9.2): of
+    /// the type keys, the last whose type matches `ty` as a whole; else the
+    /// `default` where it takes `ty` as a whole; else the value of each
+    /// part of `ty`, read the same way. `Ok(Filled::Missing)` is a part
+    /// that no type key and no `default` gives a value to. `Err` is what
+    /// was reported.
+    fn filled_from_keys(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        keys: &mut Keys<'_, '_>,
+        accepts_default: fn(&DataType, &DataType) -> bool,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        if let Some((key, item)) = keys
+            .typed
+            .iter()
+            .rev()
+            .find(|(key, _)| ty.matches_type(key))
+        {
+            return Ok(Filled::Given(self.read_entry(node, item, key, keys, want)?));
+        }
+        if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
+            return self.fill_parts(node, ty, keys, want);
+        }
+        match keys.default {
+            Fallback::Pattern(item) | Fallback::Typed(item, _) => {
+                Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
+            }
+            Fallback::None => Ok(Filled::Missing),
+        }
+    }
+
+    /// The value of a type with pattern subparts, part by part, each part
+    /// read as a slot no entry names (IEEE 1800-2017 §10.9.2): the members
+    /// of a struct, the elements of a fixed-size unpacked array, or the
+    /// elements of a packed array or of a vector of several ranges, which
+    /// are assembled into one packed value.
+    fn fill_parts(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        keys: &mut Keys<'_, '_>,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        let mut parts = Vec::new();
+        if let DataType::Struct(record) = ty {
+            for member in record.members.iter() {
+                match self.filled_from_keys(node, &member.ty, keys, DataType::matches_type, want)? {
+                    Filled::Given(value) => parts.push(value),
+                    Filled::Missing => return Ok(Filled::Missing),
+                }
+            }
+            let value = if record.packed {
+                want.then(|| packed_parts(parts, record.sign, record.width()))
+            } else {
+                want.then(|| Value::Struct(parts.into_iter().flatten().collect()))
+            };
+            return Ok(Filled::Given(value));
+        }
+        let (part, count) = match ty {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    // Every element is held, so the count is bounded as the
+                    // bits of a constant are.
+                    let Some(count) = range
+                        .checked_len()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .filter(|count| *count <= MAX_WIDTH as usize)
+                    else {
+                        return Err(
+                            self.error(node.text_range(), "the array has too many elements")
+                        );
+                    };
+                    (array.element_type(), count)
+                }
+                Some(ArrayDimension::Dynamic) => {
+                    return Err(self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for a dynamic array",
+                    ));
+                }
+                Some(ArrayDimension::Queue { .. }) => {
+                    return Err(
+                        self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                    );
+                }
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
+                    return Err(self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for an associative array",
+                    ));
+                }
+            },
+            DataType::Vector(vector) => (vector.row(), vector.dims[0].width() as usize),
+            DataType::PackedArray(array) if !array.dims.is_empty() => {
+                (array.row(), array.dims[0].width() as usize)
+            }
+            _ => return Ok(Filled::Missing),
+        };
+        for _ in 0..count {
+            match self.filled_from_keys(node, &part, keys, accepts_array_default, want)? {
+                Filled::Given(value) => parts.push(value),
+                Filled::Missing => return Ok(Filled::Missing),
+            }
+        }
+        let value = match ty {
+            DataType::Array(_) => want.then(|| Value::Array(parts.into_iter().flatten().collect())),
+            DataType::Vector(vector) => {
+                let (sign, width) = (vector.sign, vector.width());
+                want.then(|| packed_parts(parts, sign, width))
+            }
+            DataType::PackedArray(array) => {
+                let (sign, width) = (array.sign, array.width());
+                want.then(|| packed_parts(parts, sign, width))
+            }
+            _ => return Ok(Filled::Missing),
+        };
+        Ok(Filled::Given(value))
+    }
+
+    /// An entry read for a destination of type `ty`: once for that
+    /// destination, and each copy of its value is charged. `Err` is what
+    /// was reported.
+    fn read_entry<'i>(
+        &mut self,
+        node: &SyntaxNode,
+        item: &'i ast::PatternItem,
+        ty: &DataType,
+        keys: &mut Keys<'_, 'i>,
+        want: bool,
+    ) -> Result<Option<Value>, Evaluated> {
+        let value = keys.cache.read(self, item, ty, want)?;
+        if let Some(value) = value {
+            keys.bits += value.additional_string_bits(keys.included_bytes);
+            if let Err(message) = checked_total(keys.bits, "the constant") {
+                return Err(self.error(node.text_range(), message));
+            }
+        }
+        Ok(value.cloned())
+    }
+
+    /// The error of a pattern without a `default` for the slot `slot`, of
+    /// type `ty` at `prefix` in a value of `target`, of which a part takes
+    /// no type key: when a slot without subparts that has no value comes
+    /// before it, one error that names every such slot, as `plain_missing`
+    /// writes it; else the first part of this slot that no type key gives a
+    /// value to, by its path from the value.
+    #[allow(clippy::too_many_arguments)]
+    fn missing_part<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        target: &DataType,
+        prefix: String,
+        slot: usize,
+        missing: &[usize],
+        typed: &[(DataType, &ast::PatternItem)],
+        of_slot: &impl Fn(usize) -> (&'t DataType, String),
+        plain_missing: impl FnOnce(&[usize]) -> String,
+    ) -> Evaluated {
+        let plain: Vec<usize> = missing
+            .iter()
+            .copied()
+            .filter(|&slot| !of_slot(slot).0.has_pattern_subparts())
+            .collect();
+        if plain.iter().any(|&before| before < slot) {
+            return self.error(node.text_range(), plain_missing(&plain));
+        }
+        let part = first_untaken(ty, typed).unwrap_or_default();
+        let path = match part.as_bytes().first() {
+            Some(b'[') => format!("{prefix}{part}"),
+            Some(_) => format!("{prefix}.{part}"),
+            None => prefix,
+        };
+        let what = match path.rsplit('.').next() {
+            Some(last) if last.starts_with('[') => "element",
+            _ => "member",
+        };
+        self.error(
+            node.text_range(),
+            format!(
+                "the assignment pattern gives no value to {what} `{path}` of `{target}` and has no `default`"
+            ),
+        )
+    }
+
+    /// A positional assignment pattern at `pattern` for a value of
+    /// `target` with `count` elements or members: one value per element or
+    /// member from `items`, in order, each typed as `parts` gives it (IEEE
+    /// 1800-2017 §10.9). A replication `N { value, ... }` gives the values
+    /// of its list `N` times over, where it stands. Each value is read once
+    /// for each type it gives a value to, as a keyed pattern reads an
+    /// entry, and every copy is charged.
+    fn positional_pattern<'a>(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        count: u128,
+        parts: impl Iterator<Item = &'a DataType>,
+        items: &[ast::PatternItem],
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let placed = match self.placed_values(node, target, items, count) {
+            Ok(placed) => placed,
+            Err(reported) => return reported,
+        };
+        let declared_bits = target.value_bits();
+        let mut bits = declared_bits.unwrap_or(0);
+        if let Err(message) = checked_total(bits, "the constant") {
+            return self.error(node.text_range(), message);
+        }
+        // The declared width already reserves one byte for each string.
+        let included_bytes = usize::from(declared_bits.is_some());
+        let mut copies = EntryCache::default();
+        let mut values = Vec::new();
+        for (placed, part) in placed.iter().zip(parts) {
+            let value = match placed {
+                Placed::Entry(item) => self.pattern_value(item, part, want),
+                Placed::Copy(value) => match copies.copy(self, value, part, want) {
+                    Ok(value) => value,
+                    Err(reported) => return reported,
+                },
+            };
+            if value.ty == DataType::Error {
+                return value;
+            }
+            if let Some(value) = value.value {
+                bits += value.additional_string_bits(included_bytes);
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+                values.push(value);
+            }
+        }
+        let values = want.then_some(values);
+        Evaluated::new(target.clone(), assembled(target, values))
+    }
+
+    /// The values of the positional assignment pattern at `node`, of
+    /// `items`, for a value of `target` with `count` elements or members,
+    /// each with the entry it is written in: the entries in order, and a
+    /// replication as many copies of each value of its list as its count
+    /// (IEEE 1800-2017 §10.9). The counts are read before any value is,
+    /// each as the count of a replicated concatenation is (§11.4.12): a
+    /// constant, known, nonnegative integer, and one that is not is an
+    /// error at the count. A count of zero gives no value where another
+    /// entry gives one, and is an error at the replication otherwise. A
+    /// pattern with other than `count` values is an error at the pattern.
+    /// `Err` is what was reported.
+    fn placed_values<'i>(
+        &mut self,
+        node: &SyntaxNode,
+        target: &DataType,
+        items: &'i [ast::PatternItem],
+        count: u128,
+    ) -> Result<Vec<Placed<'i>>, Evaluated> {
+        // The values are placed only once the pattern is known to have as
+        // many as the target has slots: a replication may name more than
+        // could be held.
+        let mut counts: Vec<Option<u128>> = Vec::with_capacity(items.len());
+        let mut total: u128 = 0;
+        let mut zero: Option<&SyntaxNode> = None;
+        for item in items {
+            let Some(replication) = repetition(item) else {
+                counts.push(None);
+                total = total.saturating_add(1);
+                continue;
+            };
+            let times = self.replication_count(&replication)?;
+            let Some(list) = replication.operand() else {
+                // `N{M{...}}` repeats a replication, not a list of values.
+                return Err(self.error(
+                    item.syntax().text_range(),
+                    "a replication in an assignment pattern shall repeat a braced list of values",
+                ));
+            };
+            let values = all_exprs(list.syntax().clone()).count() as u128;
+            if values == 0 {
+                return Err(self.error(
+                    list.syntax().text_range(),
+                    "the repeated list in an assignment pattern shall contain at least one expression",
+                ));
+            }
+            let sum = times
+                .checked_mul(values)
+                .and_then(|values| total.checked_add(values));
+            let Some(sum) = sum else {
+                return Err(self.error(
+                    item.syntax().text_range(),
+                    "the replication in the assignment pattern has too many values",
+                ));
+            };
+            total = sum;
+            if times == 0 && zero.is_none() {
+                zero = Some(item.syntax());
+            }
+            counts.push(Some(times));
+        }
+        if let Some(at) = zero.filter(|_| total == 0) {
+            return Err(self.error(at.text_range(), "a replication count shall be positive"));
+        }
+        if total != count {
+            let values = total;
+            let members = matches!(target, DataType::Struct(_));
+            return Err(self.error(
+                node.text_range(),
+                format!(
+                    "the assignment pattern has {values} value{}, and `{target}` has {} {}",
+                    if values == 1 { "" } else { "s" },
+                    count,
+                    if members { "members" } else { "elements" },
+                ),
+            ));
+        }
+        // Every value is held, so the count is bounded as the bits of a
+        // constant are.
+        if count > u128::from(MAX_WIDTH) {
+            return Err(self.error(
+                node.text_range(),
+                "the assignment pattern has too many values",
+            ));
+        }
+        let mut placed = Vec::new();
+        for (item, times) in items.iter().zip(&counts) {
+            match times {
+                None => placed.push(Placed::Entry(item)),
+                Some(times) => {
+                    // The operand was read above, so a missing one is an error there.
+                    let Some(list) = repetition(item).and_then(|replication| replication.operand())
+                    else {
+                        continue;
+                    };
+                    for _ in 0..*times {
+                        placed.extend(all_exprs(list.syntax().clone()).map(Placed::Copy));
+                    }
+                }
+            }
+        }
+        Ok(placed)
+    }
+
+    /// The count of a replication of an assignment pattern (IEEE 1800-2017
+    /// §10.9), read as the count of a replicated concatenation is
+    /// (§11.4.12): a constant, known, nonnegative integer. `Err` is what
+    /// was reported, at the count.
+    fn replication_count(&mut self, replication: &ast::Replication) -> Result<u128, Evaluated> {
+        let node = replication.syntax();
+        let Some(count) = replication.count() else {
+            return Err(self.error(node.text_range(), "the replication has no count"));
+        };
+        match self.index(&count) {
+            Index::Known { number, .. } if number >= 0 => Ok(number as u128),
+            Index::Known { .. } => Err(self.error(
+                count.text_range(),
+                "a replication count shall not be negative",
+            )),
+            Index::Unknown => {
+                Err(self.error(count.text_range(), "a replication count shall be constant"))
+            }
+            Index::Broken => Err(Self::poison()),
+        }
+    }
+
+    /// One value of an assignment pattern, positional or keyed, read in
+    /// the type of the element or the member it is written for. A pattern
+    /// of its own is typed by that element or member and gives it a value
+    /// part by part (IEEE 1800-2017 §10.9.2).
+    fn pattern_value(&mut self, item: &ast::PatternItem, ty: &DataType, want: bool) -> Evaluated {
+        let node = item.syntax();
+        let Some(value) = item.value() else {
+            return self.error(
+                node.text_range(),
+                "an element of an assignment pattern has no value",
+            );
+        };
+        self.value_for(&value, ty, want)
+    }
+
+    /// One value of an assignment pattern, the value of an entry or one of
+    /// the list of a replication, read in the type `ty` of the element or
+    /// the member it is written for. A pattern of its own is typed by that
+    /// element or member and gives it a value part by part (IEEE 1800-2017
+    /// §10.9.2).
+    fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
+        if let Some(inner) = value.node() {
+            if let Some(evaluated) = self.assignment_pattern(inner, Some(ty), want) {
+                return evaluated;
+            }
+        }
+        // A value that cannot take its type is reported at the value alone,
+        // not at a key written before it.
+        let (range, text) = match value {
+            ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
+            ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
+        };
+        let evaluated = self.pattern_expr(value, Context::of_target(ty), want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if evaluated.incompatible_assignment(ty, want) {
+            return self.mismatch(range, text, &evaluated.ty, ty);
+        }
+        if !want {
+            return Evaluated::new(ty.clone(), None);
+        }
+        let Some(value) = evaluated.value else {
+            return Self::poison();
+        };
+        let converted = value.convert_to(ty);
+        if !converted.fits(ty) {
+            return self.mismatch(range, text, &evaluated.ty, ty);
+        }
+        Evaluated::new(ty.clone(), Some(converted))
+    }
+
+    fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
+        match value {
+            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
+            ast::Expr::Str(token) => self.string_literal(token, ctx),
+            ast::Expr::Token(token) => self.token(token, ctx),
+        }
+    }
+
+    /// The error of a value that cannot take the type of the element of a
+    /// pattern it is written for.
+    fn mismatch(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        value: &DataType,
+        ty: &DataType,
+    ) -> Evaluated {
+        self.error(
+            range,
+            format!(
+                "`{text}` is a value of type `{value}`, and this element of the assignment pattern has type `{ty}`"
+            ),
+        )
+    }
+}
+
+/// A pattern that gives some elements by position and others by key, which
+/// is not read.
+const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+
+/// The key of an element of an assignment pattern: what stands before its
+/// value (IEEE 1800-2017 §10.9.1).
+enum Key {
+    /// No key: the value stands at its position in the pattern.
+    Positional,
+    /// `default:`.
+    Default,
+    /// An expression before a `:`: the index of an array element, or the
+    /// name of a struct member.
+    Expression(SyntaxNode),
+    /// A data type before a `:`, as `int:`.
+    Type,
+}
+
+/// The range of the key of the entry `item` of an assignment pattern when a
+/// data type of one keyword writes it: what stands before its `:`, without
+/// the value.
+fn type_key_range(item: &ast::PatternItem) -> TextRange {
+    let node = item.syntax();
+    let end = node
+        .children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::COLON)
+        .filter(|element| !element.is_trivia())
+        .last()
+        .map_or(node.text_range().end, |element| element.text_range().end);
+    TextRange::new(node.text_range().start, end)
+}
+
+enum ResolvedKey<'a> {
+    Slot(usize, &'a DataType),
+    Type(DataType),
+}
+
+/// Converted values of winning entries, shared by all slots of one pattern,
+/// and of the values of the lists of replications, shared by their copies.
+#[derive(Default)]
+struct EntryCache<'i> {
+    entries: Vec<(&'i ast::PatternItem, Evaluated)>,
+    /// The values of the lists of replications, by where each is written.
+    copies: Vec<(TextRange, Evaluated)>,
+}
+
+impl<'i> EntryCache<'i> {
+    /// The value of `value`, of the list of a replication, read in the
+    /// type `ty` of the element or member its copy gives a value to: once
+    /// for each such type, and shared by every copy of that type. `Err` is
+    /// what was reported.
+    fn copy(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        value: &ast::Expr,
+        ty: &DataType,
+        want: bool,
+    ) -> Result<Evaluated, Evaluated> {
+        let at = value.text_range();
+        let index = self
+            .copies
+            .iter()
+            .position(|(seen, evaluated)| *seen == at && evaluated.ty.matches_type(ty));
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let evaluated = evaluator.value_for(value, ty, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(evaluated);
+                }
+                let index = self.copies.len();
+                self.copies.push((at, evaluated));
+                index
+            }
+        };
+        Ok(self.copies[index].1.clone())
+    }
+
+    fn read(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        item: &'i ast::PatternItem,
+        ty: &DataType,
+        want: bool,
+    ) -> Result<Option<&Value>, Evaluated> {
+        let index = self.entries.iter().position(|(entry, evaluated)| {
+            std::ptr::eq(*entry, item) && evaluated.ty.matches_type(ty)
+        });
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let evaluated = evaluator.pattern_value(item, ty, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(evaluated);
+                }
+                let index = self.entries.len();
+                self.entries.push((item, evaluated));
+                index
+            }
+        };
+        Ok(self.entries[index].1.value.as_ref())
+    }
+}
+
+/// The slots read during the entry scan and the entries to apply afterward.
+struct Keyed<'a> {
+    /// Whether each slot is named by an entry, whether or not a value is
+    /// asked for.
+    named: Vec<bool>,
+    /// The value each named slot takes, when a value is asked for.
+    values: Vec<Option<Value>>,
+    /// The `default` entry, when the pattern writes one.
+    default: Option<&'a ast::PatternItem>,
+    /// Type keys in source order.
+    typed: Vec<(DataType, &'a ast::PatternItem)>,
+    cache: EntryCache<'a>,
+    /// The type the pattern gives a value to.
+    target: DataType,
+    /// The bits of the constant so far: its declared width and the bytes of
+    /// the strings beyond one that each explicit entry gives.
+    bits: u128,
+    /// The bytes of each string its declared width already counts.
+    included_bytes: usize,
+}
+
+impl Keyed<'_> {
+    /// The slots that still need a value, in order.
+    fn missing(&self) -> Vec<usize> {
+        self.named
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, named)| (!*named).then_some(slot))
+            .collect()
+    }
+}
+
+fn key_of(item: &ast::PatternItem) -> Key {
+    if item.is_default() {
+        return Key::Default;
+    }
+    let node = item.syntax();
+    match item.key() {
+        Some(key) if ast::is_expr(&key) => Key::Expression(key),
+        Some(_) => Key::Type,
+        // A type of one keyword is a token, not a node.
+        None if node
+            .children_with_tokens()
+            .any(|element| element.kind() == SyntaxKind::COLON) =>
+        {
+            Key::Type
+        }
+        None => Key::Positional,
+    }
+}
+
+/// A value of a positional assignment pattern, with the entry it is
+/// written in.
+enum Placed<'i> {
+    /// The value of an entry.
+    Entry(&'i ast::PatternItem),
+    /// A value of the list of a replication, one of the copies it gives.
+    Copy(ast::Expr),
+}
+
+/// The replication of the entry `item` of a positional assignment pattern,
+/// `N { value, ... }` (IEEE 1800-2017 §10.9), when the entry is one: its
+/// count and the list it repeats. A replicated concatenation, `{N { ... }}`,
+/// is a value of its own: the braces of its list stand directly inside it,
+/// where the count of a replicated entry stands directly inside the
+/// pattern's braces. A replication written without braces of its own whose
+/// repeated list is itself a replication, `N { M { ... } }`, is also one
+/// here, and has no list of values to repeat: it has no operand, and the
+/// caller reports it.
+fn repetition(item: &ast::PatternItem) -> Option<ast::Replication> {
+    let value = item.value()?;
+    let inner = value.node()?;
+    (inner.kind() == SyntaxKind::REPLICATION
+        && !inner
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::LBRACE))
+    .then(|| ast::Replication::from_syntax(inner.clone()))
+}
+
+/// Whether the value of an entry of an assignment pattern is a pattern of
+/// its own, through grouping parentheses (IEEE 1800-2017 §10.9.2).
+fn is_pattern(value: &ast::Expr) -> bool {
+    let Some(mut node) = value.node().cloned() else {
+        return false;
+    };
+    while node.kind() == SyntaxKind::PAREN_EXPR {
+        let Some(inner) = ast::ParenExpr::cast(node.clone()).and_then(|paren| paren.inner()) else {
+            return false;
+        };
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&inner) else {
+            return false;
+        };
+        node = inner;
+    }
+    node.kind() == SyntaxKind::ASSIGN_PATTERN
+}
+
+/// A bare identifier can name a struct member, a typedef, or an array index.
+pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
+    let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
+        return None;
+    };
+    let path = ast::PathExpr::cast(inner)?;
+    let mut names = path
+        .syntax()
+        .children()
+        .filter(|child| child.kind() == SyntaxKind::PATH_NAME);
+    let name = names.next()?;
+    if names.next().is_some() || path.selects().next().is_some() {
+        return None;
+    }
+    Some(key.text_at(name.first_token()?.text_range()))
+}
+
+/// Whether the value of a `default` of type `source` gives an element of
+/// type `target` of an array pattern a value as an assignment does (IEEE
+/// 1800-2017 §10.8, §10.9): an integral value or a real can initialize an
+/// integral element, and an aggregate takes an element of an equivalent
+/// type.
+fn accepts_array_default(target: &DataType, source: &DataType) -> bool {
+    if target.is_integral() {
+        source.is_integral() || source.is_real()
+    } else {
+        target.accepts_aggregate_assignment(source)
+    }
+}
+
+/// What the type keys and the `default` of a pattern give a slot no entry
+/// names.
+enum Filled {
+    /// No type key and no `default` gives a value to a part of the slot.
+    Missing,
+    /// The value of the slot, when one is asked for.
+    Given(Option<Value>),
+}
+
+/// The `default` entry of a pattern, for the slots it fills.
+enum Fallback<'a> {
+    /// The pattern writes no `default`.
+    None,
+    /// A `default` whose value is a pattern of its own: it has the type of
+    /// each slot it fills and gives it a value as a whole.
+    Pattern(&'a ast::PatternItem),
+    /// A `default` whose value is an expression, and the type of that
+    /// expression.
+    Typed(&'a ast::PatternItem, DataType),
+}
+
+/// The entries of a keyed pattern that give a value to the slots no index
+/// or member name names, and what reading them has charged.
+struct Keys<'k, 'i> {
+    /// Type keys in source order.
+    typed: &'k [(DataType, &'i ast::PatternItem)],
+    default: Fallback<'i>,
+    /// The bits of the constant so far: its declared width and the bytes of
+    /// the strings beyond one that each value read gives.
+    bits: u128,
+    /// The bytes of each string its declared width already counts.
+    included_bytes: usize,
+    cache: &'k mut EntryCache<'i>,
+}
+
+impl Keys<'_, '_> {
+    /// Whether the `default` gives a slot of type `ty` a value as a whole
+    /// (IEEE 1800-2017 §10.9.2): a pattern does; an expression does when it
+    /// is of the slot's type, or takes it by assignment conversion and no
+    /// type key matches a part of the slot.
+    fn takes_whole(
+        &self,
+        ty: &DataType,
+        accepts_default: fn(&DataType, &DataType) -> bool,
+    ) -> bool {
+        match &self.default {
+            Fallback::None => false,
+            Fallback::Pattern(_) => true,
+            Fallback::Typed(_, at) => {
+                ty.matches_type(at)
+                    || (accepts_default(ty, at)
+                        && !self
+                            .typed
+                            .iter()
+                            .any(|(key, _)| ty.pattern_subpart_matches(key)))
+            }
+        }
+    }
+}
+
+/// The value of a pattern's `target` from the value of each of its parts, in
+/// order: the members of an unpacked struct, the elements of an unpacked
+/// array, or the packed value of a packed struct, a packed array, a vector
+/// or an integer atom type (IEEE 1800-2017 §7.2.1, §7.4.3).
+fn assembled(target: &DataType, values: Option<Vec<Value>>) -> Option<Value> {
+    let values = values?;
+    if target.is_integral() {
+        let parts = values.into_iter().map(Some).collect();
+        return Some(packed_parts(
+            parts,
+            target.sign().unwrap_or(Sign::Unsigned),
+            target.bit_width().unwrap_or(0),
+        ));
+    }
+    Some(match target {
+        DataType::Struct(_) => Value::Struct(values),
+        _ => Value::Array(values),
+    })
+}
+
+/// The outermost packed dimension of an integral type that is not a struct,
+/// and the type of one of its elements (IEEE 1800-2017 §6.3.2, §7.4.1): the
+/// first range of a vector or of a packed array, or the implicit range of an
+/// integer atom type, whose elements are one bit of the atom's state. `None`
+/// for a scalar of one bit, which has no element.
+fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
+    match ty {
+        DataType::Vector(vector) => match vector.dims.first() {
+            Some(range) => Some((*range, vector.row())),
+            None if vector.element.width() > 1 => Some((
+                Range::new(i128::from(vector.element.width()) - 1, 0),
+                DataType::vector_of(1, Sign::Unsigned, ty.is_two_state()),
+            )),
+            None => None,
+        },
+        DataType::PackedArray(array) => array.dims.first().map(|range| (*range, array.row())),
+        _ => None,
+    }
+}
+
+/// The packed value of the parts of a packed struct, array or vector of
+/// `width` bits and signedness `sign`, the first part the most significant
+/// (IEEE 1800-2017 §7.2.1, §7.4.3); a part that holds no bits leaves the
+/// value unknown.
+fn packed_parts(parts: Vec<Option<Value>>, sign: Sign, width: u32) -> Value {
+    let bits: Option<Vec<&Vec4>> = parts.iter().map(|part| part.as_ref()?.bits()).collect();
+    match bits {
+        Some(bits) => Value::from_bits(Vec4::concat(&bits), sign),
+        None => Value::unknown(width, sign),
+    }
+}
+
+/// The first part of a value of type `ty` that no type key of `typed`
+/// gives a value to, as a path from the value: `a.y`, `c[1]` or `[0][1]`.
+/// The empty path is the value itself. `None` when every part takes a type
+/// key.
+fn first_untaken(ty: &DataType, typed: &[(DataType, &ast::PatternItem)]) -> Option<String> {
+    // A type key that takes the part as a whole gives every subpart a value.
+    if typed.iter().any(|(key, _)| ty.matches_type(key)) {
+        return None;
+    }
+    if !ty.has_pattern_subparts() {
+        return Some(String::new());
+    }
+    let path = |prefix: &str, part: String| match part.as_bytes().first() {
+        Some(b'[') => format!("{prefix}{part}"),
+        Some(_) => format!("{prefix}.{part}"),
+        None => prefix.to_owned(),
+    };
+    // The first element is the one at the declared left bound.
+    let first = |range: Option<Range>| format!("[{}]", range.map_or(0, |range| range.left));
+    let (prefix, part) = match ty {
+        DataType::Struct(record) => {
+            return record.members.iter().find_map(|member| {
+                first_untaken(&member.ty, typed).map(|part| path(&member.name, part))
+            });
+        }
+        DataType::Array(array) => (
+            first(match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => Some(*range),
+                _ => None,
+            }),
+            array.element_type(),
+        ),
+        DataType::Vector(vector) => (first(vector.dims.first().copied()), vector.row()),
+        DataType::PackedArray(array) if !array.dims.is_empty() => {
+            (first(array.dims.first().copied()), array.row())
+        }
+        _ => return None,
+    };
+    Some(path(&prefix, first_untaken(&part, typed)?))
+}
+
+/// The error of a keyed assignment pattern that gives no value to the
+/// members at `missing` of `record` and writes no `default`, naming them in
+/// the order of the declaration.
+fn missing_members(missing: &[usize], record: &StructType, target: &DataType) -> String {
+    let mut names: Vec<String> = missing
+        .iter()
+        .map(|&index| format!("`{}`", record.members[index].name))
+        .collect();
+    let (what, names) = match names.pop() {
+        Some(last) if names.is_empty() => ("member", last),
+        Some(last) => ("members", format!("{} and {}", names.join(", "), last)),
+        None => unreachable!("called with a member that has no value"),
+    };
+    format!("the assignment pattern gives no value to {what} {names} of `{target}` and has no `default`")
+}
+
+/// The error of a keyed assignment pattern that gives no value to the
+/// elements at `missing` positions of `range` and writes no `default`: a
+/// few are named by their index, many are counted.
+fn missing_message(missing: &[usize], range: Range, target: &DataType) -> String {
+    const NAMED: usize = 4;
+    let index = |position: usize| range.index_at(position).expect("a position of the range");
+    if missing.len() > NAMED {
+        return format!(
+            "the assignment pattern gives no value to {} elements of `{target}`, the first `{}`, and has no `default`",
+            missing.len(),
+            index(missing[0])
+        );
+    }
+    let names: Vec<String> = missing
+        .iter()
+        .map(|position| format!("`{}`", index(*position)))
+        .collect();
+    let (what, names) = match names.as_slice() {
+        [one] => ("element", one.clone()),
+        _ => (
+            "elements",
+            format!(
+                "{} and {}",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+        ),
+    };
+    format!("the assignment pattern gives no value to {what} {names} of `{target}` and has no `default`")
+}

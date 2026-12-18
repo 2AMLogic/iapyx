@@ -13,8 +13,6 @@ own.
 """
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import os
 import subprocess
 import sys
@@ -26,6 +24,10 @@ TOOLS = Path(__file__).resolve().parent.parent
 SCRIPT = TOOLS / "bench"
 REPO = TOOLS.parent.parent
 ROOT_BENCHMARKS = TOOLS / "benchmarks.toml"
+
+sys.path.insert(0, str(TOOLS.parent))
+
+from testsupport import load_fixture, load_module  # noqa: E402
 
 FAKE_MODEL = r"""#!/bin/sh
 [ -n "$FAKE_HANG" ] && exec sleep 1000
@@ -107,22 +109,18 @@ sims = ["icarus", "verilator"]
 tests = 100
 """
 
-
-def load_fixture():
-    """tools/corpus_fixture.py, loaded as a module: the corpus fixtures the
-    tools' tests share."""
-    loader = importlib.machinery.SourceFileLoader("corpus_fixture", str(TOOLS.parent / "corpus_fixture.py"))
-    spec = importlib.util.spec_from_loader("corpus_fixture", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
 FIXTURE = load_fixture()
 archive = FIXTURE.archive
 design = FIXTURE.design
 manifest = FIXTURE.manifest
 fake_simulators = FIXTURE.fake_simulators
+recording_simulators = FIXTURE.recording_simulators
+recorded = FIXTURE.recorded
+
+
+def load_script():
+    """tools/bench/bench, loaded as a module."""
+    return load_module("bench", SCRIPT)
 
 
 def gate():
@@ -145,6 +143,11 @@ class BenchCase(unittest.TestCase):
         self.sims = fake_simulators(self.tmp / "bin", iverilog=FAKE_IVERILOG, vvp=FAKE_MODEL, verilator=FAKE_VERILATOR)
         self.table = self.tmp / "benchmarks.toml"
         self.table.write_text(BENCHMARKS, encoding="utf-8")
+
+    def recording(self):
+        """The fake simulators replaced by recorders; the file their calls land in."""
+        self.sims = recording_simulators(self.tmp / "record")
+        return self.tmp / "calls.jsonl"
 
     def tearDown(self):
         self._tmp.cleanup()

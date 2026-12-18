@@ -1,0 +1,925 @@
+# Name resolution coverage
+
+Which rules of name resolution `iapyx::names` implements, by the section
+of IEEE 1800-2017 that states it, and how each status is known. The module
+is the first stage of elaboration: it reads the syntax tree of
+`iapyx-syntax` and says what each name refers to
+([`architecture.md`](architecture.md)).
+
+## What a status means
+
+| Status | Meaning |
+|---|---|
+| done | Every rule of the row is implemented, and a test in `iapyx/tests/name_resolution.rs` shows each. |
+| partial | The common rules of the row are implemented; the row names what is not. |
+| not started | The construct is met and reported by name with its file, line and column, or needs a stage that does not exist yet; the row names what is missing. |
+
+A status is a claim about names only. What a name's type is and what a
+constant evaluates to is the work of the type system and of elaboration,
+and a row that is done here says nothing about them. The `Tests` column
+names the tests for the rules of each row, as `file::function`.
+[`iapyx/tests/name_resolution_coverage.rs`](../iapyx/tests/name_resolution_coverage.rs)
+fails when a status is not one of the three, a named test does not exist,
+a `Read by` cell names no function of the module, a row that is done names
+no test or says something is not resolved, a row that is not done says
+nothing, or the totals below disagree with the table.
+
+## The table
+
+| Section | Rules | Status | What is not resolved | Read by | Tests |
+|---|---|---|---|---|---|
+| §23.8 | A simple name is searched a scope at a time: what the scope declares, then its wildcard imports, then the enclosing scope; an explicit import is a symbol of its scope; a name declared twice in a scope is reported | done | | `lookup`, `declare` | `tests/name_resolution.rs::a_name_is_found_in_its_own_scope_before_an_enclosing_one`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_with_its_position`, `tests/name_resolution.rs::a_declaration_is_found_whatever_the_file_it_is_declared_in`, `tests/name_resolution.rs::an_escaped_identifier_is_the_identifier_it_escapes`, `tests/name_resolution.rs::a_name_declared_twice_in_a_scope_is_reported`, `tests/name_resolution.rs::a_local_declaration_hides_a_wildcard_import`, `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`, `tests/name_resolution.rs::an_explicit_import_hides_a_wildcard_import`, `tests/name_resolution.rs::the_same_explicit_import_twice_is_one`, `tests/name_resolution.rs::an_explicit_import_and_a_declaration_of_the_same_name_are_reported` |
+| §3.12.1, §23.9 | A compilation-unit declaration retains its source file. An explicit `$unit::name` starts in the unit scope even when a local declaration shadows it. | done |  | `declare_unit`, `lookup` | `tests/name_resolution.rs::a_name_is_found_in_each_enclosing_scope_up_to_the_unit`, `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`, `tests/name_resolution.rs::unit_qualification_bypasses_a_shadowing_declaration`, `tests/name_resolution.rs::unit_declarations_keep_their_source_file_and_range` |
+| §6.5, §13.7, §23.8.1, §23.3.2 | A net or a variable, a port included, is declared before it is used, in the scope of the use or in one that encloses it. A declaration that follows the use is not visible to it: the name binds to the next declaration an enclosing scope or an import makes visible, and when none does, the use is reported at its file, line and column with where the declaration is. The name of a non-ANSI port and the expression of an explicit port bind to the declarations of the body wherever those are written (§23.2.2.1); the default value of an ANSI port is read as written (§23.2.2.4). A task and a function may be referenced before their declaration. An instantiated element may be declared after its instantiation. A hierarchical name whose first name is declared later is searched in the enclosing instances (§23.8). An implicit `.name` connection reads its name only after its declaration, and `.*` as an implicit `.name` connection does the same. See the declaration-order probes below. | done |  | `lookup`, `declared_before`, `used_before`, `walk_header` | `tests/name_resolution.rs::a_net_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_variable_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_port_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_name_is_used_after_its_declaration_only_from_a_nested_scope`, `tests/name_resolution.rs::a_use_after_the_declaration_resolves`, `tests/name_resolution.rs::a_declaration_after_the_use_does_not_hide_one_an_enclosing_scope_declares`, `tests/name_resolution.rs::a_first_name_declared_later_is_searched_in_the_enclosing_instances`, `tests/name_resolution.rs::a_task_or_a_function_may_be_referenced_before_its_declaration`, `tests/name_resolution.rs::an_instantiated_element_may_be_declared_after_the_instantiation`, `tests/name_resolution.rs::an_instance_declared_after_a_hierarchical_name_is_reached`, `tests/name_resolution.rs::a_hierarchical_name_whose_first_name_is_declared_later_is_reported`, `tests/name_resolution.rs::the_names_of_a_module_header_bind_to_the_declarations_of_its_body`, `tests/name_resolution.rs::the_default_value_of_a_port_declaration_is_read_as_written`, `tests/name_resolution.rs::an_implicit_port_connection_reads_its_signal_after_its_declaration_only` |
+| §3.12.1 | Other than a task or a function, a reference reaches only a name the compilation unit defined before it, in the file of the reference or in a file before it; `$unit::` gives no forward referencing | done |  | `lookup`, `declared_before`, `used_before` | `tests/name_resolution.rs::a_function_of_the_compilation_unit_may_be_declared_after_its_call`, `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_its_definition`, `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`, `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`, `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it` |
+| §23.7, §6.20.5 | For the other names an element declares, a declaration that follows a name is not yet visible to it; a specify parameter declared outside a specify block is declared before it is referenced | not started | A parameter, a type, an event, a genvar or a specify parameter used before its declaration in an element is not reported. Icarus Verilog 13.0 refuses the parameter, the type and the event and accepts the genvar and the specify parameter; Verilator 5.054 accepts all of them. No clause states the rule for a parameter, a type or an event inside an element. |  |  |
+| §26.3–§26.6 | Explicit imports bind the original declaration. Distinct declarations with the same imported name conflict. A named export can import a wildcard candidate. The exported name keeps that binding if a later declaration conflicts, including when the export precedes the import. Wildcard exports expose actual imports, and an explicit import stays private until exported. Package names require `::` qualification. Only imports that precede the reference are candidates for its binding. A unique wildcard binding becomes locally visible at the first reference and remains visible after subsequent wildcard imports. A port that binds to an interface in the definitions namespace leaves a same-named wildcard candidate inactive. The resolver reports a later declaration of that name or a later explicit import of a different symbol at its source location (§26.3). This includes a later module parameter. A declaration before the reference hides the import, and a call searches the identifiers of the scope to its end, so that it makes no import visible. See the pinned simulator results below. | done |  | `resolve_imports`, `resolve_exports`, `exported`, `resolve_bases_and_wildcards`, `check_wildcard_conflicts` | `tests/name_resolution.rs::an_explicit_import_brings_one_name_into_its_scope_only`, `tests/name_resolution.rs::a_wildcard_import_brings_the_exported_names_in`, `tests/name_resolution.rs::a_name_two_wildcard_imports_export_is_ambiguous`, `tests/name_resolution.rs::the_same_name_through_two_wildcard_imports_is_not_ambiguous`, `tests/name_resolution.rs::an_explicit_import_of_a_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_qualified_name_is_read_in_the_package`, `tests/name_resolution.rs::a_qualified_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_name_that_is_not_a_package_is_reported`, `tests/name_resolution.rs::a_package_exports_what_it_declares_and_what_it_exports`, `tests/name_resolution.rs::explicit_imports_retain_the_original_declaration`, `tests/name_resolution.rs::distinct_explicit_imports_collide`, `tests/name_resolution.rs::an_explicit_import_is_private_until_exported`, `tests/name_resolution.rs::a_named_export_imports_its_candidate_and_retains_its_origin`, `tests/name_resolution.rs::dotted_package_paths_cannot_expose_private_imports`, `tests/name_resolution.rs::a_declaration_after_a_wildcard_import_was_made_visible_is_reported`, `tests/name_resolution.rs::a_wildcard_import_only_participates_after_its_declaration`, `tests/name_resolution.rs::a_wildcard_name_stays_visible_after_a_second_wildcard_import`, `tests/name_resolution.rs::a_later_explicit_import_conflicts_with_an_activated_wildcard`, `tests/name_resolution.rs::a_later_module_parameter_conflicts_with_a_wildcard_use`, `tests/name_resolution.rs::an_interface_port_type_does_not_activate_an_unrelated_wildcard_import`, `tests/name_resolution.rs::an_inherited_member_does_not_activate_a_wildcard_import`, `tests/name_resolution.rs::an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class`, `tests/name_resolution.rs::a_later_class_declaration_conflicts_with_an_activated_wildcard_class`, `tests/name_resolution.rs::a_named_export_keeps_its_binding_across_a_later_declaration` |
+| §23.8 | Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance; a simple name does not leave its element | done |  | `upward`, `head` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::a_name_no_enclosing_instance_declares_is_reported_once`, `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`, `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance` |
+| §23.8 | Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration. Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each; a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once. Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites. An instance array and a declaration repeated by a generate loop each have one static site. See the upward reference probes below. | done |  | `upward`, `search_upward`, `follow_each` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`, `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`, `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`, `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`, `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`, `tests/name_resolution.rs::an_upward_name_is_reported_once_for_each_way_it_fails`, `tests/name_resolution.rs::an_upward_name_no_instance_finds_is_reported_once`, `tests/name_resolution.rs::every_instance_of_an_element_is_a_site_wherever_it_is_instantiated`, `tests/name_resolution.rs::a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site`, `tests/name_resolution.rs::an_element_instantiated_once_is_searched_through_that_instance`, `tests/name_resolution.rs::a_generate_case_uses_case_equality_to_choose_lookup_sites`, `tests/name_resolution.rs::inactive_generated_children_do_not_contribute_lookup_sites`, `tests/name_resolution.rs::a_parameter_override_selects_the_child_lookup_sites`, `tests/name_resolution.rs::upward_lookup_uses_only_instances_with_an_active_reference`, `tests/name_resolution.rs::a_declared_interface_instance_uses_its_active_generate_scopes`, `tests/name_resolution.rs::an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites`, `tests/name_resolution.rs::an_unnamed_generate_block_identifies_the_failing_instance` |
+| §23.6 | `$root` names the top of the instance tree; every element nothing instantiates is a top-level instance under it | done |  | `resolve_path`, `build_instances`, `children_of_root` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance` |
+| §23.6, §23.7 | Downward names follow module instances, generate blocks, and named blocks. Descending through an instance array requires one single-element index per dimension; the index shall select one of the elements (the §23.6, §27.4 row). A member of a gate instance or an instance with an unknown module type reports an error at the member. `defparam` follows the same hierarchy. | done |  | `step_member`, `step_scope`, `indexed` | `tests/name_resolution.rs::a_hierarchical_name_reads_downward_through_an_instance`, `tests/name_resolution.rs::a_downward_name_is_searched_in_the_scope_it_reaches_only`, `tests/name_resolution.rs::an_instance_array_is_indexed_and_a_scalar_instance_is_not`, `tests/name_resolution.rs::a_defparam_names_a_parameter_through_the_hierarchy`, `tests/name_resolution.rs::select_expressions_resolve_in_the_referencing_scope`, `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`, `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`, `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
+| §27.4, §27.5 | A loop generate label requires an index on descent. The genvar in the loop header is visible in the header and body, including single-item bodies. Conditional alternatives may share a label, including directly nested conditional branches. Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`. A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5). | partial | A reference from outside alternatives with the same label reports that choosing the active branch requires generate elaboration. Implicit generate block names such as `genblk1` appear in diagnostic paths. Downward lookup by an implicit name is not implemented. A generate control whose constant expression cannot be evaluated reports its source location. | `declare_generate`, `declare_generate_item`, `loop_scope` | `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`, `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`, `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`, `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`, `tests/name_resolution.rs::the_genvar_of_a_loop_header_belongs_to_the_loop`, `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`, `tests/name_resolution.rs::descending_through_a_loop_generate_requires_its_index`, `tests/name_resolution.rs::shared_labels_resolve_inside_each_conditional_branch`, `tests/name_resolution.rs::an_unevaluable_generate_control_reports_its_location`, `tests/name_resolution.rs::a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides`, `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
+| §23.3.2, §23.10 | Named connections bind to the external ports in the header, including renamed ports. Their backing expressions resolve in the child. When an external port names a single local interface port, both ordered and named connections are checked against that local port. A repeated connection is diagnosed at its second name. An ordered connection reaches the port at its position in the header (§23.3.2.1), and one past the last position of the header, an expression or a blank, has no port and is reported at the connection; an empty slot of the header holds its position. Positional and named connections are not mixed in one instantiation; the first connection written in the other form is reported. For each remaining named port, `.*` looks up its external name in the caller. Named parameter overrides bind to the declared parameter. A named override of a type parameter checks the type name and resolves its dimension expressions in the caller. A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration. A parameter port list makes body parameters local (§6.20.4). | partial | A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked; the expression connected to an interface port is, by position as by name (the §25.3 rows). A `.*` reference is recorded at the `.*` token. Three probes differ between the references: a `.*` that finds no match for a defaulted input, a repeated `.*` and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054. The resolver rejects the first and accepts the other two; the standard's rules on them are not yet settled here. A header name with no port declaration in the body is not a port. | `index_ports`, `check_connections`, `no_port`, `check_type_actual`, `implicit_connection`, `finalize_ports` | `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`, `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`, `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`, `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`, `tests/name_resolution.rs::renamed_ports_expose_the_header_name_and_bind_the_backing_expression`, `tests/name_resolution.rs::named_connections_bind_formals_and_actuals_in_their_respective_scopes`, `tests/name_resolution.rs::body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list`, `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`, `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`, `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`, `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`, `tests/name_resolution.rs::names_in_type_parameter_dimensions_are_value_references`, `tests/name_resolution.rs::qualified_type_parameter_actuals_must_name_types`, `tests/name_resolution.rs::a_non_ansi_typedef_variable_needs_a_port_direction`, `tests/name_resolution.rs::positional_and_named_port_connections_are_not_mixed_in_one_instantiation`, `tests/name_resolution.rs::attributed_named_connections_bind_to_the_named_interface_ports`, `tests/name_resolution.rs::empty_non_ansi_header_ports_keep_their_positions`, `tests/name_resolution.rs::renamed_interface_ports_check_their_external_connections`, `tests/name_resolution.rs::an_ordered_connection_with_no_port_at_its_position_is_reported` |
+| §23.6, §27.4 | An instance select of an instance array, of an array of interface ports or of a loop generate block is a constant expression that shall evaluate to one of the legal index values of the array: each index of an instance array or of an array of interface ports is compared with the dimension it selects, `[size]` counting from zero and `[left:right]` from either bound, the dimensions of a port array being those its declaration writes in each instance that reads the name, whether the port is generic or declares its interface; and an index of a loop generate block with the values its genvar assumed, which need not be contiguous and are none when the loop ran no iteration. An index that selects nothing is reported at the index, naming the legal values; of several indices, the first that selects nothing is reported, and only it. An index is read where the hierarchical name is written, so each instance that reads the name is compared on its own, and each iteration of a generate loop the name is written in, which the diagnostic names. A reference keeps the target of each instance that resolves it. Indices that select a subarray are checked when the subarray supplies an interface port, including through a modport. Each dimension with known bounds is checked independently. For a loop reached through another instance, the plan gives the legal values from the instance the path reaches. An index of a loop generate block names one iteration of it, and what the path reads after it is what that iteration declares: an array the loop repeats with another extent in each iteration is the one the selected iteration declares, wherever the name is written, from outside the loop, from inside another iteration, and through an instance the loop repeats; a parameter that the iteration's instantiation overrides gives an array of the instantiated element its extent there. See the instance select probes below. | partial | An index whose constant expression the elaboration plan cannot read is not compared: one that is not constant, which Icarus Verilog 13.0 and Verilator 5.054 refuse, and one naming a parameter of a package or of `$unit`. An index of a loop generate block that the plan cannot read selects no iteration, so an array the loop repeats with another extent in each iteration is not compared after it. | `outside`, `declared_in`, `in_iterations`, `legal_values`, `plan_scopes_in`, `follow_each` | `tests/name_resolution.rs::an_instance_select_out_of_range_is_reported_at_the_index`, `tests/name_resolution.rs::an_instance_select_is_compared_wherever_the_hierarchy_is_entered`, `tests/name_resolution.rs::an_instance_select_is_compared_in_each_instance`, `tests/name_resolution.rs::an_instance_select_inside_a_generate_loop_is_compared_in_each_iteration`, `tests/name_resolution.rs::an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_through_another_instance`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration`, `tests/name_resolution.rs::an_index_the_elaboration_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_with_its_dimension`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_wherever_the_hierarchy_is_entered`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iteration`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_array_port_actual_checks_the_indices_that_select_a_subarray`, `tests/name_resolution.rs::an_interface_port_array_reference_keeps_the_target_in_each_valid_instance`, `tests/name_resolution.rs::an_interface_port_array_checks_known_bounds_in_each_dimension`, `tests/name_resolution.rs::an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects`, `tests/name_resolution.rs::a_loop_block_in_a_loop_is_compared_in_the_iteration_the_path_selects`, `tests/name_resolution.rs::an_interface_port_array_is_compared_in_the_iteration_the_path_selects` |
+| §3.13, §23.3 | An instantiation names an element. Unconditional recursive instantiation is reported at the declaration that closes the cycle, even if the element appears under multiple instances or has no top. | partial | A cycle through a conditional or loop generate reports that determining recursion requires elaborating the generate construct. | `resolve_targets`, `check_recursion`, `instantiate` | `tests/name_resolution.rs::an_unknown_module_type_is_reported`, `tests/name_resolution.rs::a_recursive_instantiation_is_reported`, `tests/name_resolution.rs::a_recursive_instantiation_reachable_from_a_top_is_reported_once`, `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance`, `tests/name_resolution.rs::a_module_definition_and_its_instance_may_share_a_name`, `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`, `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit` |
+| §9.3 | Named blocks are scopes and names; the label of a statement is a name; the header of a `for` and a `foreach` declare their variables for the body | done | | `statement_node` | `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`, `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`, `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body` |
+| §13 | Subprogram locals and ports are lexically scoped. Named arguments bind only to formal ports declared in the header or body. Hierarchical names can enter a static task or function. A hierarchical path to an automatic local reports its lifetime restriction. | done |  | `declare_subprogram`, `named_arguments`, `step_member`, `automatic_subprogram` | `tests/name_resolution.rs::a_function_declares_its_ports_and_its_locals`, `tests/name_resolution.rs::static_subprogram_locals_are_reachable_only_through_their_scopes`, `tests/name_resolution.rs::an_automatic_subprogram_local_cannot_be_reached_hierarchically`, `tests/name_resolution.rs::a_subprogram_local_can_override_the_default_lifetime`, `tests/name_resolution.rs::named_subprogram_arguments_exclude_locals` |
+| §23.2.2.3, §25.3, §25.5, §25.7 | An interface port declares its interface and its modport, in a header (`bus.slave b`) or in a body (`bus.slave p;`); a member behind a modport is declared in the modport, a subprogram imported in it, a parameter reachable; an unknown modport and an unknown interface are reported. Explicit modport aliases have their own declarations, with backing expressions bound in the interface scope. An interface type and its port may share a name. Modport signal, imported subprogram and clocking names bind to interface declarations. A repeated port identifier is diagnosed at its second occurrence. See the modport probes below. | partial | Resolving a subprogram supplied by a connected module and checking its prototype require connection elaboration. | `declare_port`, `define_modport`, `resolve_types`, `step_member` | `tests/name_resolution.rs::an_interface_port_declares_its_interface_and_its_modport`, `tests/name_resolution.rs::a_member_behind_a_modport_is_declared_in_the_modport`, `tests/name_resolution.rs::a_subprogram_behind_a_modport_is_imported_in_the_modport`, `tests/name_resolution.rs::a_parameter_of_an_interface_is_reachable_through_a_modport`, `tests/name_resolution.rs::a_member_of_an_interface_port_without_a_modport_is_declared_in_the_interface`, `tests/name_resolution.rs::an_unknown_modport_is_reported`, `tests/name_resolution.rs::an_unknown_interface_type_is_reported`, `tests/name_resolution.rs::an_interface_port_declared_in_a_body_names_its_interface`, `tests/name_resolution.rs::a_modport_of_an_interface_is_a_name_of_its_scope`, `tests/name_resolution.rs::a_bad_modport_allows_resolution_to_continue`, `tests/name_resolution.rs::ansi_data_ports_inherit_the_direction_and_type`, `tests/name_resolution.rs::continuation_ports_inherit_the_interface_and_modport`, `tests/name_resolution.rs::modport_aliases_bind_in_the_modport_and_the_backing_expression_binds_in_the_interface`, `tests/name_resolution.rs::an_interface_type_and_its_port_can_share_a_name`, `tests/name_resolution.rs::modport_items_bind_to_the_interface_declarations`, `tests/name_resolution.rs::modport_diagnoses_duplicate_and_unresolved_items_at_the_name` |
+| §25.8, Clause 27 | Hierarchical paths reach interface instances through generate blocks and through a module instance’s interface port. Unpacked interface instance arrays and interface port arrays require one single-element index per unpacked dimension before member lookup. | done |  | `declare_var`, `resolve_types`, `step_member` | `tests/name_resolution.rs::an_interface_instance_declared_in_a_module_is_an_instance`, `tests/name_resolution.rs::a_type_that_is_not_an_interface_declares_a_variable`, `tests/name_resolution.rs::an_interface_instantiated_in_a_generate_block_is_reached_through_the_block`, `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
+| §25.3.3, §25.5.3 | A generic `interface` port has, in each instance of the element that declares it, the interface its connection gives it there, named or at the position of the port (§23.3.2.1): an instance of an interface, a modport of one, or an interface port of the instantiating element, which is followed to its own connection in the enclosing instance. A member is read in the interface each instance connects, so one name may be declared in some instances and not in others, and one an instance lacks is reported in that instance. A modport the port declares, or one the connection names, restricts the members, and an interface without a modport the port declares is reported at the connection. An implicit `.name` or `.*` connection is reported at the connection, and a port nothing is connected to, a blank positional connection included, is reported where its member is read, naming the instances. A hierarchical actual through a local instance reads its port in each enclosing instance. A forwarded typed port carries the modport selected at its connection, including its aliases and member restrictions. A connection that names a modport names the one the port declares, and another is reported at the connection, a port forwarded through a port included (§25.5). Forwarding a port of the connected interface follows the binding on that interface instance. A cycle with no supplying interface is reported once at a connection in the cycle. An upward name reaches a generic port of an enclosing instance. See the interface port probes below. | done |  | `connection`, `port_binding`, `generic_port`, `classify`, `follow_each`, `step_member` | `tests/name_resolution.rs::a_generic_interface_port_has_the_interface_its_connection_names_in_each_instance`, `tests/name_resolution.rs::a_member_a_connected_interface_lacks_is_reported_in_that_instance`, `tests/name_resolution.rs::a_generic_interface_port_passes_its_interface_down_through_ports`, `tests/name_resolution.rs::a_generic_interface_port_connected_on_to_an_open_port_is_reported_at_its_use`, `tests/name_resolution.rs::a_modport_a_generic_interface_port_names_is_read_in_the_connected_interface`, `tests/name_resolution.rs::a_modport_the_connection_names_restricts_a_generic_interface_port`, `tests/name_resolution.rs::a_generic_interface_port_takes_no_implicit_connection`, `tests/name_resolution.rs::a_generic_interface_port_no_connection_gives_an_interface_is_reported_at_its_use`, `tests/name_resolution.rs::an_instance_in_a_generate_block_connects_a_generic_interface_port`, `tests/name_resolution.rs::an_upward_name_reaches_a_generic_interface_port_of_an_enclosing_instance`, `tests/name_resolution.rs::a_generic_interface_port_connected_by_position_has_the_interface_at_its_position`, `tests/name_resolution.rs::the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position`, `tests/name_resolution.rs::a_hierarchical_actual_reports_a_missing_modport_in_its_enclosing_instance`, `tests/name_resolution.rs::a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection`, `tests/name_resolution.rs::a_forwarded_interface_member_uses_its_connected_instance`, `tests/name_resolution.rs::circular_interface_connections_report_once_at_the_actual`, `tests/name_resolution.rs::a_connection_names_the_modport_the_port_names` |
+| §25.3, §23.3.2.1, §23.3.3.5 | The expression connected to an interface port, generic or not, by name or at the position of the port, is an instance of an interface, a modport of one, or an interface port of the instantiating element; anything else is reported at the expression. A port that declares an interface takes that interface only (§23.3.3.4), in each instance of the instantiation. A scalar port takes one element of an instance array, selected by one index per dimension. An array port can take a whole array or a subarray selected by leading indices, with as many dimensions as the port declares: a single index consumes a dimension and a range select keeps it, by position as by name, for an implicit `.name` connection and for an array port forwarded through a port; an actual with another number of dimensions is reported at its last name, naming the instances unless all of them are connected so. Each dimension of an array port has the size of the dimension of the actual it corresponds to (§23.3.3.5): the size of a dimension is the value of its constant expression in the instance, a parameter overridden there included, and that of a range select is the size the range selects; each iteration of a loop that repeats the instantiation is compared with its own sizes, and one that differs is reported at the last name, naming the instances unless all of them are connected so. Each index requires a dimension on the actual. The connection can specify a modport of the selected element or array (§25.5). Any select written on the modport name is reported at the select. A hierarchical reference to an interface shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block: such an actual is reported at the name it resolves through, whichever index selects the element of the array, by position as by name, for a generic port as for one that declares its interface. A reference through what is neither is accepted, and one to what is not an interface keeps its own diagnostic. A modport of an interface instance array selects a view of the array; the reference does not resolve through it. Each dimension of an array of interface ports is an unpacked dimension, a constant range or a constant expression (A.2.5): unsized, associative-array and queue dimensions are reported at the bracketed text, so that each dimension has a size to compare. A class name, including a package-qualified class name, denotes an associative-array index type (§7.8). See the interface port probes below. | partial | A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared. A range of the actual is not checked against the dimension it selects; a single index is, as every instance select is (§23.6, the §23.6, §27.4 row). | `connection`, `classify`, `suits`, `through`, `array_at`, `arrayed`, `check_interface_connection`, `different_sizes`, `check_port_dimensions` | `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_to_an_interface_port`, `tests/name_resolution.rs::a_typed_interface_port_takes_its_own_interface_only`, `tests/name_resolution.rs::a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface`, `tests/name_resolution.rs::an_interface_instance_array_is_connected_to_an_interface_port_by_its_index`, `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_by_position`, `tests/name_resolution.rs::an_attributed_positional_connection_reports_the_invalid_expression`, `tests/name_resolution.rs::parentheses_preserve_the_interface_actual`, `tests/name_resolution.rs::a_select_on_a_modport_is_reported_at_the_select`, `tests/name_resolution.rs::an_interface_array_can_connect_through_its_modport`, `tests/name_resolution.rs::an_array_port_reports_the_first_excess_index_on_an_interface_actual`, `tests/name_resolution.rs::an_array_port_can_select_the_modport_of_an_interface_array_row`, `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_an_arrayed_instance_is_refused`, `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_a_generate_block_is_refused`, `tests/name_resolution.rs::a_hierarchical_actual_through_what_is_neither_is_accepted`, `tests/name_resolution.rs::what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance`, `tests/name_resolution.rs::an_interface_port_array_takes_an_actual_with_as_many_dimensions`, `tests/name_resolution.rs::the_dimensions_of_an_array_port_are_compared_for_every_connection`, `tests/name_resolution.rs::each_dimension_of_an_array_port_has_the_size_of_the_actual`, `tests/name_resolution.rs::the_size_of_an_array_port_dimension_is_compared_in_each_instance`, `tests/name_resolution.rs::a_dimension_the_elaboration_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_interface_port_array_declares_the_size_of_each_dimension`, `tests/name_resolution.rs::an_interface_port_array_rejects_associative_and_queue_dimensions`, `tests/name_resolution.rs::an_interface_port_dimension_is_classified_by_the_name_it_resolves_to` |
+| §6.19, §6.20, §7 | Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases. Type parameters bind in type positions. Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members. Enum literals are declared in the scope of the enum type declaration. The resolver recognizes named built-ins and diagnoses unrecognized array methods. | partial | Expression-derived types, including results of function calls and modport alias expressions, are not computed. Checking whether a known built-in applies to a specific receiver needs type analysis. Enum literal ranges report that expansion requires constant evaluation. | `member_of_value`, `resolve_type_members`, `inline_members` | `tests/name_resolution.rs::a_member_of_a_value_is_read_through_the_type_its_declaration_names`, `tests/name_resolution.rs::a_member_a_value_does_not_have_is_reported`, `tests/name_resolution.rs::a_call_of_a_builtin_method_is_not_a_name`, `tests/name_resolution.rs::qualified_types_and_alias_chains_keep_the_original_members`, `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`, `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`, `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`, `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`, `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`, `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name` |
+| §8, §6.21 | A member of a class variable is read in its class and its base classes; `this` and `super`; the base class of an `extends` clause. Unqualified names in methods search base-class members before enclosing lexical scopes (§8.15), including when an earlier wildcard import supplies the base class. A method is found before its declaration in the class body, as a task or a function may be, by a call, through `this` and in a default argument (§13.7, §23.8.1). A nested class is a member of the outer class: it is declared in the scope of the outer class by its simple name and is named through it outside, `C::D`, as a type, as a base class and in a declaration outside the class (§8.23). A nested class has no handle to an instance of its outer class, so a bare name of a non-static property of the outer class, read in the nested class, is reported at the name; a static property by name and a property through a handle are not (§8.23). The class-item qualifier `static` can precede `function`, `task` or a property declaration (§8.9, §8.10). It can also follow `const` in a constant property (A.1.9). In `function static`, `task static` and `var static`, the keyword specifies a lifetime (§6.21), so a bare reference to the instance member is reported. A method of a class declared with that lifetime, `function static` or `task static`, is reported at the lifetime (§6.21). A method declared outside its class, `function C::m`, gives its body to the `extern` prototype `m` of `C` (§8.24): the names of the body are read in the class, then in the scopes that enclose it. The declaration shall follow the class, be in the scope of the class, be of the kind of the prototype and match its argument names and directions. A method of a nested class is defined in the scope that declares the nested class, `function int D::m` inside `C` after `endclass` of `D`; `function int C::D::m` after both classes is outside that scope and is reported at the declaration. Each name before the last is a class declared in the class before it, and the last names the prototype. The type before the name of the method is read in the scope of the declaration, so a type the class declares is written in the scope of the class, `function C::T C::f()`; the arguments and the body are read in the class (§8.24, A.1.4, A.2.2.2). Escaped and simple spellings of the same argument name match (§5.6.1). A repeated default must be syntactically identical and its corresponding names must resolve to the same declarations. A second definition or a mismatch is reported at the external declaration. | partial | A parameterized class, an interface class and a virtual interface's modport members are not resolved, and the types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system. | `class_member`, `class_named`, `class_context`, `resolve_base`, `scope_member`, `build_class`, `resolve_out_of_block`, `check_outer_instance_property`, `has_static_qualifier`, `check_method_lifetimes` | `tests/name_resolution.rs::a_member_of_a_class_variable_is_read_in_its_class`, `tests/name_resolution.rs::a_member_a_class_does_not_have_is_reported_through_its_base_classes`, `tests/name_resolution.rs::this_and_super_are_read_in_the_class_a_name_is_written_in`, `tests/name_resolution.rs::lexical_class_lookup_checks_base_classes_before_enclosing_scopes`, `tests/name_resolution.rs::a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard`, `tests/name_resolution.rs::a_class_method_is_found_before_its_declaration_in_the_class_body`, `tests/name_resolution.rs::a_nested_class_is_a_member_of_its_outer_class`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_read_in_the_class`, `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_read_in_the_nested_class`, `tests/name_resolution.rs::a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it`, `tests/name_resolution.rs::a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name`, `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_checked_against_its_prototype`, `tests/name_resolution.rs::a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_checked_against_its_prototype`, `tests/name_resolution.rs::an_external_method_resolves_locals_and_reports_errors_in_its_definition_file`, `tests/name_resolution.rs::the_class_lists_blocks_declared_in_its_external_methods`, `tests/name_resolution.rs::external_methods_match_argument_directions_and_written_defaults`, `tests/name_resolution.rs::external_methods_match_plain_and_escaped_formal_names`, `tests/name_resolution.rs::repeated_external_method_defaults_resolve_to_the_same_declarations`, `tests/name_resolution.rs::a_static_lifetime_does_not_make_a_member_of_an_outer_class_static`, `tests/name_resolution.rs::a_method_of_a_class_cannot_have_a_static_lifetime` |
+| §17.2, §17.3 | A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included. Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal. If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12). The default of a formal is read in the checker. A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in. A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`; a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported. An upward name written in a checker declared in a module is searched from each instance of that module. A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6). See the checker probes below. | partial | A checker instantiated in procedural code (§17.3) is not parsed as an instantiation. The order of a checker's declaration and its instantiation in one scope is not checked. A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from. Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal. | `build_checker`, `checker_named`, `check_connections`, `resolve_targets`, `step_member` | `tests/name_resolution.rs::a_checker_is_a_scope_for_its_formals_and_what_its_body_declares`, `tests/name_resolution.rs::a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`, `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`, `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`, `tests/name_resolution.rs::the_default_of_a_checker_formal_is_read_in_the_checker`, `tests/name_resolution.rs::what_a_checker_declares_in_its_items_is_resolved`, `tests/name_resolution.rs::a_checker_instance_connects_its_formals_as_a_module_instance_does`, `tests/name_resolution.rs::a_checker_connection_to_a_formal_the_checker_does_not_declare_is_reported`, `tests/name_resolution.rs::an_ordered_checker_connection_past_the_last_formal_is_reported`, `tests/name_resolution.rs::positional_and_named_checker_connections_are_not_mixed`, `tests/name_resolution.rs::a_checker_formal_connected_more_than_once_is_reported`, `tests/name_resolution.rs::a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope`, `tests/name_resolution.rs::a_checker_is_named_through_its_package`, `tests/name_resolution.rs::a_checker_may_be_declared_in_a_module_a_package_or_a_checker`, `tests/name_resolution.rs::a_hierarchical_name_does_not_reach_into_a_checker`, `tests/name_resolution.rs::a_module_is_not_instantiated_in_a_checker`, `tests/name_resolution.rs::an_upward_name_in_a_checker_is_searched_from_the_scope_it_is_declared_in`, `tests/name_resolution.rs::a_checker_instantiation_naming_no_checker_is_reported`, `tests/name_resolution.rs::a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in` |
+| §23.11 | A `bind` directive can be specified in a module, an interface or the compilation-unit scope, a generate block included, and binds where an instance reads it: one in a generate block that is not elaborated binds nothing. The first form, `bind scope instantiation ;`, names a target scope, which shall be a module or an interface (Syntax 23-9), and its instantiation is inserted into every instance of that element, as if present at the very end of its scope: each instance of the instantiation is declared in the target scope and is in the static instance tree under every instance of the target, and an instance name that clashes with another name in the module name space of the target is reported at the instance name. A simple name that a scope enclosing the directive declares as an instance is the second form, `bind instance instantiation ;`, and so is a hierarchical name, `$root` included: it names instances, each read as a hierarchical name written at the directive is, in each instance of the element that holds it (§23.6–§23.8); where a module or interface name is found by that search as an instance as well, binding occurs only to that instance, and an unindexed instance array names the whole array. The first form with a list, `bind scope : instance, ... instantiation ;`, binds only into the instances it lists, each of which shall be an instance of the target scope. A bind target instance shall be an instance of a module or an interface. The ports and the parameters of the instantiation are read from the viewpoint of the target: a name binds to what the target scope declares or imports and never to a declaration of the scope the directive is written in; a hierarchical name is read from the target, in each instance of it, and for a directive that names target instances in those instances alone; the order of declarations does not apply; a wildcard import of the target is visible without the directive making it locally visible; and the declarations of `$unit` are not seen, which is said at the name. The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree. A target that is an interface, a scope or an instance, is bound an interface or a checker only. A directive shall not bind an instantiation underneath the scope of another bind instantiation: a target scope that is an element instantiated inside one a directive binds, and a target instance that is one a directive binds or is underneath one, are reported. A directive written inside an element a directive binds into one instance is read in that instance, and the instance it binds is in no other instance of its element: a hierarchical name that looks for it there is refused at the name. New instances read their directives as they enter the tree. Repeated targets of a directive receive one child per declaration. Separate directives can introduce the same name in disjoint targets, including checker instances. The instances a directive places keep the tree in preorder. See the bind probes below. | partial | A generate construct of an instance a directive declares is not in the elaboration plan, so its scopes have no instance to search a hierarchical name from. The static tree represents an instance array or a repeated generate declaration by one node. An indexed bind target, including an index on an enclosing path segment, reports the unsupported selection and places no child for that target. Names in its selectors are resolved at the directive. A user-defined type that overrides a type parameter is read in the target only, not also in the scope of the directive. | `classify_binds`, `target_scope`, `place_bound_instances`, `instances_bound_into`, `instances_named`, `instances_to_bind`, `declare_bound_instances`, `check_nested_binds`, `resolve_bind`, `check_connections` | `tests/name_resolution.rs::a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it`, `tests/name_resolution.rs::the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target`, `tests/name_resolution.rs::a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind`, `tests/name_resolution.rs::a_bind_reads_the_parameters_and_the_imports_of_its_target`, `tests/name_resolution.rs::a_hierarchical_name_of_a_bind_is_read_from_the_target`, `tests/name_resolution.rs::a_bind_target_scope_is_a_module_or_an_interface`, `tests/name_resolution.rs::an_interface_is_bound_an_interface_or_a_checker`, `tests/name_resolution.rs::a_bind_instantiation_clashes_with_a_name_of_its_target`, `tests/name_resolution.rs::a_bind_is_in_a_module_an_interface_or_the_compilation_unit`, `tests/name_resolution.rs::a_bind_does_not_bind_underneath_another_bind_instantiation`, `tests/name_resolution.rs::the_connections_of_a_bind_are_checked_as_any_instantiation`, `tests/name_resolution.rs::a_checker_is_bound_into_every_instance_of_its_target`, `tests/name_resolution.rs::a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in`, `tests/name_resolution.rs::a_bind_names_the_instances_of_its_target_scope_that_it_lists`, `tests/name_resolution.rs::an_instance_a_bind_lists_is_an_instance_of_its_target_scope`, `tests/name_resolution.rs::the_second_form_of_bind_binds_into_the_instance_its_name_resolves_to`, `tests/name_resolution.rs::a_name_that_is_both_an_instance_and_a_module_names_the_instance`, `tests/name_resolution.rs::a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive`, `tests/name_resolution.rs::a_bind_target_instance_is_an_instance_of_a_module_or_an_interface`, `tests/name_resolution.rs::the_names_of_a_bind_that_names_target_instances_are_read_in_those_instances`, `tests/name_resolution.rs::a_bind_that_no_instance_reads_binds_nothing`, `tests/name_resolution.rs::a_directive_in_an_element_bound_into_one_instance_is_read_in_that_instance`, `tests/name_resolution.rs::an_instance_bound_into_one_instance_is_in_no_other`, `tests/name_resolution.rs::the_instances_a_bind_places_are_in_the_order_of_the_tree`, `tests/name_resolution.rs::a_bind_processes_readers_created_by_later_directives`, `tests/name_resolution.rs::disjoint_bind_targets_can_declare_the_same_name`, `tests/name_resolution.rs::repeated_bind_targets_place_each_child_once`, `tests/name_resolution.rs::an_indexed_bind_target_reports_the_select_without_placing_a_child`, `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets` |
+| §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | A configuration is a design element of the compilation unit and may share its name with a module: a module of the same name does not hide it (§33.2, §33.2.1). iapyx reads no library map file, so every cell of a compilation is in the library `work`, the library that contains the configuration (§33.3.1, §33.4.1.1): a cell named without a library and one named with `work` are read among the cells of the compilation, and a library another name names, in a cell reference or in a liblist, is reported at the name. The design statement is one and only one and comes before every rule; a cell it names is a module, an interface or a program of the compilation, never a configuration, a package, a primitive, a class or a checker (§33.4.1.1). The default clause takes a liblist only, and there is one default clause per expansion clause (§33.4.1.2). An instance clause starts at a cell the design statement names, and each name after it is an instance declared in the element the name before it denotes; a net, a generate block or a gate in the middle of the path, and `*`, are reported at the name (§33.4.1.3, A.1.5). A cell clause selects instances of a module, a primitive, an interface or a program, never a configuration, a package or a class, and one with a library name takes no liblist (§33.4.1.4). A use clause names a module, a primitive, an interface, a program or a configuration, and with `:config` a configuration (§33.4.1.6). An instance clause shall not name an instance within a hierarchy another configuration specifies, whether an instance clause or a cell clause binds it (§33.4.2). A clause that names nothing is reported at its keyword, and `*` names no library and no cell. A configuration declares local parameters before its design statement, in the scope of the configuration alone, where the names of their types and of their values are read (§33.4.3, A.1.5). A local parameter of a configuration is assigned a literal value, a signed one included, and a nonliteral initializer is reported at its value (§33.4.3). Each named parameter assignment of a use clause, `.name(value)`, names a parameter of the cell the clause binds to, or, when the clause names no cell, `use .W(4)`, of the instance or of the cell its clause selects, a local parameter being one that cannot be overridden. A type parameter takes a type (§6.20.3), and `.T()` gives it its declared default. A name in a value is a local parameter of the configuration when the configuration declares it, and is otherwise read in the scope the selected instance is in, its parent, so that a declaration of the compilation unit the configuration also sees does not hide the parent's; a cell clause reads in the one design element that declares every instance of its cell, and is not given a scope when they are in more than one. A hierarchical identifier of a design parameter is the whole value, is read from that scope (so `sib.SIZE` and `top.WIDTH` both resolve), names a parameter and not another declaration, does not resolve through an arrayed instance or a generate block, and carries an index that is a literal or a local parameter of the configuration; one inside an expression is reported (§33.4.3). A call in a value is of a built-in constant system function, and one of a function the design declares is reported at its name (§33.4.3). `use .W(4):config;`, which names no cell, binds the cell the clause selects to the configuration of that name (§33.4.1.6, A.1.5). The label of `endconfig` is the name of the configuration it closes (A.1.5). See the configuration probes below. | partial | A configuration binds nothing: elaboration neither takes the top-level cells from a design statement (§33.4.1.1, §33.5.4) nor applies a liblist or a use clause to an instance, and reports each configuration as not elaborated. A parameter override of a use clause with `:config` has its value read and its name not compared, as no clause of the standard says what it names. IEEE 1364-2005 gives a use clause no parameter override (§13.3.1.6, A.1.5): `use leaf(W = 4)` is a syntax error as Verilog-2005. A cell reference or a liblist naming a library other than `work` is refused, as iapyx reads no library map file (§33.3.1). | `resolve_configs`, `config_cell`, `config_use`, `config_overrides`, `config_value`, `config_path`, `implicit_config`, `cell_parent`, `config_instances`, `config_liblist` | `tests/name_resolution.rs::a_configuration_names_the_cells_of_its_design_statement`, `tests/name_resolution.rs::a_configuration_shall_have_one_design_statement_before_its_rules`, `tests/name_resolution.rs::a_design_statement_names_top_level_cells_that_are_not_configurations`, `tests/name_resolution.rs::a_cell_of_a_configuration_is_named_in_the_library_work_only`, `tests/name_resolution.rs::a_default_clause_takes_one_liblist_only`, `tests/name_resolution.rs::a_cell_clause_with_a_library_name_shall_not_have_a_liblist`, `tests/name_resolution.rs::a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_configuration`, `tests/name_resolution.rs::a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_program`, `tests/name_resolution.rs::an_instance_clause_starts_at_a_cell_of_the_design_statement`, `tests/name_resolution.rs::each_name_of_an_instance_path_is_an_instance_declared_in_the_element_before`, `tests/name_resolution.rs::an_instance_clause_does_not_reach_into_a_hierarchy_another_configuration_specifies`, `tests/name_resolution.rs::a_configuration_shares_its_name_with_a_module_and_not_with_another_configuration`, `tests/name_resolution.rs::a_clause_of_a_configuration_that_names_nothing_is_reported`, `tests/name_resolution.rs::an_asterisk_names_no_cell_of_a_configuration`, `tests/name_resolution.rs::a_configuration_names_the_cells_declared_in_every_file_of_the_compilation`, `tests/name_resolution.rs::a_configuration_declares_its_local_parameters_in_itself`, `tests/name_resolution.rs::a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names`, `tests/name_resolution.rs::an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_of_the_instance`, `tests/name_resolution.rs::a_hierarchical_identifier_in_an_override_names_a_design_parameter`, `tests/name_resolution.rs::only_a_built_in_constant_system_function_is_called_in_an_override`, `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`, `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration` |
+| §19.3–§19.10 | A covergroup is a scope, in a package, a module, a program, an interface, a checker, a class or `$unit`: its formal arguments, those of `with function sample` included, are its names, in one lexical scope, so a name in both lists is declared twice; a formal is an input, by default, or a `ref`, and an `output` or an `inout` is reported at the direction. The clocking event, the expressions of the coverpoints, their guards and their bins, the values of the options and the crosses are read in the covergroup, then in the scope the covergroup is declared in. A covergroup declared in a class is embedded and declares an instance variable (§19.4). A coverpoint is named by its label or by the single variable its expression is; one of another expression has no name the language uses; a data type is written with a label; a coverpoint or a cross declared twice in a covergroup is reported at the second. The bins of a coverpoint are declared in a scope of their own, which no expression reads in. An identifier refers to a coverpoint in the list of a cross, after a covergroup variable in a hierarchical name and after `::` through a covergroup type, and nowhere else (§19.5, §19.6, §8.23). A cross lists the coverpoints of its own covergroup or the variables visible in it, and a variable crossed gets a coverpoint named after it; anything else is reported at the item. `binsof` names a coverpoint the cross lists, or a bin of one. The selection of a bin that is a name is the coverpoint, or the cross, the bin is declared in, and `item` in the `with` filter of a coverpoint's bin is the candidate value (§19.5.1.1, §19.6.1.2). `option` and `type_option` are built-in structures with the members of §19.10, at the levels of Tables 19-2 and 19-4: an option that is none, one written at a level it does not belong to and one specified twice for one item are reported, and its value is read where it is written (§19.7). A variable of a covergroup type is instantiated by `new`; it has the coverage items of the covergroup and not its formal arguments, which no hierarchical name reaches (§19.3), and the methods of Table 19-5. See the covergroup probes below. | partial | A function declared in a cross body, and the types `CrossValType` and `CrossQueueType` the cross declares, are not parsed (§19.6.1.3). A name in a bins expression that is neither a constant nor a non-ref argument of the covergroup, a `type_option` whose value is not a constant expression and a formal of the sample method used outside a coverpoint or a guard are not reported: each needs the type system (§19.5, §19.7.1, §19.8.1). A transition set whose item is a list of ranges, `([7:9],10=>11,12)`, and a select expression with `intersect` inside parentheses are not parsed (§19.5.2, §19.6.1). | `build_covergroup`, `declare_coverpoint`, `declare_cross`, `resolve_coverpoint`, `resolve_cross`, `coverage_option`, `binsof`, `member_of_value` | `tests/name_resolution.rs::a_covergroup_is_a_scope_for_its_formals_and_what_it_covers`, `tests/name_resolution.rs::a_name_used_in_a_covergroup_is_resolved_in_the_scope_the_covergroup_is_declared_in`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_covergroup`, `tests/name_resolution.rs::a_covergroup_may_be_declared_in_a_package_an_interface_a_program_a_checker_or_the_unit`, `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_an_input_or_a_ref`, `tests/name_resolution.rs::the_formals_of_the_sample_method_belong_to_the_covergroup`, `tests/name_resolution.rs::a_coverpoint_is_named_by_its_label_or_by_the_variable_it_covers`, `tests/name_resolution.rs::a_coverpoint_or_a_cross_declared_twice_in_a_covergroup_is_reported_at_the_second`, `tests/name_resolution.rs::a_coverpoint_with_a_data_type_is_named_by_its_label`, `tests/name_resolution.rs::a_coverpoint_name_is_read_in_a_cross_in_a_hierarchical_name_and_after_scope_resolution_only`, `tests/name_resolution.rs::a_cross_lists_the_coverpoints_of_its_covergroup_and_variables`, `tests/name_resolution.rs::a_cross_item_that_is_no_coverpoint_and_no_variable_is_reported`, `tests/name_resolution.rs::binsof_names_a_coverpoint_the_cross_lists_or_a_bin_of_one`, `tests/name_resolution.rs::the_selection_of_a_bin_names_its_own_coverpoint_or_cross_only`, `tests/name_resolution.rs::item_in_the_filter_of_a_coverpoint_bin_is_the_candidate_value`, `tests/name_resolution.rs::a_coverage_option_is_read_at_its_level_specified_once_and_with_its_value`, `tests/name_resolution.rs::an_embedded_covergroup_declares_an_instance_variable_that_reads_the_class`, `tests/name_resolution.rs::a_covergroup_variable_has_the_methods_of_a_covergroup`, `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_not_reached_by_a_hierarchical_name`, `tests/name_resolution.rs::the_bins_of_a_coverpoint_are_declared_in_its_own_scope`, `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`, `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints` |
+| IEEE 1364-2005 | Verilog-2005 input uses Verilog-2005 keywords. A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port. | partial | Implicit net declarations and `default_nettype` are not applied. An undeclared simple left-hand name in a continuous assignment reports the implicit-net limitation at that name. | `resolve`, `declare_port`, `walk_net_assignment` | `tests/name_resolution.rs::verilog_2005_is_read_with_its_own_keywords`, `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`, `tests/name_resolution.rs::an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue` |
+
+## Totals
+
+27 rows: 13 done, 13 partial, 1 not started.
+
+## Package probes against the pinned simulators
+
+Each probe uses a module named `top`. Icarus Verilog ran with
+`-g2012 -tnull -s top` and Verilator with `--lint-only --top-module top`.
+In the four probes involving package `q`, package `p` declares parameter
+`V` and `top` reads `q::V`. The expected bindings follow §§26.3 and 26.6 of
+[IEEE 1800-2017](https://fpga.mit.edu/6205/_static/F23/documentation/1800-2017.pdf).
+
+| Probe | IEEE 1800-2017 | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `top` imports distinct parameters `a::N` and `b::N` | Reject | Reject | Accept |
+| `q` imports `p::V` | Reject | Reject | Accept |
+| `q` imports and exports `p::V` | Accept | Reject | Accept |
+| `q` imports and exports `p::*` and uses `V` in a local parameter | Accept | Reject | Accept |
+| `q` imports and exports `p::*` and never uses `V` | Reject | Reject | Accept |
+| `m` imports `p::*`, reads `v`, then declares `int v;` | "If a wildcard imported symbol is made locally visible in a scope, any later locally visible declaration of the same name in that scope shall be illegal" (§26.3). | Reject, `has already been imported into this scope from package 'p'` | Accept |
+| The same with `int v;` before the reference | The declaration hides the wildcard import (§26.3). | Accept | Accept |
+| `m` imports `p::*`, calls `v();`, then declares `task v` | A call searches the locally visible identifiers to the end of the scope, so no import is made visible (§26.3). | Accept | Accept |
+
+The last three probes instantiate `m` as `top.u` and run Verilator with
+`--timing -Wno-fatal`. Verilator 5.054 accepts all three, including the
+later declaration that §26.3 prohibits. The resolver agrees with Icarus
+Verilog 13.0 on all three. The name resolution differential suite checks
+both simulators' verdicts.
+
+Both simulators accept a module that reads a compilation-unit variable before
+importing a wildcard and then declares a local variable of the same name.
+With `import p::*; localparam int R = V; localparam int V = 2;` and a
+parameter `p::V`, Icarus reports that `V` has already been imported.
+Verilator accepts the declaration. The resolver binds the first `V` to
+`p::V` and diagnoses the later declaration (§26.3).
+
+With `import a::*; localparam W = V; import b::*; localparam X = V;`, both
+references bind to `a::V` in the resolver. Icarus accepts the program and
+prints `1 1`. When the second import is `import b::V;`, Icarus and the
+resolver diagnose the import. Verilator accepts both forms with
+`--lint-only --timing -Wno-fatal`.
+
+When `C first;` selects `a::C` before a second wildcard import, a later
+`class D extends C` inherits `a::C::x`. A method reading that member
+leaves the enclosing wildcard candidate `a::x` unused (§8.15, §26.3).
+Verilator 5.054 accepts the enclosing module's subsequent declaration of
+`x`. Icarus 13.0 reports an import conflict there.
+
+For `import a::*; export a::V; parameter V=2;`, Icarus 13.0 reports the
+conflict at the parameter. Verilator 5.054 accepts the program. With
+the export before the import, Icarus reports an error at the export and
+Verilator still accepts. The resolver permits either import/export order
+(§26.6), reports the later parameter (§26.3), and binds a consumer's
+qualified reference to the exported symbol.
+
+## Modport and aggregate probes
+
+These probes used Icarus Verilog 13.0 and Verilator 5.054. The Verilator
+binary came from the PyPI wheel for release commit `bbb60a4`. Each
+modport was declared in an interface instantiated by
+`top`. Icarus ran with `-g2012 -tnull -s top` and Verilator with
+`--lint-only -Wno-fatal --top-module top`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `modport m(input a, output a)` with a declared signal `a` | A port identifier appears once per modport (§25.5.4). | Reject | Reject |
+| `modport m(input missing)` | A simple port identifier refers to an item declared by the interface (§25.5). | Accept | Reject |
+| `modport m(import missing)` with no corresponding task, function or export | A bare import names an interface subprogram (§25.7). | Construct unsupported | Reject |
+| `modport m(clocking missing)` | The identifier names an interface clocking block (§25.5.5). | Construct unsupported | Reject |
+| Read `R.flag` from a local parameter declared with a packed struct type | Member lookup follows the parameter's declared type (§6.20.2, §7.2). | Reject | Accept |
+
+## Upward reference probes against the pinned simulators
+
+Each probe has the one top `top`, which instantiates `child` under two or
+three parents, and reads `l.q` in `child`. Icarus Verilog 13.0 ran with
+`-g2012 -s top` and Verilator 5.054 with
+`--lint-only --timing -Wno-fatal --top-module top`;
+`iapyx/tests/name_resolution_differential.rs` runs the same programs.
+Icarus Verilog reports the instance a name fails in, `Unable to bind
+l.q in top.b.c`; the resolver's diagnostic names the same instances and
+reports a name every instance fails to find once.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| Each parent instantiates `leaf l()`, one parent `leaf2 l()` | Each instance resolves the name through its own enclosing instances, so one name may denote a different declaration in each (§23.8). | Accept | Accept |
+| One parent declares `wire l` | The name resolves in one instance and not in another; the others do not make it legal. | Reject | Reject |
+| One parent declares nothing | A name found by some instances and not others is reported in those that do not find it. | Reject | Reject |
+| A localparam disables one block and gives a loop zero iterations. The only live block contains both `leaf l()` and `child c()`. | Accept. Only the live child searches for `l.q` (§23.8, §27.4–§27.5). | Accept | Reject, cannot find `l` |
+| A child occurs only in an inactive branch | Accept. The upward reference has no instance in which to bind (§23.8, §27.5). | Accept | Accept |
+| A generate case matches `4'shf` to `4'hf`, selecting a child with no enclosing `l` | Reject. Case equality selects the arm with the missing name (§27.5, §23.8). | Reject | Reject |
+| No parent declares `l` | The name is not declared in any enclosing instance. | Reject | Reject |
+
+A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
+Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
+the `$root` prefix in that position, so this is not a disagreement about the
+rule, and the resolver follows the standard.
+
+## Generate condition probes against the pinned simulators
+
+A string literal is an unsigned vector of eight bits a character (IEEE
+1800-2017 §5.9), and a condition is true when the vector is nonzero
+(§11.4.7, §27.5). Icarus Verilog 13.0 ran with `-g2012 -s top` and Verilator
+5.054 with `-Wno-fatal --top-module top`: `--lint-only --timing` for the
+first probe, whose exit status is what the differential test reads, and a
+build run to completion (`vvp`, `--binary --timing`) for the other probes.
+`iapyx/tests/name_resolution_differential.rs` runs the first program.
+`iapyx/tests/elaboration_differential.rs` compares the hexadecimal escape
+probe's selected scopes and parameter values.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `if ("abc") begin : g wire y; end`, then `assign w = g.y` | The block `g` is the active branch; `g.y` is its `y` (§27.5, §23.7). | Accept | Accept, `WIDTHTRUNC`: `If's CONST '24'h616263' generates 24 bits` |
+| `if ("") begin : then ... end else begin : otherwise ... end` | An empty string is a zero vector, so `otherwise` is the active branch (§27.5). | `else top.otherwise` | `else top.otherwise` |
+| `("abc") ? 3 : 4` and `("") ? 3 : 4` as local parameters | The condition selects as a vector condition does (§11.4.7). | `3`, `4` | `3`, `4` |
+| `"\x00"` and `"\x00A"` as generate and conditional operator tests | Decode at most two hexadecimal digits per escape (§5.9.2). The zero byte selects false. The zero byte followed by `A` selects true (§11.4.7, §27.5). | `top.zero`, `top.mixed`, parameters `0`, `1` | `top.zero`, `top.mixed`, parameters `0`, `1` |
+
+## Declaration-order probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`). The standard says a net or a variable is declared before
+it is used (§6.5), a declaration the use precedes is not visible to it
+(§23.7), and only a task or a function may be defined after its reference in
+the compilation unit (§3.12.1). Icarus Verilog follows those clauses for a
+simple name, and accepts the `$unit::` form, a `.*` connection and the
+default value of a port. Verilator 5.054 reads a name as visible in its
+whole scope and accepts every use before a declaration. The resolver follows
+the standard: it reports each use before a declaration, as Icarus Verilog
+does for a simple name and Verilator does not.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `assign z = 1;` written before `wire z;` | A net is declared before it is used (§6.5). | Reject | Accept |
+| `initial v = 1;` written before `int v;` | A variable is declared before it is used (§6.5). | Reject | Accept |
+| A block uses `x`; the module declares `int x;` after the block | The rule holds from a scope nested in the one that declares (§6.5). | Reject | Accept |
+| A unit-level task reads `b`; `bit b;` follows it | The compilation unit is searched up to the reference (§3.12.1). | Reject | Accept |
+| The same through `$unit::b` | `$unit::` adds no forward referencing (§3.12.1). | Accept | Accept |
+| A module reads `b` of `$unit` declared in a later file | The portion of the unit defined before the reference, files in order (§3.12.1). | Reject | Accept |
+| A module uses `x`, then declares `int x;`; `$unit` declared `x` before the module | The later declaration is not visible; the name binds to the earlier one (§23.7). | Accept, the `$unit` value | Accept |
+| A function or a task is called before its declaration | Forward references to a task or a function resolve (§13.7, §23.8.1). | Accept | Accept |
+| `assign z = u.q;` written before `leaf u();` | The first name of a hierarchical name is searched in the enclosing instances (§23.8). | Accept | Accept |
+| A module is instantiated before its declaration | The module name may be declared later (§23.3.2). | Accept | Accept |
+| `.x` written before `wire x;` in the instantiating module | The name is declared before an implicit `.name` connection (§23.3.2.3). | Reject | Accept |
+| `.*` written before `wire x;` in the instantiating module | `.*` is an implicit `.name` connection for each port (§23.3.2.4). | Accept | Accept |
+| An input port's default value reads `v`; `int v;` is in the body | The default value is evaluated in the scope of the module (§23.2.2.4), where data is declared before use (§6.5). | Accept | Accept |
+| A class property's initializer reads a property declared after it | A property is a variable, declared before it is used (§6.5). | Accept | Accept |
+| `wire [W-1:0] w;` written before `parameter W = 8;` in a module | Not resolved by the resolver; no clause states the order of a parameter in an element. | Reject | Accept |
+
+`iapyx/tests/name_resolution_differential.rs` runs the programs both
+references accept, and holds Icarus Verilog to its refusal of the first
+probe, the second and the unit-level task.
+
+## Interface port probes against the pinned simulators
+
+Icarus Verilog 13.0 reads no interface port: `module leaf(bus_a p)` and
+`module leaf(interface ib)` are a syntax error to it, in the ANSI and in the
+non-ANSI form, so it is no oracle for these probes, and refuses each of them.
+Verilator 5.054 is the reference; it is the pinned release archive, built by
+`tools/oracle/oracle`, and ran with
+`--lint-only --timing -Wno-fatal --top-module top`. Each probe has the one
+top `top`, and `iapyx/tests/name_resolution_differential.rs` runs each
+program through name resolution, Icarus Verilog and Verilator.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| Two instances of `leaf(interface ib)`, one wired to `bus_a` and one to `bus_b` | The port has the interface its connection names in each instance (§25.3.3). | Accept |
+| `.ib(a.m)` | A modport of an interface instance gives the port its interface and restricts its members (§25.5.3). | Accept |
+| `leaf u(.ib(ib))` in `mid(interface ib)`, which `top` wires to `bus_a` | An interface port of the instantiating element gives the port the interface that port has in the enclosing instance (§25.3, §25.3.3). | Accept |
+| `leaf(bus_a p, bus_a q)` wired to an instance, to a modport of it, and to an interface port of the instantiating module | Each gives a port that declares an interface its interface (§25.3). | Accept |
+| `.ib(arr[1])` | An element of an instance array is connected by its index. | Accept |
+| `interface ib[2]` wired to `arr[2]()` | An array of interface ports takes an instance array. | Accept |
+| An instance in a generate block wired to an interface declared beside it | The port has the interface of that connection in that instance (§25.3.3). | Accept |
+| `leaf u(.*, .ib(b))` | The generic port is connected by name; the other ports may be implicit (§25.3.3). | Accept |
+| `ib.y` read in `leaf`, wired to an interface without `y` and to one with it | A member is read in the interface each instance connects, and one an instance lacks is reported in that instance (§25.3.3). | Reject |
+| `ib.y` read through `interface.m ib`, wired to an interface whose modport `m` lacks `y` | A modport the port names restricts the members (§25.5). | Reject |
+| `interface.m ib` wired to an interface without modport `m` | The connected interface declares the modport the port names. | Reject |
+| `.ib(w)` with `wire w` | The expression connected to an interface port is an instance of an interface, a modport of one or an interface port (§25.3). | Reject |
+| `leaf(bus_a p)` wired to an instance of `bus_b`, or to `wire w` | A port that declares an interface takes that interface only (§25.3). | Reject |
+| `.ib(h[0].a)` and `leaf u(h[0].a)`, with `holder h[2]()` | A hierarchical reference shall not resolve through an arrayed instance, whichever index selects its element (§25.3). | Reject, `Expected an interface but '' is not an interface` |
+| `.ib(h.a)`, with `holder h[2]()` | The same, without an index. | Reject, `Expected an interface but 'a' is not an interface` |
+| `leaf u(h.b)`, with primitive gate `b` inside `holder h[2]()` | A gate cannot supply an interface, even when the receiving port is unused (§25.3). | Reject at `b`. |
+| `leaf u(outer.h.inner.a)`, with an interface instance in a generate block inside interface array `h` | The resolver reports the first generate block, `outer` (§25.3). | Reject at `a`. |
+| `.ib(g.a)`, `g` a conditional generate block | A hierarchical reference shall not resolve through a generate block (§25.3). | Reject, `Expected an interface but 'a' is not an interface` |
+| `.ib(blk[0].a)`, `blk` a loop generate block | The same, for a loop generate block (§25.3). | Reject, `Expected an interface but '' is not an interface` |
+| `.q(ib)` to `leaf(bus_a q)` in `mid(interface ib)`, `mid` wired to `bus_a` and to `bus_b` | Each instance of the instantiation is checked against the interface the port declares. | Reject |
+| `.ib(arr)` | An instance array is not connected without an index. | Reject |
+| `.ib()`, or nothing, connected and `ib.x` read; a top `top(interface ib)` reading `ib.x` | Nothing is connected to the port; that is reported where the member is read (§25.3.3). | Reject |
+| `leaf u(a)` | An ordered connection reaches the port at its position in the header (§23.3.2.1), so the generic port has the interface of `a` (§25.3.3). | Accept |
+| `leaf u((a))`, `leaf u((a.m))`, or `leaf u(.ib((a)))` | Parentheses preserve the interface instance or modport denoted by the actual expression (§25.3). | Accept |
+| `leaf u(a.m)` | A modport at the position of the port gives it its interface and restricts its members (§25.5.3). | Accept |
+| `leaf u(a, c)` and `leaf u(c, a)`, for `leaf(interface ib, input logic c)` and `leaf(input logic c, interface ib)` | The position counts every port of the header, the data ports included (§23.3.2.1). | Accept |
+| `leaf u(ib)` in `mid(interface ib)`, with `mid m(a)` | An interface port of the instantiating element at the position is followed to its own connection (§25.3). | Accept |
+| `leaf u(arr[1])`, and `interface ib[2]` wired to `arr` | An element of an instance array and a whole one are connected as they are by name. | Accept |
+| `leaf u(a[0].m)` with `bus a[2]()` | The index selects an interface instance and the connection selects its modport (§25.3, §25.5). | Accept |
+| `leaf u(a.m)` and `leaf u(.p(a.m))` with `bus a[2]()` and `interface p[2]` | The whole array connects to the array port with the view specified by `m` (§25.3, §25.5). | Accept |
+| `leaf u(a[0].m)` and `leaf u(.p(a[0].m))` with `bus a[2][2]()` and `interface p[2]` | The index selects one row. The modport supplies the view of each element in that row. | Accept |
+| `leaf u(a[0])` with scalar `a`, and `.p(a[0][0])` with `bus a[2]()` | Each select requires a dimension on the interface instance, including when the port is an array. | Reject |
+| `a.m[0]`, `.p(a.m[3:0])`, and `a[0].m[0]` | A select on the modport name is invalid for scalar and array formals (§25.5). | Reject |
+| An instance in a generate block wired by position to an interface declared beside it | The port has the interface of that connection in that instance (§25.3.3). | Accept |
+| Two instances of `leaf(interface ib)`, `leaf u(a)` and `leaf v(b)`, wired to `bus_a` and to `bus_b` | Each instance has the interface at its position there (§25.3.3). | Accept |
+| `module leaf(p, c)` with `bus_a p;` in its body, `leaf u(a, c)` | A non-ANSI header lists its ports in order too (§23.2.2.1). | Accept |
+| The example of §25.5.3, `memMod mem(sb_intf.slave)` and `cpuMod cpu(sb_intf.master)` | A modport is connected to a generic interface port by position, and its members are read through it. | Accept |
+| `leaf u(, c)`; `leaf u(a)` and `leaf v()` with `ib.x` read | A blank connection leaves the port unconnected (§23.3.2.1), and an interface port cannot be left unconnected (§23.3.3.4); that is reported where the member is read. | Reject |
+| `leaf(bus_a p)` wired by position to an instance of `bus_b` | A port that declares an interface takes that interface only (§23.3.3.4). | Reject |
+| `leaf u(w)` with `wire w`; `leaf u(o)` with an instance of a module; `leaf u({a})` | The expression at the position is what a named connection's is: an interface instance, a modport or an interface port (§25.3). | Reject |
+| `interface.m ib` wired by position to an interface without modport `m` | The connected interface declares the modport the port names. | Reject |
+| `ib.y` read in `leaf`, `leaf u(a)` and `leaf v(b)` wired to an interface without `y` and to one with it | A member is read in the interface each instance connects, and one an instance lacks is reported in that instance (§25.3.3). | Reject |
+| `leaf u(u.p)` for `leaf(interface p)` | The cycle supplies no interface for the generic port (§25.3.3). | Reject |
+| `leaf u(c, .ib(a))` | Positional and named connections are not mixed in one instantiation (§23.3.2). | Reject |
+| `leaf u(a, c, c)` | An ordered connection past the last port of the header has no port to connect to (§23.3.2.1). | Reject, `Pin not found` |
+
+On these Verilator differs from IEEE 1800-2017, and the resolver follows the
+standard:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `leaf u(.ib)` | "An implicit port cannot be used to reference a generic interface. A named port shall be used" (§25.3.3). | Accept |
+| `leaf u(.*)` | The same (§25.3.3). | Accept |
+| `assign z = ib.x` in a module under `mid(interface ib)` | An upward name reaches a generic port of an enclosing instance, and has there the interface of its connection (§23.8, §25.3.3). | Reject, cannot find `ib` |
+| `.ib(top.a)` | The actual of an interface port connection may be a hierarchical reference to an interface instance (§25.3). | Reject, `Expected an interface but 'a' is not an interface` |
+| `leaf u(a.m)` with `ib.y` read, `y` outside the modport; the same as `leaf u(.ib(a.m))` | A modport the connection names restricts the members the port reaches (§25.5.3). | Accept |
+| `leaf u(p.m)` inside `mid(interface p)`, with `q.x` read in `leaf(interface q)` | The connected interface in each instance of `mid` supplies `m` (§25.3.3), and `q` reaches the members of that modport (§25.5.3). | Reject at `p.m`, `Expected an interface`, even when the only instance supplies a modport exposing `x`. |
+| `leaf u(p.pp)` with `p` connected to an interface that declares port `pp` | The actual denotes the interface connected to `pp` on that instance (§25.3, §25.3.3). | Rejects the actual with `Expected an interface`. |
+| `leaf(.external(p))` with `bus p;` and a positional `bus` actual | The external slot connects to the local interface port (§23.2.2.1, §23.3.2.1, §25.3). | Reports `Unsupported: complex ports` at the header. |
+| `leaf u(h.p.m)` through a local `holder h(p)` | Lookup uses the interface connected to `h.p` in each enclosing instance (§25.3.3). A missing `m` is reported at that name for the affected instance. | Rejects the hierarchical actual even when the only instance supplies `m`. |
+| `mid child(a.m)` with `mid(bus p)` forwarding `p` to `leaf(interface q)` | The child sees the members of `m`, including an exported alias such as `q.sense` (§25.3, §25.5.3, §25.5.4). | Reports an internal fault on the alias probe. |
+| `.p(h[0].a)`, `h[0].a` and `.p(h.a)`, with `holder h[2]()` | A hierarchical reference shall not resolve through an arrayed instance, whichever index selects its element, for a port that declares its interface as for a generic one (§25.3). | Accept `.p(h[0].a)` and `h[0].a`; `.p(h.a)` is refused, `Can't find definition of 'h'` |
+| `.p(g.a)`, `g` a conditional generate block | A hierarchical reference shall not resolve through a generate block (§25.3). | Accept |
+| `outer.h.p`, with interface port `p` of interface instance array `h` | The resolver reports the first generate block, `outer` (§25.3). | Internal fault in Verilator 5.054. The resolver test checks the diagnostic location. |
+
+A connection by position is read as one by name. The examples of §25.5.3
+and §25.5.4 connect a modport to a generic interface port that way, and the
+first table above holds the programs Verilator 5.054 elaborates and refuses.
+Three things keep a program out of that table. Two instances of one module
+whose generic port is connected, by name as by position, to interfaces of
+one type, as in `leaf u(a); leaf v(b)` with `bus_a a(); bus_a b();`, make
+Verilator 5.054 report `Internal Error: Not every generic interface implicit
+param is used`; so the probes that instantiate an element twice connect it
+to interfaces of distinct types. The resolver reports nothing of those two
+instances, connected by name or by position. The modport expressions with
+part selects of §25.5.4, `.P(r[3:0])`, are `Unsupported` to Verilator 5.054.
+A modport of a hierarchically referenced interface, `h.a.m` with `holder h()`,
+`h[0].a.m` with `holder h[2]()` and `g.a.m` with `g` a generate block, makes
+Verilator 5.054 report `Internal Error: Can't locate varref scope`; the
+resolver reads the first (§25.3, §25.5) and refuses the other two (§25.3).
+
+## Array port probes against the pinned simulators
+
+An array of interface ports takes an actual with as many dimensions as it
+declares (§25.3). Each probe connects `interface p[2]` or `interface p[2][2]`
+to an instance array, has the one top `top`, and ran with Icarus Verilog
+13.0 (`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`); `iapyx/tests/name_resolution_differential.rs` runs each
+program through name resolution and both references. Icarus Verilog reads
+no interface port, so Verilator is the reference. It counts the dimensions
+of the actual as the resolver does, and refuses each of these:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `.p(a)` and `a`, with `interface p[2]` and `bus a[2][2]()` | The actual has two dimensions and the port one (§25.3). | Reject, `mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2` |
+| `.p(a[0])`, with `bus a[2][2][2]()` | A leading index leaves a subarray of two dimensions. | Reject, `size 2x2` |
+| `.p(a[0:1])` and `.p(a.m)`, with `bus a[2][2]()` | A range select keeps its dimension, and a modport selects a view of the whole array (§25.5). | Reject, `size 2x2` |
+| `.p(a)`, with `interface p[2][2]` and `bus a[2]()` | The actual has one dimension and the port two. | Reject, `mismatch between port which is an interface array of size 2x2, and expression which is an interface array of size 2` |
+| `.p(a[0][1])`, with `bus a[2][2][2]()` | Two leading indices leave a subarray of one dimension. | Reject, `size 2` |
+| `.p(a[0])`, with `interface p[2]` and `bus a[2]()` | An element of the array is not an array. | Reject, `mismatch between port which is an array, and expression which is not an array` |
+| `.p`, with `bus p[2][2]()` and `leaf(bus p[2])` | An implicit `.name` connection is read as `.p(p)` (§23.3.2.3). | Reject, `size 2x2` |
+| `leaf u(.p(q))` in `mid(bus q[2][2])` | An array port forwarded through a port keeps its dimensions. | Reject, `size 2x2` |
+| `interface p[]` wired to `bus a[2]()` | Each dimension of an array of interface ports is an unpacked dimension, a constant range or a constant expression (A.2.5), with a size to compare (§23.3.3.5); the unsized dimension is reported at the dimension. | Reject, `Interface port 'p' is not an interface VAR` |
+
+It accepts each of these, as the resolver does:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `.p(a[0:1])`, with `interface p[2][2]` and `bus a[2][2]()` | A range select keeps its dimension. | Accept |
+| `.p(a[0:1][0])` and `.p(a[1][0:1])`, with `interface p[2]` and `bus a[2][2]()` | A single index consumes a dimension, wherever it is written. | Accept |
+| `.p(a[0+:2])`, with `interface p[2]` and `bus a[4]()` | An indexed part-select is a range. | Accept |
+| `.p`, with `bus p[2]()` and `leaf(bus p[2])` | An implicit `.name` connection with as many dimensions as the port. | Accept |
+| `leaf u(.p(q))` in `mid(bus q[2])` | A typed array port forwarded through a typed array port. | Accept |
+
+A connection that names a modport names the one the port declares (§25.5):
+`.p(a.n)` for `bus.m p` is reported at `n`, for a port forwarded through a
+port as for a generic one, and `.p(a.m)` and `.p(a)` are read through `m`.
+Verilator 5.054 accepts a direct connection to `a.n`, by name or by
+position on the typed port and by name on a generic `interface.m p`.
+It rejects `.p(q)` forwarded from `bus.n q` to `bus.m p` with
+`Port connection 'p' expected 'm' interface modport on pin connection but got 'n' modport.`
+The differential suite checks the direct named connection to the typed
+port and the forwarded connection. The resolver rejects both under §25.5.
+
+Verilator 5.054 compares the size of each dimension as well, and the
+resolver does (§23.3.3.5): each dimension of the port has the size of the
+dimension of the actual it corresponds to. The resolver reads the size as
+the value of the dimension expression in the instance, which the
+elaboration plan gives, a range select giving the size the range selects;
+`the_size_of_an_array_port_dimension_is_compared_in_each_instance` is its
+rule test. Verilator refuses each of these at the connection, naming the
+two sizes, `mismatch between port which is an interface array of size 2,
+and expression which is an interface array of size 3`:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `.p(a)` and `a`, with `interface p[2]` and `bus a[3]()` | Each dimension of the port has the size of the dimension of the actual it corresponds to (§23.3.3.5). | Reject, `size 2` and `size 3` |
+| `.p(a.m)`, and `.p` with `bus p[3]()` | The array a modport selects a view of, and an implicit `.name` connection, are compared as a whole array is. | Reject, `size 2` and `size 3` |
+| `.p(a[0:1])`, with `interface p[4]` and `bus a[2]()` | A range select keeps its dimension, of the size the range selects. | Reject, `size 4` and `size 2` |
+| `.p(a[1+:2])`, with `interface p[3]` and `bus a[4]()` | An indexed part-select is a range of its width (§11.5.1). | Reject, `size 3` and `size 2` |
+| `.p(a[0])`, with `interface p[3]` and `bus a[2][2]()` | A subarray keeps the dimension its index does not select. | Reject, `size 3` and `size 2` |
+| `.p(a)`, with `interface p[2][3]` and `bus a[2][2]()` | Each dimension is compared with its own. | Reject, `size 2x3` and `size 2x2` |
+| `leaf u(.p(a))` with `interface p[N]` and `parameter N = 2`, wired to `bus a[3]()`; and with `interface p[2]` and `localparam N = 3` in `top` | The size is the value of the dimension expression in the instance, on the side of the port as on that of the actual. | Reject, `size 2` and `size 3` |
+| `leaf u(.p(a))` in `mid` with `parameter N = 2` and `bus a[N]()`, with `mid m1()` and `mid #(.N(3)) m2()` | A parameter overridden in one instance gives the actual another size there; the resolver names that instance. | Reject, in instance `top.m2` |
+| `leaf u(.p(q))` in `mid(bus q[3])`; `outer o(.p(a))` with `interface outer(bus p[2])`; `leaf u(.p(h.a))` with `bus a[3]()` in `holder h()` | An array forwarded through a port, a port of an interface and a hierarchical actual are compared where they are connected (§25.3, §23.3.3.5). | Reject, `size 2` and `size 3` |
+
+It accepts these, as the resolver does:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `leaf #(.N(3)) u(.p(a))` with `interface p[N]` and `bus a[3]()` | The override gives the port the size of the actual. | Accept |
+| `.p(a[1+:3])`, with `interface p[3]` and `bus a[4]()` | An indexed part-select of the size of the port's dimension. | Accept |
+| `bus p[1:0]` wired to `bus a[2]()` | A dimension written as a range has its size; the bounds may differ. | Accept |
+| `leaf #(.N(i)) u(.p(a))` with `bus a[i]()` in a loop over `i` | Each iteration is compared with its own sizes, which agree in every one. | Accept |
+
+Three probes stay out of those tables. A range past the dimension of the
+actual, `.p(a[0:2])` with `bus a[2]()` and `interface p[3]`, is refused by
+Verilator 5.054 with `Slice selection index '[0:2]' outside data type's
+'[0:1]'`; the sizes agree, 3 and 3, so the resolver reports nothing: a range
+of an array port's actual is not an instance select, and the §25.3 row names
+that check. A loop whose actual takes the index of the
+iteration, `leaf #(.N(2)) u(.p(a))` with `bus a[i]()` for `i` from 1 to 3,
+makes Verilator 5.054 report each iteration that differs, the first and the
+third; the resolver has one site for the instantiation and reports it once,
+with the first iteration that differs. An interface written as a typed
+declarator, `bus a[3];`, Verilator 5.054 reads as a port of the module and
+refuses with `Interface port declaration 'a' doesn't have corresponding
+port`, so the resolver's rule test covers that form alone.
+
+Verilator 5.054 reads no array of generic interface ports forwarded through
+a port, so those programs are no differential probe either. In
+`mid(interface q[2])`, `leaf u(.p(q))` and `leaf u(q[0])` are refused with
+`Generic interfaces can only connect to an interface and 'q' is of type
+'BRACKETARRAYDTYPE'`, `leaf u(q.m)` with `Expected an interface but 'm' is
+not an interface`, and `mid(bus q[2])` forwarding to `leaf(interface p[2])`
+is an internal fault. The resolver reads the first two, which
+`interface_port_disagreements_with_verilator_follow_the_standard` holds to
+its verdict. Icarus Verilog 13.0 reads a non-ANSI interface port declared
+in the body as an instance, `Port p (1) of module leaf is not declared
+within module` for `module leaf(p, c); bus p[2]; input c; endmodule`, and
+refuses a multi-dimensional one with `Multi-dimensional arrays of instances
+are not yet supported`; the resolver compares the dimensions of a non-ANSI
+array port as those of an ANSI one, in its rule tests.
+
+## Ordered connection probes against the pinned simulators
+
+The port expressions listed for an instance "shall be in the same order as
+the ports listed in the module declaration" (§23.3.2.1), so an ordered
+connection past the last position of the header has no port to connect to.
+Each probe has the one top `top` and was run with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`); `iapyx/tests/name_resolution_differential.rs` runs each
+program through name resolution and both references. Icarus Verilog reports
+the list once and Verilator each connection past the ports; the resolver
+reports each connection, at its expression or where a blank one is, as
+Verilator does.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `leaf u(x, y, x)` for `leaf(input logic a, input logic b)` | A connection past the last port of the header has no port (§23.3.2.1). | Reject, `Wrong number of ports. Expecting at most 2, got 3.` | Reject, `Pin not found: '__pinNumber3'` |
+| `leaf u(x, y, )` for the same | A blank connection past the ports has no port either. | Reject, `Wrong number of ports. Expecting at most 2, got 3.` | Reject, `Pin not found: '__pinNumber3'` |
+| `leaf u(x)` for `module leaf; endmodule` | An element that declares no port takes no ordered connection; `leaf u()` and `leaf u( )` connect none. | Reject, `Wrong number of ports. Expecting at most 0, got 1.` | Reject, `Pin not found: '__pinNumber1'` |
+| `leaf u(x)` for `leaf(input logic a, input logic b)` | The other port is left unconnected (§23.3.2.1). | Accept | Accept, `PINMISSING` |
+| `leaf u(x, y)` for `module leaf(, p); input p; endmodule` | An empty slot of a non-ANSI header holds its position, so the second connection is not past the ports. | Accept | Accept, `NULLPORT` on the header |
+| `leaf u(x, y, z)` for the same | The third connection is past them. | Reject, `Wrong number of ports. Expecting at most 2, got 3.` | Reject, `Pin not found: '__pinNumber3'` |
+| `leaf u(a, c, c)` for `leaf(interface ib, input logic c)` | An interface port is a position too. | Syntax error, as to every interface port | Reject, `Pin not found: '__pinNumber3'` |
+
+## Instance select probes against the pinned simulators
+
+"Names in a hierarchical path name that refer to instance arrays or loop
+generate blocks may be followed immediately by a constant expression in
+square brackets ... The expression shall evaluate to one of the legal index
+values of the array" (§23.6); "the index values in this array are the values
+assumed by the genvar during elaboration", which "can be a sparse array",
+and the array "is considered to be declared even if the loop generate scheme
+resulted in no instances of the generate block" (§27.4). Each probe has the
+one top `top` and was run with Icarus Verilog 13.0 (`-g2012 -s top`) and
+Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`);
+`iapyx/tests/name_resolution_differential.rs` runs each program through name
+resolution and both references. Both refuse an index that selects no element
+and accept each index that selects one. Icarus Verilog reports the name it
+cannot bind where the reference reads it, `Unable to bind wire/reg/memory
+`u['sd2].z' in `top'`, once for each instance and each iteration that fails;
+Verilator 5.054 reports the index, `Can't find definition of 'u[2]'`, and
+for a loop generate block the member it leads to, `Can't find definition of
+'x' in dotted signal: 'b__BRA__5__KET__.x'`. The resolver reports the index
+with the legal values, once in each instance and, within a generate loop,
+for the first iteration that fails.
+
+An index of a loop generate block names one iteration of it, and the path
+reads what that iteration declares (§23.6, §27.4): a loop that repeats an
+array with another extent in each iteration gives the path the array of the
+selected iteration. Both references refuse an index past that array,
+wherever the name is written, and accept each index within it.
+
+They refuse each of these:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `child u[1:0](); wire y = u[2].z;` | The index selects no element of the array (§23.6). | Reject | Reject, `Can't find definition of 'u[2]'` |
+| `child c[0:2](); parameter I = 3;` then `c[I].z` and `c[-1].z` | The index is a constant expression, and a negative index is no element. | Reject | Reject, `Can't find definition of 'c[3]'` and `'c[-1]'` |
+| `wire y = u[N].z;` in `mid #(parameter N)`, with `mid #(.N(1)) m1(); mid #(.N(2)) m2();` | Each instance that reads the name is compared on its own; the resolver names `top.m2`. | Reject, in `top.m2` | Reject |
+| `for (i = 0; i < 2; i++) begin : b`, then `b[5].x` | The index is not a value the genvar assumed (§23.6, §27.4). | Reject | Reject, `Can't find definition of 'x' in dotted signal: 'b__BRA__5__KET__.x'` |
+| `m.b[I].x` with `I = 5` in `top` and `b` in `m` looping over 0 and 1 | The index is evaluated in `top` and compared with the values assumed in `m` (§23.6, §27.4). | Reject | Reject |
+| `for (i = 1; i < 6; i = i + 2) begin : s`, then `s[2].x` | The values the genvar assumed are 1, 3 and 5. | Reject | Reject |
+| `for (i = 0; i < 0; i++) begin : n`, then `n[0].x` | The block is declared though the loop ran no iteration, and no index is legal (§27.4). | Reject | Reject |
+| `wire w = u[i+2].z;` inside `for (i = 0; i < 2; i++) begin : g`, with `u[1:0]()` | Each iteration gives the index its own value; the first that selects nothing is `top.g[0]`. | Reject, in `top.g[0]` and `top.g[1]` | Reject, `u[2]` and `u[3]` |
+| `g[1].u[1].z`, written outside `for (i = 1; i < 3; i++) begin : g child u[i-1:0](); end` | An index of a loop generate block names one iteration of it, and the array after it is the one that iteration declares (§23.6, §27.4). | Reject, `Unable to bind` in `top` | Reject, `Can't find definition of 'u[1]'` |
+| `top.g[1].u[1].z`, written inside the same loop | The path selects the iteration from inside the loop too; the array is not that of the iteration the name is written in. | Reject, `Unable to bind` in `top.g[1]` and in `top.g[2]` | Reject, `Can't find definition of 'u[1]'` |
+| `g[0].h[1].x`, with `for (j = 0; j < i + 1; j++) begin : h wire x; end` inside `g` | A loop within a loop: the inner one is read in the iteration of the outer one the path selects. | Reject, `Unable to bind` in `top` | Reject, `Can't find definition of 'x' in dotted signal: 'g__BRA__0__KET__.h__BRA__1__KET__.x'` |
+| `m.g[1].u[1].z`, with the loop in `mid #(parameter N = 2)` and `mid #(.N(3)) m()` | The path reaches the loop through another instance, whose parameters give the loop its iterations. | Reject | Reject, `Can't find definition of 'u[1]'` |
+
+They accept each of these, as the resolver does:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `u[1].z` and `u[I].z` with `child u[1:0]()` and `parameter I = 1` | The index is a constant expression that selects an element (§23.6). | Accept | Accept |
+| `c[0].z` and `c[2].z` with `child c[0:2]()` | A range counts from either bound. | Accept | Accept |
+| `g[0].z` with `child g[2]()` | A size counts from zero. | Accept | Accept |
+| `top.c[2].z` in `sub s()` under `top` | The index is compared wherever the hierarchy is entered from. | Accept | Accept |
+| `s[1].x` and `s[5].x` with the loop over 1, 3, 5; `d[1].x` and `d[2].x` with a loop counting down | The index values are those the genvar assumed (§27.4). | Accept | Accept |
+| `m.b[I].x` with `I = 1` in `top` and `b` in `m` looping over 0 and 1 | The index selects an iteration in the instance reached by the path (§23.6, §27.4). | Accept | Accept |
+| `u[i].z` inside the loop over `i` | Each iteration gives the index its own value (§27.4). | Accept | Accept |
+| `g[2].u[1].z` and `g[1].u[0].z` with the loop above, which declares `u[1:0]` in one iteration and `u[0:0]` in the other | Each index selects an element of the array the selected iteration declares (§23.6, §27.4). | Accept | Accept |
+| `top.g[2].u[1].z`, written inside the loop | The array is that of the iteration the path selects, whichever iteration the name is written in. | Accept | Accept |
+| `g[2].m.u[1].z`, with `holder #(.N(i)) m()` in the loop and `child u[N-1:0]()` in `holder` | A parameter that the iteration's instantiation overrides gives the array its extent in that iteration. | Accept | Accept |
+| `m.g[3].u[2].z` with the loop above in `mid #(.N(3))` | The instance the path reaches gives the loop its iterations and the array its extent. | Accept | Accept |
+
+Four programs stay out of those tables. An index that is not a constant
+expression, `u[r].z` with `int r`, is refused by both, Icarus Verilog with
+`Scope index expression is not constant: r` and Verilator 5.054 with
+`Expecting expression to be constant, but variable isn't const: 'r'`; the
+plan gives `r` no value, so the resolver does not compare the index. A
+`defparam` through an arrayed instance, `defparam u[2].P = 3;` with
+`u[1:0]()`, is a warning to Icarus Verilog 13.0, `warning: Scope of u[2].P
+not found.`, and `Unsupported: defparam with arrayed instance` to Verilator
+5.054; the resolver reports the index, as §23.6 requires. A multidimensional
+instance array, `child u[1:0][2:0]()` with `u[1][3].z`, is `sorry:
+Multi-dimensional arrays of instances are not yet supported` to Icarus
+Verilog 13.0 and refused by Verilator 5.054, `Can't find definition of
+'u[1][3]'`; the resolver's rule test covers it. An instance array named
+alone where a value is expected, `$display(u[1])`, is `Found definition of
+'u' as a CELL but expected a variable` to Verilator 5.054 and accepted by
+Icarus Verilog 13.0; whether an instance is a value is the type system's.
+
+For an interface array as the actual of an interface port, Icarus Verilog
+13.0 reads no interface port and Verilator 5.054 is the reference. It
+refuses `.ib(arr[2])` and `arr[2]` by position for `bus_a arr[2]()` with
+`Selection index out of range of interface array: 2 outside 1:0 (IEEE
+1800-2023 23.6)`, and accepts `.ib(a[1])` and `.ib(arr[1])`; the resolver
+agrees, which `interface_ports_agree_with_verilator` holds it to.
+
+An index of an array of interface ports is an instance select of the same
+rule: its legal index values are those of the dimension the port declares,
+in each instance that reads the name, whether the port is generic or
+declares its interface. Verilator 5.054 compares it too, and the same test
+holds the resolver to its verdicts. It refuses `p[2].x` in
+`leaf(interface p[2])`, `p[3].x` in `leaf(interface p[0:2])`, each index of
+`p[2][0].x` and `p[1][3].x` in `leaf(interface p[2][3])`, the same index
+through an instance, `u.p[2].x` in `top`, an element named as the actual of
+a port, `leaf u(.b(q[2]))` in `mid(interface q[2])`, and one instance of a
+port array whose size is a parameter overridden to 2 in `top.m1` and to 3
+in `top.m2`; each with `Selection index out of range of interface array`,
+`2 outside 1:0` or `3 outside 2:0`, citing `IEEE 1800-2023 23.6`. For a
+port that declares its interface it refuses `p[2].x` in `leaf(bus p[2])`
+with `Can't find definition of 'p[2]'`, as it refuses an index of an
+instance array. It accepts `p[0].x` and `p[1].x`. Inside a generate loop it
+reports each iteration whose index selects nothing; the resolver reports the
+first. Three programs are no probe for it: two instances of one element,
+with the same parameters, whose array of generic ports is connected to
+interfaces of one type make it report `Internal Error: Not every generic
+interface implicit param is used`; an interface port array with an unsized
+dimension, `interface p[]`, it refuses to read, `Interface port 'p' is not
+an interface VAR`, which the resolver reports too (A.2.5), and
+`interface_ports_agree_with_verilator` holds it to; and an upward reference to
+the port array of an enclosing instance it does not read, `Can't find
+definition of scope/variable: 'q'`.
+
+An index of a loop generate block names one iteration of it, and an array
+of interface ports after it is what that iteration declares (§23.6, §27.4).
+With `module leaf #(parameter W = 1) (interface p[W]);` and
+`for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end`,
+one `m` has `p[1]` and the other `p[2]`. Verilator 5.054 refuses
+`g[1].m.p[1].x` with `Selection index out of range of interface array: 1
+outside 0:0 (IEEE 1800-2023 23.6)` and accepts `g[2].m.p[1].x`; the
+resolver agrees, which `interface_ports_agree_with_verilator` holds it to.
+
+Both the resolver and Verilator 5.054 accept forwarding `q[1]` or
+`q[1].mp` from `bus q[2][3]` to a three-element interface port. Both
+report index 2 as out of bounds in those forms. For the hierarchical
+actual `m.q[i]`, Verilator reports an array-rank mismatch at both indices.
+The rule test checks that the resolver accepts `m.q[1]` and diagnoses
+`m.q[2]` at its index. Both tools diagnose an out-of-bounds index on the
+known dimension of `p[2][pk::N]` and `p[pk::N][2]`.
+
+The resolver and Verilator 5.054 accept ANSI and non-ANSI `bus.m p`
+ports when a wildcard import offers a same-named package variable. The
+port names the interface, so a later local declaration of `bus` is legal.
+
+## Class probes against the pinned simulators
+
+The resolver and Verilator 5.054 agree on three probes for methods defined
+outside their class (§8.24). Verilator runs with
+`--lint-only --timing -Wno-fatal --top-module top`.
+
+| Probe | Verilator 5.054 |
+|---|---|
+| `class C; extern function int m(int i); endclass` with `function int C::m(int i); return i * 2; endfunction` | Accept, with an `IMPLICITSTATIC` warning for the local variable in the testbench |
+| `function int C::none()` with an extern prototype for `m` | Reject, `extern not found that declares 'none'` and `Definition not found for extern prototype 'm'` |
+| A second body `function int C::m()` for a method already defined in the class | Reject, `Duplicate declaration of function: 'm'`, `extern not found that declares 'm'` and `Duplicate declaration of member name: 'm'` |
+
+Icarus Verilog 13.0 reports `sorry: External methods are not yet supported`
+for the two probes with an extern prototype and a syntax error for the
+second body. `out_of_block_methods_agree_with_verilator` checks the
+resolver's and Verilator's verdicts and the main rejection diagnostics.
+
+Verilator 5.054 also accepts definitions that change an input to an output,
+change a default from `1` to `2`, or add a default absent from the prototype.
+The resolver diagnoses each mismatch under §8.24. Both accept a definition
+that omits a prototype default. Icarus reports unsupported external methods
+on all four programs.
+
+Verilator 5.054 and the resolver accept equivalent escaped and plain formal
+names. With the same default `V` written in a prototype and its definition,
+Verilator accepts a later module variable that changes the definition's
+binding from the compilation-unit parameter. The resolver reports the
+mismatch under §8.24. Icarus Verilog 13.0 reports unsupported external
+methods for that probe.
+
+Verilator 5.054 and the resolver agree on a method of a nested class
+defined in the scope that declares the class (§8.23, §8.24) and on a type
+written in the scope of the class in the header of a definition.
+`out_of_block_methods_agree_with_verilator` holds both to these verdicts.
+
+| Probe | Verilator 5.054 |
+|---|---|
+| `class C; static int q = 1; class D; int r = 2; extern function int m(); endclass` with `function int D::m(); return q + r; endfunction endclass` | Accept |
+| The same class and body inside the module that declares the class | Accept |
+| `static int q` of the outer class read by name in a method of the nested class | Accept |
+| `int q` of the outer class read through a handle, `outer.q`, in a method of the nested class | Accept |
+| `function int C::E::m()` where `C` declares no class `E` | Reject, `Package/class for 'External definition :: reference' not found: 'E'` |
+| `function int D::m()` where `D` declares no method `m` | Reject, `extern not found that declares 'm'` |
+| A second body `function int D::m()` for a method with its body in `D` | Reject, `Duplicate declaration of function: 'm'` |
+| `function int C::D::m()` in another module than the one that declares `C` | Reject, `Package/class for 'External definition :: reference' not found: 'C'` |
+| `function int C::D::m()` before the class | Reject, `Package/class for 'External definition :: reference' not found: 'C'` |
+| `class C; typedef int T; extern function T f(int i); endclass` with `function C::T C::f(int i)` | Accept |
+| `function int C::f(C::T x)` for a prototype `f(T x)` | Accept |
+| `function C::T C::f()` where `C` declares no `T` | Reject, `Can't find typedef/interface: 'T'` |
+
+Verilator 5.054 and the resolver disagree in four places, where the resolver
+follows IEEE 1800-2017 and `nested_class_disagreements_with_verilator_follow_the_standard`
+records each:
+
+| Probe | Verilator 5.054 | Resolver and clause |
+|---|---|---|
+| `function int C::D::m()` after both classes, and the same inside the module that declares them | Accept | Reject at the definition: the definition of `D::m` is in the scope that declares `D`, and these are outside it (§8.24). |
+| `int q` of the outer class read by name, `return q;`, in a method of the nested class | Accept under `--lint-only`; building it with `--binary` fails on the access to a non-static member | Reject at the name: the nested class has no handle to an instance of the outer class (§8.23). |
+| `function T C::g(int i)` with `typedef int T;` in `C` | Accept | Reject at `T`: the type before the name is read in the scope of the declaration, so it is `C::T` (§8.24). |
+| `function T D::m()` with `typedef int T;` in the nested class `D` | Accept | Reject at `T`, as above (§8.24). |
+
+The resolver reads the type of an argument in the class, as it reads the
+names of the body, and so does Verilator 5.054. For a type of a nested class
+written in its scope, `function C::D::T C::D::m();` with `typedef int T;` in
+`D`, Verilator 5.054 reports an internal fault, so that form is no
+differential probe; the resolver reads it, which
+`a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class`
+covers with `D::U D::m()` alone.
+
+Icarus Verilog 13.0 reads none of these programs: a nested class is
+`Invalid class item` and a syntax error to it, and an external method is
+unsupported.
+
+## Checker probes against the pinned simulators
+
+Icarus Verilog 13.0 reads no checker: `checker c; endchecker` is a syntax
+error to it, so Verilator 5.054 is the one reference for them. It ran with
+`--lint-only --timing -Wno-fatal --top-module top`, and
+`iapyx/tests/name_resolution_differential.rs` runs each program through name
+resolution, Icarus Verilog and Verilator.
+
+IEEE 1800-2017 §17.2, p. 486, says that when the direction is omitted,
+"the direction of the previous argument shall be inferred." The first
+formal defaults to `input`. When both direction and type are omitted, the
+first formal is `input untyped`, and for later formals "the type of the
+previous formal argument is inferred" under §16.8 and §16.12. A formal with
+an explicit direction requires a type. [IEEE 1800-2017 §17.2](https://ieeexplore.ieee.org/document/8299595)
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `checker c(logic a, b)` instantiated as `c ck(x, y)`, `c ck(.b(y), .a(x))`, `c ck(.a, .b)` and `c ck(.*)` | The formals of a checker's instance are connected as a module's ports are (§17.3, §23.3.2). | Accept |
+| `c ck(x)` and `c ck(x, )` for a checker with two formals | Fewer connections than formals leave the rest unconnected, and a blank one is a connection (§23.3.2.1). | Accept, `PINMISSING` |
+| `checker c(input logic a, output bit f)` with `assign f = a;`, instantiated as `c ck(x)` | The explicitly declared output formal is left unconnected (§17.2, §17.3). | Accept, `PINMISSING` |
+| `checker c(pair_t p, pair_t q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | Both formals explicitly declare `pair_t` (§17.2). | Accept |
+| `checker c(input logic a, output bit f, output bit g)` assigning to `f` and `g` | Both assigned formals are explicitly outputs (§17.2). | Accept |
+| A checker declaring `default clocking @clock`, a function and a property, with `assert property (@clock a \|-> f(a))` | A clocking event, a function and a property declared in a checker are its names, and the assertion reads them there (§17.2). | Accept |
+| A checker of the compilation unit reading a variable of the compilation unit | A name used in a checker is resolved in the scope the checker is declared in (§17.2). | Accept |
+| `checker c(logic a, b)` reading `q` | A name no scope declares is reported where it is used. | Reject, `Can't find definition of variable: 'q'` |
+| `c ck(.a(x), .nosuch(y))` | A named connection binds a formal the checker declares. | Reject, `Pin not found: 'nosuch'` |
+| `c ck(x, y, x)` | An ordered connection past the last formal has no formal to connect to (§23.3.2.1). | Reject, `Pin not found: '__pinNumber3'` |
+| `c ck(.a(x), y)` | Positional and named connections are not mixed in one instantiation (§23.3.2). | Reject, `Mixing positional and .*/named instantiation connection` |
+| `c ck(.a(x), .a(y))` | A formal is connected once. | Reject, `Duplicate pin connection: 'a'` |
+| `c ck(.*)` in a module that declares neither `a` nor `b` | `.*` binds each formal to the name in the instantiating scope (§23.3.2.4). | Reject, `Can't find definition of variable: 'a'` |
+| `nosuch ck(x, y)` | The instantiation names a checker. | Reject, `Cannot find file containing module: 'nosuch'` |
+
+On these Verilator differs from IEEE 1800-2017, and the resolver follows the
+standard:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `initial $display(ck.v)` for an instance `ck` of a checker that declares `v` | "Hierarchical references into checkers ... shall not be permitted" (§23.6). | Accept |
+| `initial $display(u.q)` in a checker of the compilation unit, instantiated in `top`, which declares `leaf u()` | "Variables used in a checker that are neither formal arguments to the checker nor internal variables of the checker are resolved according to the scoping rules from the scope in which the checker is declared" (§17.2). The compilation unit has no enclosing instance, so the upward name finds none (§23.8). | Accept |
+| `checker c(pair_t p, q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | `q` inherits `pair_t` from `p`, so `q.lo` resolves to the struct member (§17.2). | Rejects `q.lo` because it gives `q` type `logic`. |
+| `checker c(input logic a, output bit f, g)` assigning to `f` and `g` | `g` inherits the `output` direction and `bit` type from `f`, so assigning to it is permitted (§17.2). The direction rule test checks `g`'s port symbol directly. | Rejects the assignment to `g` with `ASSIGNIN` because it treats `g` as an input. |
+
+Verilator 5.054 also refuses a checker declared below the compilation unit
+with `Unsupported: 'checker' below unit-level`, so a checker declared in a
+module, an interface, a program, a checker or a package has a rule test only. A module instantiated
+in a checker, `checker c(logic a); child u(); endchecker`, and a checker
+instantiated in procedural code, `initial begin c ck(x, y); end`, are a
+syntax error to it: the standard refuses the first (§17.2) and permits the
+second (§17.3), which the parser does not read as an instantiation yet. A
+default on a formal is `Unsupported: checker port variable default value`
+to it. A connection by position whose actual is an event expression,
+`c ck(x, posedge clk)`, is a syntax error to it and to the parser, which
+reads an expression there; the standard takes a `property_actual_arg`
+(A.2.10).
+
+Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a class
+declared with a static lifetime (§6.21), and each accepts a static method, a
+static task and an `automatic` lifetime. The resolver reports the lifetime
+where it is written. `static_members_match_the_references_or_the_standard`
+holds each of the three to these verdicts.
+
+| Probe | Verilator 5.054 | Icarus Verilog 13.0 | Resolver |
+|---|---|---|---|
+| `function static int g();` in a class | Reject, `Class function/task cannot be static lifetime ('function static')` | Reject, `Lifetime of method ... must not be static` | Reject at `static` after `function` (§6.21) |
+| `task static g();` in a class | Reject, `Class function/task cannot be static lifetime ('task static')` | Reject, `Lifetime of method ... must not be static` | Reject at `static` after `task` (§6.21) |
+| `static function int g();`, `static task g();` and `function automatic int g();` | Accept | Accept | Accept |
+
+A nested class can read a static member of its outer class by name (§8.23).
+In `const static int q`, the constant property carries the class-item
+qualifier `static` (A.1.9, §8.9). In `var static int q`, `static` is the
+lifetime of the variable (A.2.1.1, §6.21), so the read requires an object.
+Icarus Verilog 13.0 reports `Invalid class item` for each nested class.
+The table records how Verilator 5.054 and the resolver handle each bare name.
+
+| Probe | Verilator 5.054 | Resolver and clause |
+|---|---|---|
+| `static function int g();`, called | Accept | Accept |
+| `function int g();`, called | Reject, `Cannot call non-static member function 'g' without object` | Reject at the call (§8.23) |
+| `const static int q = 1;` | Accept | Accept (§8.9, A.1.9) |
+| `var static int q = 1;` | Accept under `--lint-only` and under `--binary` | Reject at the name: `static` after `var` is the lifetime (A.2.1.1), so `q` is not a static property (§8.23) |
+| `function static int g();`, called | Reject at the declaration, `Class function/task cannot be static lifetime` | Reject at the lifetime (§6.21) and at the call (§8.23) |
+
+## Bind probes against the pinned simulators
+
+Icarus Verilog 13.0 reads no `bind`: `bind top sub s();` is a syntax error
+to it, so Verilator 5.054 is the one reference for them. It ran with
+`--lint-only --timing -Wno-fatal --top-module top`, and
+`iapyx/tests/name_resolution_differential.rs` runs each program through name
+resolution, Icarus Verilog and Verilator.
+
+IEEE 1800-2017 §23.11 has two forms of the directive. In the first,
+`bind_target_scope` "shall be a module or an interface" and, without a list
+of target instances, "the bind_instantiation is inserted into all instances
+of the specified target scope, designwide." Its names are read from the
+target: "All actual ports and parameters in the bind_instantiation refer to
+objects from the viewpoint of the bind_target_instance", the instance is as
+at "the very end of the target scope", "Wildcard import candidates that
+have been imported into the scope are visible, but a bind statement cannot
+cause the import of a wildcard candidate", and "Declarations present or
+imported into $unit are not visible in the bind statement." It "shall be an
+error for a bind_instantiation to introduce an instance name that clashes
+with another name in the module name space of the target scope", and "It
+shall be an error for a bind statement to bind a bind_instantiation
+underneath the scope of another bind_instantiation." By Syntax 23-9 a bind
+into an interface takes an interface or a checker instantiation, and by
+A.1.1 and A.1.4 the directive is an item of a module, of an interface and
+of the compilation unit. [IEEE 1800-2017 §23.11](https://ieeexplore.ieee.org/document/8299595)
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `bind cpu fpu_props fpu_rules_1(a, b, c)` for a program `fpu_props` and a module `cpu` declaring `a`, `b` and `c` | The instance is declared in every instance of the target scope, and its connections are read there (§23.11). | Accept |
+| `bind cpu sub s(a.m)` where `a` is a struct in `cpu` and an `int` in the module the directive is written in | An actual is read from the viewpoint of the target. | Accept |
+| `bind cpu sub s(a.m)` where `a` is an `int` in `cpu` and a struct in the module the directive is written in | The declaration of the scope of the directive is not seen. | Reject, `Member call on object 'VARREF 'a'' which is a 'BASICDTYPE 'int''` |
+| `bind cpu sub s(top.z)` read in `top.c`, where `top` declares `z`, and where it does not | A hierarchical actual is read from the target, in each instance of it (§23.6, §23.8). | Accept; reject, `Can't find definition of 'z' in dotted variable/method: 'top.z'` |
+| `bind cpu sub #(.W(P)) s(V)` reading a parameter of `cpu` and a name its wildcard import exports | The parameters and the wildcard imports of the target are read there. | Accept |
+| A checker and an interface bound into every instance of their target | A checker is bound as it is instantiated (§17.3); an interface is bound an interface (Syntax 23-9). | Accept |
+| `bind cpu sub s1(a), s2(a)`, and the directive written before its target and before the instantiated element, or in a module | The order of declarations does not apply to the target name; the directive can be in a module. | Accept |
+| `bind cpu sub s(.y(a))`, `s(a, a)`, `s(a, .y(a))` and `sub #(.Z(1))` | The connections are checked as those of any instantiation (§23.3.2, §23.10). | Reject, `Pin not found: 'y'`, `'__pinNumber2'`, `Mixing positional and .*/named instantiation connection` and `Parameter not found: 'Z'` |
+| `bind cpu nosuch s(a)` | The instantiation names an element. | Reject, `Cannot find file containing module: 'nosuch'` |
+| An instance name that clashes with a variable of the target, and one two directives introduce | An instance name shall not clash with another name in the module name space of the target (§23.11). | Reject, `Instance has the same name as variable: 's'` and `Duplicate declaration of instance: 's'` |
+| `bind cpu1 fpu_props fpu_rules_1(a, b, c)` written in `top`, which instantiates `cpu` as `cpu1` and `cpu2` | The second form names the instance its name resolves to, and binds into that one (§23.11). | Accept |
+| A checker bound into one instance of the target of the directive | A checker is bound as it is instantiated (§17.3), into the instance named. | Accept |
+
+On these Verilator differs from IEEE 1800-2017, and the resolver follows the
+standard:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `bind cpu sub s(q)` where `$unit` declares `q` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
+| `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
+| `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
+| `bind bus sub s(a)` binding a module into an interface `bus` | The instantiation shall be an interface or a checker instantiation (Syntax 23-9). | Accept |
+| `bind cpu: c1, c2 sub s(a);` | "If a bind_target_instance_list is present, the bind_instantiation is only inserted into the specified instances of the target scope" (§23.11). | Reject, `Unsupported: Bind with instance list` |
+| `bind $root.top.c1 sub s(a);` | A target instance is a `hierarchical_identifier constant_bit_select` (Syntax 23-9), read as any hierarchical name is. | Reject, `syntax error` |
+| `bind c9 sub s(a)` and `bind q sub s(a)` for a variable `q`, written in `top` | "A bind target instance shall be an instance of a module or an interface" (§23.11). | Accept |
+| `bind c1 sub s(q)` where `q` is declared in `top` and not in `cpu` | "All actual ports and parameters in the bind_instantiation refer to objects from the viewpoint of the bind_target_instance" (§23.11). | Accept |
+| `bind c1 sub s(a)` where `cpu` declares `s`, and `bind c1 sub s(.y(a))` | The name space of the target and the connections of the instantiation are checked as for any target (§23.11, §23.3.2). | Accept |
+
+Verilator 5.054 reads nothing of a directive that names its target by an
+instance. The second form with a simple name, `bind cpu1 sub s(a)`, it
+accepts and says nothing of, so it agrees with the two programs above only
+in accepting them; the names of the instantiation are not read. It refuses
+a list of target instances with `Unsupported: Bind with instance list`,
+and a hierarchical identifier, `$root` or an index as a target instance
+with a syntax error, and a directive in a program, in a package, in a
+generate region or in procedural code with a syntax error. Icarus Verilog
+13.0 refuses every program with a `bind` with a syntax error. Those have
+rule tests only.
+
+## Covergroup probes against the pinned simulators
+
+Icarus Verilog 13.0 reads no covergroup: `covergroup cg; endgroup` is a
+syntax error to it, so Verilator 5.054 is the one reference for them. It
+ran with `--lint-only --timing -Wno-fatal --top-module top`, and
+`iapyx/tests/name_resolution_differential.rs` runs each program through
+name resolution, Icarus Verilog and Verilator. A `COVERIGN` warning of
+Verilator's is not a refusal under those flags, so a program it only warns
+about counts as one it elaborates.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| A covergroup with formals, a clocking event, options and a coverpoint with bins | The formals are its names and the event, the options and the bins are read in the covergroup (§19.3, §19.5.1). | Accept |
+| A cross of two coverpoints with `binsof`, `with` filters, `matches` and `ignore_bins` | A cross lists coverpoints of its covergroup; `binsof` names one of them or a bin of one; `item` is the candidate value (§19.6.1, §19.5.1.1). | Accept |
+| `xr: cross x, py;` before `py: coverpoint y;`, `x` a variable | A cross reads the coverpoints of the whole covergroup and makes one for a variable (§19.6). | Accept, `COVERIGN` |
+| `covergroup cg(int a);` with `a: coverpoint a;` | A coverpoint's label and a formal are in two name spaces (§19.5). | Accept |
+| A covergroup embedded in a class, reading `m_x`, `this.m_y` and `@m_z` | It declares an instance variable and reads the class (§19.4, §8.11). | Accept |
+| A covergroup in a package and one in a checker | A covergroup is declared in either and reads the scope it is in (§19.3, §17.6). | Accept |
+| `c.sample()`, `c.set_inst_name("n")`, `c.start()`, `c.stop()`, `c.get_coverage()`, `c.cp.get_inst_coverage()`, `c.option.comment`, `cg::type_option.comment` | The methods of Table 19-5, and the options (§19.7.1). | Accept |
+| `cp: coverpoint b;` with `b` declared nowhere | A name no scope declares is reported where it is used. | Reject, `Can't find definition of variable: 'b'` |
+| `bins lo = {x};` with `x` declared nowhere | The same, in a bins expression. | Reject, `Can't find definition of variable: 'x'` |
+| `X: cross a, b { bins one = binsof(c); }` with a coverpoint `c` | `binsof` names a coverpoint the cross lists (§19.6.1). | Reject, `binsof coverpoint 'c' is not an item of cross 'X'` |
+| `binsof(a.nosuch)` | Or a bin that coverpoint declares. | Reject, `Cannot find bin 'nosuch' in coverpoint 'a'` |
+| `a: coverpoint x; a: coverpoint y;` | A coverpoint declared twice is reported at the second. | Reject, `Duplicate declaration of member name` |
+| `bins f[] = cp with (...)` in another coverpoint | A bin's selection names its own coverpoint (§19.5.1.1). | Reject, `A bin 'with' filter may name only its own coverpoint` |
+| `covergroup cg(output int a);` | An `output` is illegal as a formal argument (§19.3). | Reject, `Covergroup formal arguments cannot be output or inout` |
+| `covergroup C1 (int v) with function sample (int v, bit b);` | The two lists are one lexical scope (§19.8.1). | Reject, `Duplicate declaration of signal: 'v'` |
+| `option.foo = 1;` | `option` has the members of §19.10. | Reject, `Unknown coverage option name 'option.foo'` |
+| `with (itm % 3 == 0)` | The candidate value is `item` (§19.5.1.1). | Reject, `Can't find definition of variable: 'itm'` |
+| `c.zz.option.weight = 2;` | A covergroup instance has its coverage items (§19.5). | Reject, `Member 'zz' not found in covergroup 'cg'` |
+
+On these Verilator differs from IEEE 1800-2017, and the resolver follows the
+standard:
+
+| Probe | IEEE 1800-2017 | Verilator 5.054 |
+|---|---|---|
+| `option.weight = 1; option.weight = 2;` in one covergroup | "Specifying a value for the same option more than once within the same covergroup definition shall be an error" (§19.7). | Accept |
+| `$display(c.r)` for a formal `r` of the covergroup of `c` | "The formal arguments of a covergroup cannot be accessed using a hierarchical name" (§19.3). | Accept |
+| `xr: cross p1, p2;` where `p1` is a coverpoint of another covergroup | "Cross coverage is allowed only between coverage points defined within the same coverage group" (§19.6). | Accept, `COVERIGN` |
+| `xr: cross cp, nowhere;` | A cross item is a coverpoint or a variable (§19.6). | Accept, `COVERIGN` |
+| `option.name` in a coverpoint | `name` is an option of a covergroup (Table 19-2). | Accept, `COVERIGN` |
+| `w = cg::cp::get_coverage();` and `cg::cp::type_option.weight = 3;` | A coverpoint is named after `::` through a covergroup type (§19.5, §19.6, §19.8). | Reject, `Package/class for ':: reference' not found: 'cp'` |
+| `c.cp.option.weight = 2;` | "g1.a.option.weight = 3; // Set weight for coverpoint "a" of instance g1" (§19.7.1). | Reject, `Unsupported: 'option' of coverpoint or cross 'cp'` |
+
+What the probes found, for the next increment: Verilator 5.054 reports
+`Internal Error` for the example of §19.5.1 whose bins take the bounds from
+non-ref arguments, `bins good = { [low : high] };`, so that program is no
+probe, and refuses `bins lo = {[0:lim]};` for a formal `lim` with
+`Non-constant expression in bin range`, which needs the type system. It
+refuses a member that is the coverpoint a cross makes for a variable,
+`c.x` after `xr: cross x, py`, `Member 'x' not found in covergroup 'cg'`,
+where §19.6 names that coverpoint after the variable; the resolver's rule
+tests cover that. The parser does not read a function
+in a cross body, a transition set whose item is a list of ranges or
+`intersect` inside parentheses, each of which the standard's examples use;
+those have rule tests only once they parse.
+
+## Configuration probes against the pinned simulators
+
+Neither reference is an oracle for what a configuration names. Icarus
+Verilog 13.0 skips one, `sorry: config declarations are not supported and
+will be skipped`, and accepts the program. Verilator 5.054 reads one and
+says nothing of the cells, the libraries and the instance paths it names,
+but for the first name of an instance path. It ran with
+`--lint-only --timing -Wno-fatal --top-module top`, and
+`iapyx/tests/name_resolution_differential.rs` runs each program through
+name resolution, Icarus Verilog and Verilator. Verilator reports
+`Internal Error` for `instance top use child;`, which selects the top-level
+instance itself, so that program is no probe.
+
+The references agree with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `design work.top;`, a default liblist, two instance clauses and a cell clause | The cells are read in `work`, the library that contains the configuration (§33.3.1, §33.4.1.1). | Accept | Accept |
+| `config top; design top;` with `module top` | A configuration may share its name with a module (§33.2.1). | Accept | Accept |
+| A second `design` statement | "There shall be one and only one design statement" (§33.4.1.1). | Reject, `syntax error` | Reject, `syntax error, unexpected design` |
+| `default liblist work;` before `design top;` | "The design statement shall appear before any config rule statements in the config" (§33.4.1.1). | Reject, `syntax error` | Reject, `syntax error, unexpected default, expecting design` |
+| `instance top.*.a liblist work;` | The instance name is a path of instance identifiers (A.1.5). | Reject, `syntax error` | Reject, `syntax error, unexpected .*` |
+| `instance nosuchtop.a liblist work;` | An instance clause starts at a top-level cell of the design statement (§33.4.1.3). | Accept | Reject, `Can't find top-level module for instance path: 'nosuchtop.a'` |
+| `instance top.a use top:config;` with `top` a module | `:config` names a configuration (§33.4.1.6). | Accept | Reject, `Unsupported: hierarchical config rule` |
+| `endconfig : cfg` | The label after `endconfig` is the name of the configuration (A.1.5). | Reject, `syntax error` | Accept |
+| `endconfig : other` | The label after `endconfig` is the name of the configuration (A.1.5). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 'cfg'` |
+
+On these the references differ from IEEE 1800-2017, and the resolver
+follows the standard:
+
+| Probe | IEEE 1800-2017 | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `design nosuchtop;`, and `cell nosuch liblist work;` | A cell is a design element the compilation declares (§33.2.1). | Accept | Accept |
+| `design other;` with `other` a configuration | "The cell or cells identified cannot be configurations themselves" (§33.4.1.1). | Accept | Accept |
+| `design pk;` with `pk` a package | The design statement names the top-level modules of the design (§33.4.1.1). | Accept | Accept |
+| `cell other liblist work;` with `other` a configuration | A cell clause selects instances of a module, a primitive, an interface or a program (§33.4.1.4). | Accept | Accept |
+| `cell lib1.top liblist work;` | "It is an error if a library name is included in a cell selection clause and the corresponding expansion clause is a library list expansion clause" (§33.4.1.4). | Accept | Accept |
+| Two `default liblist work;` clauses | "There cannot be more than one default clause that specifies the expansion clause" (§33.4.1.2). | Accept | Accept |
+| `instance top.w liblist work;` with `w` a net, and `instance top.nosuch liblist work;` | The instance name is a hierarchical name of instances (§33.4.1.3, A.1.5). | Accept | Accept |
+| `instance top.a use rtlLib.child;` | A library another name than `work` names, and iapyx reads no library map file (§33.3.1). | Accept | Accept |
+| `design top, child;` | "Multiple top-level modules can be listed in the design statement" (§33.4.1.1). | Reject, `syntax error` | Reject, `syntax error, unexpected ','` |
+| `instance top.a use work.other:config;` with `other` a configuration | An instance is bound to the design hierarchy a configuration specifies (§33.4.2). | Accept | Reject, `Unsupported: hierarchical config rule` |
+| `localparam P = 4;` before `design top;`, read in `instance top.a use child.W(P);` | A configuration declares local parameters before its design statement, which the parameter overrides of its use clauses read (§33.4.3, A.1.5). | Reject, `syntax error` | Reject, `Unsupported: config localparam declaration` |
+| `design top; localparam P = 4;` | The local parameters of a configuration come before its design statement (A.1.5). | Reject, `syntax error` | Reject, `syntax error, unexpected localparam, expecting cell or default or endconfig or instance` |
+| `instance top.a use child.W(4);` | A use clause overrides a parameter of the cell it binds to (§33.4.3, A.1.5). | Reject, `syntax error` | Reject, `syntax error, unexpected '('` |
+| `instance top.a use child.NOSUCH(4);` and `instance top.a use child.L(4);` with `L` a local parameter of `child` | Each override names a parameter of the cell, and a local parameter cannot be overridden. | Reject, `syntax error` | Reject, `syntax error, unexpected '('` |
+
+What the probes found: neither reference reads a parameter override of a
+use clause, and neither does anything with a local parameter of a
+configuration: Verilator 5.054 refuses one before the design statement as
+unsupported and one after it at syntax, as the grammar places them before
+it, and Icarus Verilog refuses both at syntax. A configuration does not
+change what elaborates: a design statement names no top for elaboration
+and no liblist or use clause reaches an instance.
+
+## How the table is kept true
+
+- A rule that becomes done adds its test to the table in the same change;
+  a rule that starts to be resolved moves out of the `not started` rows.
+- The package probes use both versions in `tools/oracle/pins.toml`.
+  Other simulator observations in this table identify the version probed.
+- `iapyx/tests/name_resolution_differential.rs` runs programs the pinned
+  references accept, and programs they refuse, through name resolution and
+  through both simulators in the `pinned-oracles` job of
+  `.github/workflows/oracles.yml`. The upward references of the §23.8 rows,
+  the accepted programs of the declaration-order probes, the ordered
+  connection probes and the instance select probes are checked against
+  both, and so is the static lifetime of a class method among the class
+  probes; the interface port probes, the nested-class probes among the
+  class probes, the checker probes and the covergroup probes are checked
+  against Verilator alone, as Icarus Verilog reads no interface port, no
+  nested class, no checker, no covergroup and no `bind`; the configuration
+  probes are checked against both for the verdict alone, as Icarus Verilog
+  reads no configuration and Verilator reads none of what one names but the
+  first name of an instance path; the other rules
+  rest on the standard and on the probes.

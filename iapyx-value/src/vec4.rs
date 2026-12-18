@@ -8,6 +8,7 @@ use core::fmt;
 use core::fmt::Write;
 
 use crate::bit::Bit;
+use crate::width::Sign;
 
 /// Number of 64-bit lanes needed for `width` bits.
 #[must_use]
@@ -170,6 +171,68 @@ impl Vec4 {
         let mut out = Vec4 { width, words };
         out.canonicalize();
         out
+    }
+
+    /// A real converted to an integral value `width` bits wide: rounded to
+    /// the nearest integer, away from zero at a half (IEEE 1364-2005
+    /// §4.8.2), then written in two's complement, which extends a negative
+    /// value with ones and keeps the low `width` bits (§5.4.1). The integer
+    /// is taken from the real's own bits, so it is exact at every width and
+    /// is never cut off at 128 bits; the reference simulators convert a
+    /// real without that limit too. A NaN or an infinity is no integer:
+    /// every bit is `x`, or `0` when `two_state` is true, as a two-state
+    /// type holds no `x` (IEEE 1800-2017 §6.11.2).
+    #[must_use]
+    pub fn from_real(width: u32, real: f64, two_state: bool) -> Vec4 {
+        if !real.is_finite() {
+            return if two_state {
+                Vec4::zero(width)
+            } else {
+                Vec4::unknown(width)
+            };
+        }
+        // The nearest integer to the magnitude, as a 53-bit significand
+        // times a power of two. A magnitude of 2^53 or more is an integer
+        // already, its significand times `2^(biased - 1075)`. Below that the
+        // low `1075 - biased` bits of the significand are a fraction: they
+        // are dropped, and a half of them or more rounds the rest away from
+        // zero; more than 53 of them is a magnitude below a half, which is 0.
+        let bits = real.to_bits();
+        let biased = (bits >> 52) & 0x7ff;
+        let (significand, shift) = if biased >= 1075 {
+            (
+                (1u64 << 52) | (bits & ((1u64 << 52) - 1)),
+                usize::try_from(biased - 1075).expect("at most 972"),
+            )
+        } else {
+            match usize::try_from(1075 - biased).expect("at most 1074") {
+                dropped @ 1..=53 => {
+                    let fraction = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+                    let half = 1u64 << (dropped - 1);
+                    (
+                        (fraction >> dropped) + u64::from(fraction & (half * 2 - 1) >= half),
+                        0,
+                    )
+                }
+                _ => (0, 0),
+            }
+        };
+        let mut limbs = alloc::vec![0u64; lanes_for(width)];
+        let (whole, part) = (shift / 64, shift % 64);
+        if let Some(limb) = limbs.get_mut(whole) {
+            *limb = significand << part;
+        }
+        if part != 0 {
+            if let Some(limb) = limbs.get_mut(whole + 1) {
+                *limb = significand >> (64 - part);
+            }
+        }
+        let bits = Vec4::from_value(width, &limbs);
+        if real < 0.0 {
+            bits.neg(width, Sign::Unsigned)
+        } else {
+            bits
+        }
     }
 
     /// Parse a binary literal such as `1010_1x0Z`; digits are most significant
@@ -360,6 +423,7 @@ pub fn to_binary_string(value: &Vec4) -> String {
 mod tests {
     use super::{lanes_for, tail_mask, ParseError, Vec4};
     use crate::bit::Bit;
+    use crate::width::Sign;
     use alloc::format;
     use alloc::string::ToString;
 
@@ -414,5 +478,48 @@ mod tests {
         assert!(Vec4::zero(9).is_zero());
         assert!(!Vec4::ones(9).is_zero());
         assert!(Vec4::ones(9).is_two_state());
+    }
+
+    #[test]
+    fn reals_round_and_take_two_s_complement_at_every_width() {
+        // Expected values are checked against Icarus Verilog 13.0 and
+        // Verilator 5.054 (`%h` for a parameter of the same width).
+        assert_eq!(Vec4::from_real(8, -2.5, false).to_string(), "11111101");
+        assert_eq!(Vec4::from_real(16, 2.5, false).to_u64(), Some(3));
+        assert_eq!(Vec4::from_real(16, -0.5, false).to_u64(), Some(0xFFFF));
+        assert_eq!(Vec4::from_real(8, -0.0, false), Vec4::zero(8));
+        // -2.5 is -3, extended with ones above bit 127 as below it.
+        assert_eq!(
+            Vec4::from_real(200, -2.5, false).to_string(),
+            format!("{}01", "1".repeat(198))
+        );
+        // 2^128 keeps its bit in 200 bits and loses it in 128.
+        assert_eq!(
+            Vec4::from_real(200, 2f64.powi(128), false).to_string(),
+            format!("{}1{}", "0".repeat(71), "0".repeat(128))
+        );
+        assert_eq!(Vec4::from_real(128, 2f64.powi(128), false), Vec4::zero(128));
+        // An odd integer from 2^52 up is itself: a half added to it does not
+        // fit the double, and would round it up to the next even integer.
+        assert_eq!(
+            Vec4::from_real(64, 4_503_599_627_370_497.0, false).to_u64(),
+            Some(1 << 52 | 1)
+        );
+        assert_eq!(
+            Vec4::from_real(64, 9_007_199_254_740_991.0, false).to_u64(),
+            Some((1 << 53) - 1)
+        );
+        // A negative real is the negation of its magnitude in the width.
+        let large = Vec4::from_real(200, 1e40, false);
+        assert_eq!(
+            Vec4::from_real(200, -1e40, false),
+            large.neg(200, Sign::Unsigned)
+        );
+        // A NaN or an infinity is no integer.
+        for real in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(Vec4::from_real(200, real, false), Vec4::unknown(200));
+            assert_eq!(Vec4::from_real(200, real, true), Vec4::zero(200));
+        }
+        assert_eq!(Vec4::from_real(0, -2.5, false).width(), 0);
     }
 }

@@ -3,15 +3,18 @@
 //! Every type here is a thin wrapper that casts a [`SyntaxNode`] of one
 //! kind and gives its parts by their roles. The cast is checked: a node of
 //! another kind is `None`, never a misread. The tree stays lossless and
-//! untyped underneath, so the SystemVerilog grammar adds node kinds and
-//! wrappers without changing these.
+//! untyped underneath. The wrappers of the productions IEEE 1800 adds to
+//! Annex A read trees that `parse_systemverilog` builds; a wrapper that
+//! reads a declaration also finds a type the tree wraps in a [`DATA_TYPE`]
+//! node, which only those trees have.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::syntax::{SyntaxNode, SyntaxToken};
+use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 /// A node of the tree with one kind, seen through a type.
 pub trait AstNode {
@@ -239,6 +242,11 @@ node_type!(
     ConfigDecl = CONFIG_DECL
 );
 node_type!(
+    /// One parameter override of a use clause of a configuration, as IEEE
+    /// 1800 writes it (§A.1.5): `.parameter_identifier([expression])`.
+    ConfigParam = CONFIG_PARAM
+);
+node_type!(
     /// A text macro substitution kept as an item.
     MacroItem = MACRO_ITEM
 );
@@ -351,6 +359,10 @@ node_type!(
     WaitStmt = WAIT_STMT
 );
 node_type!(
+    /// A `wait_order` statement, with the events it waits for in order.
+    WaitOrderStmt = WAIT_ORDER_STMT
+);
+node_type!(
     /// A `disable` statement.
     DisableStmt = DISABLE_STMT
 );
@@ -379,12 +391,14 @@ node_type!(
     EventExpr = EVENT_EXPR
 );
 
-/// An expression of the tree: a node, or a string literal, which is a
-/// token.
+/// An expression of the tree: a node, or a literal that is a lone token:
+/// a string, or a keyword such as `null`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Expr {
     Node(ExprKind),
     Str(SyntaxToken),
+    /// A keyword literal such as `null`, which has no node of its own.
+    Token(SyntaxToken),
 }
 
 impl Expr {
@@ -392,7 +406,15 @@ impl Expr {
     pub fn text(&self) -> &str {
         match self {
             Expr::Node(kind) => kind.syntax().text(),
-            Expr::Str(token) => token.text(),
+            Expr::Str(token) | Expr::Token(token) => token.text(),
+        }
+    }
+
+    /// The source range of the expression's node or literal token.
+    pub fn text_range(&self) -> TextRange {
+        match self {
+            Expr::Node(kind) => kind.syntax().text_range(),
+            Expr::Str(token) | Expr::Token(token) => token.text_range(),
         }
     }
 
@@ -400,7 +422,7 @@ impl Expr {
     pub fn node(&self) -> Option<&SyntaxNode> {
         match self {
             Expr::Node(kind) => Some(kind.syntax()),
-            Expr::Str(_) => None,
+            Expr::Str(_) | Expr::Token(_) => None,
         }
     }
 
@@ -408,7 +430,7 @@ impl Expr {
     pub fn string(&self) -> Option<&SyntaxToken> {
         match self {
             Expr::Str(token) => Some(token),
-            Expr::Node(_) => None,
+            Expr::Node(_) | Expr::Token(_) => None,
         }
     }
 }
@@ -427,6 +449,30 @@ pub enum ExprKind {
     Paren(ParenExpr),
     MinTypMax(MinTypMax),
     Macro(MacroItem),
+    Inside(InsideExpr),
+    Matches(MatchesExpr),
+    Pattern(AssignPattern),
+    Streaming(StreamConcat),
+    Cast(CastExpr),
+    Type(TypeExpr),
+    New(NewExpr),
+    Tagged(TaggedExpr),
+    Postfix(PostfixExpr),
+    /// An expression with its distribution list in an assertion or constraint (§A.2.5).
+    Dist(DistExpr),
+    /// A `## n` cycle delay before a sequence (§16.9).
+    Cycle(CycleDelay),
+    /// `first_match ( ... )` (§16.9).
+    FirstMatch(FirstMatchExpr),
+    /// Two sequences joined by `##`, `and`, `or`, `throughout`, `within` or
+    /// `intersect`, or a clocking event before a sequence.
+    Sequence(SequenceExpr),
+    /// A property operator: an implication, `until`, `implies`, `iff` or a
+    /// prefix operator (§16.12).
+    Property(PropertyExpr),
+    /// `if` or `case` inside a property or a sequence.
+    PropertyConditional(SyntaxNode),
+    Predicate(CondPredicate),
 }
 
 impl ExprKind {
@@ -444,22 +490,37 @@ impl ExprKind {
             ExprKind::Paren(node) => node.syntax(),
             ExprKind::MinTypMax(node) => node.syntax(),
             ExprKind::Macro(node) => node.syntax(),
+            ExprKind::Inside(node) => node.syntax(),
+            ExprKind::Matches(node) => node.syntax(),
+            ExprKind::Pattern(node) => node.syntax(),
+            ExprKind::Streaming(node) => node.syntax(),
+            ExprKind::Cast(node) => node.syntax(),
+            ExprKind::Type(node) => node.syntax(),
+            ExprKind::New(node) => node.syntax(),
+            ExprKind::Tagged(node) => node.syntax(),
+            ExprKind::Postfix(node) => node.syntax(),
+            ExprKind::Dist(node) => node.syntax(),
+            ExprKind::Cycle(node) => node.syntax(),
+            ExprKind::FirstMatch(node) => node.syntax(),
+            ExprKind::Sequence(node) => node.syntax(),
+            ExprKind::Property(node) => node.syntax(),
+            ExprKind::PropertyConditional(node) => node,
+            ExprKind::Predicate(node) => node.syntax(),
         }
     }
 }
 
 /// Casts an expression node by the kind of its node. A plain `EXPR` node
-/// stands for the expression it wraps.
+/// stands for the expression it wraps, past an attribute instance that
+/// precedes the expression inside it.
 pub fn expr_of(node: SyntaxNode) -> Option<Expr> {
     if node.kind() == EXPR {
         return match node
             .children_with_tokens()
-            .find(|element| !element.is_trivia())?
+            .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)?
         {
             crate::syntax::SyntaxElement::Node(inner) => expr_of(inner),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
+            crate::syntax::SyntaxElement::Token(token) => Some(token_expr(token)),
         };
     }
     expr_kind(node).map(Expr::Node)
@@ -484,38 +545,71 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
         PAREN_EXPR => ExprKind::Paren(ParenExpr::from_syntax(node)),
         MIN_TYP_MAX => ExprKind::MinTypMax(MinTypMax::from_syntax(node)),
         MACRO_ITEM => ExprKind::Macro(MacroItem::from_syntax(node)),
+        INSIDE_EXPR => ExprKind::Inside(InsideExpr::from_syntax(node)),
+        MATCHES_EXPR => ExprKind::Matches(MatchesExpr::from_syntax(node)),
+        ASSIGN_PATTERN => ExprKind::Pattern(AssignPattern::from_syntax(node)),
+        STREAM_CONCAT => ExprKind::Streaming(StreamConcat::from_syntax(node)),
+        CAST_EXPR => ExprKind::Cast(CastExpr::from_syntax(node)),
+        TYPE_EXPR => ExprKind::Type(TypeExpr::from_syntax(node)),
+        NEW_EXPR => ExprKind::New(NewExpr::from_syntax(node)),
+        TAGGED_EXPR => ExprKind::Tagged(TaggedExpr::from_syntax(node)),
+        POSTFIX_EXPR => ExprKind::Postfix(PostfixExpr::from_syntax(node)),
+        DIST_EXPR => ExprKind::Dist(DistExpr::from_syntax(node)),
+        CYCLE_DELAY => ExprKind::Cycle(CycleDelay::from_syntax(node)),
+        FIRST_MATCH_EXPR => ExprKind::FirstMatch(FirstMatchExpr::from_syntax(node)),
+        SEQUENCE_EXPR => ExprKind::Sequence(SequenceExpr::from_syntax(node)),
+        PROPERTY_EXPR => ExprKind::Property(PropertyExpr::from_syntax(node)),
+        PROPERTY_IF | PROPERTY_CASE => ExprKind::PropertyConditional(node),
+        COND_PREDICATE => ExprKind::Predicate(CondPredicate::from_syntax(node)),
         _ => return None,
     })
 }
 
+/// Whether a node is an expression: an `EXPR`, or one of the nodes the
+/// parser builds for an operator, a literal or a name.
+pub fn is_expr(node: &SyntaxNode) -> bool {
+    node.kind() == EXPR || expr_kind(node.clone()).is_some()
+}
+
 /// The expression nodes that are the direct children of a node.
 pub fn exprs(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
-    node.children()
-        .filter(|child| child.kind() == EXPR || expr_kind(child.clone()).is_some())
+    node.children().filter(is_expr)
 }
 
 /// The first expression among a node's direct children, a string
 /// literal included.
 pub fn first_expr(node: &SyntaxNode) -> Option<Expr> {
-    node.children_with_tokens()
-        .find_map(|element| match element {
-            crate::syntax::SyntaxElement::Node(node) => expr_of(node),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
-        })
+    node.children_with_tokens().find_map(expr_from_element)
 }
 
 /// Every expression among a node's direct children, string literals
 /// included.
 pub fn all_exprs(node: SyntaxNode) -> impl Iterator<Item = Expr> + use<> {
-    node.children_with_tokens()
-        .filter_map(|element| match element {
-            crate::syntax::SyntaxElement::Node(node) => expr_of(node),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
-        })
+    node.children_with_tokens().filter_map(expr_from_element)
+}
+
+/// The child nodes of a node other than its attribute instances: the
+/// operands of an operator node beside the attribute that follows its
+/// operator.
+fn unattributed(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
+    node.children().filter(|child| child.kind() != ATTRIBUTE)
+}
+
+fn expr_from_element(element: SyntaxElement) -> Option<Expr> {
+    match element {
+        SyntaxElement::Node(node) => expr_of(node),
+        SyntaxElement::Token(token) => (token.kind() == STRING).then_some(Expr::Str(token)),
+    }
+}
+
+/// The expression a lone token stands for: a string literal, or a
+/// keyword literal such as `null`.
+fn token_expr(token: SyntaxToken) -> Expr {
+    if token.kind() == STRING {
+        Expr::Str(token)
+    } else {
+        Expr::Token(token)
+    }
 }
 
 /// The first token of a node, as text.
@@ -523,18 +617,55 @@ fn first_text(node: &SyntaxNode) -> Option<&str> {
     node.first_token_text()
 }
 
+fn direct_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+}
+
+fn has_direct_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    direct_tokens(node).any(|token| token.kind() == kind)
+}
+
+fn direct_token_text<'a>(node: &'a SyntaxNode, kinds: &[SyntaxKind]) -> Option<&'a str> {
+    direct_tokens(node)
+        .find(|token| kinds.contains(&token.kind()))
+        .map(|token| node.text_at(token.text_range()))
+}
+
+fn first_text_past<'a>(node: &'a SyntaxNode, skip: &[SyntaxKind]) -> Option<&'a str> {
+    node.children_with_tokens()
+        .filter(|element| !skip.contains(&element.kind()))
+        .filter_map(|element| match element {
+            SyntaxElement::Node(child) => child.first_token(),
+            SyntaxElement::Token(token) => Some(token),
+        })
+        .find(|token| !token.kind().is_trivia())
+        .map(|token| node.text_at(token.text_range()))
+}
+
+fn port_direction(node: &SyntaxNode) -> Option<&str> {
+    direct_tokens(node)
+        .find(|token| token.kind().is_port_direction())
+        .map(|token| node.text_at(token.text_range()))
+}
+
 /// The name a `NAME` node spells.
 fn name_of(node: &SyntaxNode) -> Option<&str> {
     node.child_text(NAME)
 }
 
-/// A description of a source file: a module, a primitive or a
-/// configuration.
+/// A description of a source file: a module, a primitive, a configuration,
+/// an interface, a package, a program, a class or a checker.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Description {
     Module(ModuleDecl),
     Udp(UdpDecl),
     Config(ConfigDecl),
+    Interface(InterfaceDecl),
+    Package(PackageDecl),
+    Program(ProgramDecl),
+    Class(ClassDecl),
+    Checker(CheckerDecl),
 }
 
 impl Description {
@@ -543,6 +674,11 @@ impl Description {
             Description::Module(module) => module.syntax(),
             Description::Udp(udp) => udp.syntax(),
             Description::Config(config) => config.syntax(),
+            Description::Interface(interface) => interface.syntax(),
+            Description::Package(package) => package.syntax(),
+            Description::Program(program) => program.syntax(),
+            Description::Class(class) => class.syntax(),
+            Description::Checker(checker) => checker.syntax(),
         }
     }
 
@@ -552,11 +688,17 @@ impl Description {
             Description::Module(module) => module.name(),
             Description::Udp(udp) => udp.name(),
             Description::Config(config) => config.name(),
+            Description::Interface(interface) => interface.name(),
+            Description::Package(package) => package.name(),
+            Description::Program(program) => program.name(),
+            Description::Class(class) => class.name(),
+            Description::Checker(checker) => checker.name(),
         }
     }
 }
 
-/// An item of a module body or of a generate region (§A.1.4, §A.4.2).
+/// An item of a module body, of an interface, of a package or of a
+/// generate region (§A.1.4, §A.4.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Item {
     Port(PortDecl),
@@ -569,18 +711,55 @@ pub enum Item {
     Assign(ContAssign),
     Instantiation(Instantiation),
     Defparam(Defparam),
+    /// `always`, `always_comb`, `always_ff`, `always_latch`, `initial` or
+    /// `final` with its statement.
     Process(SyntaxNode),
     Function(FunctionDecl),
     Task(TaskDecl),
     Generate(GenerateRegion),
     Specify(SpecifyBlock),
     Macro(MacroItem),
+    Typedef(TypedefDecl),
+    Import(ImportDecl),
+    Modport(ModportDecl),
+    Timeunit(TimeunitDecl),
+    /// An `export` declaration of a package.
+    Export(SyntaxNode),
+    Nettype(SyntaxNode),
+    Let(SyntaxNode),
+    Bind(SyntaxNode),
+    /// A conditional, case or loop generate construct that stands in a
+    /// body without a `generate` region, as IEEE 1800 allows (§27).
+    GenerateConstruct(SyntaxNode),
+    /// A class declaration (§8).
+    Class(ClassDecl),
+    /// A clocking block, `default clocking` or `global clocking` (§14).
+    Clocking(ClockingDecl),
+    /// A module's default assertion disable condition (§16.15).
+    DefaultDisable(DefaultDisableDecl),
+    /// A property declaration (§16.15).
+    Property(PropertyDecl),
+    /// A sequence declaration (§16.7).
+    Sequence(SequenceDecl),
+    /// A constraint declaration or prototype, outside its class (§18.5.1).
+    Constraint(ConstraintDecl),
+    /// A covergroup declaration (§19).
+    Covergroup(CovergroupDecl),
+    /// A checker declaration (§17).
+    Checker(CheckerDecl),
+    /// A concurrent assertion that stands in a body (§16.12), or a
+    /// deferred immediate assertion that stands there.
+    Assertion(SyntaxNode),
+    /// An `import "DPI-C"` or `export "DPI-C"` declaration (§35).
+    Dpi(SyntaxNode),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
 
 impl Item {
-    fn from_node(node: SyntaxNode) -> Item {
+    /// The item a `MODULE_ITEM` node holds, read by the kind of what is
+    /// inside it.
+    pub fn from_node(node: SyntaxNode) -> Item {
         // An item's attributes come first; the item is what follows them.
         let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
             return Item::Error(node);
@@ -596,12 +775,31 @@ impl Item {
             CONT_ASSIGN => Item::Assign(ContAssign::from_syntax(inner)),
             INSTANTIATION => Item::Instantiation(Instantiation::from_syntax(inner)),
             DEFPARAM => Item::Defparam(Defparam::from_syntax(inner)),
-            ALWAYS | INITIAL => Item::Process(inner),
+            ALWAYS | INITIAL | FINAL => Item::Process(inner),
             FUNCTION_DECL => Item::Function(FunctionDecl::from_syntax(inner)),
             TASK_DECL => Item::Task(TaskDecl::from_syntax(inner)),
             GENERATE_REGION => Item::Generate(GenerateRegion::from_syntax(inner)),
             SPECIFY_BLOCK => Item::Specify(SpecifyBlock::from_syntax(inner)),
             MACRO_ITEM => Item::Macro(MacroItem::from_syntax(inner)),
+            TYPEDEF_DECL => Item::Typedef(TypedefDecl::from_syntax(inner)),
+            IMPORT_DECL => Item::Import(ImportDecl::from_syntax(inner)),
+            MODPORT_DECL => Item::Modport(ModportDecl::from_syntax(inner)),
+            TIMEUNIT_DECL => Item::Timeunit(TimeunitDecl::from_syntax(inner)),
+            EXPORT_DECL => Item::Export(inner),
+            NETTYPE_DECL => Item::Nettype(inner),
+            LET_DECL => Item::Let(inner),
+            BIND_DECL => Item::Bind(inner),
+            GENERATE_IF | GENERATE_CASE | GENERATE_FOR => Item::GenerateConstruct(inner),
+            CLASS_DECL => Item::Class(ClassDecl::from_syntax(inner)),
+            CLOCKING_DECL => Item::Clocking(ClockingDecl::from_syntax(inner)),
+            DEFAULT_DISABLE_DECL => Item::DefaultDisable(DefaultDisableDecl::from_syntax(inner)),
+            PROPERTY_DECL => Item::Property(PropertyDecl::from_syntax(inner)),
+            SEQUENCE_DECL => Item::Sequence(SequenceDecl::from_syntax(inner)),
+            CONSTRAINT_DECL => Item::Constraint(ConstraintDecl::from_syntax(inner)),
+            COVERGROUP_DECL => Item::Covergroup(CovergroupDecl::from_syntax(inner)),
+            CHECKER_DECL => Item::Checker(CheckerDecl::from_syntax(inner)),
+            CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
+            DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
             _ => Item::Error(node),
         }
     }
@@ -624,6 +822,22 @@ impl Item {
             Item::Generate(node) => node.syntax(),
             Item::Specify(node) => node.syntax(),
             Item::Macro(node) => node.syntax(),
+            Item::Typedef(node) => node.syntax(),
+            Item::Import(node) => node.syntax(),
+            Item::Modport(node) => node.syntax(),
+            Item::Timeunit(node) => node.syntax(),
+            Item::Export(node) | Item::Nettype(node) | Item::Let(node) | Item::Bind(node) => node,
+            Item::GenerateConstruct(node) => node,
+            Item::Class(node) => node.syntax(),
+            Item::Clocking(node) => node.syntax(),
+            Item::DefaultDisable(node) => node.syntax(),
+            Item::Property(node) => node.syntax(),
+            Item::Sequence(node) => node.syntax(),
+            Item::Constraint(node) => node.syntax(),
+            Item::Covergroup(node) => node.syntax(),
+            Item::Checker(node) => node.syntax(),
+            Item::Assertion(node) => node,
+            Item::Dpi(node) => node,
             Item::Error(node) => node,
         }
     }
@@ -647,6 +861,25 @@ impl Item {
             Item::Generate(_) => GENERATE_REGION,
             Item::Specify(_) => SPECIFY_BLOCK,
             Item::Macro(_) => MACRO_ITEM,
+            Item::Typedef(_) => TYPEDEF_DECL,
+            Item::Import(_) => IMPORT_DECL,
+            Item::Modport(_) => MODPORT_DECL,
+            Item::Timeunit(_) => TIMEUNIT_DECL,
+            Item::Export(_) => EXPORT_DECL,
+            Item::Nettype(_) => NETTYPE_DECL,
+            Item::Let(_) => LET_DECL,
+            Item::Bind(_) => BIND_DECL,
+            Item::GenerateConstruct(node) => node.kind(),
+            Item::Class(_) => CLASS_DECL,
+            Item::Clocking(_) => CLOCKING_DECL,
+            Item::DefaultDisable(_) => DEFAULT_DISABLE_DECL,
+            Item::Property(_) => PROPERTY_DECL,
+            Item::Sequence(_) => SEQUENCE_DECL,
+            Item::Constraint(_) => CONSTRAINT_DECL,
+            Item::Covergroup(_) => COVERGROUP_DECL,
+            Item::Checker(_) => CHECKER_DECL,
+            Item::Assertion(node) => node.kind(),
+            Item::Dpi(node) => node.kind(),
             Item::Error(_) => ERROR,
         }
     }
@@ -656,6 +889,8 @@ impl Item {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StmtKind {
     Null,
+    /// A statement whose syntax could not be classified.
+    Unclassified,
     Seq(SeqBlock),
     Par(ParBlock),
     If(IfStmt),
@@ -669,6 +904,8 @@ pub enum StmtKind {
     /// `@event statement`, the statement being possibly empty.
     Event(EventControl, Option<Box<Stmt>>),
     Wait(WaitStmt),
+    /// `wait_order ( events ) statement [else statement]`.
+    WaitOrder(WaitOrderStmt),
     Disable(DisableStmt),
     Trigger(EventTrigger),
     ProcdAssign(ProcdAssign),
@@ -676,6 +913,30 @@ pub enum StmtKind {
     Nonblocking(NonblockingAssign),
     Task(TaskEnable),
     Macro(MacroItem),
+    /// `do statement while ( expression ) ;`.
+    DoWhile(DoWhileStmt),
+    /// `foreach ( array [ variables ] ) statement`.
+    Foreach(ForeachStmt),
+    Break,
+    Continue,
+    Return(ReturnStmt),
+    /// An expression followed by `;`: `void'(f());`.
+    Expr(ExprStmt),
+    /// `lvalue ++ ;` or `++ lvalue ;`.
+    IncDec(IncDecStmt),
+    /// `assert property ( ... ) ...`, and the `assume`, `cover` and
+    /// `restrict` forms (§16.12).
+    Assertion(ConcurrentAssertion),
+    /// An immediate assertion, deferred or not, and `expect` (§16.2).
+    Immediate(ImmediateAssertion),
+    /// `randcase ... endcase` (§18.16).
+    Randcase(RandcaseStmt),
+    /// `randsequence ... endsequence` (§18.17).
+    Randsequence(RandsequenceStmt),
+    /// `clocking cb ; ... endclocking` (§14.13).
+    ClockingBlock(ClockingBlock),
+    /// `## n statement`, the statement being possibly empty.
+    Cycle(CycleDelay, Option<Box<Stmt>>),
 }
 
 /// A statement: a `STMT` node with what it does.
@@ -694,8 +955,12 @@ impl AstNode for Stmt {
 
     fn from_syntax(node: SyntaxNode) -> Self {
         let mut children = node.children();
-        let kind = match children.next() {
-            None => StmtKind::Null,
+        // A statement label (§A.6.3) and attribute instances precede
+        // the child that describes what the statement does.
+        let first = children.find(|child| !matches!(child.kind(), NAME | ATTRIBUTE));
+        let kind = match first {
+            None if node.kind() == NULL_STMT => StmtKind::Null,
+            None => StmtKind::Unclassified,
             Some(child) => match child.kind() {
                 NULL_STMT => StmtKind::Null,
                 SEQ_BLOCK => StmtKind::Seq(SeqBlock::from_syntax(child)),
@@ -707,6 +972,7 @@ impl AstNode for Stmt {
                 REPEAT_STMT => StmtKind::Repeat(RepeatStmt::from_syntax(child)),
                 FOREVER_STMT => StmtKind::Forever(ForeverStmt::from_syntax(child)),
                 WAIT_STMT => StmtKind::Wait(WaitStmt::from_syntax(child)),
+                WAIT_ORDER_STMT => StmtKind::WaitOrder(WaitOrderStmt::from_syntax(child)),
                 DISABLE_STMT => StmtKind::Disable(DisableStmt::from_syntax(child)),
                 EVENT_TRIGGER => StmtKind::Trigger(EventTrigger::from_syntax(child)),
                 PROCD_ASSIGN => StmtKind::ProcdAssign(ProcdAssign::from_syntax(child)),
@@ -714,6 +980,24 @@ impl AstNode for Stmt {
                 NONBLOCKING_ASSIGN => StmtKind::Nonblocking(NonblockingAssign::from_syntax(child)),
                 TASK_ENABLE => StmtKind::Task(TaskEnable::from_syntax(child)),
                 MACRO_ITEM => StmtKind::Macro(MacroItem::from_syntax(child)),
+                DO_WHILE_STMT => StmtKind::DoWhile(DoWhileStmt::from_syntax(child)),
+                FOREACH_STMT => StmtKind::Foreach(ForeachStmt::from_syntax(child)),
+                BREAK_STMT => StmtKind::Break,
+                CONTINUE_STMT => StmtKind::Continue,
+                RETURN_STMT => StmtKind::Return(ReturnStmt::from_syntax(child)),
+                EXPR_STMT => StmtKind::Expr(ExprStmt::from_syntax(child)),
+                INC_DEC_STMT => StmtKind::IncDec(IncDecStmt::from_syntax(child)),
+                CONCURRENT_ASSERTION => {
+                    StmtKind::Assertion(ConcurrentAssertion::from_syntax(child))
+                }
+                IMMEDIATE_ASSERTION => StmtKind::Immediate(ImmediateAssertion::from_syntax(child)),
+                RANDCASE_STMT => StmtKind::Randcase(RandcaseStmt::from_syntax(child)),
+                RANDSEQUENCE_STMT => StmtKind::Randsequence(RandsequenceStmt::from_syntax(child)),
+                CLOCKING_BLOCK => StmtKind::ClockingBlock(ClockingBlock::from_syntax(child)),
+                CYCLE_DELAY => StmtKind::Cycle(
+                    CycleDelay::from_syntax(child),
+                    children.next().and_then(Stmt::cast).map(Box::new),
+                ),
                 DELAY_CONTROL => StmtKind::Delay(
                     DelayControl::from_syntax(child),
                     children.next().and_then(Stmt::cast).map(Box::new),
@@ -722,7 +1006,7 @@ impl AstNode for Stmt {
                     EventControl::from_syntax(child),
                     children.next().and_then(Stmt::cast).map(Box::new),
                 ),
-                _ => StmtKind::Null,
+                _ => StmtKind::Unclassified,
             },
         };
         Self { node, kind }
@@ -743,6 +1027,7 @@ pub enum GenerateKind {
     Case(GenerateCase),
     For(GenerateFor),
     Block(GenerateBlock),
+    CheckerItem(CheckerItem),
     Item(Item),
 }
 
@@ -757,8 +1042,11 @@ impl GenerateItem {
             GENERATE_CASE => GenerateKind::Case(GenerateCase::from_syntax(inner)),
             GENERATE_FOR => GenerateKind::For(GenerateFor::from_syntax(inner)),
             GENERATE_BLOCK => GenerateKind::Block(GenerateBlock::from_syntax(inner)),
+            CHECKER_ITEM => GenerateKind::CheckerItem(CheckerItem::from_syntax(inner)),
             MODULE_ITEM => GenerateKind::Item(Item::from_node(inner)),
-            _ => GenerateKind::Item(Item::Error(self.0.clone())),
+            // A module item stands directly in the generate item, without
+            // the `MODULE_ITEM` a body wraps it in (A.4.2).
+            _ => GenerateKind::Item(Item::from_node(self.0.clone())),
         }
     }
 }
@@ -802,6 +1090,11 @@ impl SourceFile {
             MODULE_DECL => Some(Description::Module(ModuleDecl::from_syntax(node))),
             UDP_DECL => Some(Description::Udp(UdpDecl::from_syntax(node))),
             CONFIG_DECL => Some(Description::Config(ConfigDecl::from_syntax(node))),
+            INTERFACE_DECL => Some(Description::Interface(InterfaceDecl::from_syntax(node))),
+            PACKAGE_DECL => Some(Description::Package(PackageDecl::from_syntax(node))),
+            PROGRAM_DECL => Some(Description::Program(ProgramDecl::from_syntax(node))),
+            CLASS_DECL => Some(Description::Class(ClassDecl::from_syntax(node))),
+            CHECKER_DECL => Some(Description::Checker(CheckerDecl::from_syntax(node))),
             _ => None,
         })
     }
@@ -825,17 +1118,33 @@ impl ModuleDecl {
 
     /// The module's name.
     pub fn name(&self) -> Option<&str> {
-        self.0.descendant_text(NAME)
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
     }
 
     /// The keyword that opens the declaration: `module` or `macromodule`.
     pub fn keyword(&self) -> Option<&str> {
-        self.0.first_token_text()
+        direct_token_text(&self.0, &[KW_module, KW_macromodule])
     }
 
     /// The items of the body.
     pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
         self.0.child_nodes(MODULE_ITEM).map(Item::from_node)
+    }
+
+    /// The `: name` after `endmodule`, when there is one (IEEE 1800).
+    pub fn end_label(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The `timeunit` and `timeprecision` declarations at the start of the
+    /// body (IEEE 1800 §3.14.2).
+    pub fn timeunits(&self) -> impl Iterator<Item = TimeunitDecl> + use<> {
+        self.0
+            .child_nodes(TIMEUNIT_DECL)
+            .filter_map(TimeunitDecl::cast)
     }
 }
 
@@ -843,6 +1152,19 @@ impl ModuleHeader {
     /// The module's name.
     pub fn name(&self) -> Option<&str> {
         name_of(&self.0)
+    }
+
+    /// The lifetime the module declares: `automatic` or `static`.
+    pub fn lifetime(&self) -> Option<&str> {
+        self.0
+            .descendant_tokens()
+            .find(|token| token.kind().is_lifetime())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// The `import` declarations of the header (IEEE 1800 §A.1.3).
+    pub fn imports(&self) -> impl Iterator<Item = ImportDecl> + use<> {
+        self.0.child_nodes(IMPORT_DECL).filter_map(ImportDecl::cast)
     }
 
     /// The parameter port list, `#( ... )`.
@@ -857,7 +1179,7 @@ impl ModuleHeader {
 }
 
 impl PortList {
-    /// The ports of the list: names and declarations.
+    /// The ports of the list, including empty slots in a non-ANSI header.
     pub fn ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
@@ -873,9 +1195,9 @@ impl Port {
 }
 
 impl PortDecl {
-    /// The direction: `input`, `output` or `inout`.
+    /// The written direction keyword (`input`, `output`, `inout` or `ref`).
     pub fn direction(&self) -> Option<&str> {
-        first_text(&self.0)
+        port_direction(&self.0)
     }
 
     /// The net type or `reg`, when the declaration names one.
@@ -883,14 +1205,33 @@ impl PortDecl {
         self.0.child_text(NET_TYPE)
     }
 
-    /// The `[msb:lsb]` before the names.
+    /// The first `[msb:lsb]` before the names.
     pub fn range(&self) -> Option<SyntaxNode> {
-        self.0.child_node(DIMENSION)
+        child_in_type(&self.0, DIMENSION)
+    }
+
+    /// Every `[msb:lsb]` before the names, the several packed dimensions
+    /// of IEEE 1800 included.
+    pub fn ranges(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        dims_in_type(&self.0)
+    }
+
+    /// The data type, when the port names one that is not a keyword.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// Whether the port declares a variable, `output var logic q`.
+    pub fn is_var(&self) -> bool {
+        self.0
+            .descendant_tokens()
+            .take_while(|token| !matches!(token.kind(), DECL_ITEM))
+            .any(|token| token.kind() == KW_var)
     }
 
     /// Whether the port is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The names declared.
@@ -920,14 +1261,22 @@ impl ParamDecl {
             .map(|token| token.kind().name())
     }
 
-    /// The `[msb:lsb]` before the names.
+    /// The first `[msb:lsb]` before the names.
     pub fn range(&self) -> Option<SyntaxNode> {
-        self.0.child_node(DIMENSION)
+        child_in_type(&self.0, DIMENSION)
     }
 
     /// Whether the parameter is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
+    }
+
+    /// Whether the declaration is of a type parameter, `parameter type T`.
+    pub fn is_type(&self) -> bool {
+        self.0
+            .descendant_tokens()
+            .take_while(|token| token.kind() != EQ)
+            .any(|token| token.kind() == KW_type)
     }
 
     /// The assignments of the declaration, a header's `#( ... )` list
@@ -943,9 +1292,11 @@ impl ParamAssign {
         name_of(&self.0)
     }
 
-    /// The value assigned.
+    /// The default expression or data type, when supplied.
     pub fn value(&self) -> Option<SyntaxNode> {
-        exprs(&self.0).next()
+        exprs(&self.0)
+            .next()
+            .or_else(|| self.0.child_node(DATA_TYPE))
     }
 }
 
@@ -958,6 +1309,24 @@ impl DeclItem {
     /// The select after the name, `[a]` or `[a:b]`.
     pub fn select(&self) -> Option<SyntaxNode> {
         self.0.child_node(SELECT)
+    }
+
+    /// The dimensions after the name, `[3:0]`, `[]`, `[$]` and the like
+    /// (IEEE 1800).
+    pub fn dimensions(&self) -> impl Iterator<Item = UnpackedDimension> + use<> {
+        self.0
+            .child_nodes(UNPACKED_DIMENSION)
+            .filter_map(UnpackedDimension::cast)
+    }
+
+    /// The unpacked dimensions the name adds, whichever way the text was
+    /// read: the nodes of [`Self::dimensions`], or, read as Verilog-2005,
+    /// the fixed ranges of a memory, `reg mem [0:255]` (IEEE 1364-2005
+    /// §3.10), which are `SELECT` nodes.
+    pub fn unpacked_dimensions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|child| child.kind() == UNPACKED_DIMENSION || child.kind() == SELECT)
     }
 
     /// The initial value, when there is one.
@@ -979,7 +1348,7 @@ impl NetDecl {
 
     /// Whether the net is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The `[msb:lsb]` before the names.
@@ -1019,12 +1388,53 @@ impl VarDecl {
 
     /// Whether the variable is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
-    /// The `[msb:lsb]` before the names.
+    /// The first `[msb:lsb]` before the names.
     pub fn range(&self) -> Option<SyntaxNode> {
-        self.0.child_node(DIMENSION)
+        child_in_type(&self.0, DIMENSION)
+    }
+
+    /// Every `[msb:lsb]` before the names, the several packed dimensions
+    /// of IEEE 1800 included.
+    pub fn ranges(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        dims_in_type(&self.0)
+    }
+
+    /// The data type, when the variable's is one that is not a keyword: a
+    /// struct, an enum or a type named by an identifier.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// Whether the declaration is `const` (IEEE 1800 §6.20.6).
+    pub fn is_const(&self) -> bool {
+        has_direct_token(&self.0, KW_const)
+    }
+
+    /// Whether the declaration is of a variable, `var` (IEEE 1800 §6.3).
+    pub fn is_var(&self) -> bool {
+        self.0
+            .descendant_tokens()
+            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
+            .any(|token| token.kind() == KW_var)
+    }
+
+    /// Whether the declaration is of a random variable, `rand` or `randc`
+    /// (IEEE 1800 §18.4): a property of a class or a variable of a checker
+    /// (§17).
+    pub fn is_rand(&self) -> bool {
+        direct_tokens(&self.0).any(|token| matches!(token.kind(), KW_rand | KW_randc))
+    }
+
+    /// The lifetime the declaration names: `automatic` or `static`.
+    pub fn lifetime(&self) -> Option<&str> {
+        self.0
+            .descendant_tokens()
+            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
+            .find(|token| token.kind().is_lifetime())
+            .map(|token| self.0.text_at(token.text_range()))
     }
 
     /// The names declared, with their initial values.
@@ -1115,16 +1525,21 @@ impl PortConnections {
 }
 
 impl PortConnection {
-    /// Whether the connection is named, `.name(expr)`.
+    /// Whether the connection starts with a dot after any attributes.
     pub fn is_named(&self) -> bool {
-        self.0
-            .first_token()
-            .is_some_and(|token| token.kind() == DOT)
+        has_direct_token(&self.0, DOT)
     }
 
-    /// Whether the connection is empty.
+    /// Whether this is the wildcard connection `.*`.
+    pub fn is_wildcard(&self) -> bool {
+        self.is_named() && has_direct_token(&self.0, STAR)
+    }
+
+    /// Whether this is a blank ordered connection, possibly with attributes.
     pub fn is_empty(&self) -> bool {
-        self.0.first_token().is_none()
+        self.0
+            .children_with_tokens()
+            .all(|part| part.is_trivia() || part.kind() == ATTRIBUTE)
     }
 
     /// The port's name, for a named connection.
@@ -1153,6 +1568,12 @@ impl Defparam {
 }
 
 impl Always {
+    /// The keyword that opens the construct: `always`, `always_comb`,
+    /// `always_ff` or `always_latch`.
+    pub fn keyword(&self) -> Option<&str> {
+        first_text(&self.0)
+    }
+
     /// The delay or event control before the statement, when there is one.
     pub fn control(&self) -> Option<SyntaxNode> {
         self.0
@@ -1189,9 +1610,18 @@ impl FunctionDecl {
 
     /// Whether the function is `automatic`.
     pub fn is_automatic(&self) -> bool {
+        has_direct_token(&self.0, KW_automatic)
+    }
+
+    /// The return type when written as a built-in type keyword, including
+    /// `void` (IEEE 1800 §13.4).
+    pub fn return_type(&self) -> Option<&str> {
         self.0
-            .descendant_tokens()
-            .any(|token| token.kind() == KW_automatic)
+            .children_with_tokens()
+            .take_while(|element| element.kind() != NAME)
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| token.kind().is_data_type_keyword() || token.kind() == KW_void)
+            .map(|token| self.0.text_at(token.text_range()))
     }
 
     /// The ports declared in the header or in the body.
@@ -1218,9 +1648,7 @@ impl TaskDecl {
 
     /// Whether the task is `automatic`.
     pub fn is_automatic(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .any(|token| token.kind() == KW_automatic)
+        has_direct_token(&self.0, KW_automatic)
     }
 
     /// The ports declared in the header or in the body.
@@ -1240,14 +1668,37 @@ impl TaskDecl {
 }
 
 impl TfPort {
-    /// The direction: `input`, `output`, `inout` or none.
+    /// The name from the port's declarator, when present.
+    pub fn name(&self) -> Option<&str> {
+        if let Some(item) = self.0.child_node(DECL_ITEM) {
+            item.child_node(NAME)
+                .map(|name| self.0.text_at(name.text_range()))
+        } else {
+            name_of(&self.0)
+        }
+    }
+
+    /// The direction: `input`, `output`, `inout`, `ref` or none.
     pub fn direction(&self) -> Option<&str> {
-        self.0.first_token().and_then(|_| {
-            self.0
-                .descendant_tokens()
-                .find(|token| matches!(token.kind(), KW_input | KW_output | KW_inout))
-                .map(|token| token.kind().name())
-        })
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
+    }
+
+    /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
+    pub fn is_local(&self) -> bool {
+        has_direct_token(&self.0, KW_local)
+    }
+
+    /// Whether the port is `const ref` (IEEE 1800 §13.5.2).
+    pub fn is_const(&self) -> bool {
+        has_direct_token(&self.0, KW_const)
+    }
+
+    /// The default value of the port, when it has one (IEEE 1800).
+    pub fn default_value(&self) -> Option<SyntaxNode> {
+        self.0
+            .child_node(DECL_ITEM)
+            .and_then(DeclItem::cast)
+            .and_then(|item| item.child(EVENT_EXPR).or_else(|| item.value()))
     }
 
     /// Whether the port is a `reg`.
@@ -1255,11 +1706,6 @@ impl TfPort {
         self.0
             .descendant_tokens()
             .any(|token| token.kind() == KW_reg)
-    }
-
-    /// The port's name.
-    pub fn name(&self) -> Option<&str> {
-        name_of(&self.0)
     }
 }
 
@@ -1542,9 +1988,19 @@ impl UdpEntry {
 }
 
 impl ConfigDecl {
-    /// The configuration's name, when it has one.
+    /// The configuration's name, when it has one: the name before the
+    /// first `;`, not a label after `endconfig`.
     pub fn name(&self) -> Option<&str> {
-        name_of(&self.0)
+        let name = self
+            .0
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SEMI)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(name.first_token()?.text_range()))
     }
 
     /// The clauses of the configuration.
@@ -1553,12 +2009,58 @@ impl ConfigDecl {
             .children()
             .filter(|node| matches!(node.kind(), CONFIG_DESIGN | CONFIG_INSTANCE | CONFIG_CELL))
     }
+
+    /// The local parameters the configuration declares (§A.1.5, §33.4.3).
+    pub fn localparams(&self) -> impl Iterator<Item = ParamDecl> + use<> {
+        self.0.child_nodes(PARAM_DECL).map(ParamDecl::from_syntax)
+    }
+
+    /// The `: name` after `endconfig`, when there is one (IEEE 1800).
+    pub fn end_label(&self) -> Option<&str> {
+        let label = self
+            .0
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != KW_endconfig)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(label.first_token()?.text_range()))
+    }
+}
+
+impl ConfigParam {
+    /// The parameter overrides in a `CONFIG_PARAM_LIST` node.
+    pub fn from_list(list: &SyntaxNode) -> impl Iterator<Item = Self> + use<> {
+        list.child_nodes(CONFIG_PARAM).map(Self::from_syntax)
+    }
+
+    /// The name of the parameter.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The node that holds the value, the argument of `.name(value)`; `None`
+    /// for `.name()`.
+    pub fn argument(&self) -> Option<SyntaxNode> {
+        self.0.child_node(ARG_LIST)?.child_node(ARG)
+    }
+
+    /// The value: an expression, or the data type a type parameter takes;
+    /// `None` for `.name()`.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        let argument = self.argument()?;
+        exprs(&argument)
+            .next()
+            .or_else(|| argument.child_node(DATA_TYPE))
+    }
 }
 
 impl BinaryExpr {
     /// The left operand.
     pub fn lhs(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 
     /// The operator.
@@ -1577,7 +2079,7 @@ impl BinaryExpr {
 
     /// The right operand.
     pub fn rhs(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(1)
+        unattributed(&self.0).nth(1)
     }
 }
 
@@ -1589,24 +2091,24 @@ impl UnaryExpr {
 
     /// The operand.
     pub fn operand(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 }
 
 impl ConditionalExpr {
     /// The condition.
     pub fn condition(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 
     /// The then value.
     pub fn then_expr(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(1)
+        unattributed(&self.0).nth(1)
     }
 
     /// The else value.
     pub fn else_expr(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(2)
+        unattributed(&self.0).nth(2)
     }
 }
 
@@ -1640,6 +2142,19 @@ impl Number {
     /// Whether the number is a based number.
     pub fn is_based(&self) -> bool {
         self.base().is_some()
+    }
+
+    /// The unit of a time literal, `ns` in `1ns` (IEEE 1800 §5.8).
+    pub fn time_unit(&self) -> Option<&str> {
+        self.0
+            .descendant_tokens()
+            .find(|token| token.kind() == TIME_UNIT)
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// Whether the number is a time literal.
+    pub fn is_time_literal(&self) -> bool {
+        self.time_unit().is_some()
     }
 }
 
@@ -1706,9 +2221,25 @@ impl ArgList {
         self.0.child_nodes(ARG).filter_map(Arg::cast)
     }
 
+    /// The formal ports of a property or sequence.
+    pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
+        self.0.child_nodes(TF_PORT).filter_map(TfPort::cast)
+    }
+
     /// The expressions of the arguments that are not empty.
     pub fn exprs(&self) -> impl Iterator<Item = Expr> + use<> {
         self.0.child_nodes(ARG).flat_map(all_exprs)
+    }
+
+    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
+    /// The parser holds that comma as a token alone, without an `ARG` node.
+    pub fn has_trailing_comma(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != SyntaxKind::RPAREN)
+            .last()
+            .is_some_and(|element| element.kind() == SyntaxKind::COMMA)
     }
 }
 
@@ -1716,6 +2247,12 @@ impl Arg {
     /// The argument's expression, `None` for an empty argument.
     pub fn expr(&self) -> Option<Expr> {
         first_expr(&self.0)
+    }
+
+    /// The name of a named argument, `.name(expression)` (IEEE 1800).
+    pub fn name(&self) -> Option<&str> {
+        let first = self.0.first_token()?;
+        (first.kind() == DOT).then(|| name_of(&self.0)).flatten()
     }
 
     /// Whether the argument is empty.
@@ -1735,6 +2272,11 @@ impl ParenExpr {
     /// The expression inside the parentheses.
     pub fn inner(&self) -> Option<SyntaxNode> {
         self.0.children().next()
+    }
+
+    /// The match items following a parenthesized sequence.
+    pub fn sequence_match_items(&self) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+        sequence_match_items(&self.0)
     }
 }
 
@@ -1771,16 +2313,18 @@ impl NonblockingAssign {
         Lvalue::cast(self.0.child_node(LVALUE)?)
     }
 
-    /// The delay or event control after `<=`, when there is one.
+    /// The delay, event control or clocking cycle delay after `<=`.
     pub fn control(&self) -> Option<SyntaxNode> {
         self.0
             .children()
-            .find(|node| matches!(node.kind(), DELAY_CONTROL | EVENT_CONTROL))
+            .find(|node| matches!(node.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))
     }
 
     /// The right-hand side.
     pub fn value(&self) -> Option<SyntaxNode> {
-        exprs(&self.0).last()
+        exprs(&self.0)
+            .filter(|node| node.kind() != CYCLE_DELAY)
+            .last()
     }
 }
 
@@ -1823,9 +2367,24 @@ impl ParBlock {
     pub fn statements(&self) -> impl Iterator<Item = Stmt> + use<> {
         self.0.children().filter_map(Stmt::cast)
     }
+
+    /// The keyword that closes the block: `join`, `join_any` or
+    /// `join_none` (IEEE 1800 §9.3.2).
+    pub fn join_kind(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_join, KW_join_any, KW_join_none])
+    }
 }
 
 impl IfStmt {
+    /// The `unique`, `unique0` or `priority` before the `if`, when there
+    /// is one (IEEE 1800 §12.4.2).
+    pub fn qualifier(&self) -> Option<&str> {
+        self.0
+            .first_token()
+            .filter(|token| token.kind().is_uniqueness_qualifier())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
     /// The condition.
     pub fn condition(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()
@@ -1845,7 +2404,29 @@ impl IfStmt {
 impl CaseStmt {
     /// The case keyword: `case`, `casez` or `casex`.
     pub fn keyword(&self) -> Option<&str> {
-        first_text(&self.0)
+        self.0
+            .descendant_tokens()
+            .find(|token| token.kind().is_case_keyword())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// The `unique`, `unique0` or `priority` before the `case`, when there
+    /// is one (IEEE 1800 §12.4.2).
+    pub fn qualifier(&self) -> Option<&str> {
+        self.0
+            .first_token()
+            .filter(|token| token.kind().is_uniqueness_qualifier())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// Whether the case is `case ... inside` (IEEE 1800 §12.5.2).
+    pub fn is_inside(&self) -> bool {
+        has_direct_token(&self.0, KW_inside)
+    }
+
+    /// Whether the case is `case ... matches` (IEEE 1800 §12.6.1).
+    pub fn is_matches(&self) -> bool {
+        has_direct_token(&self.0, KW_matches)
     }
 
     /// The selector expression.
@@ -1865,6 +2446,14 @@ impl CaseItem {
     /// The expressions the arm matches.
     pub fn patterns(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         exprs(&self.0)
+    }
+
+    /// The guard after `&&&` (§12.6.1), evaluated only when the pattern
+    /// matched, when the arm has one.
+    pub fn guard(&self) -> Option<SyntaxNode> {
+        self.0
+            .child_node(PATTERN_GUARD)
+            .and_then(|g| exprs(&g).next())
     }
 
     /// The statement of the arm.
@@ -1935,6 +2524,41 @@ impl WaitStmt {
     }
 }
 
+impl WaitOrderStmt {
+    /// The events waited for, in the order they have to trigger.
+    pub fn events(&self) -> impl Iterator<Item = PathExpr> + use<> {
+        self.0.children().filter_map(PathExpr::cast)
+    }
+
+    /// The statement that runs when they trigger in order, when there is
+    /// one and it is not empty.
+    pub fn action(&self) -> Option<Stmt> {
+        self.actions().0
+    }
+
+    /// The statement after `else`, which runs when one of them triggers out
+    /// of order, when there is one and it is not empty.
+    pub fn else_action(&self) -> Option<Stmt> {
+        self.actions().1
+    }
+
+    /// The statement before `else` and the one after it.
+    fn actions(&self) -> (Option<Stmt>, Option<Stmt>) {
+        let else_at = direct_tokens(&self.0)
+            .find(|token| token.kind() == KW_else)
+            .map_or(self.0.text_range().end, |token| token.text_range().start);
+        let mut actions = (None, None);
+        for statement in self.0.children().filter_map(Stmt::cast) {
+            if statement.syntax().text_range().end <= else_at {
+                actions.0 = Some(statement);
+            } else {
+                actions.1 = Some(statement);
+            }
+        }
+        actions
+    }
+}
+
 impl DisableStmt {
     /// The block or task disabled.
     pub fn target(&self) -> Option<PathExpr> {
@@ -1946,6 +2570,11 @@ impl EventTrigger {
     /// The event triggered.
     pub fn event(&self) -> Option<PathExpr> {
         PathExpr::cast(self.0.child_node(PATH_EXPR)?)
+    }
+
+    /// Whether the trigger is nonblocking, `->>` (IEEE 1800 §15.5.1).
+    pub fn is_nonblocking(&self) -> bool {
+        has_direct_token(&self.0, GT)
     }
 }
 
@@ -1993,9 +2622,7 @@ impl EventControl {
 
     /// Whether the control is `@*` or `@(*)`, the implicit sensitivity.
     pub fn is_implicit(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .any(|token| token.kind() == STAR && !token.is_trivia())
+        has_direct_token(&self.0, STAR)
     }
 }
 
@@ -2033,5 +2660,2488 @@ impl MacroItem {
     /// The macro's name, with its backtick.
     pub fn name(&self) -> Option<&str> {
         first_text(&self.0)
+    }
+}
+
+// ---- IEEE 1800 ---------------------------------------------------------------
+
+node_type!(
+    /// A package declaration.
+    PackageDecl = PACKAGE_DECL
+);
+node_type!(
+    /// An interface declaration.
+    InterfaceDecl = INTERFACE_DECL
+);
+node_type!(
+    /// A `modport` declaration.
+    ModportDecl = MODPORT_DECL
+);
+node_type!(
+    /// One `name ( ports )` of a modport declaration.
+    ModportItem = MODPORT_ITEM
+);
+node_type!(
+    /// One port of a modport: a direction with its names, an imported or
+    /// exported task or function, or the `clocking` keyword and the name of
+    /// a clocking block.
+    ModportPort = MODPORT_PORT
+);
+node_type!(
+    /// A `typedef` declaration.
+    TypedefDecl = TYPEDEF_DECL
+);
+node_type!(
+    /// A data type that is not one keyword: a struct, a union, an enum, a
+    /// type named by an identifier, a class type, a virtual interface or
+    /// `type ( expression )`.
+    DataType = DATA_TYPE
+);
+node_type!(
+    /// A `struct` type.
+    StructDecl = STRUCT_DECL
+);
+node_type!(
+    /// A `union` type.
+    UnionDecl = UNION_DECL
+);
+node_type!(
+    /// One member of a struct or a union.
+    StructMember = STRUCT_MEMBER
+);
+node_type!(
+    /// An `enum` type.
+    EnumDecl = ENUM_DECL
+);
+node_type!(
+    /// One name of an enum, with its value.
+    EnumName = ENUM_NAME
+);
+node_type!(
+    /// An `import` declaration.
+    ImportDecl = IMPORT_DECL
+);
+node_type!(
+    /// One `pkg::*` or `pkg::item` of an import.
+    ImportItem = IMPORT_ITEM
+);
+node_type!(
+    /// A `timeunit` or `timeprecision` declaration.
+    TimeunitDecl = TIMEUNIT_DECL
+);
+node_type!(
+    /// A `final` block.
+    Final = FINAL
+);
+node_type!(
+    /// A `do ... while` statement.
+    DoWhileStmt = DO_WHILE_STMT
+);
+node_type!(
+    /// A `foreach` statement.
+    ForeachStmt = FOREACH_STMT
+);
+node_type!(
+    /// A `return` statement.
+    ReturnStmt = RETURN_STMT
+);
+node_type!(
+    /// An expression followed by `;`, as a statement.
+    ExprStmt = EXPR_STMT
+);
+node_type!(
+    /// `lvalue ++ ;` or `++ lvalue ;`.
+    IncDecStmt = INC_DEC_STMT
+);
+node_type!(
+    /// The terms of a conditional predicate joined by `&&&` (§12.4).
+    CondPredicate = COND_PREDICATE
+);
+node_type!(
+    /// A postfix `++` or `--`.
+    PostfixExpr = POSTFIX_EXPR
+);
+node_type!(
+    /// An assignment pattern `'{ ... }`.
+    AssignPattern = ASSIGN_PATTERN
+);
+node_type!(
+    /// One element of an assignment pattern, with its optional key.
+    PatternItem = PATTERN_ITEM
+);
+node_type!(
+    /// `expression matches pattern`.
+    MatchesExpr = MATCHES_EXPR
+);
+node_type!(
+    /// `expression inside { ... }`.
+    InsideExpr = INSIDE_EXPR
+);
+node_type!(
+    /// The `[low : high]` of an `inside` list.
+    ValueRange = VALUE_RANGE
+);
+node_type!(
+    /// A streaming concatenation `{<< [size] { ... }}`.
+    StreamConcat = STREAM_CONCAT
+);
+node_type!(
+    /// The slice size of a streaming concatenation: an expression or a
+    /// simple type.
+    SliceSize = SLICE_SIZE
+);
+node_type!(
+    /// A cast `type'(expression)`.
+    CastExpr = CAST_EXPR
+);
+node_type!(
+    /// `type ( expression )`.
+    TypeExpr = TYPE_EXPR
+);
+node_type!(
+    /// `new [size] [(value)]`, and `new handle`, a shallow copy (§8.12).
+    NewExpr = NEW_EXPR
+);
+node_type!(
+    /// A tagged union expression, `tagged member [expression]`.
+    TaggedExpr = TAGGED_EXPR
+);
+node_type!(
+    /// A dimension after a declared name: `[a:b]`, `[n]`, `[]`, `[$]`,
+    /// `[$:n]`, `[*]` or an index type in brackets.
+    UnpackedDimension = UNPACKED_DIMENSION
+);
+
+/// The first child node of a kind, or the one inside the node's
+/// [`DATA_TYPE`] when the declaration names its type that way.
+fn child_in_type(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
+    node.child_node(kind)
+        .or_else(|| node.child_node(DATA_TYPE).and_then(|t| t.child_node(kind)))
+}
+
+fn has_signed_keyword(node: &SyntaxNode) -> bool {
+    child_in_type(node, SIGNING).is_some_and(|signing| has_direct_token(&signing, KW_signed))
+}
+
+/// Every child node of a kind, and those inside the node's [`DATA_TYPE`]
+/// when the declaration names its type that way.
+fn dims_in_type(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
+    node.child_nodes(DIMENSION).chain(
+        node.child_node(DATA_TYPE)
+            .into_iter()
+            .flat_map(|data_type| data_type.child_nodes(DIMENSION)),
+    )
+}
+
+impl PackageDecl {
+    /// The package's name.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The items of the package.
+    pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
+        self.0.child_nodes(MODULE_ITEM).map(Item::from_node)
+    }
+}
+
+impl InterfaceDecl {
+    /// The header up to and including its `;`.
+    pub fn header(&self) -> Option<ModuleHeader> {
+        ModuleHeader::cast(self.0.child_node(MODULE_HEADER)?)
+    }
+
+    /// The interface's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
+    }
+
+    /// The items of the body.
+    pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
+        self.0.child_nodes(MODULE_ITEM).map(Item::from_node)
+    }
+
+    /// The modport declarations of the body.
+    pub fn modports(&self) -> impl Iterator<Item = ModportDecl> + use<> {
+        self.0
+            .descendants()
+            .filter(|node| node.kind() == MODPORT_DECL)
+            .filter_map(ModportDecl::cast)
+    }
+}
+
+impl ModportDecl {
+    /// The modports declared.
+    pub fn items(&self) -> impl Iterator<Item = ModportItem> + use<> {
+        self.0
+            .child_nodes(MODPORT_ITEM)
+            .filter_map(ModportItem::cast)
+    }
+}
+
+impl ModportItem {
+    /// The modport's name.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The ports of the modport.
+    pub fn ports(&self) -> impl Iterator<Item = ModportPort> + use<> {
+        self.0.descendants().filter_map(ModportPort::cast)
+    }
+}
+
+impl ModportPort {
+    /// The written direction keyword (`input`, `output`, `inout` or `ref`).
+    pub fn direction(&self) -> Option<&str> {
+        port_direction(&self.0)
+    }
+
+    /// Whether the port imports a task or function from the module.
+    pub fn is_import(&self) -> bool {
+        has_direct_token(&self.0, KW_import)
+    }
+
+    /// Whether the port exports a task or function to the module.
+    pub fn is_export(&self) -> bool {
+        has_direct_token(&self.0, KW_export)
+    }
+
+    /// Whether the port is the name of a clocking block the modport uses
+    /// (§A.2.9 `modport_clocking_declaration`).
+    pub fn is_clocking(&self) -> bool {
+        has_direct_token(&self.0, KW_clocking)
+    }
+
+    /// The names the port declares, when it declares names.
+    pub fn names(&self) -> Vec<DeclItem> {
+        self.0
+            .descendants()
+            .filter(|node| node.kind() == DECL_ITEM)
+            .filter_map(DeclItem::cast)
+            .collect()
+    }
+
+    /// The first name of the port, as text: a declared name, a method's
+    /// name or a clocking block's.
+    pub fn name(&self) -> Option<&str> {
+        self.0.descendant_text(NAME)
+    }
+}
+
+impl TypedefDecl {
+    /// The type defined, as a `DATA_TYPE` node. `None` for a forward
+    /// declaration by name, and also when the type is a single built-in
+    /// keyword (`typedef int x;`), which is laid out as a bare token of the
+    /// declaration rather than a child node; use [`Self::is_forward`] to tell
+    /// the two apart.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// Whether this is a forward declaration by name or by a `class`,
+    /// `interface class`, `enum`, `struct` or `union` keyword (§6.18, §8.27).
+    /// A definition of a built-in type (`typedef int x;`) is not one.
+    pub fn is_forward(&self) -> bool {
+        if self.0.first_token_text() != Some("typedef") {
+            return false;
+        }
+        // By name or by a class keyword: nothing is written between
+        // `typedef` and the name, so the only direct tokens are `typedef`,
+        // the class keywords, trivia and `;`.
+        let by_name = self.0.children().all(|child| child.kind() == NAME)
+            && direct_tokens(&self.0).all(|token| {
+                token.kind().is_trivia()
+                    || matches!(token.kind(), KW_typedef | KW_class | KW_interface | SEMI)
+            });
+        by_name
+            || self
+                .data_type()
+                .is_some_and(|data_type| data_type.is_forward())
+    }
+
+    /// The name the type is given.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The dimensions after the name, which make the type an array.
+    pub fn dimensions(&self) -> impl Iterator<Item = UnpackedDimension> + use<> {
+        self.0
+            .child_nodes(UNPACKED_DIMENSION)
+            .filter_map(UnpackedDimension::cast)
+    }
+}
+
+impl DataType {
+    /// The struct type, when it is one.
+    pub fn struct_decl(&self) -> Option<StructDecl> {
+        StructDecl::cast(self.0.child_node(STRUCT_DECL)?)
+    }
+
+    /// The union type, when it is one.
+    pub fn union_decl(&self) -> Option<UnionDecl> {
+        UnionDecl::cast(self.0.child_node(UNION_DECL)?)
+    }
+
+    /// The enum type, when it is one.
+    pub fn enum_decl(&self) -> Option<EnumDecl> {
+        EnumDecl::cast(self.0.child_node(ENUM_DECL)?)
+    }
+
+    /// The name of the type, when it is named by an identifier, with the
+    /// scope that qualifies it. A class type's name is found through its
+    /// [`CLASS_TYPE`] node.
+    pub fn type_name(&self) -> Option<PathExpr> {
+        self.0
+            .child_node(PATH_EXPR)
+            .and_then(PathExpr::cast)
+            .or_else(|| {
+                self.class_type()
+                    .and_then(|class| class.0.child_node(PATH_EXPR))
+                    .and_then(PathExpr::cast)
+            })
+    }
+
+    /// The class type, a `virtual` class or a `virtual interface`, when the
+    /// type is one (§A.2.2.1 `class_type`, `virtual_interface`).
+    pub fn class_type(&self) -> Option<ClassType> {
+        ClassType::cast(self.0.child_node(CLASS_TYPE)?)
+    }
+
+    /// The `type ( expression )`, when the type is the type of an
+    /// expression.
+    pub fn type_expression(&self) -> Option<TypeExpr> {
+        TypeExpr::cast(self.0.child_node(TYPE_EXPR)?)
+    }
+
+    /// The packed dimensions after the type.
+    pub fn packed_dimensions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0.child_nodes(DIMENSION)
+    }
+
+    /// Whether the type is a struct, a union or an enum declared forward,
+    /// by its keyword alone (§6.18).
+    pub fn is_forward(&self) -> bool {
+        self.struct_decl()
+            .map(|decl| !decl.is_packed() && decl.members().next().is_none())
+            .or_else(|| {
+                self.union_decl().map(|decl| {
+                    !decl.is_tagged() && !decl.is_packed() && decl.members().next().is_none()
+                })
+            })
+            .or_else(|| self.enum_decl().map(|decl| decl.names().next().is_none()))
+            .unwrap_or(false)
+    }
+}
+
+impl StructDecl {
+    /// Whether the struct is `packed`.
+    pub fn is_packed(&self) -> bool {
+        has_direct_token(&self.0, KW_packed)
+    }
+
+    /// Whether the struct is `signed`.
+    pub fn is_signed(&self) -> bool {
+        has_signed_keyword(&self.0)
+    }
+
+    /// The members of the struct.
+    pub fn members(&self) -> impl Iterator<Item = StructMember> + use<> {
+        self.0
+            .child_nodes(STRUCT_MEMBER)
+            .filter_map(StructMember::cast)
+    }
+}
+
+impl UnionDecl {
+    /// Whether the union is `packed`.
+    pub fn is_packed(&self) -> bool {
+        has_direct_token(&self.0, KW_packed)
+    }
+
+    /// Whether the union is `tagged`.
+    pub fn is_tagged(&self) -> bool {
+        has_direct_token(&self.0, KW_tagged)
+    }
+
+    /// Whether the union is `signed`.
+    pub fn is_signed(&self) -> bool {
+        has_signed_keyword(&self.0)
+    }
+
+    /// The members of the union.
+    pub fn members(&self) -> impl Iterator<Item = StructMember> + use<> {
+        self.0
+            .child_nodes(STRUCT_MEMBER)
+            .filter_map(StructMember::cast)
+    }
+}
+
+impl StructMember {
+    /// The member's type, when it is not one keyword.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// The member's type as written: a keyword, or the text of a type that
+    /// is not one keyword.
+    pub fn type_text(&self) -> Option<&str> {
+        first_text_past(&self.0, &[ATTRIBUTE, KW_rand, KW_randc])
+    }
+
+    /// The first `[msb:lsb]` of the member's type.
+    pub fn range(&self) -> Option<SyntaxNode> {
+        child_in_type(&self.0, DIMENSION)
+    }
+
+    /// The member's names.
+    pub fn names(&self) -> Vec<DeclItem> {
+        self.0
+            .child_nodes(DECL_ITEM)
+            .filter_map(DeclItem::cast)
+            .collect()
+    }
+}
+
+impl EnumDecl {
+    /// The base type of the enum, when it names one.
+    pub fn base_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// The names of the enum, in order.
+    pub fn names(&self) -> impl Iterator<Item = EnumName> + use<> {
+        self.0.child_nodes(ENUM_NAME).filter_map(EnumName::cast)
+    }
+}
+
+impl EnumName {
+    /// The name.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The value assigned to the name, when there is one.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).next()
+    }
+
+    /// The range of the values the name spans, `[n]` (§6.19).
+    pub fn range(&self) -> Option<SyntaxNode> {
+        self.0.child_node(DIMENSION)
+    }
+}
+
+impl ImportDecl {
+    /// The items imported.
+    pub fn items(&self) -> impl Iterator<Item = ImportItem> + use<> {
+        self.0.child_nodes(IMPORT_ITEM).filter_map(ImportItem::cast)
+    }
+}
+
+impl ImportItem {
+    /// Whether the item imports a whole package, `pkg::*`.
+    pub fn is_wildcard(&self) -> bool {
+        self.0
+            .descendant_tokens()
+            .any(|token| token.kind() == STAR && !token.is_trivia())
+    }
+
+    /// The package imported from.
+    pub fn package(&self) -> Option<&str> {
+        self.0
+            .descendant_tokens()
+            .find(|token| !token.is_trivia())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// The name imported from the package, when one is.
+    pub fn item(&self) -> Option<&str> {
+        let mut tokens = self
+            .0
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .skip_while(|token| token.kind() != COLON2);
+        tokens.next()?;
+        tokens
+            .next()
+            .filter(|token| token.kind() == IDENT || token.kind() == ESCAPED_IDENT)
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+}
+
+impl TimeunitDecl {
+    /// The keyword: `timeunit` or `timeprecision`.
+    pub fn keyword(&self) -> Option<&str> {
+        first_text(&self.0)
+    }
+
+    /// The time unit, as written: `1ns`.
+    pub fn unit(&self) -> Option<&str> {
+        self.number_text(0)
+    }
+
+    /// The precision of a `timeunit 1ns / 1ps` declaration.
+    pub fn precision(&self) -> Option<&str> {
+        self.number_text(1)
+    }
+
+    fn number_text(&self, index: usize) -> Option<&str> {
+        self.0
+            .child_nodes(NUMBER)
+            .nth(index)
+            .map(|number| self.0.text_at(number.text_range()))
+    }
+}
+
+impl Final {
+    /// The statement of the block.
+    pub fn statement(&self) -> Option<Stmt> {
+        Stmt::cast(self.0.child_node(STMT)?)
+    }
+}
+
+impl DoWhileStmt {
+    /// The body of the loop.
+    pub fn body(&self) -> Option<Stmt> {
+        Stmt::cast(self.0.child_node(STMT)?)
+    }
+
+    /// The condition, tested after each pass.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).last()
+    }
+}
+
+impl ForeachStmt {
+    /// The array iterated over.
+    pub fn array(&self) -> Option<PathExpr> {
+        PathExpr::cast(self.0.child_node(PATH_EXPR)?)
+    }
+
+    /// The loop variables, one per dimension iterated, in order.
+    pub fn loop_variables(&self) -> Vec<&str> {
+        self.0
+            .child_nodes(NAME)
+            .map(|name| self.0.text_at(name.text_range()))
+            .collect()
+    }
+
+    /// The body of the loop.
+    pub fn body(&self) -> Option<Stmt> {
+        Stmt::cast(self.0.child_node(STMT)?)
+    }
+}
+
+impl ReturnStmt {
+    /// The value returned, when there is one.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).next()
+    }
+}
+
+impl ExprStmt {
+    /// The expression.
+    pub fn expr(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+}
+
+impl IncDecStmt {
+    /// The left-hand side.
+    pub fn lvalue(&self) -> Option<Lvalue> {
+        Lvalue::cast(self.0.child_node(LVALUE)?)
+    }
+
+    /// The operator: `++` or `--`.
+    pub fn operator(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[PLUS2, DASH2])
+    }
+
+    /// Whether the operator comes before the left-hand side.
+    pub fn is_prefix(&self) -> bool {
+        self.0
+            .first_token()
+            .is_some_and(|token| matches!(token.kind(), PLUS2 | DASH2))
+    }
+}
+
+impl CondPredicate {
+    /// The terms, in order: the first, then each after a `&&&`.
+    pub fn terms(&self) -> impl Iterator<Item = Expr> + use<> {
+        self.0.children().filter_map(|child| match child.kind() {
+            PATTERN_GUARD => first_expr(&child),
+            _ => expr_of(child),
+        })
+    }
+}
+
+impl PostfixExpr {
+    /// The operand.
+    pub fn operand(&self) -> Option<SyntaxNode> {
+        self.0.children().next()
+    }
+
+    /// The operator: `++` or `--`.
+    pub fn operator(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[PLUS2, DASH2])
+    }
+}
+
+impl AssignPattern {
+    /// The elements of the pattern.
+    pub fn items(&self) -> impl Iterator<Item = PatternItem> + use<> {
+        self.0
+            .child_nodes(PATTERN_ITEM)
+            .filter_map(PatternItem::cast)
+    }
+
+    /// The value expression nodes of the elements, in source order.
+    pub fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.items().filter_map(|item| {
+            item.value_elements()
+                .filter_map(SyntaxElement::into_node)
+                .find(|node| node.kind() == EXPR || expr_kind(node.clone()).is_some())
+        })
+    }
+}
+
+impl PatternItem {
+    /// The key of the element as a node, when it is one: the member a
+    /// `.name` names, a type that is not one keyword, or a member's name
+    /// or an index. A `default` key and a type that is one keyword are
+    /// tokens, and `None` here.
+    pub fn key(&self) -> Option<SyntaxNode> {
+        let first = self.0.children().next()?;
+        match self.colon() {
+            Some(colon) => (first.text_range().end <= colon.text_range().start).then_some(first),
+            None => has_direct_token(&self.0, DOT).then_some(first),
+        }
+    }
+
+    /// Whether the element's key is `default`.
+    pub fn is_default(&self) -> bool {
+        self.0
+            .first_token()
+            .is_some_and(|token| token.kind() == KW_default)
+    }
+
+    /// The text of a key node or the `default` keyword.
+    pub fn key_text(&self) -> Option<&str> {
+        if self.is_default() {
+            return Some("default");
+        }
+        self.key().map(|node| self.0.text_at(node.text_range()))
+    }
+
+    /// The value of the element.
+    pub fn value(&self) -> Option<Expr> {
+        self.value_elements().find_map(expr_from_element)
+    }
+
+    fn colon(&self) -> Option<SyntaxToken> {
+        direct_tokens(&self.0).find(|token| token.kind() == COLON)
+    }
+
+    fn value_elements(&self) -> impl Iterator<Item = SyntaxElement> {
+        let start = match self.colon() {
+            Some(colon) => colon.text_range().end,
+            // A shorthand `.name` pattern has no separate value.
+            None if has_direct_token(&self.0, DOT) => self.0.text_range().end,
+            None => self.0.text_range().start,
+        };
+        self.0
+            .children_with_tokens()
+            .skip_while(move |element| element.text_range().start < start)
+    }
+}
+
+impl MatchesExpr {
+    /// The expression tested.
+    pub fn operand(&self) -> Option<SyntaxNode> {
+        self.0.children().next()
+    }
+
+    /// The pattern it is tested against.
+    pub fn pattern(&self) -> Option<SyntaxNode> {
+        self.0.children().nth(1)
+    }
+
+    /// The guard after `&&&` (§12.6.3), evaluated only when the pattern
+    /// matched, when there is one.
+    pub fn guard(&self) -> Option<Expr> {
+        self.guards().next()
+    }
+
+    /// Every term after `&&&`, in order: `a matches p &&& b &&& c` has the
+    /// guards `b` and `c`.
+    pub fn guards(&self) -> impl Iterator<Item = Expr> + use<> {
+        self.0
+            .child_nodes(PATTERN_GUARD)
+            .filter_map(|guard| first_expr(&guard))
+    }
+}
+
+impl InsideExpr {
+    /// The expression tested.
+    pub fn operand(&self) -> Option<SyntaxNode> {
+        self.0.children().next()
+    }
+
+    /// The values the expression may take: expressions and ranges.
+    pub fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children_with_tokens()
+            .scan(false, |inside, element| {
+                if let crate::syntax::SyntaxElement::Token(token) = &element {
+                    if token.kind() == LBRACE {
+                        *inside = true;
+                    }
+                }
+                Some((*inside, element))
+            })
+            .filter_map(|(inside, element)| match element {
+                crate::syntax::SyntaxElement::Node(node) if inside => Some(node),
+                _ => None,
+            })
+            .filter(|node| matches!(node.kind(), VALUE_RANGE) || expr_kind(node.clone()).is_some())
+    }
+}
+
+impl ValueRange {
+    /// The low and the high bound of the range.
+    pub fn bounds(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        exprs(&self.0)
+    }
+}
+
+impl StreamConcat {
+    /// The operator: `<<` or `>>`.
+    pub fn operator(&self) -> Option<&str> {
+        self.0
+            .descendant_tokens()
+            .find(|token| matches!(token.kind(), SHL | SHR) && !token.is_trivia())
+            .map(|token| self.0.text_at(token.text_range()))
+    }
+
+    /// The slice size, when one is given.
+    pub fn slice_size(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SLICE_SIZE)
+    }
+
+    /// The expressions streamed, in order, each followed by its `with`
+    /// clause when it has one.
+    pub fn expressions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|node| matches!(node.kind(), EXPR | WITH_CLAUSE))
+    }
+}
+
+impl CastExpr {
+    /// The type cast to, as written before the apostrophe: a keyword, a
+    /// size, a named type or `type (...)`.
+    pub fn type_text(&self) -> Option<&str> {
+        let apostrophe = self
+            .0
+            .descendant_tokens()
+            .find(|token| token.kind() == APOSTROPHE)?;
+        let start = self.0.text_range().start.as_usize();
+        let end = apostrophe.text_range().start.as_usize();
+        Some(self.0.text()[..end - start].trim_end())
+    }
+
+    /// The type cast to as a node, when it is one that the tree wraps.
+    pub fn data_type(&self) -> Option<SyntaxNode> {
+        self.0.children().next()
+    }
+
+    /// The expression cast.
+    pub fn expression(&self) -> Option<SyntaxNode> {
+        self.0
+            .children()
+            .find(|node| matches!(node.kind(), PAREN_EXPR | MIN_TYP_MAX))
+    }
+}
+
+impl TypeExpr {
+    /// The expression whose type is taken, or the data type written in its
+    /// place.
+    pub fn operand(&self) -> Option<SyntaxNode> {
+        self.0.children().next()
+    }
+}
+
+impl NewExpr {
+    /// The size of the dynamic array, when one is given.
+    pub fn size(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SELECT)
+    }
+
+    /// The object copied into the new one, `new handle` (§8.12).
+    pub fn copied(&self) -> Option<Expr> {
+        all_exprs(self.0.clone()).next()
+    }
+
+    /// The arguments: the initial value of the array, or the class's.
+    pub fn args(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+}
+
+impl TaggedExpr {
+    /// The member tagged.
+    pub fn member(&self) -> Option<PathExpr> {
+        PathExpr::cast(self.0.child_node(PATH_EXPR)?)
+    }
+
+    /// The value tagged with the member, when there is one: `5` in
+    /// `tagged Word 5` and `(5)` as written in `tagged Word (5)`.
+    pub fn value(&self) -> Option<Expr> {
+        expr_of(self.0.children().nth(1)?)
+    }
+}
+
+impl UnpackedDimension {
+    /// The token following the opening bracket, if it starts no child node.
+    fn index_token(&self) -> Option<SyntaxKind> {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .nth(1)
+            .and_then(SyntaxElement::into_token)
+            .map(|token| token.kind())
+    }
+
+    /// Whether the dimension is `[]`, the empty range of a dynamic array
+    /// (§7.5).
+    pub fn is_unbounded(&self) -> bool {
+        self.index_token() == Some(RBRACKET)
+    }
+
+    /// Whether the dimension is `[$]` or `[$:n]`, a queue (§7.10).
+    pub fn is_queue(&self) -> bool {
+        self.index_token() == Some(DOLLAR)
+    }
+
+    /// Whether the dimension is `[*]`, an associative array with any index
+    /// (§7.8.1).
+    pub fn is_wildcard(&self) -> bool {
+        self.index_token() == Some(STAR)
+    }
+
+    /// Whether the dimension has a wildcard or built-in index type (§7.8).
+    /// An identifier in brackets can name a type or a size.
+    pub fn is_associative(&self) -> bool {
+        self.index_token()
+            .is_some_and(|kind| kind == STAR || kind.is_data_type_keyword())
+    }
+
+    /// The size of the dimension, when it is one expression: `[n]`.
+    pub fn size(&self) -> Option<SyntaxNode> {
+        let values: Vec<SyntaxNode> = exprs(&self.0).collect();
+        (values.len() == 1 && !self.is_unbounded() && !self.is_queue()).then(|| values[0].clone())
+    }
+
+    /// The low and the high bound of a range, `[msb:lsb]`.
+    pub fn range(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        exprs(&self.0)
+    }
+
+    /// The bound of a bounded queue, `[$:n]`.
+    pub fn queue_bound(&self) -> Option<SyntaxNode> {
+        if self.is_queue() {
+            exprs(&self.0).next()
+        } else {
+            None
+        }
+    }
+}
+
+// ---- the verification half of IEEE 1800 -------------------------------------
+
+node_type!(
+    /// A program block, laid out like a module (§A.1.4, §24.3).
+    ProgramDecl = PROGRAM_DECL
+);
+node_type!(
+    /// A class declaration, an `interface class` too (§A.1.2, §8.1, §8.26).
+    ClassDecl = CLASS_DECL
+);
+node_type!(
+    /// One item of a class body (§A.1.2 `class_item`).
+    ClassItem = CLASS_ITEM
+);
+node_type!(
+    /// A method of a class with its qualifiers (§A.1.2 `class_method`).
+    ClassMethod = CLASS_METHOD
+);
+node_type!(
+    /// `[virtual] [class | interface] name [#( values )]` as a type
+    /// (§A.2.2.1).
+    ClassType = CLASS_TYPE
+);
+node_type!(
+    /// A constraint declaration or prototype (§A.1.2, §18.5.1).
+    ConstraintDecl = CONSTRAINT_DECL
+);
+node_type!(
+    /// The `{ ... }` of a constraint (§A.2.4 `constraint_block`).
+    ConstraintBlock = CONSTRAINT_BLOCK
+);
+node_type!(
+    /// One constraint of a constraint block (§A.2.4).
+    ConstraintItem = CONSTRAINT_ITEM
+);
+node_type!(
+    /// `solve names before names ;` (§18.5.10).
+    SolveBefore = SOLVE_BEFORE
+);
+node_type!(
+    /// `expression dist { ... }` (§A.2.5).
+    DistExpr = DIST_EXPR
+);
+node_type!(
+    /// One `value [:= | :/ weight]` of a `dist` list (§A.2.5).
+    DistItem = DIST_ITEM
+);
+node_type!(
+    /// `randcase ... endcase` (§18.16).
+    RandcaseStmt = RANDCASE_STMT
+);
+node_type!(
+    /// `randsequence ... endsequence` (§18.17).
+    RandsequenceStmt = RANDSEQUENCE_STMT
+);
+node_type!(
+    /// One `[ type ] name [( args )] : item ;` of a `randsequence`
+    /// (§18.17).
+    Production = PRODUCTION
+);
+node_type!(
+    /// One item of a production (§18.17).
+    ProductionItem = PRODUCTION_ITEM
+);
+node_type!(
+    /// A sequence declaration (§A.1.5, §16.7).
+    SequenceDecl = SEQUENCE_DECL
+);
+node_type!(
+    /// A property declaration (§A.1.5, §16.15).
+    PropertyDecl = PROPERTY_DECL
+);
+node_type!(
+    /// `[clocking_event] [disable iff ( expression )] property_expr`
+    /// (§A.2.10).
+    PropertySpec = PROPERTY_SPEC
+);
+node_type!(
+    /// A concurrent assertion: `assert property ( ... ) ...`, the `assume`,
+    /// `cover` and `restrict` forms (§A.6.15, §16.12).
+    ConcurrentAssertion = CONCURRENT_ASSERTION
+);
+node_type!(
+    /// An immediate assertion, deferred or not, and `expect` (§A.6.15,
+    /// §16.2, §16.17).
+    ImmediateAssertion = IMMEDIATE_ASSERTION
+);
+node_type!(
+    /// `[pass statement] [else fail statement]` (§A.6.15).
+    ActionBlock = ACTION_BLOCK
+);
+node_type!(
+    /// `## n`, `## [a:b]`, `## [a:$]` or `## [*]` (§A.2.10).
+    CycleDelay = CYCLE_DELAY
+);
+node_type!(
+    /// The `[* n]`, `[-> n]` or `[= n]` after a sequence (§A.2.10, §16.9).
+    SequenceRepeat = SEQUENCE_REPEAT
+);
+node_type!(
+    /// `first_match ( ... )` (§A.2.10).
+    FirstMatchExpr = FIRST_MATCH_EXPR
+);
+node_type!(
+    /// Two sequences joined by an operator, or a clocking event before one
+    /// (§A.2.10 `sequence_expr`).
+    SequenceExpr = SEQUENCE_EXPR
+);
+node_type!(
+    /// A property operator over sequences or properties (§A.2.10
+    /// `property_expr`).
+    PropertyExpr = PROPERTY_EXPR
+);
+node_type!(
+    /// `if ( ... ) expr [else expr]` inside a property, a constraint or a
+    /// production.
+    PropertyIf = PROPERTY_IF
+);
+node_type!(
+    /// `case ( ... ) ... endcase` inside a property or a production.
+    PropertyCase = PROPERTY_CASE
+);
+node_type!(
+    /// A clocking block, `default clocking` or `global clocking` (§A.1.4,
+    /// §14).
+    ClockingDecl = CLOCKING_DECL
+);
+node_type!(
+    /// A module's `default disable iff ( expression );` (§16.15).
+    DefaultDisableDecl = DEFAULT_DISABLE_DECL
+);
+node_type!(
+    /// One item of a clocking block (§A.1.4 `clocking_item`).
+    ClockingItem = CLOCKING_ITEM
+);
+node_type!(
+    /// The skew of a clocking direction (§A.1.4 `clocking_skew`).
+    ClockingSkew = CLOCKING_SKEW
+);
+node_type!(
+    /// The statement `clocking cb ; ... endclocking` (§14.13).
+    ClockingBlock = CLOCKING_BLOCK
+);
+node_type!(
+    /// A covergroup declaration (§A.1.5, §19).
+    CovergroupDecl = COVERGROUP_DECL
+);
+node_type!(
+    /// A coverpoint (§A.1.5, §19.5).
+    CoverpointDecl = COVERPOINT_DECL
+);
+node_type!(
+    /// A cross of two or more coverpoints (§A.1.5, §19.6).
+    CrossDecl = CROSS_DECL
+);
+node_type!(
+    /// A `bins`, `ignore_bins` or `illegal_bins` declaration (§A.1.5,
+    /// §19.5.1).
+    BinsDecl = BINS_DECL
+);
+node_type!(
+    /// `option.name = value ;` or `type_option.name = value ;` (§A.1.5,
+    /// §19.7).
+    CoverageOption = COVERAGE_OPTION
+);
+node_type!(
+    /// `import "DPI-C" ...` (§A.2.3, §35.5).
+    DpiImportDecl = DPI_IMPORT_DECL
+);
+node_type!(
+    /// `export "DPI-C" ...` (§A.2.3, §35.5).
+    DpiExportDecl = DPI_EXPORT_DECL
+);
+node_type!(
+    /// `checker name [ ( ports ) ] ; { item } endchecker [: name]` (§A.1.5,
+    /// §17).
+    CheckerDecl = CHECKER_DECL
+);
+node_type!(
+    /// One item of a checker body (§A.1.5 `checker_item`).
+    CheckerItem = CHECKER_ITEM
+);
+
+impl ProgramDecl {
+    /// The header up to and including its `;`.
+    pub fn header(&self) -> Option<ModuleHeader> {
+        ModuleHeader::cast(self.0.child_node(MODULE_HEADER)?)
+    }
+
+    /// The program's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
+    }
+
+    /// The items of the body.
+    pub fn items(&self) -> impl Iterator<Item = Item> + use<> {
+        self.0.child_nodes(MODULE_ITEM).map(Item::from_node)
+    }
+
+    /// The `: name` after `endprogram`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+}
+
+/// The text of the end label of a node: the `NAME` child that follows a
+/// `:`, after the `end` keyword. A declaration without a label has only its
+/// declared name, which is not an end label.
+fn last_name_text(node: &SyntaxNode) -> Option<&str> {
+    let mut after_colon = false;
+    let mut label = None;
+    for element in node.children_with_tokens() {
+        if element.is_trivia() {
+            continue;
+        }
+        match element {
+            SyntaxElement::Node(inner) if inner.kind() == NAME && after_colon => {
+                label = Some(inner);
+                after_colon = false;
+            }
+            other => after_colon = other.kind() == COLON,
+        }
+    }
+    let label = label?;
+    Some(node.text_at(label.text_range()))
+}
+
+/// The class types an `extends` or an `implements` clause lists.
+fn class_types_after(
+    node: &SyntaxNode,
+    keyword: SyntaxKind,
+) -> impl Iterator<Item = ClassType> + use<> {
+    let mut inside = false;
+    node.children_with_tokens().filter_map(move |element| {
+        if element.kind() == keyword {
+            inside = true;
+        } else if matches!(element.kind(), KW_implements | SEMI) {
+            inside = false;
+        }
+        match element {
+            SyntaxElement::Node(inner) if inside && inner.kind() == CLASS_TYPE => {
+                ClassType::cast(inner)
+            }
+            _ => None,
+        }
+    })
+}
+
+impl ClassDecl {
+    /// The class's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// Whether the class is `virtual`, an abstract class (§8.21).
+    pub fn is_virtual(&self) -> bool {
+        has_direct_token(&self.0, KW_virtual)
+    }
+
+    /// Whether the class is an `interface class` (§8.26).
+    pub fn is_interface(&self) -> bool {
+        has_direct_token(&self.0, KW_interface)
+    }
+
+    /// The parameter port list, `#( ... )`.
+    pub fn parameters(&self) -> Option<ParamDecl> {
+        ParamDecl::cast(self.0.child_node(PARAM_DECL)?)
+    }
+
+    /// The base class of the `extends` clause, with its parameter values.
+    pub fn extends(&self) -> impl Iterator<Item = ClassType> + use<> {
+        class_types_after(&self.0, KW_extends)
+    }
+
+    /// The interface classes of the `implements` clause.
+    pub fn implements(&self) -> impl Iterator<Item = ClassType> + use<> {
+        class_types_after(&self.0, KW_implements)
+    }
+
+    /// The items of the body.
+    pub fn items(&self) -> impl Iterator<Item = ClassItem> + use<> {
+        self.0.child_nodes(CLASS_ITEM).map(ClassItem::from_syntax)
+    }
+
+    /// The `: name` after `endclass`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+/// A class item, by what it declares (§A.1.2).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ClassItemKind {
+    /// A method with its qualifiers: a declaration or a prototype.
+    Method(ClassMethod),
+    /// A property, `rand` and its other qualifiers included.
+    Property(VarDecl),
+    /// A constraint, its prototype, or an external constraint.
+    Constraint(ConstraintDecl),
+    Param(ParamDecl),
+    Typedef(TypedefDecl),
+    Import(ImportDecl),
+    Class(ClassDecl),
+    Covergroup(CovergroupDecl),
+    /// The parser could not read this item.
+    Error(SyntaxNode),
+}
+
+impl ClassItem {
+    /// The first child node that is not an attribute.
+    fn inner(&self) -> Option<SyntaxNode> {
+        self.0.children().find(|child| child.kind() != ATTRIBUTE)
+    }
+
+    /// What the item declares.
+    pub fn kind(&self) -> ClassItemKind {
+        let Some(inner) = self.inner() else {
+            return ClassItemKind::Error(self.0.clone());
+        };
+        match inner.kind() {
+            CLASS_METHOD => ClassItemKind::Method(ClassMethod::from_syntax(inner)),
+            VAR_DECL => ClassItemKind::Property(VarDecl::from_syntax(inner)),
+            FUNCTION_DECL => ClassItemKind::Method(ClassMethod::from_syntax(self.0.clone())),
+            TASK_DECL => ClassItemKind::Method(ClassMethod::from_syntax(self.0.clone())),
+            CONSTRAINT_DECL => ClassItemKind::Constraint(ConstraintDecl::from_syntax(inner)),
+            PARAM_DECL => ClassItemKind::Param(ParamDecl::from_syntax(inner)),
+            TYPEDEF_DECL => ClassItemKind::Typedef(TypedefDecl::from_syntax(inner)),
+            IMPORT_DECL => ClassItemKind::Import(ImportDecl::from_syntax(inner)),
+            CLASS_DECL => ClassItemKind::Class(ClassDecl::from_syntax(inner)),
+            COVERGROUP_DECL => ClassItemKind::Covergroup(CovergroupDecl::from_syntax(inner)),
+            _ => ClassItemKind::Error(inner),
+        }
+    }
+}
+
+/// A method of a class: a function or a task.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum MethodBody {
+    Function(FunctionDecl),
+    Task(TaskDecl),
+}
+
+impl MethodBody {
+    /// The method's node.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            MethodBody::Function(function) => function.syntax(),
+            MethodBody::Task(task) => task.syntax(),
+        }
+    }
+
+    /// The method's name, `new` for a constructor, scoped for a method
+    /// declared outside its class.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            MethodBody::Function(function) => function.name(),
+            MethodBody::Task(task) => task.name(),
+        }
+    }
+}
+
+impl ClassMethod {
+    /// The function or the task, with its body when it has one.
+    pub fn body(&self) -> Option<MethodBody> {
+        self.0
+            .child_node(FUNCTION_DECL)
+            .map(|inner| MethodBody::Function(FunctionDecl::from_syntax(inner)))
+            .or_else(|| {
+                self.0
+                    .child_node(TASK_DECL)
+                    .map(|inner| MethodBody::Task(TaskDecl::from_syntax(inner)))
+            })
+    }
+
+    /// Whether the method is declared `virtual`.
+    pub fn is_virtual(&self) -> bool {
+        has_direct_token(&self.0, KW_virtual)
+    }
+
+    /// Whether the method is `pure virtual`, a prototype an abstract class
+    /// or an interface class declares (§8.21, §8.26).
+    pub fn is_pure(&self) -> bool {
+        has_direct_token(&self.0, KW_pure)
+    }
+
+    /// Whether the method is declared outside the class body, `extern`
+    /// here (§8.24).
+    pub fn is_extern(&self) -> bool {
+        has_direct_token(&self.0, KW_extern)
+    }
+
+    /// Whether the method is `static` (§8.10).
+    pub fn is_static(&self) -> bool {
+        has_direct_token(&self.0, KW_static)
+    }
+
+    /// Whether the method is `local` or `protected` (§8.18).
+    pub fn visibility(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_local, KW_protected])
+    }
+
+    /// Whether only the header is declared, with no body: a prototype.
+    pub fn is_prototype(&self) -> bool {
+        self.body().is_some_and(|body| {
+            !body
+                .syntax()
+                .descendant_tokens()
+                .any(|token| matches!(token.kind(), KW_endfunction | KW_endtask))
+        })
+    }
+}
+
+impl ClassType {
+    /// The class's name, the last segment of its scope.
+    pub fn name(&self) -> Option<&str> {
+        let path = self.0.child_node(PATH_EXPR)?;
+        let name = path.child_nodes(PATH_NAME).last()?.first_token()?;
+        Some(self.0.text_at(name.text_range()))
+    }
+
+    /// The scope that qualifies the name, when one does.
+    pub fn path(&self) -> Option<PathExpr> {
+        PathExpr::cast(self.0.child_node(PATH_EXPR)?)
+    }
+
+    /// Whether the type is `virtual`: a virtual class, or a virtual
+    /// interface (§25.9).
+    pub fn is_virtual(&self) -> bool {
+        has_direct_token(&self.0, KW_virtual)
+    }
+
+    /// Whether the type is a `virtual interface`.
+    pub fn is_interface(&self) -> bool {
+        has_direct_token(&self.0, KW_interface)
+    }
+
+    /// The parameter values of the type, `#( ... )` (§8.25).
+    pub fn parameters(&self) -> Option<SyntaxNode> {
+        self.0.child_node(PARAM_VALUE_ASSIGNMENT)
+    }
+
+    /// The modport of a virtual interface, `slave` in `virtual bus.slave`,
+    /// when one is named (§25.9).
+    pub fn modport(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+}
+
+impl ConstraintDecl {
+    /// The constraint's name, the last segment of its scope.
+    pub fn name(&self) -> Option<&str> {
+        let head = self
+            .0
+            .children()
+            .find(|child| matches!(child.kind(), NAME | PATH_EXPR))?;
+        let last = if head.kind() == PATH_EXPR {
+            head.descendants()
+                .filter(|inner| inner.kind() == PATH_NAME)
+                .last()
+                .map(|name| name.text_range())
+        } else {
+            Some(head.text_range())
+        };
+        last.map(|range| self.0.text_at(range))
+    }
+
+    /// The constraint's name in the scope of the class whose constraint is
+    /// declared outside its body, `C::c` in `constraint C::c { ... }`
+    /// (§18.5.1).
+    pub fn qualified_name(&self) -> Option<PathExpr> {
+        PathExpr::cast(self.0.child_node(PATH_EXPR)?)
+    }
+
+    /// Whether the constraint is `static` (§18.5.11).
+    pub fn is_static(&self) -> bool {
+        has_direct_token(&self.0, KW_static)
+    }
+
+    /// Whether the constraint is `pure` (§18.5.2).
+    pub fn is_pure(&self) -> bool {
+        has_direct_token(&self.0, KW_pure)
+    }
+
+    /// Whether the constraint is declared outside the class body, `extern`
+    /// here (§18.5.1).
+    pub fn is_extern(&self) -> bool {
+        has_direct_token(&self.0, KW_extern)
+    }
+
+    /// The constraint block, when the declaration is no prototype.
+    pub fn block(&self) -> Option<ConstraintBlock> {
+        ConstraintBlock::cast(self.0.child_node(CONSTRAINT_BLOCK)?)
+    }
+}
+
+impl ConstraintBlock {
+    /// The constraints of the block.
+    pub fn items(&self) -> impl Iterator<Item = ConstraintItem> + use<> {
+        self.0
+            .child_nodes(CONSTRAINT_ITEM)
+            .map(ConstraintItem::from_syntax)
+    }
+}
+
+impl ConstraintItem {
+    /// The `solve ... before ...` (§18.5.10), when the constraint is one.
+    pub fn solve_before(&self) -> Option<SolveBefore> {
+        SolveBefore::cast(self.0.child_node(SOLVE_BEFORE)?)
+    }
+
+    /// The `if` or `foreach` constraint, when it is one. A `unique`
+    /// constraint starts no node of its own: its keyword and expressions
+    /// sit directly under the item.
+    pub fn conditional(&self) -> Option<SyntaxNode> {
+        self.0.child_node(PROPERTY_IF)
+    }
+
+    /// The constraint's expression, the first of it, with its `dist` list
+    /// or its implication included.
+    pub fn expression(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// Whether the constraint is `soft` (§18.5.14).
+    pub fn is_soft(&self) -> bool {
+        has_direct_token(&self.0, KW_soft)
+    }
+
+    /// Whether the constraint is `disable soft`, which discards the soft
+    /// constraints on a variable (§18.5.14.2).
+    pub fn is_disable_soft(&self) -> bool {
+        has_direct_token(&self.0, KW_disable)
+    }
+
+    /// The variable of a `solve`, a `unique` or a `disable soft`.
+    pub fn variables(&self) -> impl Iterator<Item = Lvalue> + use<> {
+        self.0.child_nodes(LVALUE).map(Lvalue::from_syntax)
+    }
+
+    /// The constraint set an implication or a `foreach` holds, when it is
+    /// a block.
+    pub fn set(&self) -> Option<ConstraintBlock> {
+        ConstraintBlock::cast(self.0.child_node(CONSTRAINT_BLOCK)?)
+    }
+}
+
+impl SolveBefore {
+    /// The variables on each side of `before`.
+    fn sides(&self) -> (Vec<SyntaxNode>, Vec<SyntaxNode>) {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut seen = false;
+        for element in self.0.children_with_tokens() {
+            if element.kind() == KW_before {
+                seen = true;
+            } else if let SyntaxElement::Node(node) = element {
+                if node.kind() == LVALUE {
+                    if seen {
+                        right.push(node);
+                    } else {
+                        left.push(node);
+                    }
+                }
+            }
+        }
+        (left, right)
+    }
+
+    /// The variables solved: those before `before`.
+    pub fn solved(&self) -> Vec<SyntaxNode> {
+        self.sides().0
+    }
+
+    /// The variables they are solved before.
+    pub fn before(&self) -> Vec<SyntaxNode> {
+        self.sides().1
+    }
+}
+
+impl DistExpr {
+    /// The expression the distribution constrains.
+    pub fn expression(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// The items of the `dist` list.
+    pub fn items(&self) -> impl Iterator<Item = DistItem> + use<> {
+        self.0.child_nodes(DIST_ITEM).map(DistItem::from_syntax)
+    }
+}
+
+impl DistItem {
+    /// The value, when the item is one.
+    pub fn value(&self) -> Option<Expr> {
+        if self.0.child_node(VALUE_RANGE).is_some() {
+            return None;
+        }
+        all_exprs(self.0.clone()).next()
+    }
+
+    /// The `[low : high]` range, when the item is one.
+    pub fn range(&self) -> Option<ValueRange> {
+        ValueRange::cast(self.0.child_node(VALUE_RANGE)?)
+    }
+
+    /// The weight of the item, when it has one.
+    pub fn weight(&self) -> Option<Expr> {
+        let expressions: Vec<Expr> = all_exprs(self.0.clone()).collect();
+        // A range holds its bounds in a node of its own, so the weight is
+        // the only expression directly inside the item.
+        if self.range().is_some() {
+            expressions.first().cloned()
+        } else {
+            expressions.get(1).cloned()
+        }
+    }
+
+    /// Whether the weight is proportional, written `:/` (§18.5.4).
+    pub fn is_proportional(&self) -> bool {
+        has_direct_token(&self.0, SLASH)
+    }
+}
+
+impl RandcaseStmt {
+    /// The `expression : statement` arms of the `randcase`.
+    pub fn items(&self) -> impl Iterator<Item = CaseItem> + use<> {
+        self.0.child_nodes(CASE_ITEM).map(CaseItem::from_syntax)
+    }
+}
+
+impl RandsequenceStmt {
+    /// The production the sequence starts with, when it is named.
+    pub fn root(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The productions of the sequence.
+    pub fn productions(&self) -> impl Iterator<Item = Production> + use<> {
+        self.0.child_nodes(PRODUCTION).map(Production::from_syntax)
+    }
+}
+
+impl Production {
+    /// The type the production returns, when it declares one.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// The production's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports the production takes.
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The production's item.
+    pub fn item(&self) -> Option<ProductionItem> {
+        ProductionItem::cast(self.0.child_node(PRODUCTION_ITEM)?)
+    }
+}
+
+impl ProductionItem {
+    /// Whether the item interleaves with others, `rand join` (§18.17).
+    pub fn is_rand_join(&self) -> bool {
+        has_direct_token(&self.0, KW_join)
+    }
+
+    /// The productions called by the item, the function calls among them,
+    /// and the weights written after them, in order.
+    pub fn expressions(&self) -> impl Iterator<Item = Expr> + use<> {
+        self.0.children().filter_map(expr_of)
+    }
+
+    /// The statements of the item's `{ ... }` block.
+    pub fn statements(&self) -> impl Iterator<Item = Stmt> + use<> {
+        self.0.children().filter_map(Stmt::cast)
+    }
+}
+
+impl SequenceDecl {
+    /// The sequence's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports of the sequence.
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The variable declarations at the start of the body.
+    pub fn variables(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0.child_nodes(BLOCK_ITEM)
+    }
+
+    /// The sequence's expression, with the clocking event and the `disable
+    /// iff` it may open with.
+    pub fn spec(&self) -> Option<PropertySpec> {
+        PropertySpec::cast(self.0.child_node(PROPERTY_SPEC)?)
+    }
+
+    /// The `: name` after `endsequence`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+impl PropertyDecl {
+    /// The property's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports of the property.
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The variable declarations at the start of the body.
+    pub fn variables(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0.child_nodes(BLOCK_ITEM)
+    }
+
+    /// The property's specification: its clocking event, its `disable iff`
+    /// and its expression.
+    pub fn spec(&self) -> Option<PropertySpec> {
+        PropertySpec::cast(self.0.child_node(PROPERTY_SPEC)?)
+    }
+
+    /// The `: name` after `endproperty`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+impl PropertySpec {
+    /// The clocking event the specification opens with.
+    pub fn clock(&self) -> Option<EventControl> {
+        EventControl::cast(self.0.child_node(EVENT_CONTROL)?)
+    }
+
+    /// Whether the specification has a `disable iff`.
+    pub fn has_disable(&self) -> bool {
+        has_direct_token(&self.0, KW_disable)
+    }
+
+    /// The condition of the `disable iff`, when there is one.
+    pub fn disable_condition(&self) -> Option<Expr> {
+        self.has_disable().then(|| first_expr(&self.0)).flatten()
+    }
+
+    /// The property or sequence expression, the last expression of the
+    /// specification.
+    pub fn expression(&self) -> Option<Expr> {
+        all_exprs(self.0.clone()).last()
+    }
+}
+
+/// What an assertion asks (§16).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AssertionKind {
+    /// `assert`.
+    Assert,
+    /// `assume`.
+    Assume,
+    /// `cover`.
+    Cover,
+    /// `restrict`.
+    Restrict,
+}
+
+impl AssertionKind {
+    fn of(node: &SyntaxNode) -> Self {
+        if has_direct_token(node, KW_assume) {
+            Self::Assume
+        } else if has_direct_token(node, KW_cover) {
+            Self::Cover
+        } else if has_direct_token(node, KW_restrict) {
+            Self::Restrict
+        } else {
+            Self::Assert
+        }
+    }
+
+    /// The keyword of the kind.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Assume => "assume",
+            Self::Cover => "cover",
+            Self::Restrict => "restrict",
+        }
+    }
+}
+
+impl ConcurrentAssertion {
+    /// Whether the assertion is `assert`, `assume`, `cover` or `restrict`.
+    pub fn kind(&self) -> AssertionKind {
+        AssertionKind::of(&self.0)
+    }
+
+    /// Whether the assertion is over a sequence, `cover sequence`.
+    pub fn is_sequence(&self) -> bool {
+        has_direct_token(&self.0, KW_sequence)
+    }
+
+    /// The property specification in the parentheses.
+    pub fn spec(&self) -> Option<PropertySpec> {
+        PropertySpec::cast(self.0.child_node(PROPERTY_SPEC)?)
+    }
+
+    /// The pass and fail statements, when the assertion has an action
+    /// block.
+    pub fn action(&self) -> Option<ActionBlock> {
+        ActionBlock::cast(self.0.child_node(ACTION_BLOCK)?)
+    }
+
+    /// The statement of a `cover` assertion, a null statement included.
+    pub fn body(&self) -> Option<Stmt> {
+        self.0.children().find_map(stmt_or_null)
+    }
+}
+
+impl ImmediateAssertion {
+    /// Whether the assertion is `assert`, `assume` or `cover`.
+    pub fn kind(&self) -> AssertionKind {
+        AssertionKind::of(&self.0)
+    }
+
+    /// Whether the assertion is deferred, by `#0` or by `final` (§16.4).
+    pub fn is_deferred(&self) -> bool {
+        self.0.child_node(DELAY_CONTROL).is_some() || self.is_final()
+    }
+
+    /// Whether the deferred assertion waits for the end of the time step,
+    /// `assert final`.
+    pub fn is_final(&self) -> bool {
+        has_direct_token(&self.0, KW_final)
+    }
+
+    /// The expression checked.
+    pub fn expression(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// The pass and fail statements.
+    pub fn action(&self) -> Option<ActionBlock> {
+        ActionBlock::cast(self.0.child_node(ACTION_BLOCK)?)
+    }
+
+    /// The statement of an immediate `cover`, including a null statement.
+    pub fn body(&self) -> Option<Stmt> {
+        self.0.children().find_map(stmt_or_null)
+    }
+}
+
+/// A statement node, a null statement included: the `;` that stands alone
+/// has no `STMT` node of its own.
+fn stmt_or_null(node: SyntaxNode) -> Option<Stmt> {
+    Stmt::cast(node.clone()).or_else(|| (node.kind() == NULL_STMT).then(|| Stmt::from_syntax(node)))
+}
+
+impl ActionBlock {
+    /// The pass statement, when the block has one.
+    pub fn pass(&self) -> Option<Stmt> {
+        let mut before_else = true;
+        self.0.children_with_tokens().find_map(|element| {
+            if element.kind() == KW_else {
+                before_else = false;
+            }
+            match element {
+                SyntaxElement::Node(node) if before_else => stmt_or_null(node),
+                _ => None,
+            }
+        })
+    }
+
+    /// The fail statement, after `else`.
+    pub fn fail(&self) -> Option<Stmt> {
+        let mut after_else = false;
+        self.0.children_with_tokens().find_map(|element| {
+            if element.kind() == KW_else {
+                after_else = true;
+            }
+            match element {
+                SyntaxElement::Node(node) if after_else => stmt_or_null(node),
+                _ => None,
+            }
+        })
+    }
+}
+
+impl CycleDelay {
+    /// The delay's count, when it is one: `## 3`.
+    pub fn count(&self) -> Option<Expr> {
+        if has_direct_token(&self.0, COLON) {
+            return None;
+        }
+        let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
+        (values.len() == 1).then(|| values[0].clone())
+    }
+
+    /// The low and the high bound of a range, `## [1:3]`.
+    pub fn range(&self) -> impl Iterator<Item = Expr> + use<> {
+        all_exprs(self.0.clone())
+    }
+
+    /// Whether the range is open at its end, `## [1:$]`.
+    pub fn is_open(&self) -> bool {
+        has_direct_token(&self.0, DOLLAR)
+    }
+
+    /// Whether the delay has no bound, `## [*]` or `## [+]`.
+    pub fn is_unbounded(&self) -> bool {
+        has_direct_token(&self.0, STAR) || has_direct_token(&self.0, PLUS)
+    }
+}
+
+impl SequenceRepeat {
+    /// The kind of repetition: `*` (consecutive), `->` (goto), `=`
+    /// (nonconsecutive) or `+` (`[+]`, one or more), or `None` when the token is not one of them.
+    pub fn kind(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[STAR, ARROW, EQ, PLUS])
+    }
+
+    /// The count of the repetition, when it is one: `[*2]`.
+    pub fn count(&self) -> Option<Expr> {
+        if has_direct_token(&self.0, COLON) {
+            return None;
+        }
+        let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
+        (values.len() == 1).then(|| values[0].clone())
+    }
+
+    /// The low and the high bound of a range, `[*2:10]`.
+    pub fn range(&self) -> impl Iterator<Item = Expr> + use<> {
+        all_exprs(self.0.clone())
+    }
+
+    /// Whether the range is open at its end, `[*1:$]`.
+    pub fn is_open(&self) -> bool {
+        has_direct_token(&self.0, DOLLAR)
+    }
+
+    /// Whether the repetition is any number of times, `[*]`; `[+]` is
+    /// one or more and reports `false` here (see `is_one_or_more`).
+    pub fn is_unbounded(&self) -> bool {
+        exprs(&self.0).next().is_none() && !self.is_open() && !self.is_one_or_more()
+    }
+
+    /// Whether the repetition is `[+]`, one or more times.
+    pub fn is_one_or_more(&self) -> bool {
+        has_direct_token(&self.0, PLUS)
+    }
+}
+
+/// An action taken when a sequence matches (§16.9).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SequenceMatchItem {
+    Assignment(BlockingAssign),
+    Call(Call),
+    Prefix(UnaryExpr),
+    Postfix(PostfixExpr),
+}
+
+impl SequenceMatchItem {
+    /// The syntax of the assignment, call or increment/decrement.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Self::Assignment(node) => node.syntax(),
+            Self::Call(node) => node.syntax(),
+            Self::Prefix(node) => node.syntax(),
+            Self::Postfix(node) => node.syntax(),
+        }
+    }
+}
+
+fn sequence_match_items(node: &SyntaxNode) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+    node.children().skip(1).filter_map(|child| {
+        Some(match child.kind() {
+            BLOCKING_ASSIGN => SequenceMatchItem::Assignment(BlockingAssign::from_syntax(child)),
+            CALL => SequenceMatchItem::Call(Call::from_syntax(child)),
+            UNARY_EXPR => SequenceMatchItem::Prefix(UnaryExpr::from_syntax(child)),
+            POSTFIX_EXPR => SequenceMatchItem::Postfix(PostfixExpr::from_syntax(child)),
+            _ => return None,
+        })
+    })
+}
+
+impl FirstMatchExpr {
+    /// The sequence whose first match is taken.
+    pub fn sequence(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// The targets of assignments in the match items.
+    pub fn match_items(&self) -> impl Iterator<Item = Lvalue> + use<> {
+        self.sequence_match_items().filter_map(|item| match item {
+            SequenceMatchItem::Assignment(assignment) => assignment.lvalue(),
+            _ => None,
+        })
+    }
+
+    /// All match items following the sequence.
+    pub fn sequence_match_items(&self) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+        sequence_match_items(&self.0)
+    }
+}
+
+/// The operands of a property or a sequence operator: the expressions
+/// among the node's children, in order.
+fn operands(node: &SyntaxNode) -> Vec<Expr> {
+    node.children().filter_map(expr_of).collect()
+}
+
+impl PropertyExpr {
+    /// The operator's spelling, including compound implications such as `|=>`.
+    pub fn operator(&self) -> Option<&str> {
+        let mut tokens = self
+            .0
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .filter(|token| !token.is_trivia());
+        let first = tokens.next()?;
+        match first.kind() {
+            PIPE => match tokens.next()?.kind() {
+                ARROW => Some("|->"),
+                EQ_GT => Some("|=>"),
+                _ => None,
+            },
+            PIPE_EQ if tokens.next()?.kind() == GT => Some("|=>"),
+            HASH => match tokens.next()?.kind() {
+                DASH => Some("#-#"),
+                EQ => Some("#=#"),
+                _ => None,
+            },
+            kind if kind.is_keyword() => Some(self.0.text_at(first.text_range())),
+            _ => None,
+        }
+    }
+
+    /// Whether the operator is a prefix one, `not`, `always` or an abort.
+    pub fn is_prefix(&self) -> bool {
+        self.operator().is_some_and(|operator| {
+            !matches!(
+                operator,
+                "|->"
+                    | "|=>"
+                    | "#-#"
+                    | "#=#"
+                    | "iff"
+                    | "implies"
+                    | "until"
+                    | "s_until"
+                    | "until_with"
+                    | "s_until_with"
+            )
+        })
+    }
+
+    /// The operand or the operands of the operator.
+    pub fn operands(&self) -> Vec<Expr> {
+        operands(&self.0)
+    }
+}
+
+impl SequenceExpr {
+    /// The operator: `and`, `or`, `throughout`, `within`, `intersect`, or
+    /// `##` (its cycle delay is [`Self::cycle_delay`]); `None` for an
+    /// operand alone, with or without a repetition.
+    pub fn operator(&self) -> Option<&str> {
+        self.0
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| token.kind().is_keyword())
+            .map(|token| match token.kind() {
+                KW_and => "and",
+                KW_or => "or",
+                KW_throughout => "throughout",
+                KW_within => "within",
+                KW_intersect => "intersect",
+                _ => "##",
+            })
+            // The `##` lives in the cycle delay node, not among the tokens.
+            .or_else(|| self.0.child_node(CYCLE_DELAY).map(|_| "##"))
+    }
+
+    /// The repetition that follows the operand, `a[*2]`, when there is one.
+    pub fn repetition(&self) -> Option<SequenceRepeat> {
+        SequenceRepeat::cast(self.0.child_node(SEQUENCE_REPEAT)?)
+    }
+
+    /// The clocking event before the sequence, when there is one.
+    pub fn clock(&self) -> Option<EventControl> {
+        EventControl::cast(self.0.child_node(EVENT_CONTROL)?)
+    }
+
+    /// The cycle delay that joins the operands or precedes the sequence.
+    pub fn cycle_delay(&self) -> Option<CycleDelay> {
+        CycleDelay::cast(self.0.child_node(CYCLE_DELAY)?)
+    }
+
+    /// The operands of the sequence operator. Use [`Self::cycle_delay`]
+    /// to read its delay.
+    pub fn operands(&self) -> Vec<Expr> {
+        self.0
+            .children()
+            .filter(|node| node.kind() != CYCLE_DELAY)
+            .filter_map(expr_of)
+            .collect()
+    }
+}
+
+impl PropertyIf {
+    /// The condition.
+    pub fn condition(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// What the `if` holds, and what the `else` holds, as its expression
+    /// nodes or its constraints; the condition, which comes first, is left
+    /// out.
+    pub fn branches(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|node| {
+                matches!(node.kind(), CONSTRAINT_ITEM) || expr_kind(node.clone()).is_some()
+            })
+            .skip(1)
+    }
+}
+
+impl PropertyCase {
+    /// The selector.
+    pub fn selector(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// The `expression : expr ;` arms, the `default` among them.
+    pub fn items(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|node| matches!(node.kind(), CASE_ITEM | CASE_DEFAULT))
+    }
+}
+
+impl DefaultDisableDecl {
+    /// The expression that disables the module's assertions by default.
+    pub fn condition(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+}
+
+impl ClockingDecl {
+    /// The clocking block's name, when it has one.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// Whether the block is the default one (§14.11).
+    pub fn is_default(&self) -> bool {
+        has_direct_token(&self.0, KW_default)
+    }
+
+    /// Whether the block is the global one (§14.12).
+    pub fn is_global(&self) -> bool {
+        has_direct_token(&self.0, KW_global)
+    }
+
+    /// The clocking event.
+    pub fn event(&self) -> Option<EventControl> {
+        EventControl::cast(self.0.child_node(EVENT_CONTROL)?)
+    }
+
+    /// The items of the block.
+    pub fn items(&self) -> impl Iterator<Item = ClockingItem> + use<> {
+        self.0
+            .child_nodes(CLOCKING_ITEM)
+            .map(ClockingItem::from_syntax)
+    }
+
+    /// The `: name` after `endclocking`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+impl ClockingItem {
+    /// Whether the item sets the default skews.
+    pub fn is_default(&self) -> bool {
+        has_direct_token(&self.0, KW_default)
+    }
+
+    /// The direction: `input`, `output` or `inout`.
+    pub fn direction(&self) -> Option<&str> {
+        port_direction(&self.0)
+    }
+
+    /// The output direction's skew when the item gives two, `input #1
+    /// output #2`.
+    pub fn is_input_output(&self) -> bool {
+        has_direct_token(&self.0, KW_output) && has_direct_token(&self.0, KW_input)
+    }
+
+    /// The skews of the item, in order.
+    pub fn skews(&self) -> impl Iterator<Item = ClockingSkew> + use<> {
+        self.0
+            .child_nodes(CLOCKING_SKEW)
+            .map(ClockingSkew::from_syntax)
+    }
+
+    /// The signals of the item with their default values.
+    pub fn signals(&self) -> impl Iterator<Item = DeclItem> + use<> {
+        self.0.child_nodes(DECL_ITEM).map(DeclItem::from_syntax)
+    }
+
+    /// The assertion the item holds, when it is one.
+    pub fn assertion(&self) -> Option<ConcurrentAssertion> {
+        ConcurrentAssertion::cast(self.0.child_node(CONCURRENT_ASSERTION)?)
+    }
+}
+
+impl ClockingSkew {
+    /// The edge of the skew: `posedge`, `negedge` or `edge`.
+    pub fn edge(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_posedge, KW_negedge, KW_edge])
+    }
+
+    /// The delay of the skew: `#10ns`, `#1step`.
+    pub fn delay(&self) -> Option<DelayControl> {
+        DelayControl::cast(self.0.child_node(DELAY_CONTROL)?)
+    }
+}
+
+impl ClockingBlock {
+    /// The clocking block the statement runs in.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The statements of the block.
+    pub fn statements(&self) -> impl Iterator<Item = Stmt> + use<> {
+        self.0.children().filter_map(Stmt::cast)
+    }
+}
+
+impl CovergroupDecl {
+    /// The covergroup's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports of a covergroup instantiated with arguments (§19.4).
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The clocking event, when the covergroup samples on one.
+    pub fn event(&self) -> Option<EventControl> {
+        EventControl::cast(self.0.child_node(EVENT_CONTROL)?)
+    }
+
+    /// Whether the covergroup samples through a function, `with function
+    /// sample` (§19.7.1).
+    pub fn samples_with_function(&self) -> bool {
+        has_direct_token(&self.0, KW_function)
+    }
+
+    /// The coverpoints of the covergroup.
+    pub fn coverpoints(&self) -> impl Iterator<Item = CoverpointDecl> + use<> {
+        self.0
+            .child_nodes(COVERPOINT_DECL)
+            .map(CoverpointDecl::from_syntax)
+    }
+
+    /// The crosses of the covergroup.
+    pub fn crosses(&self) -> impl Iterator<Item = CrossDecl> + use<> {
+        self.0.child_nodes(CROSS_DECL).map(CrossDecl::from_syntax)
+    }
+
+    /// The coverage options of the covergroup.
+    pub fn options(&self) -> impl Iterator<Item = CoverageOption> + use<> {
+        self.0
+            .child_nodes(COVERAGE_OPTION)
+            .map(CoverageOption::from_syntax)
+    }
+
+    /// The `: name` after `endgroup`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+impl CoverpointDecl {
+    /// The coverpoint's label, when it has one.
+    pub fn label(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The type written before the coverpoint's label, if present.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
+    /// The expression sampled.
+    pub fn expression(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+
+    /// The condition of the `iff`, when there is one.
+    pub fn condition(&self) -> Option<Expr> {
+        has_direct_token(&self.0, KW_iff)
+            .then(|| exprs(&self.0))
+            .and_then(|mut expressions| expressions.nth(1))
+            .and_then(expr_of)
+    }
+
+    /// The bins of the coverpoint.
+    pub fn bins(&self) -> impl Iterator<Item = BinsDecl> + use<> {
+        self.0.child_nodes(BINS_DECL).map(BinsDecl::from_syntax)
+    }
+}
+
+impl CrossDecl {
+    /// The cross's label, when it has one.
+    pub fn label(&self) -> Option<&str> {
+        has_direct_token(&self.0, COLON)
+            .then(|| self.0.child_text(NAME))
+            .flatten()
+    }
+
+    /// The coverpoints crossed.
+    pub fn identifiers(&self) -> Vec<&str> {
+        self.0
+            .child_nodes(NAME)
+            .skip(usize::from(self.label().is_some()))
+            .map(|name| self.0.text_at(name.text_range()))
+            .collect()
+    }
+
+    /// The condition of the `iff`, when there is one.
+    pub fn condition(&self) -> Option<Expr> {
+        has_direct_token(&self.0, KW_iff)
+            .then(|| exprs(&self.0))
+            .and_then(|mut expressions| expressions.next())
+            .and_then(expr_of)
+    }
+
+    /// The bins of the cross.
+    pub fn bins(&self) -> impl Iterator<Item = BinsDecl> + use<> {
+        self.0.child_nodes(BINS_DECL).map(BinsDecl::from_syntax)
+    }
+}
+
+impl BinsDecl {
+    /// The keyword: `bins`, `ignore_bins` or `illegal_bins`.
+    pub fn keyword(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_bins, KW_ignore_bins, KW_illegal_bins])
+    }
+
+    /// Whether the bins match a wildcard pattern (§19.5.1).
+    pub fn is_wildcard(&self) -> bool {
+        has_direct_token(&self.0, KW_wildcard)
+    }
+
+    /// The bins' name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// Whether the bins are an array, `bins b[]` (§19.5.1).
+    pub fn is_array(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != EQ)
+            .any(|element| element.kind() == LBRACKET)
+    }
+
+    /// Whether the bins are the default ones, `bins others = default`.
+    pub fn is_default(&self) -> bool {
+        has_direct_token(&self.0, KW_default)
+    }
+
+    /// The values, ranges and transitions the bins select, when they are
+    /// not the default.
+    pub fn values(&self) -> impl Iterator<Item = Expr> + use<> {
+        all_exprs(self.0.clone())
+    }
+}
+
+impl CoverageOption {
+    /// Whether the option is a `type_option`.
+    pub fn is_type_option(&self) -> bool {
+        self.0.first_token_text() == Some("type_option")
+    }
+
+    /// The option's name, `name` in `option.name`.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The option's value.
+    pub fn value(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+}
+
+impl DpiImportDecl {
+    /// The C name the imported function or task is given, when one is.
+    pub fn c_name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// Whether the import is `pure`.
+    pub fn is_pure(&self) -> bool {
+        has_direct_token(&self.0, KW_pure)
+    }
+
+    /// Whether the import or export is `context`.
+    pub fn is_context(&self) -> bool {
+        has_direct_token(&self.0, KW_context)
+    }
+
+    /// The imported function or task, a prototype.
+    pub fn method(&self) -> Option<MethodBody> {
+        self.0
+            .child_node(CLASS_METHOD)
+            .and_then(|method| ClassMethod::from_syntax(method).body())
+            .or_else(|| {
+                let function = self.0.child_node(FUNCTION_DECL)?;
+                Some(MethodBody::Function(FunctionDecl::from_syntax(function)))
+            })
+            .or_else(|| {
+                let task = self.0.child_node(TASK_DECL)?;
+                Some(MethodBody::Task(TaskDecl::from_syntax(task)))
+            })
+    }
+}
+
+impl DpiExportDecl {
+    /// The C name the exported function or task is given, when one is.
+    pub fn c_name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// Whether the export is `context`.
+    pub fn is_context(&self) -> bool {
+        has_direct_token(&self.0, KW_context)
+    }
+
+    /// The exported function or task.
+    pub fn method(&self) -> Option<MethodBody> {
+        self.0
+            .child_node(CLASS_METHOD)
+            .and_then(|method| ClassMethod::from_syntax(method).body())
+    }
+}
+
+impl CheckerDecl {
+    /// The checker's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports of the checker, `ArgList::ports` giving each as a `TfPort`
+    /// with its direction and its default (§17.2).
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The items of the body.
+    pub fn items(&self) -> impl Iterator<Item = CheckerItem> + use<> {
+        self.0
+            .child_nodes(CHECKER_ITEM)
+            .map(CheckerItem::from_syntax)
+    }
+
+    /// The `: name` after `endchecker`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+/// A checker body or generate item (§A.1.8).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CheckerItemKind {
+    /// A data declaration, a random variable included.
+    Data(VarDecl),
+    /// A `typedef`, a `data_declaration` alternative (§A.2.1.1).
+    Typedef(TypedefDecl),
+    /// A package import, a `data_declaration` alternative.
+    Import(ImportDecl),
+    /// A `nettype` declaration, a `data_declaration` alternative.
+    Nettype(SyntaxNode),
+    /// A function.
+    Function(FunctionDecl),
+    /// A checker declared in the checker.
+    Checker(CheckerDecl),
+    /// A property declaration.
+    Property(PropertyDecl),
+    /// A sequence declaration.
+    Sequence(SequenceDecl),
+    /// A `let` declaration.
+    Let(SyntaxNode),
+    /// A covergroup.
+    Covergroup(CovergroupDecl),
+    /// A `genvar` declaration.
+    Genvar(SyntaxNode),
+    /// A clocking block, `default clocking` or `global clocking`.
+    Clocking(ClockingDecl),
+    /// `default disable iff expression_or_dist ;` (§16.15).
+    DefaultDisable(DefaultDisableDecl),
+    /// A concurrent assertion, or a deferred immediate assertion (§16.4),
+    /// that stands in the body.
+    Assertion(SyntaxNode),
+    /// An `initial`, `always` or `final` process.
+    Process(SyntaxNode),
+    /// A continuous assignment.
+    Assign(ContAssign),
+    /// A checker instance, an alternative of a concurrent assertion item.
+    Instantiation(Instantiation),
+    /// An empty checker item.
+    Empty,
+    /// A generate construct that stands in the body: an `if`, a `case`, a
+    /// `for` or a region.
+    Generate(SyntaxNode),
+    /// An elaboration system task: `$fatal`, `$error`, `$warning` or `$info`
+    /// (§20.2).
+    Task(TaskEnable),
+    /// The parser could not read this item.
+    Error(SyntaxNode),
+}
+
+impl CheckerItem {
+    /// The first child node that is not an attribute.
+    fn inner(&self) -> Option<SyntaxNode> {
+        self.0.children().find(|child| child.kind() != ATTRIBUTE)
+    }
+
+    /// What the item declares.
+    pub fn kind(&self) -> CheckerItemKind {
+        let Some(inner) = self.inner() else {
+            return if has_direct_token(&self.0, SEMI) {
+                CheckerItemKind::Empty
+            } else {
+                CheckerItemKind::Error(self.0.clone())
+            };
+        };
+        match inner.kind() {
+            VAR_DECL => CheckerItemKind::Data(VarDecl::from_syntax(inner)),
+            TYPEDEF_DECL => CheckerItemKind::Typedef(TypedefDecl::from_syntax(inner)),
+            IMPORT_DECL => CheckerItemKind::Import(ImportDecl::from_syntax(inner)),
+            NETTYPE_DECL => CheckerItemKind::Nettype(inner),
+            FUNCTION_DECL => CheckerItemKind::Function(FunctionDecl::from_syntax(inner)),
+            CHECKER_DECL => CheckerItemKind::Checker(CheckerDecl::from_syntax(inner)),
+            PROPERTY_DECL => CheckerItemKind::Property(PropertyDecl::from_syntax(inner)),
+            SEQUENCE_DECL => CheckerItemKind::Sequence(SequenceDecl::from_syntax(inner)),
+            LET_DECL => CheckerItemKind::Let(inner),
+            COVERGROUP_DECL => CheckerItemKind::Covergroup(CovergroupDecl::from_syntax(inner)),
+            GENVAR_DECL => CheckerItemKind::Genvar(inner),
+            CLOCKING_DECL => CheckerItemKind::Clocking(ClockingDecl::from_syntax(inner)),
+            DEFAULT_DISABLE_DECL => {
+                CheckerItemKind::DefaultDisable(DefaultDisableDecl::from_syntax(inner))
+            }
+            CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => CheckerItemKind::Assertion(inner),
+            INITIAL | ALWAYS | FINAL => CheckerItemKind::Process(inner),
+            CONT_ASSIGN => CheckerItemKind::Assign(ContAssign::from_syntax(inner)),
+            INSTANTIATION => CheckerItemKind::Instantiation(Instantiation::from_syntax(inner)),
+            GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_REGION => {
+                CheckerItemKind::Generate(inner)
+            }
+            TASK_ENABLE => CheckerItemKind::Task(TaskEnable::from_syntax(inner)),
+            _ => CheckerItemKind::Error(inner),
+        }
     }
 }

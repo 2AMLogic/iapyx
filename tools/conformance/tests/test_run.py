@@ -2,7 +2,14 @@ import json
 import os
 import unittest
 
-from support import REVISION, ConformanceTestCase, test_file, write_pin, write_suite
+from support import (
+    REVISION,
+    STUB_TIMEOUT,
+    ConformanceTestCase,
+    test_file,
+    write_pin,
+    write_suite,
+)
 
 OK = 0
 STRICT = 1
@@ -26,7 +33,8 @@ FILES = {
     "chapter-7/7.4--assert-bad.sv": sim("assert-bad", "7.4", "assert-bad"),
     "chapter-7/7.4--fatal.sv": sim("fatal", "7.4", "fatal"),
     "chapter-7/7.4--stop.sv": sim("stop", "7.4", "stop"),
-    "chapter-9/9.2--hang.sv": sim("hang", "9.2", "hang"),
+    # Names its own limit: runs wait a second for the hang, not STUB_TIMEOUT.
+    "chapter-9/9.2--hang.sv": sim("hang", "9.2", "hang", timeout="1"),
     "chapter-9/9.2--crash.sv": sim("crash", "9.2", "crash"),
     "chapter-9/9.2--bad.sv": sim(
         "bad", "9.2", "ok", should_fail_because="illegal construct"
@@ -69,7 +77,7 @@ class SuiteTestCase(ConformanceTestCase):
 
 class RunTest(SuiteTestCase):
     def test_runs_every_selected_test_and_records_its_outcome(self):
-        doc = self.outcomes("--simulator", "iverilog", "--timeout", "1")
+        doc = self.outcomes("--simulator", "iverilog")
         self.assertEqual(
             {
                 path: (t["outcome"], t["observed"])
@@ -91,7 +99,7 @@ class RunTest(SuiteTestCase):
         )
 
     def test_the_results_record_the_suite_the_simulator_and_the_command(self):
-        doc = self.outcomes("--simulator", "iverilog", "--timeout", "1")
+        doc = self.outcomes("--simulator", "iverilog")
         self.assertEqual(doc["format"], 1)
         self.assertEqual(doc["kind"], "iapyx-conformance-results")
         self.assertEqual(
@@ -118,13 +126,13 @@ class RunTest(SuiteTestCase):
                 "shard": None,
             },
         )
-        self.assertEqual(doc["options"]["timeout"], 1)
+        self.assertEqual(doc["options"]["timeout"], STUB_TIMEOUT)
         self.assertEqual(doc["options"]["jobs"], 2)
         self.assertRegex(doc["date"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertIn("platform", doc["host"])
 
     def test_each_test_keeps_the_evidence_behind_its_outcome(self):
-        tests = self.by_path(self.outcomes("--simulator", "iverilog", "--timeout", "1"))
+        tests = self.by_path(self.outcomes("--simulator", "iverilog"))
         sorry = tests["chapter-5/5.7.1--sorry.sv"]
         self.assertEqual((sorry["phase"], sorry["returncode"]), ("build", 1))
         self.assertIn("sorry: fake construct not supported.", sorry["build"]["log"])
@@ -147,9 +155,11 @@ class RunTest(SuiteTestCase):
         self.assertEqual(
             (crash["phase"], crash["returncode"], crash["run"]), ("build", -11, None)
         )
+        hang = tests["chapter-9/9.2--hang.sv"]
+        self.assertEqual(hang["phase"], "run")
 
     def test_results_are_grouped_by_chapter_and_by_clause(self):
-        doc = self.outcomes("--simulator", "iverilog", "--timeout", "1")
+        doc = self.outcomes("--simulator", "iverilog")
         self.assertEqual(
             [
                 (
@@ -176,9 +186,9 @@ class RunTest(SuiteTestCase):
             "--simulator",
             "iverilog",
             "--timeout",
-            "0.5",
+            STUB_TIMEOUT,
             "--build-timeout",
-            "0.5",
+            STUB_TIMEOUT,
             "--out",
             self.results,
         )
@@ -200,28 +210,10 @@ class RunTest(SuiteTestCase):
         self.assertIn("[11/11] unsupported chapter-9/9.2--rt.sv", result.stderr)
 
     def test_strict_exits_one_when_a_selected_test_did_not_pass(self):
-        result = self.conformance(
-            "run",
-            "--simulator",
-            "iverilog",
-            "--timeout",
-            "1",
-            "--build-timeout",
-            "1",
-            "--strict",
-        )
+        result = self.conformance("run", "--simulator", "iverilog", "--strict")
         self.assertEqual(result.returncode, STRICT, result.stderr)
         result = self.conformance(
-            "run",
-            "--simulator",
-            "iverilog",
-            "--match",
-            "^ok$",
-            "--timeout",
-            "0.5",
-            "--build-timeout",
-            "0.5",
-            "--strict",
+            "run", "--simulator", "iverilog", "--match", "^ok$", "--strict"
         )
         self.assertEqual(result.returncode, OK, result.stderr)
 
@@ -233,7 +225,9 @@ class RunTest(SuiteTestCase):
                 "--simulator",
                 "iverilog",
                 "--timeout",
-                "1",
+                STUB_TIMEOUT,
+                "--build-timeout",
+                STUB_TIMEOUT,
                 "--out",
                 self.results,
                 "--summary",
@@ -291,16 +285,7 @@ class RunTest(SuiteTestCase):
         self.assertEqual([p.name for p in work.iterdir()], ["chapter-5"])
 
     def test_jobs_run_tests_in_parallel_and_results_stay_in_path_order(self):
-        doc = self.outcomes(
-            "--simulator",
-            "iverilog",
-            "--timeout",
-            "1",
-            "--build-timeout",
-            "1",
-            "--jobs",
-            "4",
-        )
+        doc = self.outcomes("--simulator", "iverilog", "--jobs", "4")
         self.assertEqual([t["path"] for t in doc["tests"]], sorted(EXPECTED))
         self.assertEqual(doc["options"]["jobs"], 4)
 
@@ -339,19 +324,29 @@ class RunTest(SuiteTestCase):
         )
 
     def test_an_extra_unsupported_pattern_is_applied_to_failing_phases(self):
-        doc = self.outcomes(
-            "--simulator",
-            "iverilog",
-            "--unsupported-regex",
-            r"bad source",
-            "--timeout",
-            "1",
-            "--build-timeout",
-            "1",
-        )
+        doc = self.outcomes("--simulator", "iverilog", "--unsupported-regex", r"bad source")
         sorry = self.by_path(doc)["chapter-5/5.7.1--sorry.sv"]
         self.assertEqual(sorry["outcome"], "unsupported")
         self.assertIn(r"bad source", doc["options"]["unsupported"])
+
+    def test_build_timeout_ends_a_build_that_hangs(self):
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--hang-build.sv": sim("hang-build", "9.2", "hang-build")},
+        )
+        doc = self.outcomes(
+            "--simulator", "iverilog", "--suite", suite, "--build-timeout", "1"
+        )
+        (hang,) = doc["tests"]
+        self.assertEqual(hang["path"], "chapter-9/9.2--hang-build.sv")
+        self.assertEqual(
+            (hang["outcome"], hang["observed"], hang["phase"]),
+            ("timeout", "timeout", "build"),
+        )
+        self.assertTrue(hang["build"]["timed_out"])
+        self.assertLess(hang["build"]["seconds"], 4)
+        self.assertIsNone(hang["run"])
+        self.assertEqual(doc["options"]["build_timeout"], 1)
 
     def test_a_missing_library_is_reported_not_run(self):
         result = self.conformance("run", "--simulator", "iverilog", "--match", "uvm")
@@ -458,14 +453,13 @@ class TemplateTest(SuiteTestCase):
 
     def test_timeout_limits_the_run_phase_of_a_test_that_names_none(self):
         # No build step, so only the run phase can hit the limit; the fake
-        # vvp hangs for 5s, far past --timeout and well under the old 30s.
+        # vvp hangs for a minute, so the limit, not the stub, ends the phase.
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--hang.sv": sim("hang", "9.2", "hang")},
+        )
         doc = self.outcomes(
-            "--run",
-            f"{self.bin}/vvp {{sources}}",
-            "--match",
-            "hang",
-            "--timeout",
-            "1",
+            "--run", f"{self.bin}/vvp {{sources}}", "--suite", suite, "--timeout", "1"
         )
         (hang,) = doc["tests"]
         self.assertEqual(hang["path"], "chapter-9/9.2--hang.sv")
@@ -475,14 +469,7 @@ class TemplateTest(SuiteTestCase):
         self.assertEqual(doc["options"]["timeout"], 1)
 
     def test_a_run_template_alone_is_a_single_step_simulator(self):
-        doc = self.outcomes(
-            "--run",
-            f"{self.bin}/vvp {{sources}}",
-            "--timeout",
-            "1",
-            "--build-timeout",
-            "1",
-        )
+        doc = self.outcomes("--run", f"{self.bin}/vvp {{sources}}")
         tests = self.by_path(doc)
         self.assertEqual(tests["chapter-5/5.7.1--ok.sv"]["build"], None)
         self.assertEqual(
@@ -709,9 +696,7 @@ class ListAndSummarizeTest(SuiteTestCase):
         self.assertEqual(self.calls(), [])
 
     def test_summarize_prints_the_table_from_a_results_file(self):
-        self.outcomes(
-            "--simulator", "iverilog", "--timeout", "1", "--out", self.results
-        )
+        self.outcomes("--simulator", "iverilog", "--out", self.results)
         result = self.conformance("summarize", self.results)
         self.assertEqual(result.returncode, OK, result.stderr)
         self.assertIn("| 9 | Processes | 5 | 1 | 2 | 1 | 1 | 20.0% |", result.stdout)
@@ -720,14 +705,7 @@ class ListAndSummarizeTest(SuiteTestCase):
     def test_summarize_json_is_the_summary_of_that_file(self):
         summary = self.tmp / "summary.json"
         self.outcomes(
-            "--simulator",
-            "iverilog",
-            "--timeout",
-            "1",
-            "--out",
-            self.results,
-            "--summary",
-            summary,
+            "--simulator", "iverilog", "--out", self.results, "--summary", summary
         )
         result = self.conformance("summarize", self.results, "--json")
         self.assertEqual(result.stdout, summary.read_text(encoding="utf-8"))

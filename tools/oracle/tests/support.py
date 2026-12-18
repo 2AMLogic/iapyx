@@ -1,18 +1,18 @@
-import hashlib
-import importlib.machinery
-import importlib.util
-import io
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 ORACLE_DIR = Path(__file__).resolve().parent.parent
 ORACLE = ORACLE_DIR / "oracle"
+
+sys.path.insert(0, str(ORACLE_DIR.parent))
+
+from testsupport import load_module, tar_gz  # noqa: E402
+
 PIN_KEYS = ("version", "url", "sha256")
 FAKE_OUTPUT = ["cycle=0 reset=1 en=0 count=0", "cycle=1 reset=0 en=1 count=1"]
 
@@ -84,11 +84,7 @@ exit 0
 
 
 def load_oracle():
-    loader = importlib.machinery.SourceFileLoader("oracle", str(ORACLE))
-    spec = importlib.util.spec_from_loader("oracle", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("oracle", ORACLE)
 
 
 def quoted(lines):
@@ -105,34 +101,23 @@ def fake_archive(
     verilator_output=None,
 ):
     verilator_output = verilator_output if verilator_output is not None else output
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{name}.tar.gz"
-    files = {
-        "configure": (0o755, CONFIGURE),
-        "Makefile": (0o644, makefile),
-        "iverilog": (
+    members = {
+        f"{name}/configure": (0o755, CONFIGURE),
+        f"{name}/Makefile": (0o644, makefile),
+        f"{name}/iverilog": (
             0o755,
             FAKE_IVERILOG.replace("__IVERILOG_VERSION__", iverilog_version),
         ),
-        "vvp": (0o755, FAKE_VVP.replace("__QUOTED_OUTPUT__", quoted(output))),
-        "verilator": (
+        f"{name}/vvp": (0o755, FAKE_VVP.replace("__QUOTED_OUTPUT__", quoted(output))),
+        f"{name}/verilator": (
             0o755,
             FAKE_VERILATOR.replace("__VERILATOR_VERSION__", verilator_version).replace(
                 "__QUOTED_OUTPUT__", quoted(verilator_output)
             ),
         ),
     }
-    with tarfile.open(path, "w:gz") as tar:
-        for filename, (mode, text) in files.items():
-            data = text.encode("utf-8")
-            info = tarfile.TarInfo(f"{name}/{filename}")
-            info.mode = mode
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return {
-        "url": path.as_uri(),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-    }
+    path, digest = tar_gz(directory / f"{name}.tar.gz", members)
+    return {"url": path.as_uri(), "sha256": digest}
 
 
 def write_pins(path, blocks):

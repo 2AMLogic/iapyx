@@ -1,13 +1,8 @@
-import hashlib
-import importlib.machinery
-import importlib.util
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,8 +10,19 @@ from pathlib import Path
 TOOL_DIR = Path(__file__).resolve().parent.parent
 CONFORMANCE = TOOL_DIR / "conformance"
 REPO = TOOL_DIR.parent.parent
+
+sys.path.insert(0, str(TOOL_DIR.parent))
+
+from testsupport import load_module, tar_gz  # noqa: E402
+
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 REVISION = "c" * 40
+
+# The time limit every phase of a stub meant to finish gets. A stub needs a
+# few hundredths of that, so a loaded runner cannot turn its `fail` or
+# `unsupported` into a `timeout`. The hanging test names its own `:timeout:`
+# so no run waits this long for it.
+STUB_TIMEOUT = 30
 
 LICENSE = "Copyright (C) 2099 Nobody\nISC permission text.\n"
 
@@ -90,19 +96,10 @@ def write_suite(root, files, libraries=LIBS, third_party=()):
 
 
 def fake_archive(directory, name, files):
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{name}.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        files = {"LICENSE": LICENSE, **files}
-        for relative, text in files.items():
-            data = text.encode("utf-8")
-            info = tarfile.TarInfo(f"{name}/{relative}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return {
-        "url": path.as_uri(),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-    }
+    files = {"LICENSE": LICENSE, **files}
+    members = {f"{name}/{relative}": text for relative, text in files.items()}
+    path, digest = tar_gz(directory / f"{name}.tar.gz", members)
+    return {"url": path.as_uri(), "sha256": digest}
 
 
 def write_pin(path, archive, revision=REVISION):
@@ -138,11 +135,16 @@ def directive(path):
     return ""
 
 
-def behave(act):
+def behave(act, phase):
     if act == "crash":
         os.kill(os.getpid(), signal.SIGSEGV)
-    if act == "hang":
-        time.sleep(5)
+    # `hang` hangs only while simulating: the shared suite's hanging test has
+    # no per-test limit to end its build early, so every run would wait for
+    # --build-timeout. `hang-build` hangs only while building, for the one
+    # suite that tests --build-timeout. The sleep outlasts any limit the
+    # tests pass, so a hang is always recorded as a timeout.
+    if (act, phase) in (("hang", "run"), ("hang-build", "build")):
+        time.sleep(60)
 
 
 if name == "iverilog":
@@ -158,7 +160,7 @@ if name == "iverilog":
     if act == "sorry":
         print("sorry: fake construct not supported.")
         sys.exit(1)
-    behave(act)
+    behave(act, "build")
     out.write_text(text)
     sys.exit(0)
 
@@ -177,7 +179,7 @@ if name == "verilator":
     if act == "sorry":
         print("%Error-unsupported: fake construct")
         sys.exit(1)
-    behave(act)
+    behave(act, "build")
     mdir.mkdir(parents=True, exist_ok=True)
     model = mdir / ("V" + top)
     model.write_text(
@@ -207,7 +209,7 @@ if act == "runtime-sorry":
 if act == "load-error":
     print("top.vvp: Program not runnable, 1 errors.")
     sys.exit(1)
-behave(act)
+behave(act, "run")
 sys.exit(0)
 """
 
@@ -271,9 +273,8 @@ class ConformanceTestCase(unittest.TestCase):
         )
 
     def outcomes(self, *args, **overrides):
-        # The fake simulators hang for a while; every run gets short limits
-        # unless a test names its own.
-        args = ("--timeout", "0.5", "--build-timeout", "0.5", *args)
+        # Every run gets the stubs' limit unless a test names its own.
+        args = ("--timeout", STUB_TIMEOUT, "--build-timeout", STUB_TIMEOUT, *args)
         result = self.conformance(
             "run", "--out", self.tmp / "results.json", *args, **overrides
         )
@@ -290,11 +291,7 @@ def archive_files(root, name):
 
 
 def load_conformance():
-    loader = importlib.machinery.SourceFileLoader("conformance", str(CONFORMANCE))
-    spec = importlib.util.spec_from_loader("conformance", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("conformance", CONFORMANCE)
 
 
 def phase(returncode=0, output="", timed_out=False):

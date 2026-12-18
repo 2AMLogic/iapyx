@@ -1,0 +1,688 @@
+//! The items of a body that do something: processes, continuous
+//! assignments and instantiations.
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::SyntaxKind::{self, *};
+use iapyx_syntax::SyntaxNode;
+
+use super::{Ctx, DefId, Elaborator};
+use crate::design::{
+    Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
+    GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
+    Section, Strength,
+};
+
+impl Elaborator<'_> {
+    /// A continuous assignment: a process with one assignment per `lvalue
+    /// = expression` (IEEE 1364-2005 §6.1).
+    pub(crate) fn continuous_assign(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        let loc = self.loc(node);
+        let drive = self.drive_strength(node);
+        let delay = node.child_node(DELAY).map(|delay| self.delay(ctx, &delay));
+        let mut assigns = Vec::new();
+        for pair in node.child_nodes(NET_ASSIGN) {
+            let loc = self.loc(&pair);
+            let Some(target) = pair
+                .child_node(LVALUE)
+                .and_then(|lvalue| lvalue.children().next())
+            else {
+                continue;
+            };
+            let lhs = self.assignment_target(ctx, &target, true);
+            let rhs = match ast::exprs(&pair).next() {
+                Some(rhs) => self.lower_expr(ctx, &rhs),
+                None => {
+                    self.unsupported(
+                        Section::ContinuousAssign,
+                        loc,
+                        "an assignment without a right-hand side",
+                    );
+                    continue;
+                }
+            };
+            assigns.push(Assign { lhs, rhs, loc });
+        }
+        if assigns.is_empty() {
+            return;
+        }
+        self.builder.add_process(Process {
+            kind: ProcessKind::Continuous {
+                assigns: assigns.into_boxed_slice(),
+                drive,
+                delay,
+            },
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
+    }
+
+    /// The assignment a net or variable declaration carries, `wire w = a`
+    /// or `reg r = 0`. A variable initializer runs before processes start
+    /// (docs/specs/scheduling.md §S4).
+    pub(crate) fn declaration_assignments(&mut self, ctx: Ctx, node: &SyntaxNode, variable: bool) {
+        for item in node.child_nodes(DECL_ITEM) {
+            let Some(value) = ast::exprs(&item).next() else {
+                continue;
+            };
+            let Some(name) = item.child_node(NAME) else {
+                continue;
+            };
+            let loc = self.loc(&item);
+            let Some(object) = name
+                .first_token_text()
+                .and_then(|name| self.lookup(ctx, name))
+            else {
+                continue;
+            };
+            let target = self.builder.add_expr(Expr {
+                kind: ExprKind::Ref(object),
+                loc: self.loc(&name),
+            });
+            let rhs = self.lower_expr(ctx, &value);
+            let kind = if variable {
+                let body = self.builder.add_stmt(crate::design::Stmt {
+                    kind: crate::design::StmtKind::Assign {
+                        blocking: true,
+                        lhs: target,
+                        rhs,
+                        control: None,
+                    },
+                    loc,
+                });
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                }
+            } else {
+                ProcessKind::Continuous {
+                    assigns: vec![Assign {
+                        lhs: target,
+                        rhs,
+                        loc,
+                    }]
+                    .into_boxed_slice(),
+                    drive: None,
+                    delay: None,
+                }
+            };
+            self.builder.add_process(Process {
+                kind,
+                instance: ctx.instance,
+                scope: ctx.scope,
+                loc,
+            });
+        }
+    }
+
+    /// A procedural process: an `initial`, a `final` or an `always`
+    /// construct, with the delay or event control that opens it (IEEE
+    /// 1364-2005 clause 9; IEEE 1800 §9.2).
+    pub(crate) fn process(&mut self, ctx: Ctx, node: SyntaxNode) {
+        let loc = self.loc(&node);
+        let construct = match node.first_token_text() {
+            Some("initial") => Construct::Initial,
+            Some("final") => Construct::Final,
+            Some("always") => Construct::Always,
+            Some("always_comb") => Construct::AlwaysComb,
+            Some("always_ff") => Construct::AlwaysFF,
+            Some("always_latch") => Construct::AlwaysLatch,
+            _ => return,
+        };
+        let Some(statement) = node
+            .children()
+            .find(|child| matches!(child.kind(), STMT | NULL_STMT))
+        else {
+            return;
+        };
+        let body = match node
+            .children()
+            .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
+        {
+            Some(control) => {
+                let inner = self.lower_stmt(ctx, &statement);
+                self.control_statement(ctx, &control, Some(inner))
+            }
+            None => self.lower_stmt(ctx, &statement),
+        };
+        self.builder.add_process(Process {
+            kind: ProcessKind::Procedural { construct, body },
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
+    }
+
+    /// Lowers an instance's connections in the scope that instantiates it.
+    pub(super) fn instance_inputs(
+        &mut self,
+        ctx: Ctx,
+        def: DefId,
+        node: &SyntaxNode,
+        instantiation: &ast::Instantiation,
+    ) -> (Vec<Connection>, Vec<Override>) {
+        let instance = ast::Instance::from_syntax(node.clone());
+        if let Some(array) = instance.array() {
+            if instance
+                .connections()
+                .is_some_and(|list| list.connections().any(|c| !c.is_empty()))
+            {
+                self.unsupported(
+                    Section::InstanceArrays,
+                    self.loc(&array),
+                    "port binding for an instance array",
+                );
+                return (Vec::new(), self.overrides(ctx, instantiation));
+            }
+        }
+        let connections = if self.design().def(def).kind == DefKind::Udp {
+            self.terminals(ctx, &instance)
+        } else {
+            self.connections(ctx, &instance, def)
+        };
+        (connections, self.overrides(ctx, instantiation))
+    }
+
+    /// The terminals of an instance of a user-defined primitive, in
+    /// order, as they are written.
+    fn terminals(&mut self, ctx: Ctx, instance: &ast::Instance) -> Vec<Connection> {
+        let Some(list) = instance.connections() else {
+            return Vec::new();
+        };
+        list.connections()
+            .enumerate()
+            .map(|(index, connection)| {
+                let node = connection.syntax();
+                let expr = connection
+                    .expr()
+                    .and_then(|written| written.node().cloned())
+                    .map(|target| {
+                        let expr = self.lvalue(ctx, &target, true);
+                        if index == 0 {
+                            self.check_specparam_target(expr);
+                        }
+                        expr
+                    });
+                Connection {
+                    port: Some(index as u32),
+                    expr,
+                    loc: self.loc(node),
+                }
+            })
+            .collect()
+    }
+
+    /// The written parameter overrides (IEEE 1364-2005 §12.2).
+    fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
+        let mut overrides = Vec::new();
+        let Some(list) = inst.params() else {
+            return overrides;
+        };
+        for value in list.descendants().filter(|node| node.kind() == PARAM_VALUE) {
+            let loc = self.loc(&value);
+            let name = value.child_text(NAME).map(str::to_owned);
+            // A positional override is the expression itself; a named one
+            // holds it in its parentheses. A data type, an assignment
+            // pattern, a cast or a call of a constant function stands in its
+            // place; the value it gives is read onto the child's parameter,
+            // and no expression is lowered here.
+            let expression = value
+                .child_node(DATA_TYPE)
+                .or_else(|| ast::exprs(&value).next())
+                .or_else(|| {
+                    value
+                        .child_node(ARG_LIST)
+                        .and_then(|args| args.descendants().find(|arg| arg.kind() == EXPR))
+                })
+                .filter(|written| {
+                    written.kind() != DATA_TYPE
+                        && !written
+                            .descendants()
+                            .any(|node| node.kind() == ASSIGN_PATTERN)
+                        && !casts(written)
+                        && !calls_a_function(written)
+                })
+                .map(|expr| self.lower_expr(ctx, &expr));
+            overrides.push(Override {
+                name,
+                value: expression,
+                loc,
+            });
+        }
+        overrides
+    }
+
+    /// What an instance connects to the ports of its definition, by order
+    /// or by name (IEEE 1364-2005 §12.3; IEEE 1800 clause 23).
+    fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
+        let ports: Vec<Port> = self.design().def(def).ports.clone();
+        let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
+        let mut located: Vec<Option<Loc>> = vec![None; ports.len()];
+        let Some(list) = instance.connections() else {
+            return Vec::new();
+        };
+        let mut positional = 0;
+        let mut star = None;
+        for connection in list.connections() {
+            let node = connection.syntax();
+            let loc = self.loc(node);
+            let index = if connection.is_named() {
+                if connection.is_wildcard() {
+                    star = Some(loc);
+                    continue;
+                }
+                match connection.name() {
+                    Some(name) => match ports.iter().position(|port| port.name == name) {
+                        Some(index) => index,
+                        None => {
+                            let module = self.design().def(def).name.clone();
+                            self.error(
+                                Code::Connection,
+                                loc,
+                                format!("the module `{module}` has no port `{name}`"),
+                            );
+                            continue;
+                        }
+                    },
+                    None => continue,
+                }
+            } else {
+                let index = positional;
+                positional += 1;
+                if index >= ports.len() {
+                    let module = self.design().def(def).name.clone();
+                    self.error(
+                        Code::Connection,
+                        loc,
+                        format!(
+                            "the instance has more connections than the module `{module}` has ports"
+                        ),
+                    );
+                    continue;
+                }
+                index
+            };
+            if located[index].is_some() {
+                let name = ports[index].name.clone();
+                self.error(
+                    Code::Connection,
+                    loc,
+                    format!("the port `{name}` is connected twice"),
+                );
+                continue;
+            }
+            let driven = ports[index]
+                .direction
+                .is_some_and(|direction| direction.is_driven());
+            let expr = match connection.expr() {
+                // A name nothing declares in a port expression is an
+                // implicit net, whatever the port's direction.
+                Some(written) => match written.node() {
+                    Some(target) => Some(self.lvalue(ctx, target, true)),
+                    None => {
+                        self.unsupported(Section::Expressions, loc, "a port connection");
+                        Some(self.unread_expr(loc))
+                    }
+                },
+                None if connection.is_named() && node.child_node(ARG_LIST).is_none() => {
+                    // `.name` stands for `.name(name)`; `.name()` connects
+                    // nothing.
+                    let name = connection.name().unwrap_or_default();
+                    match self.resolve(ctx, name, self.name_loc(node)) {
+                        Some(object) => Some(self.builder.add_expr(Expr {
+                            kind: ExprKind::Ref(object),
+                            loc,
+                        })),
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some(expr) = expr {
+                if driven && self.check_specparam_target(expr) && !self.is_lvalue(expr) {
+                    let name = ports[index].name.clone();
+                    let text = self.design().expr_text(expr);
+                    let at = self.design().expr(expr).loc;
+                    self.error(
+                        Code::Connection,
+                        at,
+                        format!("`{text}` cannot take the value of the port `{name}`"),
+                    );
+                }
+            }
+            found[index] = expr;
+            located[index] = Some(loc);
+        }
+        if let Some(loc) = star {
+            for (index, port) in ports.iter().enumerate() {
+                if port.name.is_empty() || located[index].is_some() {
+                    continue;
+                }
+                if let Some(object) = self.resolve(ctx, &port.name, loc) {
+                    let expr = self.builder.add_expr(Expr {
+                        kind: ExprKind::Ref(object),
+                        loc,
+                    });
+                    if port.direction.is_some_and(Direction::is_driven) {
+                        self.check_specparam_target(expr);
+                    }
+                    found[index] = Some(expr);
+                    located[index] = Some(loc);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .zip(located)
+            .enumerate()
+            .map(|(index, (expr, loc))| Connection {
+                port: Some(index as u32),
+                expr,
+                loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
+            })
+            .collect()
+    }
+
+    /// Bind in the child scope once its formal types include the instance's
+    /// parameter values. Connection expressions already refer to parent objects.
+    pub(super) fn bind_ref_ports(&mut self, ctx: Ctx, ports: &[Port]) {
+        for (index, port) in ports.iter().enumerate() {
+            if port.direction != Some(Direction::Ref) {
+                continue;
+            }
+            let instance = self.design().instance(ctx.instance);
+            // Roots have no parent connections. Instance arrays whose
+            // connections were reported as unsupported have no slots either.
+            let Some(connection) = instance.connections.get(index) else {
+                continue;
+            };
+            let Some(expr) = connection.expr else {
+                let loc = if connection.loc.is_empty() {
+                    instance.loc
+                } else {
+                    connection.loc
+                };
+                self.error(
+                    Code::Connection,
+                    loc,
+                    format!(
+                        "the ref port `{}` requires a variable connection",
+                        port.name
+                    ),
+                );
+                continue;
+            };
+            if let Some(formal) = self.design().lookup(ctx.scope, &port.name) {
+                let storage = self.ref_actual(formal, expr);
+                self.builder
+                    .bind_ref_port(ctx.instance, index, formal, storage);
+            }
+        }
+    }
+
+    /// A reference connection shares variable storage without a conversion
+    /// (IEEE 1800 §23.3.3). Resolve a forwarded reference to the same owner.
+    fn ref_actual(&mut self, formal: ObjectId, expr: ExprId) -> Option<ObjectId> {
+        let formal = self.design().object(formal);
+        let expression = self.design().expr(expr);
+        let loc = expression.loc;
+        let name = &formal.name;
+        match expression.kind {
+            ExprKind::Ref(id) if self.design().object(id).kind.is_variable() => {
+                let actual = self.design().object(id);
+                let expected = self.design().r#type(formal.ty);
+                let supplied = self.design().r#type(actual.ty);
+                if formal.kind != ObjKind::Var || expected.is_error() || supplied.is_error() {
+                    return None; // The declaration already reported the error.
+                }
+                if expected.equivalent(supplied) {
+                    return self.design().variable_storage(id);
+                }
+                let formal_dims = expected.unpacked.len();
+                let actual_dims = supplied.unpacked.len();
+                let detail = if formal_dims != actual_dims {
+                    format!(
+                        ". The unpacked dimension count is {formal_dims} for the port and {actual_dims} for the variable"
+                    )
+                } else if expected.is_vector()
+                    && supplied.is_vector()
+                    && expected.signed != supplied.signed
+                {
+                    let (formal_sign, actual_sign) = if expected.signed {
+                        ("signed", "unsigned")
+                    } else {
+                        ("unsigned", "signed")
+                    };
+                    format!(". The port is {formal_sign} and the variable is {actual_sign}")
+                } else {
+                    String::new()
+                };
+                let message = format!(
+                    "ref port `{name}` requires a type equivalent to `{expected}` (variable `{}` has type `{supplied}`){detail}",
+                    actual.name
+                );
+                self.error(Code::Connection, loc, message);
+            }
+            ExprKind::Select { .. } => {
+                self.unsupported(
+                    Section::Ports,
+                    loc,
+                    &format!("binding a select to ref port `{name}`"),
+                );
+            }
+            ExprKind::Unsupported => {}
+            _ => self.error(
+                Code::Connection,
+                loc,
+                format!("the ref port `{name}` requires a variable actual"),
+            ),
+        }
+        None
+    }
+
+    /// A gate or switch instantiation: an instance of the gate type and a
+    /// process that evaluates it, per instance (IEEE 1364-2005 clause 7).
+    pub(super) fn lower_gate(
+        &mut self,
+        ctx: Ctx,
+        inst: &ast::Instantiation,
+        node: &SyntaxNode,
+        name: &str,
+        kind: GateKind,
+    ) {
+        let instance = ast::Instance::from_syntax(node.clone());
+        let drive = self.drive_strength(inst.syntax());
+        let delay = inst
+            .syntax()
+            .child_node(DELAY)
+            .map(|delay| self.delay(ctx, &delay));
+        let Some(def) = self.defs.get(kind.name()).copied() else {
+            return;
+        };
+        let loc = self.name_loc(node);
+        if let Some(array) = instance.array() {
+            self.unsupported(
+                Section::InstanceArrays,
+                self.loc(&array),
+                "terminal binding for a gate array",
+            );
+            self.builder.add_instance(Instance {
+                def,
+                name: name.to_owned(),
+                parent: Some(ctx.instance),
+                parent_scope: Some(ctx.scope),
+                children: Vec::new(),
+                scope: None,
+                processes: Vec::new(),
+                connections: Vec::new(),
+                params: Vec::new(),
+                time_scale: None,
+                loc,
+            });
+            return;
+        }
+        let (fewest, most) = kind.terminals();
+        let outputs = kind.outputs().0;
+        let Some(list) = instance.connections() else {
+            return;
+        };
+        let connections: Vec<ast::PortConnection> = list.connections().collect();
+        let count = connections.len();
+        if count < fewest || most.is_some_and(|most| count > most) {
+            let takes = match most {
+                Some(most) if most == fewest => format!("takes {fewest} terminals"),
+                Some(most) => format!("takes {fewest} to {most} terminals"),
+                None => format!("takes at least {fewest} terminals"),
+            };
+            self.error(
+                Code::Gate,
+                loc,
+                format!("the gate `{}` {takes}, and has {count}", kind.name()),
+            );
+        }
+        let mut terminals = Vec::new();
+        for (index, connection) in connections.iter().enumerate() {
+            let loc = self.loc(connection.syntax());
+            let Some(target) = connection
+                .expr()
+                .and_then(|written| written.node().cloned())
+            else {
+                continue;
+            };
+            let output = index < outputs;
+            let expr = self.lvalue(ctx, &target, true);
+            let driven = match kind {
+                GateKind::Buf | GateKind::Not => index + 1 < count,
+                GateKind::Pullup | GateKind::Pulldown => true,
+                GateKind::Tran
+                | GateKind::Tranif0
+                | GateKind::Tranif1
+                | GateKind::Rtran
+                | GateKind::Rtranif0
+                | GateKind::Rtranif1 => index < 2,
+                _ => output,
+            };
+            let writable = !driven || self.check_specparam_target(expr);
+            if output && writable && !self.is_lvalue(expr) {
+                let text = self.design().expr_text(expr);
+                self.error(
+                    Code::Connection,
+                    self.design().expr(expr).loc,
+                    format!("`{text}` cannot take the output of the gate"),
+                );
+            }
+            terminals.push(Connection {
+                port: Some(index as u32),
+                expr: Some(expr),
+                loc,
+            });
+        }
+        let gate = self.builder.add_instance(Instance {
+            def,
+            name: name.to_owned(),
+            parent: Some(ctx.instance),
+            parent_scope: Some(ctx.scope),
+            children: Vec::new(),
+            scope: None,
+            processes: Vec::new(),
+            connections: terminals,
+            params: Vec::new(),
+            time_scale: None,
+            loc,
+        });
+        self.builder.add_process(Process {
+            kind: ProcessKind::Gate {
+                instance: gate,
+                drive,
+                delay: delay.clone(),
+            },
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
+    }
+
+    // ---- strengths and delays -------------------------------------------
+
+    /// A net's strength, charge and delay, as its declaration gives them.
+    pub(crate) fn net_props(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<NetProps> {
+        let drive = self.drive_strength(node);
+        let charge = node.child_node(CHARGE_STRENGTH).and_then(|charge| {
+            charge
+                .descendant_tokens()
+                .find_map(|token| match token.kind() {
+                    KW_small => Some(Charge::Small),
+                    KW_medium => Some(Charge::Medium),
+                    KW_large => Some(Charge::Large),
+                    _ => None,
+                })
+        });
+        let delay = node.child_node(DELAY).map(|delay| self.delay(ctx, &delay));
+        (drive.is_some() || charge.is_some() || delay.is_some()).then_some(NetProps {
+            drive,
+            charge,
+            delay,
+        })
+    }
+
+    /// The drive strength a declaration, an assignment or a gate
+    /// instantiation names (IEEE 1364-2005 §7.10).
+    pub(crate) fn drive_strength(&mut self, node: &SyntaxNode) -> Option<Drive> {
+        let node = node.child_node(DRIVE_STRENGTH)?;
+        let mut strength0 = None;
+        let mut strength1 = None;
+        for token in node.descendant_tokens() {
+            let strength = strength_of(token.kind());
+            match token.kind() {
+                KW_highz0 => strength0 = Some(Strength::HighZ),
+                KW_highz1 => strength1 = Some(Strength::HighZ),
+                KW_strong0 | KW_pull0 | KW_weak0 | KW_supply0 => strength0 = strength,
+                KW_strong1 | KW_pull1 | KW_weak1 | KW_supply1 => strength1 = strength,
+                _ => {}
+            }
+        }
+        // A `pullup` or `pulldown` names one level (IEEE 1364-2005 §7.8);
+        // the side it does not drive stays high impedance.
+        if strength0.is_none() && strength1.is_none() {
+            return None;
+        }
+        Some(Drive::new(
+            strength0.unwrap_or(Strength::HighZ),
+            strength1.unwrap_or(Strength::HighZ),
+        ))
+    }
+}
+
+/// A strength keyword's level.
+fn strength_of(kind: SyntaxKind) -> Option<Strength> {
+    Some(match kind {
+        KW_supply0 | KW_supply1 => Strength::Supply,
+        KW_strong0 | KW_strong1 => Strength::Strong,
+        KW_pull0 | KW_pull1 => Strength::Pull,
+        KW_weak0 | KW_weak1 => Strength::Weak,
+        _ => return None,
+    })
+}
+
+/// Whether an expression casts, at its top or inside: its value is known
+/// to the hierarchy pass and read onto the parameter it overrides, so no
+/// expression is lowered for it.
+fn casts(written: &SyntaxNode) -> bool {
+    std::iter::once(written.clone())
+        .chain(written.descendants())
+        .any(|node| node.kind() == CAST_EXPR)
+}
+
+/// Whether an expression calls a function of the design, at its top or
+/// inside: its value is known to the hierarchy pass and read onto the
+/// parameter it overrides, so no expression is lowered for it.
+fn calls_a_function(written: &SyntaxNode) -> bool {
+    std::iter::once(written.clone())
+        .chain(written.descendants())
+        .filter(|node| node.kind() == CALL)
+        .any(|node| {
+            ast::Call::from_syntax(node.clone())
+                .callee()
+                .is_some_and(|callee| !callee.is_system())
+        })
+}

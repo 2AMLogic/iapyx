@@ -1,24 +1,12 @@
 """tools/bench/bench against the fake simulators: the spans it reports, the
 runs it refuses, the table it validates and the rows it prints."""
 
-import importlib.machinery
-import importlib.util
 import json
 import tomllib
 import unittest
 from pathlib import Path
 
-from support import ROOT_BENCHMARKS, BenchCase, design, digest_of, gate
-
-SCRIPT = Path(__file__).resolve().parent.parent / "bench"
-
-
-def load_script():
-    loader = importlib.machinery.SourceFileLoader("bench", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("bench", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+from support import ROOT_BENCHMARKS, BenchCase, design, digest_of, gate, load_script, recorded
 
 
 class Spans(BenchCase):
@@ -44,6 +32,90 @@ class Spans(BenchCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         record = json.loads(result.stdout)["runs"]["plain"]["icarus"]
         self.assertEqual((record["seed"], record["checksum"]), (None, None))
+
+    def test_the_bench_compiles_through_the_corpus_recipe_and_runs_what_it_built(self):
+        entry = design(
+            name="plain",
+            defines=["FEATURE"],
+            includes=["inc"],
+            build_args={"icarus": ["-gno-icarus-misc"], "verilator": ["-Wno-lint"]},
+        )
+        path = self.fetched(entry)
+        self.table.write_text(
+            '[[benchmark]]\nname = "rtl-run"\ndescription = "d"\ndesigns = ["plain"]\nsims = ["icarus", "verilator"]\n',
+            encoding="utf-8",
+        )
+        calls = self.recording()
+        result = self.run_bench(
+            path, "rtl-run", "--repeat", "1", "--warmup", "0", env={"FAKE_SIM_ARGS": str(calls), "IAPYX_CORPUS_JOBS": "3"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        empty, build = self.home / "build" / "empty", self.home / "build" / "plain"
+        source = self.home / "designs" / "plain"
+        files = [str(source / "rtl/tiny.v"), str(source / "tb/tb.v")]
+        options = ["-DFEATURE", f"-I{source / 'inc'}"]
+        iverilog, verilator = str(self.sims / "iverilog"), str(self.sims / "verilator")
+        self.assertEqual(
+            recorded(calls),
+            [
+                [iverilog, "-g2012", "-o", str(empty / "icarus" / "empty_tb.vvp"), "-s", "empty_tb", str(empty / "empty_tb.v")],
+                [str(self.sims / "vvp"), str(empty / "icarus" / "empty_tb.vvp")],
+                [iverilog, "-g2012", "-o", str(build / "icarus" / "tb.vvp"), "-s", "tb", *options, "-gno-icarus-misc", *files],
+                [str(self.sims / "vvp"), str(build / "icarus" / "tb.vvp")],
+                [
+                    verilator,
+                    "--binary",
+                    "--timing",
+                    "-j",
+                    "3",
+                    "--Mdir",
+                    str(empty / "verilator"),
+                    "--top-module",
+                    "empty_tb",
+                    str(empty / "empty_tb.v"),
+                ],
+                [str(empty / "verilator" / "Vempty_tb")],
+                [
+                    verilator,
+                    "--binary",
+                    "--timing",
+                    "-j",
+                    "3",
+                    "--Mdir",
+                    str(build / "verilator"),
+                    "--top-module",
+                    "tb",
+                    *options,
+                    "-Wno-lint",
+                    *files,
+                ],
+                [str(build / "verilator" / "Vtb")],
+                [iverilog, "-V"],
+                [verilator, "--version"],
+            ],
+        )
+
+    def test_a_plus_argument_of_the_manifest_never_reaches_the_launch_command(self):
+        path = self.fetched(design(name="plain", plusargs=["+seed=7"]))
+        self.table.write_text(
+            '[[benchmark]]\nname = "rtl-run"\ndescription = "d"\ndesigns = ["plain"]\nsims = ["icarus", "verilator"]\n',
+            encoding="utf-8",
+        )
+        calls = self.recording()
+        result = self.run_bench(
+            path, "rtl-run", "--repeat", "1", "--warmup", "0", env={"FAKE_SIM_ARGS": str(calls)}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        empty, plain, vvp = self.home / "build" / "empty", self.home / "build" / "plain", str(self.sims / "vvp")
+        self.assertEqual(
+            [call for call in recorded(calls) if Path(call[0]).name == "vvp" or Path(call[0]).name.startswith("V")],
+            [
+                [vvp, str(empty / "icarus" / "empty_tb.vvp")],
+                [vvp, str(plain / "icarus" / "tb.vvp")],
+                [str(empty / "verilator" / "Vempty_tb")],
+                [str(plain / "verilator" / "Vtb")],
+            ],
+        )
 
     def test_the_regression_runs_one_process_per_test(self):
         path = self.fetched(design())

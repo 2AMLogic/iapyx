@@ -1,0 +1,11289 @@
+//! Name resolution: each rule of IEEE 1800 that `iapyx::names` implements,
+//! with the diagnostic a violation gets. The rules are tracked by language
+//! section in `docs/name-resolution-coverage.md`.
+
+use iapyx::names::{
+    Design, Direction, ElementKind, ScopeKind, Site, SourceFile, SymbolId, SymbolKind, Target, ROOT,
+};
+
+/// The design of one file read as IEEE 1800 SystemVerilog.
+fn resolve(text: &str) -> Design {
+    Design::resolve_one("t.sv", text)
+}
+
+/// Every diagnostic rendered as `file:line:column: error: message`.
+fn rendered(design: &Design) -> Vec<String> {
+    design
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| design.render_diagnostic(diagnostic))
+        .collect()
+}
+
+/// Fails when any name of the design did not resolve.
+fn clean(design: &Design) {
+    assert!(
+        design.diagnostics().is_empty(),
+        "unexpected diagnostics:\n{}",
+        design.render()
+    );
+}
+
+/// Fails unless exactly one diagnostic is reported and its rendering
+/// contains each fragment of `expected`.
+fn one_error(design: &Design, expected: &[&str]) {
+    let rendered = rendered(design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    for fragment in expected {
+        assert!(
+            rendered[0].contains(fragment),
+            "{} does not contain {fragment:?}",
+            rendered[0]
+        );
+    }
+}
+
+/// Fails unless the only diagnostic of the design is at line `line`, at
+/// the first character of `at` in that line, and contains each fragment of
+/// `expected`.
+fn one_error_at(program: &str, line: usize, at: &str, expected: &[String]) {
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    let mut fragments = vec![format!("t.sv:{line}:{column}: error:")];
+    fragments.extend_from_slice(expected);
+    let fragments: Vec<&str> = fragments.iter().map(String::as_str).collect();
+    one_error(&resolve(program), &fragments);
+}
+
+/// The diagnostic of an instance select that selects nothing (IEEE 1800
+/// §23.6): the index `index` of `what`, whose legal index values are
+/// `values`, in the hierarchical name `text`.
+fn selects_nothing(index: &str, what: &str, values: &str, text: &str) -> String {
+    format!("index {index} of {what} is out of range: {values} ({text})")
+}
+
+/// The first name of the design written as `text`.
+fn reference<'a>(design: &'a Design, text: &str) -> &'a iapyx::names::Reference {
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text() == text)
+        .unwrap_or_else(|| panic!("no name {text:?} in {}", design))
+}
+
+/// What the name `text` resolved to, when it resolved.
+fn target(design: &Design, text: &str) -> Target {
+    reference(design, text)
+        .target
+        .unwrap_or_else(|| panic!("{text:?} did not resolve:\n{}", design.render()))
+}
+
+/// The element named `name` at the compilation unit.
+fn element(design: &Design, name: &str) -> usize {
+    design
+        .elements()
+        .iter()
+        .position(|element| {
+            design.scopes()[element.scope].parent == Some(design.unit()) && element.name == name
+        })
+        .unwrap_or_else(|| panic!("no element {name:?}"))
+}
+
+/// The scope of the body of the element named `name`.
+fn body(design: &Design, name: &str) -> usize {
+    design.element_by_id(element(design, name)).scope
+}
+
+/// The name of what `name` in the scope of `element` declares.
+fn declared(design: &Design, element: usize, name: &str) -> SymbolKind {
+    let scope = design.element_by_id(element).scope;
+    let _ = scope;
+    let symbol = design
+        .symbols_of(scope)
+        .get(name)
+        .copied()
+        .or_else(|| design.lookup(scope, name))
+        .unwrap_or_else(|| {
+            panic!(
+                "{name:?} is not declared in {}",
+                design.element_by_id(element).name
+            )
+        });
+    design.symbol(symbol).kind.clone()
+}
+
+/// The instance at `path`, written `a.b.c` from `$root`.
+fn instance_at(design: &Design, path: &str) -> usize {
+    design
+        .instances()
+        .iter()
+        .enumerate()
+        .find(|(id, _)| design.instance_path(*id).join(".") == path)
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| panic!("no instance {path:?}"))
+}
+
+/// The only instance under `$root`, and its only child.
+fn top_and_child(design: &Design) -> (usize, usize) {
+    let tops: Vec<_> = design.children(ROOT).collect();
+    assert_eq!(tops.len(), 1, "expected one top-level instance");
+    let children: Vec<_> = design.children(tops[0]).collect();
+    assert_eq!(children.len(), 1, "expected one instance under the top");
+    (tops[0], children[0])
+}
+
+// ---- scopes (§23.8, §23.9)
+
+#[test]
+fn a_name_is_found_in_its_own_scope_before_an_enclosing_one() {
+    let design = resolve(
+        "module top; integer x; initial begin : blk integer x; x = 1; end x = 2; endmodule",
+    );
+    clean(&design);
+    let top = body(&design, "top");
+    let outer = *design.symbols_of(top).get("x").unwrap();
+    let inner = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("blk"))
+        .unwrap();
+    let inner_x = *design.symbols_of(inner).get("x").unwrap();
+    let in_scope = |scope, text: &str| {
+        design
+            .references()
+            .iter()
+            .find(|reference| reference.scope == scope && reference.node.text() == text)
+            .unwrap()
+            .target
+    };
+    assert_eq!(in_scope(inner, "x"), Some(Target::Symbol(inner_x)));
+    assert_eq!(in_scope(top, "x"), Some(Target::Symbol(outer)));
+}
+
+#[test]
+fn a_name_is_found_in_each_enclosing_scope_up_to_the_unit() {
+    let design = resolve(concat!(
+        "parameter P = 1; localparam L = 2; wire uw; int uv; ",
+        "module top; wire w; initial begin int i; i = P + L + uv; end endmodule",
+    ));
+    clean(&design);
+    let unit = design.unit();
+    for name in ["P", "L", "uw", "uv"] {
+        let symbol = design
+            .lookup(unit, name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(design.symbol(symbol).scope, unit);
+    }
+    assert_eq!(
+        declared(&design, element(&design, "top"), "w"),
+        SymbolKind::Net
+    );
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_with_its_position() {
+    let design = resolve("module top;\n  initial $display(nope);\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:20: error: `nope` is not declared: no declaration in this scope"],
+    );
+    assert_eq!(reference(&design, "nope").target, None);
+}
+
+#[test]
+fn a_declaration_is_found_whatever_the_file_it_is_declared_in() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; child u(); wire w; endmodule"),
+        SourceFile::systemverilog("b.sv", "module child; initial $display(top.w); endmodule"),
+    ]);
+    clean(&design);
+    assert!(matches!(target(&design, "top.w"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_name_declared_twice_in_a_scope_is_reported() {
+    let design = resolve("module top; integer i;\n integer i; endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:2:10: error: `i` is already declared in this scope as a variable; the first declaration is at 1:21",
+        ],
+    );
+}
+
+#[test]
+fn an_escaped_identifier_is_the_identifier_it_escapes() {
+    let design = resolve("module top; wire \\a+b ; assign \\a+b = 1; endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "a+b"), SymbolKind::Net);
+}
+
+#[test]
+fn a_named_block_is_a_scope_and_a_name() {
+    let design = resolve(
+        "module top; initial begin : blk integer i; i = 1; end initial $display(blk.i, i); endmodule",
+    );
+    one_error(&design, &["`i` is not declared"]);
+    assert!(matches!(target(&design, "blk.i"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_for_loop_header_declares_its_variables_for_its_body() {
+    let design = resolve(
+        "module top; initial for (int i = 0, j = 1; i < 2; i++) begin automatic int k; k = i + j; end endmodule",
+    );
+    clean(&design);
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn a_function_declares_its_ports_and_its_locals() {
+    let design =
+        resolve("module top; function int f(int a); int b; return a + b; endfunction endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "f"), SymbolKind::Function);
+    assert!(design.lookup(body(&design, "top"), "a").is_none());
+    assert!(design.lookup(body(&design, "top"), "b").is_none());
+}
+
+#[test]
+fn a_label_of_a_statement_is_a_name_a_disable_uses() {
+    let design = resolve(
+        "module top; initial begin step: for (int i = 0; i < 2; i++) disable step; end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "step"), Target::Symbol(_)));
+}
+
+// ---- declaration order (§6.5, §3.12.1, §13.7, §23.8.1)
+
+#[test]
+fn a_net_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top;\n  assign z = 1;\n  wire z;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:10: error: `z` is used before its declaration: the net is declared at 3:8"],
+    );
+    assert_eq!(reference(&design, "z").target, None);
+}
+
+#[test]
+fn a_variable_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top;\n  initial v = 1;\n  int v;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:11: error: `v` is used before its declaration: the variable is declared at 3:7"],
+    );
+    assert_eq!(reference(&design, "v").target, None);
+}
+
+#[test]
+fn a_port_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top(a);\n  wire w = a;\n  input a;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:12: error: `a` is used before its declaration: the input port is declared at 3:9"],
+    );
+}
+
+#[test]
+fn a_name_is_used_after_its_declaration_only_from_a_nested_scope() {
+    let design = resolve("module top;\n  initial begin\n    x = 1;\n  end\n  int x;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:3:5: error: `x` is used before its declaration: the variable is declared at 5:7"],
+    );
+    assert_eq!(reference(&design, "x").target, None);
+}
+
+#[test]
+fn a_use_after_the_declaration_resolves() {
+    let design =
+        resolve("module top;\n  wire a = 1;\n  wire y = a;\n  initial begin y = a; end\nendmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "a"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_declaration_after_the_use_does_not_hide_one_an_enclosing_scope_declares() {
+    let design =
+        resolve("int x = 1;\nmodule top;\n  initial $display(x);\n  int x = 2;\nendmodule");
+    clean(&design);
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(design.unit())["x"])
+    );
+}
+
+#[test]
+fn a_first_name_declared_later_is_searched_in_the_enclosing_instances() {
+    let design = resolve(concat!(
+        "module leaf; wire q = 1; endmodule ",
+        "module top; leaf l(); child c(); endmodule ",
+        "module child; wire z; assign z = l.q; wire l; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "l.q"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["q"])
+    );
+}
+
+#[test]
+fn a_task_or_a_function_may_be_referenced_before_its_declaration() {
+    let design = resolve(
+        "module top; int r; initial r = f(1); function int f(int y); return y + 1; endfunction endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "f"), Target::Symbol(_)));
+
+    let design = resolve("module top; initial t; task t; $display(\"t\"); endtask endmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "t"), Target::Symbol(_)));
+
+    let design = resolve(
+        "module top; int r; initial begin r = f(1); end function int f(int y); return y + 1; endfunction endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_function_of_the_compilation_unit_may_be_declared_after_its_call() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = f(1);\nendtask\n",
+        "function int f(int y); return y + 1; endfunction\n",
+        "module top; initial t; endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_name_of_the_compilation_unit_is_used_only_after_its_definition() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = 5 + b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:11: error: `b` is used before its declaration: the variable is declared at 5:5"],
+    );
+}
+
+#[test]
+fn unit_qualification_does_not_reach_a_name_defined_later() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = 5 + $unit::b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:18: error: `b` is used before its declaration: the variable is declared at 5:5"],
+    );
+}
+
+#[test]
+fn a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition() {
+    let design = resolve("module top;\n  wire [W-1:0] w;\nendmodule\nparameter W = 8;\n");
+    one_error(
+        &design,
+        &["t.sv:2:9: error: `W` is used before its declaration: the parameter is declared at 4:11"],
+    );
+    let design = resolve("module top;\n  t v;\nendmodule\ntypedef int t;\n");
+    one_error(
+        &design,
+        &["t.sv:2:3: error: `t` is used before its declaration: the type is declared at 4:1"],
+    );
+}
+
+#[test]
+fn a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; initial $display(b); endmodule"),
+        SourceFile::systemverilog("b.sv", "bit b;\n"),
+    ]);
+    one_error(
+        &design,
+        &["a.sv:1:30: error: `b` is used before its declaration: the variable is declared at b.sv:1:5"],
+    );
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("b.sv", "bit b;\n"),
+        SourceFile::systemverilog("a.sv", "module top; initial $display(b); endmodule"),
+    ]);
+    clean(&design);
+}
+
+#[test]
+fn an_instantiated_element_may_be_declared_after_the_instantiation() {
+    let design = resolve("module top; child u(); endmodule module child; wire q = 1; endmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "child"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_instance_declared_after_a_hierarchical_name_is_reached() {
+    let design = resolve(concat!(
+        "module leaf; wire q = 1; endmodule ",
+        "module top; wire z; assign z = u.q; leaf u(); endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "u.q"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_hierarchical_name_whose_first_name_is_declared_later_is_reported() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  typedef struct { bit a, b; } s_t;\n",
+        "  wire y;\n",
+        "  assign y = s.a;\n",
+        "  s_t s;\n",
+        "endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:14: error: `s` is used before its declaration: the variable is declared at 5:7 (s.a)"],
+    );
+    assert_eq!(reference(&design, "s.a").target, None);
+}
+
+#[test]
+fn the_names_of_a_module_header_bind_to_the_declarations_of_its_body() {
+    let design = resolve(
+        "module top(a, .b(inner), input .c(again));\n  input a, inner, again;\n  wire w = a & inner & again;\nendmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "a"), Target::Symbol(_)));
+}
+
+#[test]
+fn the_default_value_of_a_port_declaration_is_read_as_written() {
+    let design = resolve("module top(input int x = v);\n  int v = 1;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:1:26: error: `v` is used before its declaration: the variable is declared at 2:7"],
+    );
+}
+
+#[test]
+fn an_implicit_port_connection_reads_its_signal_after_its_declaration_only() {
+    let child = "module child(input x); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top;\n  child c(.x);\n  wire x;\nendmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:12: error: `x` is used before its declaration: the net is declared at 3:8"],
+    );
+    let design = resolve(&format!(
+        "{child}module top;\n  child c(.*);\n  wire x;\nendmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:11: error: `x` is used before its declaration: the net is declared at 3:8"],
+    );
+    let design = resolve(&format!(
+        "{child}module top; wire x; child c(.x, .*); endmodule"
+    ));
+    clean(&design);
+}
+
+// ---- packages (clause 26)
+
+#[test]
+fn an_explicit_import_brings_one_name_into_its_scope_only() {
+    let design = resolve(
+        "package p; int v = 1; int w = 2; endpackage module m; initial begin import p::v; $display(v); end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "v"), Target::Symbol(_)));
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; initial begin import p::v; end initial $display(v); endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
+}
+
+#[test]
+fn a_wildcard_import_brings_the_exported_names_in() {
+    let design = resolve(
+        "package p; int v = 1; typedef int T; endpackage module m; import p::*; T x = v; endmodule",
+    );
+    clean(&design);
+    let module = element(&design, "m");
+    assert_eq!(declared(&design, module, "x"), SymbolKind::Var);
+}
+
+#[test]
+fn a_local_declaration_hides_a_wildcard_import() {
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; import p::*; int v = 2; initial $display(v); endmodule",
+    );
+    clean(&design);
+    let local = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_eq!(target(&design, "v"), Target::Symbol(local));
+}
+
+#[test]
+fn an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope() {
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; int v = 2; initial begin import p::*; $display(v); end endmodule",
+    );
+    clean(&design);
+    let local = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_ne!(target(&design, "v"), Target::Symbol(local));
+    let design = resolve(
+        "package p; int v = 1; endpackage int v = 3; module m; import p::v; initial $display(v); endmodule",
+    );
+    clean(&design);
+    assert!(design.lookup(design.unit(), "v").is_some());
+    assert_ne!(
+        target(&design, "v"),
+        Target::Symbol(design.lookup(design.unit(), "v").unwrap())
+    );
+}
+
+#[test]
+fn an_explicit_import_hides_a_wildcard_import() {
+    let design = resolve(
+        "package p; int v = 1; endpackage package q; int v = 2; endpackage module m; import p::v; import q::*; initial $display(v); endmodule",
+    );
+    clean(&design);
+    let imported = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_eq!(target(&design, "v"), Target::Symbol(imported));
+}
+
+#[test]
+fn a_name_two_wildcard_imports_export_is_ambiguous() {
+    let design = resolve(
+        "package a; int v; endpackage package b; int v; endpackage module m; import a::*, b::*; initial $display(v); endmodule",
+    );
+    one_error(
+        &design,
+        &["`v` is ambiguous: it is exported by `a` and `b`"],
+    );
+    assert_eq!(design.wildcard_sources(body(&design, "m"), "v").len(), 2);
+}
+
+#[test]
+fn the_same_name_through_two_wildcard_imports_is_not_ambiguous() {
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; int used = v; export p::*; endpackage module m; import p::*, q::*; initial $display(v); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn an_explicit_import_of_a_name_the_package_does_not_export_is_reported() {
+    let design = resolve("package a; int v; endpackage module m; import a::w; endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:47: error: `w` is not exported by package `a`"],
+    );
+}
+
+#[test]
+fn a_qualified_name_is_read_in_the_package() {
+    let design = resolve(
+        "package a; localparam int W = 8; endpackage module m; wire [a::W-1:0] w; initial $display(a::W); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "a::W"), Target::Symbol(_)));
+    assert_eq!(
+        target(&design, "a::W"),
+        Target::Symbol(*design.symbols_of(body(&design, "a")).get("W").unwrap())
+    );
+}
+
+#[test]
+fn a_qualified_name_the_package_does_not_export_is_reported() {
+    let design =
+        resolve("package a; int v; endpackage module m; initial $display(a::w); endmodule");
+    one_error(&design, &["`w` is not exported by package `a` (a::w)"]);
+}
+
+#[test]
+fn a_name_that_is_not_a_package_is_reported() {
+    let design = resolve("module b; endmodule module m; initial $display(b::v); endmodule");
+    one_error(
+        &design,
+        &["`b` is a module, not a package, a type or a class (b::v)"],
+    );
+    let design = resolve("module m; import a::*; endmodule");
+    one_error(&design, &["`a` is not declared"]);
+}
+
+#[test]
+fn a_package_exports_what_it_declares_and_what_it_exports() {
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; int used = v; export p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    clean(&design);
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
+}
+
+#[test]
+fn an_explicit_import_and_a_declaration_of_the_same_name_are_reported() {
+    let design = resolve("package a; int v; endpackage module m; import a::v;\n int v; endmodule");
+    one_error(
+        &design,
+        &["t.sv:2:6: error: `v` is imported into this scope and also declared here"],
+    );
+}
+
+#[test]
+fn the_same_explicit_import_twice_is_one() {
+    let design =
+        resolve("package a; int v; endpackage module m; import a::v; import a::v; endmodule");
+    clean(&design);
+}
+
+// "If a wildcard imported symbol is made locally visible in a scope, any
+// later locally visible declaration of the same name in that scope shall be
+// illegal" (IEEE 1800 §26.3).
+
+/// What the `index`-th reference written as `text` resolved to, in the
+/// order of the source.
+fn nth_reference(design: &Design, text: &str, index: usize) -> Option<Target> {
+    let mut found: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    found.sort_by_key(|reference| reference.node.text_range().start);
+    found.get(index).and_then(|reference| reference.target)
+}
+
+#[test]
+fn a_declaration_after_a_wildcard_import_was_made_visible_is_reported() {
+    // A reference before a declaration of the same name binds the wildcard
+    // import, and the declaration that follows it is reported where it is
+    // written, naming the reference. A task of the compilation unit makes
+    // the reference, as its body is a scope of the unit. A typedef is
+    // reported at its declaration, the others at their name.
+    for (later, kind, column) in [
+        ("int v;", "variable", 5),
+        ("parameter v = 2;", "parameter", 11),
+        ("typedef logic v;", "type", 1),
+        ("event v;", "event", 7),
+    ] {
+        let program = format!(
+            "package p; int v = 1; endpackage\nimport p::*;\ntask t; int w; w = v; endtask\n{later}\nmodule top; int q = v; endmodule\n"
+        );
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:4:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 3:20)"
+            )],
+        );
+        // The reference binds the import, and a later one the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        assert_eq!(
+            nth_reference(&design, "v", 0),
+            Some(Target::Symbol(imported)),
+            "{kind}"
+        );
+        assert_eq!(
+            nth_reference(&design, "v", 1),
+            Some(Target::Symbol(design.symbols_of(design.unit())["v"]))
+        );
+    }
+    // In a module, a net as a variable, and once for several references.
+    for (later, kind) in [("wire v = 1;", "net"), ("int v;", "variable")] {
+        let line =
+            format!("module m; import p::*; wire a = v, b = v; {later} wire c = v; endmodule");
+        let column = if kind == "net" { 48 } else { 47 };
+        let design = resolve(&format!("package p; int v = 1; endpackage\n{line}\n"));
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:2:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 2:33)"
+            )],
+        );
+        // Both references before the declaration bind the import, and the
+        // one after it the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        let local = design.symbols_of(body(&design, "m"))["v"];
+        for index in [0, 1] {
+            assert_eq!(
+                nth_reference(&design, "v", index),
+                Some(Target::Symbol(imported)),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            nth_reference(&design, "v", 2),
+            Some(Target::Symbol(local)),
+            "{kind}"
+        );
+    }
+    // A call finds a task or a function declared later in the scope, so no
+    // import is made visible (§26.3); a declaration before the reference
+    // hides the import; a declaration in a nested scope is another scope's.
+    clean(&resolve(concat!(
+        "package p; task v(); endtask endpackage\n",
+        "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "package p; int v = 1; endpackage\n",
+        "module m; import p::*; int v; wire w = v; endmodule\n",
+        "module n; import p::*; initial begin int w = v; int v; int y = v; end endmodule\n",
+    )));
+    // Another file: the reference names its file.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            "package p; int v = 1; endpackage import p::*; task t; int w; w = v; endtask\n",
+        ),
+        SourceFile::systemverilog("b.sv", "int v;\n"),
+    ]);
+    one_error(&design, &["b.sv:1:5: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at a.sv:1:66)"]);
+}
+
+#[test]
+fn a_wildcard_import_only_participates_after_its_declaration() {
+    let design = resolve(concat!(
+        "int v = 1; package p; int v = 2; endpackage\n",
+        "module top; int w = v; import p::*; int v = 3; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(design.unit())["v"])
+    );
+
+    // Only the first import is in scope at the reference, even across files.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            concat!(
+                "package a; int v; endpackage package b; int v; endpackage\n",
+                "import a::*; int w = v;"
+            ),
+        ),
+        SourceFile::systemverilog("b.sv", "import b::*;"),
+    ]);
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["v"])
+    );
+
+    // A named export may precede its matching import (§26.6).
+    let design = resolve(concat!(
+        "package p; parameter V = 1; endpackage\n",
+        "package q; export p::V; import p::*; endpackage\n",
+        "module top; localparam int R = q::V; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn a_wildcard_name_stays_visible_after_a_second_wildcard_import() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    for first_use in ["localparam W = V;", "initial begin $display(V); end"] {
+        let design = resolve(&format!(
+            "{packages}module top; import a::*; {first_use} import b::*; localparam X = V; endmodule"
+        ));
+        clean(&design);
+        let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+        assert_eq!(nth_reference(&design, "V", 0), Some(imported));
+        assert_eq!(nth_reference(&design, "V", 1), Some(imported));
+        assert_eq!(
+            design.lookup(body(&design, "top"), "V"),
+            Some(design.symbols_of(body(&design, "a"))["V"])
+        );
+    }
+    let design = resolve(&format!(
+        "{packages}module V; endmodule\n\
+         module top; import a::*; V u(); import b::*; localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["`V` is ambiguous: it is exported by `a` and `b`"],
+    );
+
+    let design = resolve(&format!(
+        "{packages}module sink(input wire V); endmodule\n\
+         module top; import a::*; if (1) begin : g sink u(.*); end\n\
+         import b::*; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(target(&design, ".*"), imported);
+    assert_eq!(target(&design, "V"), imported);
+}
+
+#[test]
+fn a_later_explicit_import_conflicts_with_an_activated_wildcard() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V;\n  import b::V;\n  localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:10: error:", "explicit import", "`V`", "package `a`"],
+    );
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; import b::V; localparam W = V; endmodule"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "b"))["V"])
+    );
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V; import a::V; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+}
+
+#[test]
+fn an_interface_port_type_does_not_activate_an_unrelated_wildcard_import() {
+    for header in [
+        "module leaf import pk::*; (bus.m p);",
+        "module leaf(p); import pk::*; bus.m p;",
+        "module leaf import pk::*; (bus p);",
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\n\
+             package pk; int bus; endpackage\n\
+             {header}\n\
+             int bus; wire w = p.x; endmodule\n\
+             module top; bus a(); leaf u(a); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "p.x"),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "package pk; typedef logic bus; endpackage\n",
+        "module leaf import pk::*; (bus p);\n",
+        "typedef bit bus; endmodule",
+    ));
+    one_error(&design, &["t.sv:4:1:", "locally visible from package `pk`"]);
+    assert_eq!(
+        target(&design, "bus"),
+        Target::Symbol(design.symbols_of(body(&design, "pk"))["bus"])
+    );
+}
+
+#[test]
+fn a_later_module_parameter_conflicts_with_a_wildcard_use() {
+    let design = resolve(concat!(
+        "package p; parameter int V = 1; endpackage\n",
+        "module top; import p::*; localparam int R = V;\n",
+        "localparam int V = 2; endmodule",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:3:16:",
+            "locally visible from package `p`",
+            "the reference is at 2:45",
+        ],
+    );
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn an_inherited_member_does_not_activate_a_wildcard_import() {
+    let design = resolve(concat!(
+        "class Base; int v; endclass\n",
+        "class Derived extends Base; function int f(); return v; endfunction int v; endclass",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["v"])
+    );
+}
+
+#[test]
+fn an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class() {
+    let element = concat!(
+        "package a; int v; endpackage\n",
+        "package b; int unrelated; endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  class Base; int v; endclass\n",
+        "  class D extends Base; function int f(); return v; endfunction endclass\n",
+        "  int v;\n",
+        "endmodule\n",
+    );
+    let alone = resolve(element);
+    clean(&alone);
+    let with = resolve(&format!(
+        "{element}module unrelated; import a::*; import b::*; endmodule"
+    ));
+    clean(&with);
+    for design in [&alone, &with] {
+        let base = design
+            .elements()
+            .iter()
+            .find(|element| element.name == "Base")
+            .unwrap()
+            .scope;
+        assert_eq!(
+            target(design, "v"),
+            Target::Symbol(design.symbols_of(base)["v"])
+        );
+    }
+}
+
+#[test]
+fn a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard() {
+    for (kind, end) in [("module", "endmodule"), ("package", "endpackage")] {
+        let design = resolve(&format!(
+            "package a; class C; int x; endclass int x; endpackage\n\
+             package b; class C; int y; endclass endpackage\n\
+             {kind} p; import a::*; C first; import b::*;\n\
+             class D extends C; function int get(); return x; endfunction endclass\n\
+             int x; D d; int result = d.x; {end}"
+        ));
+        clean(&design);
+        let class = design.symbols_of(body(&design, "a"))["C"];
+        let members = design.symbol(class).members.unwrap();
+        let inherited = design.symbols_of(members)["x"];
+        assert_eq!(target(&design, "x"), Target::Symbol(inherited));
+        assert_eq!(target(&design, "d.x"), Target::Member(inherited));
+    }
+}
+
+#[test]
+fn a_named_export_keeps_its_binding_across_a_later_declaration() {
+    for (imports, export_site) in [
+        ("import a::*; export a::V;", "the reference is at 2:32"),
+        ("export a::V; import a::*;", "the reference is at 2:19"),
+    ] {
+        let design = resolve(&format!(
+            "package a; parameter V=1; endpackage\n\
+             package p; {imports}\n\
+             parameter V=2; endpackage\n\
+             module top; localparam R=p::V; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "t.sv:3:11:",
+                "`V` is declared after a reference",
+                "package `a`",
+                export_site,
+            ],
+        );
+        let imported = design.symbols_of(body(&design, "a"))["V"];
+        assert_eq!(target(&design, "p::V"), Target::Symbol(imported));
+    }
+    // A wildcard export in the same package must publish the same binding,
+    // even if a later explicit import of a different symbol is diagnosed.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package b; parameter V=2; endpackage\n",
+        "package p; import a::*; export a::V; import b::V; export *::*; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["explicit import of `V` conflicts"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["V"])
+    );
+
+    // A local declaration already in scope prevents the export from importing V.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package p; import a::*; parameter V=2; export a::V; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["cannot export `a::V`"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn a_later_class_declaration_conflicts_with_an_activated_wildcard_class() {
+    let module = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "  int z = obj.x;\n",
+        "endmodule",
+    );
+    one_error(
+        &resolve(module),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+    let package = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package p;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "endpackage",
+    );
+    one_error(
+        &resolve(package),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+}
+
+#[test]
+fn an_interface_port_dimension_is_classified_by_the_name_it_resolves_to() {
+    let program = |declarations: &str, header: &str, body: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf{header}; {body} endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    // A typedef of a package and a type parameter are index types.
+    one_error_at(
+        &program(
+            "package pk; typedef int index_t; endpackage",
+            "(bus p[pk::index_t])",
+            "",
+        ),
+        3,
+        "[pk::index_t]",
+        &["associative array dimension `[pk::index_t]`".to_owned()],
+    );
+    one_error_at(
+        &program("", " #(parameter type T = int) (bus p[T])", ""),
+        3,
+        "[T]",
+        &["associative array dimension `[T]`".to_owned()],
+    );
+    // A class can resolve to either its symbol or its package-qualified scope.
+    for (declaration, index) in [
+        ("class key_t; endclass", "key_t"),
+        ("package pk; class key_t; endclass endpackage", "pk::key_t"),
+    ] {
+        let dimension = format!("[{index}]");
+        one_error_at(
+            &program(declaration, &format!("(bus p{dimension})"), ""),
+            3,
+            &dimension,
+            &[format!("associative array dimension `{dimension}`")],
+        );
+    }
+    // A parameter of a package, or a unit parameter that a later import of
+    // a typedef of the same name does not hide, is a size.
+    let unit = "package pk; typedef int N; endpackage\nparameter N = 3;";
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::*;")));
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::N;")));
+    clean(&resolve(&program(
+        "package pk; parameter M = 3; endpackage",
+        "(bus p[pk::M])",
+        "",
+    )));
+}
+
+// ---- hierarchical names (§25.3, §25.4)
+
+#[test]
+fn a_hierarchical_name_reads_downward_through_an_instance() {
+    let design = resolve(
+        "module m; parameter P = 1; integer q; endmodule module top; m u(); initial $display(u.P, u.q, u.r); endmodule",
+    );
+    one_error(&design, &["`r` is not declared in `u` (u.r)"]);
+    assert!(matches!(target(&design, "u.P"), Target::Symbol(_)));
+    let (_, child) = top_and_child(&design);
+    assert_eq!(reference(&design, "u.P").instance, Some(child));
+}
+
+#[test]
+fn the_first_name_is_searched_upward_through_the_enclosing_instances() {
+    let design = resolve(
+        "module top; wire [3:0] w; child c(); endmodule module child; wire z; assign z = top.w[1]; endmodule",
+    );
+    clean(&design);
+    let design = resolve(
+        "module top; integer x; child c(); endmodule module child; initial $display($root.top.x); endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        reference(&design, "$root.top.x").instance,
+        Some(top_and_child(&design).0)
+    );
+}
+
+#[test]
+fn a_module_finds_itself_and_its_siblings_under_root() {
+    let design = resolve(
+        "module top; integer x; initial $display(top.x, $root.top.x); endmodule module other; wire y; initial $display(other.y); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_name_no_enclosing_instance_declares_is_reported_once() {
+    let design = resolve("module m; wire z; assign z = top.w[1]; endmodule");
+    one_error(
+        &design,
+        &["`top` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (top.w[1])"],
+    );
+}
+
+#[test]
+fn a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name() {
+    let design = resolve(
+        "module top; integer x; child c(); endmodule module child; initial $display(x); endmodule",
+    );
+    one_error(&design, &["`x` is not declared"]);
+}
+
+// ---- upward name referencing through every instance (§23.8)
+
+/// An element instantiated under each of two parents under `top`, where
+/// each parent declares what the upward name `l.q` finds.
+fn two_parents(p1: &str, p2: &str) -> String {
+    format!(
+        "module top; p1 a(); p2 b(); endmodule module p1; {p1} child c(); endmodule \
+         module p2; {p2} child c(); endmodule module child; wire z; assign z = l.q; endmodule"
+    )
+}
+
+#[test]
+fn an_upward_name_is_searched_through_every_instance_of_its_element() {
+    let design = resolve("module leaf; wire q; endmodule module p1; leaf l(); child c(); endmodule module p2; leaf l(); child c(); endmodule module top; p1 a(); p2 b(); endmodule module child; wire z; assign z = l.q; endmodule");
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(reference.sites.len(), 2);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    let q = Some(Target::Symbol(
+        *design.symbols_of(body(&design, "leaf")).get("q").unwrap(),
+    ));
+    assert_eq!((first.target, second.target), (q, q));
+    assert_eq!(first.descended, Some(instance_at(&design, "top.a.l")));
+    assert_eq!(second.descended, Some(instance_at(&design, "top.b.l")));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_may_denote_a_different_declaration_in_each_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule module leaf2; wire q; endmodule",
+        two_parents("leaf l();", "leaf2 l();")
+    ));
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let q_of = |name: &str| {
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, name)).get("q").unwrap(),
+        ))
+    };
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(first.target, q_of("leaf"));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    assert_eq!(second.target, q_of("leaf2"));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents("leaf l();", "wire l;")
+    ));
+    one_error(
+        &design,
+        &["`l` is a net and has no member `q` (l.q in the instance `top.b.c`)"],
+    );
+    let reference = reference(&design, "l.q");
+    assert!(reference.sites[0].target.is_some());
+    assert_eq!(reference.sites[1].instance, instance_at(&design, "top.b.c"));
+    assert_eq!(
+        (reference.sites[1].target, reference.sites[1].descended),
+        (None, None)
+    );
+}
+
+#[test]
+fn an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents("leaf l();", "")
+    ));
+    one_error(&design, &["`l` is not declared in the instance `top.b.c`: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (l.q)"]);
+    assert_eq!(reference(&design, "l.q").sites.len(), 2);
+}
+
+#[test]
+fn an_upward_name_missing_from_several_instances_names_each() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module p1; leaf l(); child c(); endmodule module p2; child c(); endmodule module p3; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); p3 d(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instances `top.b.c` and `top.d.c`: "],
+    );
+}
+
+#[test]
+fn an_upward_name_is_reported_once_for_each_way_it_fails() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module p1; leaf l(); child c(); endmodule module p2; wire l; child c(); endmodule module p3; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); p3 d(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(
+        rendered.iter().any(|line| line
+            .contains("`l` is a net and has no member `q` (l.q in the instance `top.b.c`)")),
+        "{}",
+        rendered.join("\n")
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("`l` is not declared in the instance `top.d.c`: ")),
+        "{}",
+        rendered.join("\n")
+    );
+}
+
+#[test]
+fn an_upward_name_no_instance_finds_is_reported_once() {
+    let design = resolve(concat!(
+        "module p1; child c(); endmodule module p2; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); endmodule ",
+        "module child; wire z; assign z = nowhere.q; endmodule",
+    ));
+    one_error(&design, &["`nowhere` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (nowhere.q)"]);
+    let reference = reference(&design, "nowhere.q");
+    assert_eq!(reference.sites.len(), 2);
+    assert!(reference.sites.iter().all(|site| site.target.is_none()));
+}
+
+#[test]
+fn every_instance_of_an_element_is_a_site_wherever_it_is_instantiated() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module mid; child c(); endmodule ",
+        "module top; leaf l(); mid m1(); mid m2(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "l.q")
+            .sites
+            .iter()
+            .map(|site| site.instance)
+            .collect::<Vec<_>>(),
+        [
+            instance_at(&design, "top.m1.c"),
+            instance_at(&design, "top.m2.c")
+        ],
+        "two levels down"
+    );
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module top; leaf l(); if (1) begin : g1 child c(); end if (1) begin : g2 child c(); end endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    clean(&design);
+    let sites: Vec<_> = reference(&design, "l.q").sites.iter().collect();
+    assert_eq!(sites.len(), 2, "inside generate blocks");
+    let scopes: Vec<_> = sites
+        .iter()
+        .map(|site| design.instance(site.instance).scope)
+        .collect();
+    let named = |name: &str| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| scope.name.as_deref() == Some(name))
+            .unwrap()
+    };
+    assert_eq!(scopes, [named("g1"), named("g2")]);
+}
+
+#[test]
+fn a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site() {
+    let design = resolve("module leaf; wire q; endmodule module top; leaf u(); leaf v(); wire z; assign z = v.q; endmodule");
+    clean(&design);
+    let found = reference(&design, "v.q");
+    assert!(found.sites.is_empty());
+    assert_eq!(found.instance, Some(instance_at(&design, "top.v")));
+    let design = resolve("module leaf; wire q; endmodule module top; leaf l(); child c[1:0](); endmodule module child; wire z; assign z = l.q; endmodule");
+    clean(&design);
+    assert_eq!(
+        reference(&design, "l.q").sites.len(),
+        1,
+        "an instance array is one instance"
+    );
+}
+
+#[test]
+fn an_element_instantiated_once_is_searched_through_that_instance() {
+    let design = resolve("module m; wire z; assign z = top.w[1]; endmodule");
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.w[1]").sites,
+        [Site {
+            instance: instance_at(&design, "m"),
+            target: None,
+            descended: None,
+        }]
+    );
+}
+
+#[test]
+fn an_upward_search_before_the_instance_tree_is_built_starts_from_root() {
+    // The names of a package are resolved before any instance exists.
+    let design = resolve("package p; function automatic int f; return top.x; endfunction endpackage module top; int x; int y = p::f(); endmodule");
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.x").sites,
+        [Site {
+            instance: ROOT,
+            target: None,
+            descended: None,
+        }]
+    );
+}
+
+#[test]
+fn a_downward_name_is_searched_in_the_scope_it_reaches_only() {
+    let design = resolve(
+        "module m; int y = 7; initial $display(top.m.y); endmodule module top; m u(); endmodule",
+    );
+    one_error(&design, &["`m` is not declared in `top` (top.m.y)"]);
+}
+
+#[test]
+fn an_instance_array_is_indexed_and_a_scalar_instance_is_not() {
+    let design = resolve(
+        "module child; wire z; endmodule module top; child u[1:0](); child s(); wire y = u[1].z; endmodule",
+    );
+    clean(&design);
+    assert!(reference(&design, "u[1].z").instance.is_some());
+    let design = resolve(
+        "module child; wire z; endmodule module top; child u(); wire y = u[1].z; endmodule",
+    );
+    one_error(
+        &design,
+        &["`u` is not an array and cannot be indexed (u[1].z)"],
+    );
+}
+
+#[test]
+fn a_loop_generate_block_is_named_with_its_index() {
+    let design = resolve(
+        "module top; genvar i; for (i = 0; i < 2; i++) begin : b wire x; end initial $display(b[1].x); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "b[1].x"), Target::Symbol(_)));
+    let design = resolve(
+        "module top; for (genvar i = 0; i < 2; i++) begin : b if (1) begin : c wire x; end end initial $display(b[0].c.x); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_generate_block_without_iterations_cannot_be_indexed() {
+    let design =
+        resolve("module top; if (1) begin : c wire x; end initial $display(c[0].x); endmodule");
+    one_error(
+        &design,
+        &["`c` is not a loop generate block and cannot be indexed (c[0].x)"],
+    );
+}
+
+// "The expression shall evaluate to one of the legal index values of the
+// array" (IEEE 1800 §23.6): an instance select of an instance array or of a
+// loop generate block that selects nothing is reported at the index.
+
+#[test]
+fn an_instance_select_out_of_range_is_reported_at_the_index() {
+    one_error_at(
+        "module child; wire z; endmodule\nmodule top; child u[1:0](); wire y = u[2].z; endmodule",
+        2,
+        "[2]",
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[2].z",
+        )],
+    );
+    // A size counts from zero and a range from either bound. Of several
+    // indices, the first that selects nothing is reported, and only it.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; child u[2](); child c[0:2](); child g[1:0][2:0]();\n",
+        "wire a = u[1].z; wire b = c[2].z; wire d = g[1][2].z;\n",
+        "wire e = u[2].z; wire f = u[-1].z; wire h = c[3].z; wire i = c[-1].z;\n",
+        "wire j = g[2][0].z; wire k = g[1][3].z; endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 6, "{}", design.render());
+    for (path, array, range) in [
+        ("u[2].z", "u", "from 0 to 1"),
+        ("u[-1].z", "u", "from 0 to 1"),
+        ("c[3].z", "c", "from 0 to 2"),
+        ("c[-1].z", "c", "from 0 to 2"),
+        ("g[2][0].z", "g", "from 0 to 1"),
+        ("g[1][3].z", "g", "from 0 to 2"),
+    ] {
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path})"))
+                    && message.contains(&format!(
+                        "of instance array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None, "{path}");
+    }
+    for path in ["u[1].z", "c[2].z", "g[1][2].z"] {
+        assert!(matches!(target(&design, path), Target::Symbol(_)), "{path}");
+    }
+}
+
+#[test]
+fn an_instance_select_is_compared_wherever_the_hierarchy_is_entered() {
+    // An interface instance array is an array of instances too.
+    one_error(
+        &resolve(
+            "interface bus; wire x; endinterface module top; bus a[1:0](); wire y = a[3].x; endmodule",
+        ),
+        &[selects_nothing("3", "instance array `a`", "its elements are indexed from 0 to 1", "a[3].x").as_str()],
+    );
+    // The index is read where the hierarchical name is written, so it is
+    // compared in each instance that reads it: through an instance above,
+    // from `$root`, and from a sub-instance.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule module sub; wire y = top.u[2].z; endmodule\n",
+        "module top; child u[1:0](); sub s(); wire y = u[2].z; wire w = $root.top.u[2].z;\n",
+        "initial begin : blk $display(u[2].z); end endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, count) in [("top.u[2].z", 1), ("u[2].z", 2), ("$root.top.u[2].z", 1)] {
+        let expected = selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            path,
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.ends_with(&expected))
+                .count(),
+            count,
+            "{path}: {messages:?}"
+        );
+    }
+    // The array may be the last name of a hierarchical reference, as the
+    // actual of an interface port is: the index selects an element there
+    // too. A range on an array port selects a subarray and is not an
+    // instance select.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface module leaf(bus ib); wire w = ib.x; endmodule\n",
+            "module top; bus a[1:0](); leaf u(.ib(a[2])); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `a`",
+            "its elements are indexed from 0 to 1",
+            "a[2]",
+        )
+        .as_str()],
+    );
+    one_error(
+        &resolve("module child; wire z; endmodule module top; child u[1:0](); initial $display(u[2]); endmodule"),
+        &[selects_nothing("2", "instance array `u`", "its elements are indexed from 0 to 1", "u[2]").as_str()],
+    );
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus ib, bus p[2]); wire w = ib.x + p[0].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.ib(a[1]), .p(a[0:1])); endmodule",
+    )));
+}
+
+#[test]
+fn an_instance_select_is_compared_in_each_instance() {
+    // A parameter gives the index in one instance a value the array has
+    // no element at, and another instance the index of its last element.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter N = 1); child u[1:0](); wire y = u[N].z; endmodule\n",
+        "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[N].z in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // The size of the array is read in its own instance as well.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter W = 2); child u[W-1:0](); wire y = u[1].z; endmodule\n",
+        "module top; mid #(.W(2)) m1(); mid #(.W(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "u[1].z in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // No instance is named when every one fails.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter W = 1); child u[W-1:0](); wire y = u[1].z; endmodule\n",
+        "module top; mid #(.W(1)) m1(); mid #(.W(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "u[1].z",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_instance_select_inside_a_generate_loop_is_compared_in_each_iteration() {
+    // The genvar gives the index another value in each iteration; the
+    // first iteration whose index selects nothing is named.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; child u[1:0](); child v[3:0]();\n",
+        "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; wire w = u[i+2].z; end\n",
+        "for (genvar i = 0; i < 3; i++) begin : h wire y = v[i+2].z; end\n",
+        "endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 2, "{}", design.render());
+    for (path, array, index, range, block) in [
+        ("u[i+2].z", "u", 2, "from 0 to 1", "top.g[0]"),
+        ("v[i+2].z", "v", 4, "from 0 to 3", "top.h[2]"),
+    ] {
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path} in the generate block `{block}`)"))
+                    && message.contains(&format!(
+                        "index {index} of instance array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+    }
+    assert!(matches!(target(&design, "u[i].z"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes() {
+    // The bounds of the array take the genvar, so each iteration declares
+    // an array of another size; a reference in that iteration is compared
+    // with the array that iteration declares.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); wire y = u[i].z; end endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "u[i].z in the generate block `top.g[1]`").as_str()],
+    );
+    // An array of one size in every iteration is compared from outside too.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 0; i < 2; i++) begin : g child u[1:0](); end\n",
+            "wire y = g[1].u[0].z; wire w = g[0].u[2].z; endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "g[0].u[2].z",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
+    // "The index values in this array are the values assumed by the genvar
+    // during elaboration" (§27.4), which need not be contiguous.
+    one_error_at(
+        "module top; for (genvar i = 0; i < 2; i++) begin : b wire x; end\ninitial $display(b[1].x, b[0].x, b[5].x); endmodule",
+        2,
+        "[5]",
+        &[selects_nothing("5", "loop generate block `b`", "its blocks are indexed from 0 to 1", "b[5].x")],
+    );
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 1; i < 6; i = i + 2) begin : b wire x; end initial $display(b[4].x, b[3].x); endmodule",
+        ),
+        &[selects_nothing("4", "loop generate block `b`", "its blocks are indexed 1, 3, 5", "b[4].x").as_str()],
+    );
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 2; i > 0; i = i - 1) begin : b wire x; end initial $display(b[0].x, b[2].x); endmodule",
+        ),
+        &[selects_nothing("0", "loop generate block `b`", "its blocks are indexed from 1 to 2", "b[0].x").as_str()],
+    );
+    // The array is declared even when the loop ran no iteration (§27.4).
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 0; i < 0; i++) begin : b wire x; end initial $display(b[0].x); endmodule",
+        ),
+        &[selects_nothing("0", "loop generate block `b`", "the loop ran no iteration", "b[0].x").as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_a_loop_generate_block_is_compared_through_another_instance() {
+    // The index is read in the caller, and the bounds come from the
+    // instance the path reaches (§23.6, §27.4).
+    for prefix in ["", "top.", "$root.top."] {
+        let path = format!("{prefix}short_loop.b[N].x");
+        let program = format!(
+            "module mid #(parameter N = 2); for (genvar i = 0; i < N; i++) begin : b wire x; end endmodule\n\
+             module top; localparam N = 1; mid long_loop(); mid #(.N(1)) short_loop();\n\
+             wire a = {prefix}long_loop.b[N].x; wire y = {path}; endmodule"
+        );
+        one_error_at(
+            &program,
+            3,
+            "[N].x; endmodule",
+            &[selects_nothing(
+                "1",
+                "loop generate block `b`",
+                "its blocks are indexed 0",
+                &path,
+            )],
+        );
+    }
+}
+
+#[test]
+fn an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration() {
+    let design = resolve(concat!(
+        "module mid #(parameter N = 2); for (genvar i = 0; i < N; i++) begin : b wire x; end\n",
+        "initial $display(b[1].x); endmodule\n",
+        "module top; mid #(.N(2)) m1(); mid #(.N(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "loop generate block `b`",
+            "its blocks are indexed 0",
+            "b[1].x in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // An inner loop runs another number of iterations in each iteration of
+    // the outer one; a reference in that iteration is compared with its own.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  wire y = h[1].x; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "h[1].x in the generate block `top.g[0]`",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_the_elaboration_plan_cannot_read_is_not_compared() {
+    // The value of an index and the extent of what it selects come from
+    // the elaboration plan, which reads the parameters of an instance and
+    // not those of a package.
+    clean(&resolve(concat!(
+        "package pkg; parameter N = 2, I = 1; endpackage\n",
+        "module top; import pkg::*; child u[N-1:0](); wire y = u[I].z; wire w = u[5].z; endmodule\n",
+        "module child; wire z; endmodule",
+    )));
+    // An index that is not a constant expression gives the plan no value
+    // either; the references refuse it, and no rule here reports it.
+    clean(&resolve(
+        "module child; wire z; endmodule module top; child u[1:0](); int r; wire y = u[r].z; endmodule",
+    ));
+}
+
+#[test]
+fn an_index_is_compared_with_the_declaration_its_own_instance_reaches() {
+    // Each instance of `mid` selects the last element of its own array.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus b); wire z = b.x; endmodule\n",
+        "module mid #(parameter N=1); bus a[N-1:0](); leaf v(.b(a[N-1])); endmodule\n",
+        "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule",
+    )));
+}
+
+#[test]
+fn an_index_reads_the_name_a_named_block_declares() {
+    // `N` is the local parameter of the block, which the plan has no scope
+    // for: the index is not compared.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; localparam N = 2; child u[1:0]();\n",
+        "initial begin : blk localparam N = 1; $display(u[N].z); end endmodule",
+    )));
+}
+
+#[test]
+fn an_explicit_generate_index_is_not_read_in_the_iteration_that_holds_the_name() {
+    // `top.g[2].u[1]` exists whichever iteration the name is written in.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0](); ",
+        "wire y = top.g[2].u[1].z; end endmodule",
+    )));
+}
+
+// "The expression shall evaluate to one of the legal index values of the
+// array" (IEEE 1800 §23.6). An index of a loop generate block names one of
+// its iterations (§27.4), and what the path reads after it is what that
+// iteration declares: an array the loop repeats with another extent in each
+// iteration is the one the selected iteration declares, wherever the name is
+// written.
+
+#[test]
+fn an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
+    // From outside the loop.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "wire y = g[2].u[1].z; wire w = g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1].z",
+        )
+        .as_str()],
+    );
+    // From inside the loop: the array is that of the iteration the path
+    // selects, not of the one the name is written in.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "  wire y = top.g[2].u[1].z; wire w = top.g[1].u[1].z; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "top.g[1].u[1].z in the generate block `top.g[1]`",
+        )
+        .as_str()],
+    );
+    // The array is the last name of the path.
+    one_error_at(
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "initial $display(g[1].u[1], g[2].u[1]); endmodule",
+        ),
+        3,
+        "[1],",
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1]",
+        )],
+    );
+    // The name is written in another loop.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "for (genvar k = 1; k < 3; k++) begin : h wire y = g[k].u[1].z; end endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[k].u[1].z in the generate block `top.h[1]`",
+        )
+        .as_str()],
+    );
+    // Through another instance, and with a bound of the loop a parameter
+    // the instance overrides.
+    for (mid, top, path) in [
+        (
+            "module mid; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; mid m(); wire y = m.g[2].u[1].z; wire w = m.g[1].u[1].z; endmodule",
+            "m.g[1].u[1].z",
+        ),
+        (
+            "module mid #(parameter N = 2); for (genvar i = 1; i <= N; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; mid #(.N(3)) m(); wire y = m.g[3].u[2].z; wire w = m.g[1].u[1].z; endmodule",
+            "m.g[1].u[1].z",
+        ),
+        (
+            "module sub; wire y = top.g[2].u[1].z; wire w = top.g[1].u[1].z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end sub s(); endmodule",
+            "top.g[1].u[1].z",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "module child; wire z; endmodule\n{mid}{top}"
+            )),
+            &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", path).as_str()],
+        );
+    }
+    // An array of interface instances, declared in the loop.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g bus u[i-1:0](); end\n",
+            "wire y = g[2].u[1].x; wire w = g[1].u[1].x; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1].x",
+        )
+        .as_str()],
+    );
+    // An instance in the loop takes a parameter from the iteration, which
+    // gives the array its element declares its extent.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module holder #(parameter N = 1); child u[N-1:0](); endmodule\n",
+            "module top; for (genvar i = 1; i <= 2; i++) begin : g holder #(.N(i)) m(); end\n",
+            "wire y = g[2].m.u[1].z; wire w = g[1].m.u[1].z; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].m.u[1].z",
+        )
+        .as_str()],
+    );
+    // The path selects an iteration of a loop inside an iteration of
+    // another, through the instance the outer loop repeats.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module mid; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; for (genvar j = 0; j < 2; j++) begin : t mid m(); end\n",
+            "wire y = t[1].m.g[2].u[1].z; wire w = t[1].m.g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "t[1].m.g[1].u[1].z").as_str()],
+    );
+    // The loop stands in a conditional generate block.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; if (1) begin : c for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end end\n",
+            "wire y = c.g[2].u[1].z; wire w = c.g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "c.g[1].u[1].z").as_str()],
+    );
+    // An index of the loop that reads a name a named block declares is not
+    // compared, as no instance select is: the plan has no scope for the
+    // block, and the value of the name in the scope around it is not its.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; localparam N = 1; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+        "initial begin : blk localparam N = 2; $display(g[N].u[1].z); end endmodule",
+    )));
+}
+
+#[test]
+fn a_loop_block_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
+    // The inner loop runs another number of iterations in each iteration of
+    // the outer one; the path selects one of each.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end end\n",
+            "wire y = g[0].h[1].x; wire w = g[1].h[0].x; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "g[0].h[1].x",
+        )
+        .as_str()],
+    );
+    // The path selects an iteration of the outer loop from inside the loop:
+    // `g[0]` ran `h` once, whichever iteration the name is written in.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  wire y = top.g[0].h[1].x; wire w = top.g[1].h[1].x; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "top.g[0].h[1].x in the generate block `top.g[0]`",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_interface_port_array_is_compared_in_the_iteration_the_path_selects() {
+    // The extent of the port array is a parameter of the instantiated
+    // element, which the iteration's instantiation overrides.
+    let program = |path: &str| {
+        format!(
+            concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top; bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = {path};\n",
+                "endmodule",
+            ),
+            path = path
+        )
+    };
+    for (path, index) in [
+        ("g[1].m.p[1].x", "1"),
+        ("g[1].m.p[-1].x", "-1"),
+        ("$root.top.g[1].m.p[2].x", "2"),
+    ] {
+        one_error(
+            &resolve(&program(path)),
+            &[selects_nothing(
+                index,
+                "interface port array `p`",
+                "its elements are indexed 0",
+                path,
+            )
+            .as_str()],
+        );
+    }
+    for path in ["g[1].m.p[0].x", "g[2].m.p[1].x", "g[2].m.p[0].x"] {
+        clean(&resolve(&program(path)));
+    }
+}
+
+#[test]
+fn the_last_index_of_a_dotted_name_is_compared() {
+    let design = resolve(concat!(
+        "module child; wire z; endmodule module mid; child u[1:0](); endmodule\n",
+        "module top; mid m(); initial $dumpvars(0, m.u[2]); endmodule",
+    ));
+    one_error(&design, &["index 2 of instance array `u` is out of range"]);
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule module mid; child u[1:0](); endmodule\n",
+        "module top; mid m(); initial $dumpvars(0, m.u[1]); endmodule",
+    )));
+}
+
+// An array of interface ports is indexed as an instance array is: "The
+// expression shall evaluate to one of the legal index values of the array"
+// (IEEE 1800 §23.6), and the legal index values of a port array are those of
+// the dimensions its declaration writes.
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_with_its_dimension() {
+    // A generic port array, one that declares its interface, and one declared
+    // in the body of a non-ANSI header.
+    for (formal, declared) in [
+        ("interface p[2]", ""),
+        ("bus p[2]", ""),
+        ("p", "bus p[2]; "),
+    ] {
+        one_error_at(
+            &format!(
+                "interface bus; wire x; endinterface\nmodule leaf({formal}); {declared}wire w = p[2].x; endmodule\nmodule top; bus a[2](); leaf u(.p(a)); endmodule"
+            ),
+            2,
+            "[2].x",
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                "p[2].x",
+            )],
+        );
+    }
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[2], bus q[2]); wire w = p[1].x + p[0].x + q[1].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a), .q(a)); endmodule",
+    )));
+    // A size counts from zero and a range from either bound. Of several
+    // indices, the first that selects nothing is reported, and only it.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[0:2], interface q[2][3]);\n",
+        "wire a = p[2].x; wire b = p[3].x; wire c = p[-1].x;\n",
+        "wire d = q[1][2].x; wire e = q[2][0].x; wire f = q[1][3].x; endmodule\n",
+        "module top; bus a[3](); bus b[2][3](); leaf u(.p(a), .q(b)); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, index, range) in [
+        ("p[3].x", "3", "from 0 to 2"),
+        ("p[-1].x", "-1", "from 0 to 2"),
+        ("q[2][0].x", "2", "from 0 to 1"),
+        ("q[1][3].x", "3", "from 0 to 2"),
+    ] {
+        let array = &path[..1];
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path})"))
+                    && message.contains(&format!(
+                        "index {index} of interface port array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None, "{path}");
+    }
+    for path in ["p[2].x", "q[1][2].x"] {
+        assert!(matches!(target(&design, path), Target::Symbol(_)), "{path}");
+    }
+    // An index that selects an element reads the member in the interface.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[2]); wire w = p[1].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a)); endmodule",
+    ));
+    assert_eq!(
+        target(&design, "p[1].x"),
+        Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+    );
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_wherever_the_hierarchy_is_entered() {
+    // The index is read where the hierarchical name is written: through the
+    // instance above, from `$root`, from a sub-instance, and in a named block.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[2]); endmodule module sub; wire z = top.u.p[2].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a)); sub s(); wire y = u.p[2].x; wire w = $root.top.u.p[2].x;\n",
+        "initial begin : blk $display(u.p[2].x); end endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, count) in [
+        ("top.u.p[2].x", 1),
+        ("u.p[2].x", 2),
+        ("$root.top.u.p[2].x", 1),
+    ] {
+        let expected = selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            path,
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.ends_with(&expected))
+                .count(),
+            count,
+            "{path}: {messages:?}"
+        );
+    }
+    // An upward name reaches the port array of an enclosing instance.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module mid(bus q[2]); child c(); endmodule module child; wire z = q[2].x; endmodule\n",
+            "module top; bus a[2](); mid m(.q(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 1",
+            "q[2].x",
+        )
+        .as_str()],
+    );
+    // The array may be the last name of a hierarchical reference, as the
+    // actual of an interface port is.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus b); wire z = b.x; endmodule\n",
+            "module mid(bus q[2]); leaf u(.b(q[2])); endmodule\n",
+            "module top; bus a[2](); mid m(.q(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 1",
+            "q[2]",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iteration() {
+    // A parameter gives the port one size in an instance and another in the
+    // next; the index is compared with the size of each.
+    for formal in ["interface p[N]", "bus p[N]"] {
+        one_error(
+            &resolve(&format!(concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)({}); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); bus b[3](); leaf #(.N(2)) m1(.p(a)); leaf #(.N(3)) m2(.p(b)); endmodule",
+            ), formal)),
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                "p[2].x in the instance `top.m1`",
+            )
+            .as_str()],
+        );
+    }
+    // No instance is named when every one fails.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(interface p[2]); wire w = p[2].x; endmodule\n",
+            "module top; bus a[2](); bus b[2](); leaf m1(.p(a)); leaf m2(.p(b)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[2].x",
+        )
+        .as_str()],
+    );
+    // The instance is named though one interface instance array supplies
+    // both connections: a subarray of it and the whole of it.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf #(parameter N = 2)(interface p[N]); wire w = p[2].x; endmodule\n",
+            "module top; bus a[3](); leaf #(.N(2)) m1(.p(a[1:0])); leaf #(.N(3)) m2(.p(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[2].x in the instance `top.m1`",
+        )
+        .as_str()],
+    );
+    // The genvar gives the index another value in each iteration of a loop
+    // the name is written in; the first iteration that selects nothing is
+    // named.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(interface p[2]);\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire w = p[i+2].x; end endmodule\n",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[i+2].x in the generate block `top.u.g[0]`",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_array_port_actual_checks_the_indices_that_select_a_subarray() {
+    for (actual, local) in [("q", true), ("q.mp", true), ("m.q", false)] {
+        let program = |index| {
+            let path = actual.replacen('q', &format!("q[{index}]"), 1);
+            let leaf = format!("leaf u(.p({path}));");
+            let (inside, outside) = if local {
+                (leaf.as_str(), "")
+            } else {
+                ("", leaf.as_str())
+            };
+            format!(
+                concat!(
+                    "interface bus; wire x; modport mp(input x); endinterface\n",
+                    "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                    "module mid(bus q[2][3]); {} endmodule\n",
+                    "module top; bus a[2][3](); mid m(.q(a)); {} endmodule",
+                ),
+                inside, outside
+            )
+        };
+        let path = actual.replacen('q', "q[2]", 1);
+        one_error_at(
+            &program(2),
+            if local { 3 } else { 4 },
+            if actual == "q.mp" { "[2].mp" } else { "[2])" },
+            &[selects_nothing(
+                "2",
+                "interface port array `q`",
+                "its elements are indexed from 0 to 1",
+                &path,
+            )],
+        );
+        clean(&resolve(&program(1)));
+    }
+}
+
+#[test]
+fn an_interface_port_array_reference_keeps_the_target_in_each_valid_instance() {
+    let check = |design: &Design, path, parent, target| {
+        let bad = format!("{parent}.bad");
+        assert_eq!(
+            resolved_in(design, path),
+            [
+                (bad.clone(), None),
+                (format!("{parent}.good"), Some(target))
+            ],
+            "{path}: {}",
+            design.render()
+        );
+        assert_eq!(reference(design, path).target, None);
+        one_error(
+            design,
+            &[&selects_nothing(
+                "2",
+                "interface port array `q`",
+                "its elements are indexed from 0 to 1",
+                &format!("{path} in the instance `{bad}`"),
+            )],
+        );
+    };
+    for path in ["q[I].x", "top.m.q[I].x", "$root.top.m.q[I].x"] {
+        let design = resolve(&format!(
+            "interface bus; wire x; endinterface\n\
+             module child #(parameter I=0); wire z = {path}; endmodule\n\
+             module mid(bus q[2]); child #(2) bad(); child #(1) good(); endmodule\n\
+             module top; bus a[2](); mid m(.q(a)); endmodule"
+        ));
+        check(
+            &design,
+            path,
+            "top.m",
+            interface_member(&design, "bus", "x"),
+        );
+    }
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus b); wire z = b.x; endmodule\n",
+        "module mid #(parameter I=0)(bus q[2]); leaf u(.b(q[I])); endmodule\n",
+        "module top; bus a[2](); mid #(2) bad(.q(a)); mid #(1) good(.q(a)); endmodule",
+    ));
+    let port = Target::Symbol(design.symbols_of(body(&design, "mid"))["q"]);
+    check(&design, "q[I]", "top", port);
+}
+
+#[test]
+fn an_interface_port_array_checks_known_bounds_in_each_dimension() {
+    for (formal, actual, invalid, at, valid) in [
+        ("[2][pk::N]", "[2][3]", "p[2][0].x", "[2][0]", "p[1][0].x"),
+        ("[pk::N][2]", "[3][2]", "p[0][2].x", "[2].x", "p[0][1].x"),
+    ] {
+        let program = |path| {
+            format!(
+                concat!(
+                    "package pk; parameter N=3; endpackage\n",
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(interface p{}); wire w = {}; endmodule\n",
+                    "module top; bus a{}(); leaf u(.p(a)); endmodule",
+                ),
+                formal, path, actual
+            )
+        };
+        one_error_at(
+            &program(invalid),
+            3,
+            at,
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                invalid,
+            )],
+        );
+        clean(&resolve(&program(valid)));
+    }
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared() {
+    // The value of the index and the bounds of the dimension come from the
+    // elaboration plan, which reads the parameters of an instance and not
+    // those of a package or of `$unit`.
+    for (prefix, imported, top) in [
+        (
+            "package pkg; parameter I = 2, N = 2; endpackage\n",
+            "import pkg::*; ",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        ),
+        (
+            "parameter I = 2, N = 2;\n",
+            "",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        ),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus; wire x; endinterface\n{prefix}\
+             module leaf {imported}(interface p[N]); wire w = p[I].x; endmodule\n{top}"
+        )));
+    }
+}
+
+// An interface port declares `{ unpacked_dimension }` (IEEE 1800 A.1.3), and
+// an unpacked dimension is a constant range or a constant expression (A.2.5);
+// the unsized dimension `[]` is that of a variable. "Each dimension of the
+// port shall have the same size as the corresponding dimension of the array
+// being connected" (§23.3.3.5), which a dimension without a size cannot.
+
+#[test]
+fn an_interface_port_array_declares_the_size_of_each_dimension() {
+    // A generic port array, one that names a modport, and one declared in
+    // the body of a non-ANSI header.
+    for (formal, declared) in [("interface p[]", ""), ("bus.m p[]", ""), ("p", "bus p[]; ")] {
+        one_error_at(
+            &format!(
+                "interface bus; wire x; modport m(input x); endinterface\n\
+                 module leaf({formal}); {declared}wire w = p[0].x; endmodule\n\
+                 module top; bus a[2](); leaf u(.p(a)); endmodule"
+            ),
+            2,
+            "[]",
+            &["error: the interface port `p` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size".to_owned()],
+        );
+    }
+    // Of several dimensions, each one without a size is reported.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[2][][2][]); endmodule\n",
+        "module top; bus a[2][2][2][2](); leaf u(.p(a)); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 2, "{}", design.render());
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.contains("declares an unsized dimension `[]`")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn an_interface_port_array_rejects_associative_and_queue_dimensions() {
+    let program = |dimension| {
+        format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    for (dimension, kind) in [
+        ("[int]", "associative array"),
+        ("[*]", "associative array"),
+        ("[$]", "queue"),
+        ("[$:2]", "queue"),
+    ] {
+        one_error_at(
+            &program(dimension),
+            2,
+            dimension,
+            &[format!("{kind} dimension `{dimension}`")],
+        );
+    }
+    clean(&resolve(&program("[3]")));
+    clean(&resolve(&program("[2:0]")));
+}
+
+#[test]
+fn an_interface_port_dimension_is_a_cast_a_parameter_or_a_named_index_type() {
+    let program = |declarations: &str, dimension: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    clean(&resolve(&program("", "[int'(3)]")));
+    clean(&resolve(&program("parameter count = 3;", "[count]")));
+    one_error_at(
+        &program("typedef int index_t;", "[index_t]"),
+        3,
+        "[index_t]",
+        &["associative array dimension `[index_t]`".to_owned()],
+    );
+}
+
+#[test]
+fn a_base_class_binds_the_wildcard_name_a_earlier_use_made_visible() {
+    let design = resolve(concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package b; class C; int y; endclass endpackage\n",
+        "module top; import a::*; C obj; import b::*;\n",
+        "class D extends C; function int f(); return x; endfunction endclass\n",
+        "endmodule"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_named_export_is_a_use_that_makes_a_wildcard_name_visible() {
+    let design = resolve(concat!(
+        "package a; parameter V = 1; endpackage\n",
+        "package b; parameter V = 2; endpackage\n",
+        "package p; import a::*; export a::V; import b::*; localparam X = V; endpackage"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_name_inside_a_generate_block_is_reached_through_the_block() {
+    let design =
+        resolve("module top; if (1) begin : c wire x; end initial $display(c.x, x); endmodule");
+    one_error(&design, &["t.sv:1:64: error: `x` is not declared"]);
+}
+
+#[test]
+fn single_item_conditional_branches_have_distinct_scopes() {
+    for branches in [
+        "if (P) wire s=P; else wire s=P;",
+        "case (P) 0: wire s=P; default: wire s=P; endcase",
+    ] {
+        let design = resolve(&format!(
+            "module top; parameter P=1; {branches}\nwire x=s; endmodule"
+        ));
+        one_error(&design, &["t.sv:2:8:", "`s` is not declared"]);
+        let top = body(&design, "top");
+        assert_eq!(design.lookup(top, "s"), None);
+        let branches: Vec<_> = design
+            .scopes()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent == Some(top) && s.kind == ScopeKind::GenerateBlock)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(branches.len(), 2);
+        for branch in branches {
+            assert_eq!(design.symbol(design.symbols_of(branch)["s"]).scope, branch);
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.scope == branch
+                        && r.target == Some(Target::Symbol(design.symbols_of(top)["P"])))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            design
+                .references()
+                .iter()
+                .filter(|r| r.scope == top && r.node.text() == "P")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn the_genvar_of_a_loop_header_belongs_to_the_loop() {
+    let design =
+        resolve("module top; for (genvar i = 0; i < 2; i++) begin : b wire x = i; end endmodule");
+    clean(&design);
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn an_unknown_module_type_is_reported() {
+    let design = resolve("module top; child c(); endmodule");
+    one_error(&design, &["t.sv:1:13: error: unknown module type `child`"]);
+}
+
+#[test]
+fn a_recursive_instantiation_is_reported() {
+    let design = resolve("module a; b x(); endmodule module b; a y(); endmodule");
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].contains("instantiates `a`, which is being instantiated above it"),
+        "{}",
+        rendered[0]
+    );
+}
+
+#[test]
+fn a_member_of_a_gate_instance_is_diagnosed_at_the_reference() {
+    let design = resolve(concat!(
+        "module top; wire a, b; and g1(a, b, 1'b0);\n",
+        "wire x = g1.q; wire good; wire y = good; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:13: error:", "`g1` is a gate instance", "g1.q"],
+    );
+    assert_eq!(reference(&design, "g1.q").target, None);
+    assert_eq!(
+        target(&design, "good"),
+        Target::Symbol(design.symbols_of(body(&design, "top"))["good"])
+    );
+}
+
+#[test]
+fn a_member_of_an_instance_with_an_unknown_type_is_diagnosed() {
+    let design = resolve(concat!(
+        "module leaf; missing u(); endmodule\n",
+        "module top; leaf v(); wire x = v.u.q; endmodule",
+    ));
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    assert!(diagnostics[0].contains("t.sv:1:14: error: unknown module type `missing`"));
+    assert!(
+        diagnostics[1].contains("t.sv:2:36: error:"),
+        "{}",
+        design.render()
+    );
+    assert!(diagnostics[1].contains("`u` is an instance without a resolved module type"));
+    assert_eq!(reference(&design, "v.u.q").target, None);
+}
+
+#[test]
+fn a_recursive_instantiation_reachable_from_a_top_is_reported_once() {
+    let design = resolve(concat!(
+        "module top; a u(), another(); endmodule\n",
+        "module a; b v(); endmodule\n",
+        "module b; a w(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:3:13: error:",
+            "`w` instantiates `a`, which is being instantiated above it",
+        ],
+    );
+}
+
+#[test]
+fn every_element_nothing_instantiates_is_a_top_level_instance() {
+    let design = resolve(
+        "module top; m u(); m v[3:0](); endmodule module m; wire w; endmodule module other; endmodule",
+    );
+    clean(&design);
+    let tops: Vec<_> = design.children(ROOT).collect();
+    assert_eq!(
+        tops.iter()
+            .map(|&top| design.instance(top).name.as_str())
+            .collect::<Vec<_>>(),
+        ["top", "other"]
+    );
+    let top = tops[0];
+    let under: Vec<_> = design.children(top).collect();
+    assert_eq!(under.len(), 2);
+    assert_eq!(design.instance(under[1]).name, "v");
+    assert!(design.instance(under[1]).array);
+    assert_eq!(design.instance_path(under[0]), ["top", "u"]);
+    assert_eq!(design.instance_path(top), ["top"]);
+}
+
+#[test]
+fn a_defparam_names_a_parameter_through_the_hierarchy() {
+    let design = resolve(
+        "module m; parameter P = 1; endmodule module top; m u(); defparam u.P = 3; endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "u.P"), Target::Symbol(_)));
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "u"),
+        SymbolKind::Instance {
+            target: Some(element(&design, "m")),
+            gate: false
+        }
+    );
+}
+
+#[test]
+fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
+    let design = resolve(
+        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c.RED, color_t::GREEN); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "st.a"), Target::Member(_)));
+    assert!(matches!(
+        target(&design, "color_t::GREEN"),
+        Target::Member(_)
+    ));
+}
+
+#[test]
+fn nested_aggregate_members_keep_their_declared_types() {
+    let design = resolve(concat!(
+        "package p; typedef struct packed { logic [3:0] hi; } inner_t; endpackage\n",
+        "module top;\n",
+        "typedef p::inner_t alias_t;\n",
+        "typedef struct packed { alias_t a; logic f; } outer_t;\n",
+        "outer_t w; wire [3:0] x = w.a.hi;\n",
+        "struct packed { struct packed { logic g; } n, m; } s;\n",
+        "wire y = s.n.g, y2 = s.m.g;\n",
+        "typedef union packed { logic [7:0] b; struct packed { logic [3:0] h, l; } n; } u_t;\n",
+        "u_t u; wire q = u.n.h[0]; endmodule",
+    ));
+    clean(&design);
+    let original = design.symbols_of(body(&design, "p"))["inner_t"];
+    let members = design.symbol(original).members.unwrap();
+    assert_eq!(
+        target(&design, "w.a.hi"),
+        Target::Member(design.symbols_of(members)["hi"])
+    );
+    for (path, member) in [("s.n.g", "g"), ("s.m.g", "g"), ("u.n.h[0]", "h")] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member");
+        };
+        assert_eq!(design.symbol(symbol).name, member);
+        assert_eq!(design.symbol(symbol).node.text().trim(), member);
+    }
+    assert_eq!(target(&design, "s.n.g"), target(&design, "s.m.g"));
+}
+
+#[test]
+fn a_member_a_value_does_not_have_is_reported() {
+    let design = resolve("module top; wire [3:0] w; initial $display(w.x); endmodule");
+    one_error(&design, &["`w` is a net and has no member `x` (w.x)"]);
+}
+
+#[test]
+fn a_call_of_a_builtin_method_is_not_a_name() {
+    let design = resolve(
+        "module top; int a[4]; string s; initial $display(a.size(), a.sum(), s.len()); endmodule",
+    );
+    clean(&design);
+    assert_eq!(target(&design, "a.size"), Target::Builtin);
+}
+
+// ---- interfaces and modports (§25.8, clause 15)
+
+#[test]
+fn an_interface_port_declares_its_interface_and_its_modport() {
+    let design = resolve(
+        "interface bus; logic ready; logic valid; modport slave (input ready, output valid); endinterface module top(bus.slave b); assign b.valid = b.ready; endmodule",
+    );
+    clean(&design);
+    let bus = element(&design, "bus");
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "b"),
+        SymbolKind::InterfacePort {
+            interface: Some(bus),
+            modport: Some("slave".into()),
+            generic: false
+        }
+    );
+    assert!(matches!(target(&design, "b.ready"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_member_behind_a_modport_is_declared_in_the_modport() {
+    let design = resolve(
+        "interface bus; logic a; logic b; modport m (input a); endinterface module top(bus.m p); initial $display(p.a, p.b); endmodule",
+    );
+    one_error(
+        &design,
+        &["`b` is not declared in modport `m` of interface `bus`, the port `p` names (p.b)"],
+    );
+}
+
+#[test]
+fn a_subprogram_behind_a_modport_is_imported_in_the_modport() {
+    let design = resolve(
+        "interface bus; function f(input int x); return x; endfunction modport m (import f); modport n (); endinterface module top(bus.m p, bus.n q); initial $display(p.f(1), q.f(1)); endmodule",
+    );
+    one_error(
+        &design,
+        &["`f` is not declared in modport `n` of interface `bus`, the port `q` names (q.f)"],
+    );
+}
+
+#[test]
+fn a_parameter_of_an_interface_is_reachable_through_a_modport() {
+    let design = resolve(
+        "interface bus; parameter W = 2; modport m (); endinterface module top(bus.m p); wire [p.W-1:0] x; endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_member_of_an_interface_port_without_a_modport_is_declared_in_the_interface() {
+    let design = resolve(
+        "interface bus; logic a; endinterface module top(bus p, bus q[2]); assign q[1].a = p.a; endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "q[1].a"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_unknown_modport_is_reported() {
+    let design = resolve("interface bus; endinterface module top(bus.nope p); endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:49: error: interface `bus` has no modport `nope`"],
+    );
+}
+
+#[test]
+fn an_unknown_interface_type_is_reported() {
+    let design = resolve("module top(busx p); endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:12: error: `busx` is not declared: no interface of that name is declared"],
+    );
+}
+
+#[test]
+fn an_interface_instance_declared_in_a_module_is_an_instance() {
+    let design = resolve(
+        "interface bus; logic x, y; endinterface module top; bus b1; bus b2[2]; initial $display(b1.x, b2[1].y); endmodule",
+    );
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "b1"),
+        SymbolKind::Instance {
+            target: Some(element(&design, "bus")),
+            gate: false
+        }
+    );
+    let top_instance = design.children(ROOT).next().unwrap();
+    let under: Vec<_> = design.children(top_instance).collect();
+    assert_eq!(
+        under
+            .iter()
+            .map(|&id| design.instance(id).name.as_str())
+            .collect::<Vec<_>>(),
+        ["b1", "b2"]
+    );
+    assert!(design.instance(under[1]).array);
+}
+
+#[test]
+fn a_type_that_is_not_an_interface_declares_a_variable() {
+    let design = resolve("typedef int my_t; module top; my_t v; initial $display(v); endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "v"), SymbolKind::Var);
+}
+
+#[test]
+fn an_interface_port_declared_in_a_body_names_its_interface() {
+    let design = resolve(
+        "interface bus; logic x; modport slave (input x); endinterface module top2(p, q); bus.slave p; input q; endmodule module top; bus b(); top2 t(.p(b)); endmodule",
+    );
+    clean(&design);
+    let top2 = element(&design, "top2");
+    assert_eq!(
+        declared(&design, top2, "p"),
+        SymbolKind::InterfacePort {
+            interface: Some(element(&design, "bus")),
+            modport: Some("slave".into()),
+            generic: false
+        }
+    );
+}
+
+#[test]
+fn an_interface_instantiated_in_a_generate_block_is_reached_through_the_block() {
+    let design = resolve(concat!(
+        "interface bus; logic s; modport m (input s); endinterface ",
+        "module leaf(bus.m p); wire w = p.s; endmodule ",
+        "module top; for (genvar i = 0; i < 2; i++) begin : blk bus ib; leaf u(.p(ib)); end ",
+        "initial $display(blk[1].ib.s, blk[0].u.w, blk[0].u.p.s); endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "blk[0].u.w"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "blk[1].ib.s"), Target::Symbol(_)));
+}
+
+/// The symbol `member` of the interface named `interface`.
+fn interface_member(design: &Design, interface: &str, member: &str) -> Target {
+    Target::Symbol(
+        *design
+            .symbols_of(body(design, interface))
+            .get(member)
+            .unwrap(),
+    )
+}
+
+/// The sites of the name `text`, as the instance each is read in and what
+/// the name resolved to there.
+fn resolved_in(design: &Design, text: &str) -> Vec<(String, Option<Target>)> {
+    reference(design, text)
+        .sites
+        .iter()
+        .map(|site| (design.instance_path(site.instance).join("."), site.target))
+        .collect()
+}
+
+#[test]
+fn a_generic_interface_port_has_the_interface_its_connection_names_in_each_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    clean(&design);
+    let reference = reference(&design, "ib.x");
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_b", "x"))
+            ),
+        ]
+    );
+    assert_eq!(
+        (reference.target, reference.instance),
+        (Some(interface_member(&design, "bus_a", "x")), None)
+    );
+}
+
+#[test]
+fn a_member_a_connected_interface_lacks_is_reported_in_that_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; logic y; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; assign ib.y = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:142: error: `y` is not declared in interface `bus_a` (ib.y in the instance `top.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.y"),
+        [
+            ("top.u".to_owned(), None),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_b", "y"))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_expression_that_is_not_an_interface_cannot_be_connected_to_an_interface_port() {
+    let design = resolve(
+        "module leaf(interface ib); endmodule\nmodule top; wire w; leaf u(.ib(w)); endmodule",
+    );
+    one_error(
+        &design,
+        &["t.sv:2:32: error: `w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+    );
+    let design = resolve("interface bus_a; logic x; endinterface module leaf(bus_a p); endmodule module top; wire w; leaf u(.p(w)); endmodule");
+    one_error(
+        &design,
+        &["`w` is a net; the port `p` of `leaf` is an interface port (w)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); endmodule ",
+        "module other; endmodule module top; other o(); leaf u(.ib(o)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`o` is an instance of module `other`; the port `ib` of `leaf` is an interface port (o)"],
+    );
+}
+
+// ---- connections by position (§23.3.2, §23.3.2.1)
+
+#[test]
+fn a_generic_interface_port_connected_by_position_has_the_interface_at_its_position() {
+    // An ordered connection reaches the port at its position (§23.3.2.1), so
+    // a generic interface port has, in each instance, the interface at its
+    // position there (§25.3.3).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(input logic c, interface ib); assign ib.x = c; endmodule ",
+        "module top; logic c; bus_a a(); bus_b b(); leaf u(c, a); leaf v(c, b); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_b", "x"))
+            ),
+        ]
+    );
+    // Two instances wired to interfaces of one type, which Verilator 5.054
+    // does not read (see the coverage document).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_a b(); leaf u(a); leaf v(b); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+        ]
+    );
+    // A modport at the position gives the port its interface and restricts
+    // the members it reaches (§25.5.3).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; logic y; modport m (input x); endinterface ",
+        "module leaf(interface ib); wire w = ib.x, z = ib.y; endmodule ",
+        "module top; bus_a a(); leaf u(a.m); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:119: error: `y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+    );
+    assert!(matches!(target(&design, "ib.x"), Target::Symbol(_)));
+    // An interface port of the instantiating element is followed to its own
+    // connection in the enclosing instance (§25.3).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module mid(input logic c, interface ib); leaf u(c, ib); endmodule ",
+        "module leaf(input logic c, interface ib); assign ib.x = c; endmodule ",
+        "module top; logic c; bus_a a(); bus_b b(); mid m1(c, a); mid m2(c, b); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.m1.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            (
+                "top.m2.u".to_owned(),
+                Some(interface_member(&design, "bus_b", "x"))
+            ),
+        ]
+    );
+    // An element of an instance array by its index, and an array of
+    // interface ports by the whole array.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module pair(interface ib[2]); wire w = ib[1].x; endmodule ",
+        "module top; bus_a arr[2](); leaf u(arr[1]); pair p(arr); endmodule",
+    ));
+    clean(&design);
+    // A non-ANSI header lists its ports in order too.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(c, p); input c; bus_a p; wire w = p.x & c; endmodule ",
+        "module top; logic c; bus_a a(); leaf u(c, a); endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "p.x"), Target::Symbol(_)));
+    // An instance in a generate block.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; if (1) begin : g bus_a a(); leaf u(a); end endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_forwarded_modport_resolves_in_each_enclosing_instance() {
+    for actual in ["p.m", ".q(p.m)"] {
+        let design = resolve(&format!(
+            "interface bus_a; wire x; modport m(input x); endinterface\n\
+             interface bus_b; wire y; modport m(input y); endinterface\n\
+             module leaf(interface q); wire w = q.x; endmodule\n\
+             module mid(interface p); leaf u({actual}); endmodule\n\
+             module top; bus_a a(); bus_b b(); mid first(a); mid second(b); endmodule",
+        ));
+        one_error(
+            &design,
+            &["t.sv:3:38: error: `x` is not declared in interface `bus_b` (q.x in the instance `top.second.u`)"],
+        );
+        assert_eq!(
+            resolved_in(&design, "q.x"),
+            [
+                (
+                    "top.first.u".to_owned(),
+                    Some(interface_member(&design, "bus_a", "x"))
+                ),
+                ("top.second.u".to_owned(), None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_modport_is_checked_against_a_typed_port_in_each_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; wire x; modport m(input x); endinterface\n",
+        "interface bus_b; wire y; modport m(input y); endinterface\n",
+        "module leaf(bus_a q); endmodule\n",
+        "module mid(interface p); leaf u(p.m); endmodule\n",
+        "module top; bus_a a(); bus_b b(); mid first(a); mid second(b); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`p.m` is a modport of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (p.m in the instance `top.second.u`)"],
+    );
+}
+
+#[test]
+fn a_hierarchical_interface_actual_resolves_in_each_enclosing_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; wire x; endinterface\n",
+        "interface bus_b; wire y; endinterface\n",
+        "module holder_a; bus_a a(); endmodule\n",
+        "module holder_b; bus_b a(); endmodule\n",
+        "module leaf(interface q); wire w = q.x; endmodule\n",
+        "module mid; leaf u(holder.a); endmodule\n",
+        "module left; holder_a holder(); mid m(); endmodule\n",
+        "module right; holder_b holder(); mid m(); endmodule\n",
+        "module top; left first(); right second(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:5:38: error: `x` is not declared in interface `bus_b` (q.x in the instance `top.second.m.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "q.x"),
+        [
+            (
+                "top.first.m.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.second.m.u".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_hierarchical_actual_reports_a_missing_modport_in_its_enclosing_instance() {
+    for (actual, column) in [("h.p.m", 50), (".q(h.p.m)", 53)] {
+        for (first, second, good, bad) in [
+            ("a", "b", "top.first", "top.second"),
+            ("b", "a", "top.second", "top.first"),
+        ] {
+            let design = resolve(&format!(
+                "interface good; wire x; modport m(input x); endinterface\n\
+                 interface bad; wire x; endinterface\n\
+                 module holder(interface p); endmodule\n\
+                 module leaf(interface q); wire w=q.x; endmodule\n\
+                 module mid(interface p); holder h(p); leaf u({actual}); endmodule\n\
+                 module top; good a(); bad b(); mid first({first}); mid second({second}); endmodule",
+            ));
+            one_error(&design, &[&format!(
+                "t.sv:5:{column}: error: `m` is not declared in interface `bad` (h.p.m in the instance `{bad}`)"
+            )]);
+            let actual_sites = resolved_in(&design, "h.p.m");
+            assert!(
+                actual_sites.contains(&(good.into(), Some(interface_member(&design, "good", "m"))))
+            );
+            assert!(actual_sites.contains(&(bad.into(), None)));
+            let sites = resolved_in(&design, "q.x");
+            assert!(sites.contains(&(
+                format!("{good}.u"),
+                Some(interface_member(&design, "good", "x"))
+            )));
+            assert!(sites.contains(&(format!("{bad}.u"), None)));
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection() {
+    for (middle, top) in [
+        ("leaf u(p);", "mid child(a.m);"),
+        ("leaf u(.q(p));", "mid child(a.m);"),
+        ("", "mid child(a.m); leaf u(child.p);"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x,y; modport m(input .sense(x)); endinterface\n\
+             module leaf(interface q); wire a=q.sense, b=q.y; endmodule\n\
+             module mid(bus p); wire v=p.sense; {middle} endmodule\n\
+             module top; bus a(); {top} endmodule",
+        ));
+        one_error(
+            &design,
+            &["`y` is not declared in modport `m` of interface `bus`, the port `q` names (q.y)"],
+        );
+        let aliases = design.element_by_id(element(&design, "bus")).modports["m"]
+            .aliases
+            .unwrap();
+        assert_eq!(
+            target(&design, "q.sense"),
+            Target::Symbol(design.symbols_of(aliases)["sense"])
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; wire x,y; modport m(input x); endinterface\n",
+        "module leaf(interface q); wire w=q.y; endmodule\n",
+        "module mid(bus p); leaf u(p); endmodule\n",
+        "module top; bus a(); mid restricted(a.m); mid full(a); endmodule",
+    ));
+    one_error(&design, &["`y` is not declared in modport `m` of interface `bus`, the port `q` names (q.y in the instance `top.restricted.u`)"]);
+    assert_eq!(
+        resolved_in(&design, "q.y"),
+        [
+            (
+                "top.full.u".into(),
+                Some(interface_member(&design, "bus", "y"))
+            ),
+            ("top.restricted.u".into(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_forwarded_interface_member_uses_its_connected_instance() {
+    for actual in ["p.pp", ".q(p.pp)", "top.b.pp"] {
+        let design = resolve(&format!(
+            "interface inner; wire x; endinterface\n\
+             interface outer(interface pp); wire y; endinterface\n\
+             module leaf(interface q); wire v=q.x, w=q.y; endmodule\n\
+             module mid(interface p); leaf u({actual}); endmodule\n\
+             module top; inner a(); outer b(a); mid m(b); endmodule"
+        ));
+        one_error(
+            &design,
+            &["t.sv:3:", "`y` is not declared in interface `inner`"],
+        );
+        assert_eq!(
+            target(&design, "q.x"),
+            interface_member(&design, "inner", "x")
+        );
+    }
+    // Two instances of outer have the same declaration but different actuals for pp.
+    let design = resolve(concat!(
+        "interface a; wire x; endinterface interface b; wire x; endinterface\n",
+        "interface outer(interface pp); endinterface\n",
+        "module leaf(interface q); wire w=q.x; endmodule\n",
+        "module mid(outer p); leaf u(p.pp); endmodule\n",
+        "module top; a i(); b j(); outer o(i), t(j); mid m(o), n(t); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "q.x"),
+        [
+            ("top.m.u".into(), Some(interface_member(&design, "a", "x"))),
+            ("top.n.u".into(), Some(interface_member(&design, "b", "x"))),
+        ]
+    );
+}
+
+#[test]
+fn circular_interface_connections_report_once_at_the_actual() {
+    for (instances, column, written) in [
+        ("leaf u(u.p);", 8, "u.p"),
+        ("leaf u(.p(u.p));", 11, "u.p"),
+        ("leaf u(v.p), v(u.p);", 8, "v.p"),
+    ] {
+        let design = resolve(&format!(
+            "module leaf(interface p); wire w=p.x; endmodule\nmodule top;\n{instances}\nendmodule"
+        ));
+        one_error(
+            &design,
+            &[&format!("t.sv:3:{column}:"), "circular", written],
+        );
+    }
+}
+
+// ---- a hierarchical reference to an interface (§25.3)
+
+/// An interface, a module `holder` that instantiates it, and a module
+/// `leaf` whose generic interface port `ib` reads `x`.
+const THROUGH: &str = concat!(
+    "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+    "module holder; bus_a a(); endmodule\n",
+    "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+);
+
+/// "... the hierarchical reference shall refer to an interface instance
+/// and shall not resolve through an arrayed instance or a generate block"
+/// (§25.3).
+const NOT_THROUGH: &str = "shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block";
+
+/// The diagnostic of the actual `written`, which resolves through `what`
+/// to the interface port `port` of `owner`.
+fn resolves_through(written: &str, what: &str, port: &str, owner: &str) -> String {
+    format!(
+        "`{written}` resolves through the {what}; the actual of the interface port `{port}` of `{owner}` {NOT_THROUGH}"
+    )
+}
+
+#[test]
+fn a_hierarchical_actual_that_resolves_through_an_arrayed_instance_is_refused() {
+    // Whatever index selects its element, and by position as by name.
+    for (instance, connection, written, at) in [
+        ("h[2]()", ".ib(h.a)", "h.a", "h.a"),
+        ("h[2]()", ".ib(h[0].a)", "h[0].a", "h[0]"),
+        ("h[2]()", "h.a", "h.a", "h.a"),
+        ("h[2]()", "h[0].a", "h[0].a", "h[0]"),
+        ("h[1:0]()", ".ib(h[1].a)", "h[1].a", "h[1]"),
+        ("h[2]()", ".ib(h[0].a.m)", "h[0].a.m", "h[0]"),
+        (
+            "h[2]()",
+            ".ib($root.top.h[0].a)",
+            "$root.top.h[0].a",
+            "h[0]",
+        ),
+    ] {
+        one_error_at(
+            &format!("{THROUGH}module top; holder {instance}; leaf u({connection}); endmodule\n"),
+            4,
+            at,
+            &[resolves_through(
+                written,
+                "arrayed instance `h`",
+                "ib",
+                "leaf",
+            )],
+        );
+    }
+    // A port that declares its interface takes no such reference either.
+    one_error_at(
+        &format!(
+            "{THROUGH}module typed(bus_a p); assign p.x = 1; endmodule\n\
+             module top; bus_a b(); holder h[2](); leaf ok(.ib(b)); typed u(.p(h[0].a)); endmodule\n"
+        ),
+        5,
+        "h[0]",
+        &[resolves_through("h[0].a", "arrayed instance `h`", "p", "typed")],
+    );
+    // An interface port of the arrayed instance, and an array of interface
+    // ports.
+    one_error_at(
+        &format!(
+            "{THROUGH}module ports(interface p); endmodule\n\
+             module top; bus_a b(); ports h[2](.p(b)); leaf u(.ib(h[0].p)); endmodule\n"
+        ),
+        5,
+        "h[0]",
+        &[resolves_through(
+            "h[0].p",
+            "arrayed instance `h`",
+            "ib",
+            "leaf",
+        )],
+    );
+    one_error_at(
+        &format!(
+            "{THROUGH}module pair(interface ib[2]); endmodule\n\
+             module top; bus_a b(); holder h[2](); leaf ok(.ib(b)); pair u(.ib(h.a)); endmodule\n"
+        ),
+        5,
+        "h.a",
+        &[resolves_through(
+            "h.a",
+            "arrayed instance `h`",
+            "ib",
+            "pair",
+        )],
+    );
+    // The array is declared in an instance that encloses the reference.
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; mid m[2](); endmodule\n\
+             module mid; bus_a a(); leaf u(.ib(m[0].a)); endmodule\n"
+        ),
+        5,
+        "m[0]",
+        &[resolves_through(
+            "m[0].a",
+            "arrayed instance `m`",
+            "ib",
+            "leaf",
+        )],
+    );
+    // Under two parents, the instantiation is refused once.
+    one_error_at(
+        &format!(
+            "{THROUGH}module mid; holder h[2](); leaf u(.ib(h[0].a)); endmodule\n\
+             module top; mid first(); mid second(); endmodule\n"
+        ),
+        4,
+        "h[0]",
+        &[resolves_through(
+            "h[0].a",
+            "arrayed instance `h`",
+            "ib",
+            "leaf",
+        )],
+    );
+}
+
+#[test]
+fn a_hierarchical_actual_that_resolves_through_a_generate_block_is_refused() {
+    // A conditional block, a loop block with or without its index, and a
+    // block nested in another.
+    for (blocks, connection, written, what) in [
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(.ib(g.a));",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(g.a);",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(.ib(g.a.m));",
+            "g.a.m",
+            "generate block `g`",
+        ),
+        (
+            "case (1) 1: begin : g bus_a a(); end endcase ",
+            "leaf u(.ib(g.a));",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g if (1) begin : h bus_a a(); end end ",
+            "leaf u(.ib(g.h.a));",
+            "g.h.a",
+            "generate block `g`",
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end ",
+            "leaf u(.ib(blk[0].a));",
+            "blk[0].a",
+            "loop generate block `blk`",
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end ",
+            "leaf u(.ib(blk.a));",
+            "blk.a",
+            "loop generate block `blk`",
+        ),
+    ] {
+        one_error_at(
+            &format!("{THROUGH}module top; {blocks}{connection} endmodule\n"),
+            4,
+            written,
+            &[resolves_through(written, what, "ib", "leaf")],
+        );
+    }
+    // Written in the block itself, the reference still resolves through it.
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; if (1) begin : g bus_a a(); leaf u(.ib(g.a)); end endmodule\n"
+        ),
+        4,
+        "g.a",
+        &[resolves_through("g.a", "generate block `g`", "ib", "leaf")],
+    );
+    // An array of interface ports.
+    for actual in ["g.arr", "g.arr[0]"] {
+        one_error_at(
+            &format!(
+                "{THROUGH}module pair(interface ib[2]); endmodule\n\
+                 module top; if (1) begin : g bus_a arr[2](); leaf ok(.ib(arr[0])); end pair u(.ib({actual})); endmodule\n"
+            ),
+            5,
+            actual,
+            &[resolves_through(actual, "generate block `g`", "ib", "pair")],
+        );
+    }
+}
+
+#[test]
+fn a_hierarchical_actual_through_what_is_neither_is_accepted() {
+    // The reference refers to one interface instance (§25.3).
+    for connection in [
+        "h.a",
+        ".ib(h.a)",
+        "h.a.m",
+        ".ib(h.a.m)",
+        "top.h.a",
+        ".ib($root.top.h.a)",
+    ] {
+        clean(&resolve(&format!(
+            "{THROUGH}module top; holder h(); leaf u({connection}); endmodule\n"
+        )));
+    }
+    // A modport selects a view of an interface instance array; the reference
+    // does not resolve through the array to reach it (§25.5).
+    for (formal, actual) in [
+        ("interface p", "a[0].m"),
+        ("interface p[2]", "a.m"),
+        ("bus_a p", ".p(a[0].m)"),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus_a; logic x; modport m (input x); endinterface\n\
+             module takes({formal}); endmodule\n\
+             module top; bus_a a[2](); takes u({actual}); endmodule\n"
+        )));
+    }
+    // An instance in a generate block connects an interface declared beside
+    // it by its name (§25.3.3).
+    clean(&resolve(&format!(
+        "{THROUGH}module top; if (1) begin : g bus_a a(); leaf u(.ib(a)); end endmodule\n"
+    )));
+}
+
+#[test]
+fn what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance() {
+    // The reference is refused for what it refers to, not for its path.
+    let program = concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "module holder; bus_a a(); wire w; endmodule\n",
+        "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+    );
+    for actual in ["h[0].w", "h.w"] {
+        one_error(
+            &resolve(&format!(
+                "{program}module top; holder h[2](); leaf u(.ib({actual})); endmodule\n"
+            )),
+            &[&format!(
+                "`{actual}` is a net; the port `ib` of `leaf` is an interface port ({actual})"
+            )],
+        );
+    }
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; if (1) begin : g bus_a a(); end leaf u(.ib(g.nope)); endmodule\n"
+        ),
+        4,
+        "nope",
+        &["`nope` is not declared in generate block `g` (g.nope)".to_owned()],
+    );
+}
+
+#[test]
+fn a_gate_connected_to_an_unused_interface_port_is_reported_at_the_gate() {
+    for actual in ["h.b", "h[0].b"] {
+        for connection in [actual.to_owned(), format!(".p({actual})")] {
+            one_error_at(
+                &format!(
+                    "module holder; wire y, x; buf b(y,x); endmodule\n\
+                     module leaf(interface p); endmodule\n\
+                     module top; holder h[2](); leaf u({connection}); endmodule"
+                ),
+                3,
+                "b)",
+                &[format!(
+                    "`{actual}` is a gate instance; the port `p` of `leaf` is an interface port"
+                )],
+            );
+        }
+    }
+}
+
+#[test]
+fn renamed_interface_ports_check_their_external_connections() {
+    let leaf = "interface bus; wire x,y; modport m(input y); endinterface\n\
+                module leaf(.external(p)); bus p; wire y=p.x; endmodule\n";
+    for (actual, column) in [("w", 20), (".external(w)", 30)] {
+        let design = resolve(&format!(
+            "{leaf}module top; wire w;\n            leaf u({actual}); endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                &format!("t.sv:4:{column}:"),
+                "`w` is a net",
+                "the port `external` of `leaf` is an interface port",
+            ],
+        );
+    }
+    for actual in ["external", ".external(external)", ".external", ".*"] {
+        let design = resolve(&format!(
+            "{leaf}module top; bus external(); leaf u({actual}); endmodule"
+        ));
+        clean(&design);
+        assert!(matches!(
+            declared(&design, element(&design, "leaf"), "p"),
+            SymbolKind::InterfacePort { .. }
+        ));
+    }
+    for actual in ["b.m", ".external(b.m)"] {
+        let design = resolve(&format!(
+            "{leaf}module top; bus b(); leaf u({actual}); endmodule"
+        ));
+        one_error(&design, &["`x` is not declared in modport `m`", "(p.x)"]);
+    }
+    let design = resolve(&format!(
+        "{leaf}module top; wire w; leaf u(.p(w)); endmodule"
+    ));
+    one_error(&design, &["port `p` is not declared by `leaf`"]);
+}
+
+#[test]
+fn the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position() {
+    // §25.5.3: a modport of an interface instance is connected to a generic
+    // interface port by position, and its members are read through it.
+    let design = resolve(concat!(
+        "interface simple_bus (input logic clk); logic req, gnt; ",
+        "modport slave (input req, clk, output gnt); ",
+        "modport master (input gnt, clk, output req); endinterface ",
+        "module memMod(interface a); always @(posedge a.clk) a.gnt <= a.req; endmodule ",
+        "module cpuMod(interface b); wire w = b.req & b.clk; endmodule ",
+        "module top; logic clk; simple_bus sb_intf(clk); ",
+        "memMod mem(sb_intf.slave); cpuMod cpu(sb_intf.master); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "a.gnt"),
+        [(
+            "top.mem".to_owned(),
+            Some(interface_member(&design, "simple_bus", "gnt"))
+        )]
+    );
+    assert_eq!(
+        resolved_in(&design, "b.req"),
+        [(
+            "top.cpu".to_owned(),
+            Some(interface_member(&design, "simple_bus", "req"))
+        )]
+    );
+    // §25.5.4: a modport expression names a member of its own, and a
+    // connection by position binds each as a connection by name does.
+    let standard_2554 = |u1: &str, u2: &str| {
+        resolve(&format!(
+            "interface I; logic [7:0] r; const int x = 1; bit R; \
+             modport A (output .P(r[3:0]), input .Q(x), R); \
+             modport B (output .P(r[7:4]), input .Q(2), R); endinterface \
+             module M (interface i); initial i.P = i.Q; endmodule \
+             module top; I i1(); M u1({u1}); M u2({u2}); \
+             initial #1 $display(\"%b\", i1.r); endmodule",
+        ))
+    };
+    let positional = standard_2554("i1.A", "i1.B");
+    let by_name = standard_2554(".i(i1.A)", ".i(i1.B)");
+    clean(&positional);
+    clean(&by_name);
+    // The alias `name` the modport `modport` of interface `I` declares.
+    let alias = |design: &Design, modport: &str, name: &str| {
+        let aliases = design
+            .element_by_id(element(design, "I"))
+            .modports
+            .get(modport)
+            .and_then(|modport| modport.aliases)
+            .unwrap();
+        Some(Target::Symbol(
+            *design.symbols_of(aliases).get(name).unwrap(),
+        ))
+    };
+    for name in ["i.P", "i.Q"] {
+        assert_eq!(resolved_in(&positional, name), resolved_in(&by_name, name));
+    }
+    assert_eq!(
+        resolved_in(&positional, "i.P"),
+        [
+            ("top.u1".to_owned(), alias(&positional, "A", "P")),
+            ("top.u2".to_owned(), alias(&positional, "B", "P")),
+        ]
+    );
+}
+
+#[test]
+fn an_expression_that_is_not_an_interface_cannot_be_connected_by_position() {
+    // A port that declares an interface takes that interface only
+    // (§23.3.3.4), and what reaches an interface port by position is what
+    // reaches it by name (§25.3).
+    let design = resolve(
+        "interface bus_a; logic x; endinterface\ninterface bus_b; logic x; endinterface\nmodule leaf(bus_a p);\n  wire w = p.x;\nendmodule\nmodule top;\n  bus_b b();\n  leaf u(b);\nendmodule",
+    );
+    one_error(
+        &design,
+        &["t.sv:8:10: error: `b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+    );
+    let design = resolve(
+        "module leaf(interface ib);\nendmodule\nmodule top;\n  wire w;\n  leaf u(w);\nendmodule",
+    );
+    one_error(
+        &design,
+        &["t.sv:5:10: error: `w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+    );
+    let design = resolve(concat!(
+        "module other; endmodule module leaf(interface ib); endmodule ",
+        "module top; other o(); leaf u(o); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:92: error: `o` is an instance of module `other`; the port `ib` of `leaf` is an interface port (o)"],
+    );
+    // An expression that names nothing an interface port takes.
+    let design =
+        resolve("module leaf(interface ib);\nendmodule\nmodule top;\n  leaf u(1'b0);\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:4:10: error: `1'b0` is not an interface instance, a modport or an interface port; the port `ib` of `leaf` is an interface port (1'b0)"],
+    );
+    // A modport the connected interface lacks.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; modport m (input x); endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(interface.m ib); assign ib.x = 1; endmodule ",
+        "module top; bus_b b(); leaf u(b); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:186: error: interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+    );
+    // A non-ANSI interface port.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(c, p); input c; bus_a p; endmodule ",
+        "module top; wire w; leaf u(w, w); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:117: error: `w` is a net; the port `p` of `leaf` is an interface port (w)"],
+    );
+    // Only the instances whose enclosing port gives another interface.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); leaf u(ib); endmodule ",
+        "module leaf(bus_a q); wire w = q.x; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:112: error: `ib` is an interface port of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (ib in the instance `top.m2.u`)"],
+    );
+    // Every instance of an instance array is connected the same way.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(bus_a p); wire w = p.x; endmodule ",
+        "module top; wire w; leaf u[1:0](w); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:118: error: `w` is a net; the port `p` of `leaf` is an interface port (w)"],
+    );
+}
+
+#[test]
+fn attributes_on_blank_ordered_connections_leave_the_following_interface_in_place() {
+    use iapyx_syntax::ast::{AstNode, PortConnection};
+
+    let source = concat!(
+        "interface bus; logic x; endinterface\n",
+        "module leaf(input logic c, interface p, input logic d); wire y = p.x; endmodule\n",
+        "module top; bus a(); leaf u((* keep *), a, (* keep *)); endmodule\n",
+    );
+    let parsed = iapyx_syntax::parse_systemverilog(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let connections = parsed
+        .syntax()
+        .descendants()
+        .filter_map(PortConnection::cast);
+    assert_eq!(
+        connections
+            .map(|connection| connection.is_empty())
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        target(&design, "p.x"),
+        interface_member(&design, "bus", "x")
+    );
+}
+
+#[test]
+fn attributed_named_connections_bind_to_the_named_interface_ports() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "interface bus_b; logic y; endinterface\n",
+        "module leaf(bus_a p, bus_b q); wire x = p.x, y = q.y; endmodule\n",
+        "module top; bus_a a(); bus_b b(); leaf u((* keep *) .\\q (b), (* keep *) .p(a)); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn empty_non_ansi_header_ports_keep_their_positions() {
+    for (header, declarations, actuals, column, expected) in [
+        (",p", "", ",w", 11, vec![None, Some("p")]),
+        (
+            "c,,p,",
+            "input c;",
+            "1'b0,,w,",
+            16,
+            vec![Some("c"), None, Some("p"), None],
+        ),
+    ] {
+        let source = format!(
+            "interface bus; endinterface\nmodule leaf({header}); {declarations} bus p; endmodule\n\
+             module top; wire w;\n  leaf u({actuals});\nendmodule"
+        );
+        let parsed = iapyx_syntax::parse_systemverilog(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+
+        let design = resolve(&source);
+        let ports = &design.element_by_id(element(&design, "leaf")).port_order;
+        assert_eq!(
+            ports
+                .iter()
+                .map(|port| port.map(|id| design.symbol(id).name.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        one_error(&design, &[&format!("t.sv:4:{column}: error: `w` is a net; the port `p` of `leaf` is an interface port (w)")]);
+    }
+}
+
+#[test]
+fn an_attributed_positional_connection_reports_the_invalid_expression() {
+    let design = resolve(concat!(
+        "module leaf(interface p); endmodule\n",
+        "module top;\n  leaf u((* keep *) 42);\nendmodule",
+    ));
+    assert_eq!(rendered(&design), [
+        "t.sv:3:21: error: `42` is not an interface instance, a modport or an interface port; the port `p` of `leaf` is an interface port (42)",
+    ]);
+}
+
+#[test]
+fn parentheses_preserve_the_interface_actual() {
+    for connection in ["(a)", "((a.m))", ".p((a))", ".p((a.m))"] {
+        let design = resolve(&format!(
+            "interface bus; logic x; modport m (input x); endinterface\n\
+             module leaf(interface p); wire x = p.x; endmodule\n\
+             module top; bus a(); leaf u({connection}); endmodule"
+        ));
+        clean(&design);
+    }
+
+    let design = resolve(concat!(
+        "interface bus; logic x, y; modport m (input x); endinterface\n",
+        "module leaf(interface p); wire y = p.y; endmodule\n",
+        "module top; bus a(); leaf u((a.m)); endmodule",
+    ));
+    one_error(&design, &["`y`", "modport `m`"]);
+}
+
+#[test]
+fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
+    // "Positional and named module port connections shall not be mixed in
+    // the same module instantiation" (§23.3.2): the first connection written
+    // in the other form is reported.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(interface ib, input logic c); assign ib.x = c; endmodule ",
+        "module top;\n  logic c; bus_a a();\n  leaf u(c, .ib(a));\n  leaf v(.ib(a), c);\nendmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:3:13: error: positional and named port connections shall not be mixed in one instantiation of `leaf`",
+            "t.sv:4:18: error: positional and named port connections shall not be mixed in one instantiation of `leaf`",
+        ]
+    );
+    // The three forms of named connections may be mixed.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module leaf(interface ib, input logic c, input logic d); assign ib.x = c & d; endmodule ",
+        "module top; logic c; logic d; bus_a ib(); leaf u(.ib(ib), .c, .*); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
+    // "The port expressions listed for the module instance shall be in the
+    // same order as the ports listed in the module declaration" (§23.3.2.1):
+    // an ordered connection past the last position of the header, an
+    // expression or a blank, has no port to connect to, and each is
+    // reported at the connection.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top;\n",
+        "  logic x, y;\n",
+        "  leaf u(x, y, x);\n",
+        "  leaf v(x, y, );\n",
+        "  leaf w[1:0](x, y, , (* keep *) x);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:16: error: `leaf` declares 2 ports; ordered connection 3 (`x`) has no port",
+            "t.sv:5:16: error: `leaf` declares 2 ports; ordered connection 3 (blank) has no port",
+            "t.sv:6:21: error: `leaf` declares 2 ports; ordered connection 3 (blank) has no port",
+            "t.sv:6:34: error: `leaf` declares 2 ports; ordered connection 4 (`x`) has no port",
+        ]
+    );
+    // An element that declares no port takes no ordered connection; an
+    // empty list connects none.
+    let design = resolve(concat!(
+        "module leaf; endmodule\n",
+        "module top; logic x; leaf u(x); leaf v(); leaf w( ); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:29: error: `leaf` declares no ports; ordered connection 1 (`x`) has no port"],
+    );
+    // A token literal is reported at the literal, even after an attribute
+    // on another line.
+    let design = resolve(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  leaf u((* keep *)\n",
+        "         \"abc\");\n",
+        "  leaf v(null);\n",
+        "  leaf w((* keep *)\n",
+        "         null);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:10: error: `leaf` declares no ports; ordered connection 1 (`\"abc\"`) has no port",
+            "t.sv:5:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+            "t.sv:7:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+        ]
+    );
+    // Fewer ordered connections than ports leave the rest unconnected,
+    // which is no error here.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top; logic x; leaf u(x); leaf v(, x); endmodule",
+    ));
+    clean(&design);
+    // An empty slot of a non-ANSI header holds its position: a connection
+    // there has a position, and one past it has no port.
+    let design = resolve(concat!(
+        "module leaf(, p); input p; endmodule\n",
+        "module top; logic x, y, z; leaf u(x, y); leaf v(, x, z); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:54: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port"],
+    );
+    // A concatenation in a non-ANSI header is one position, which names
+    // no port; a connection past it has no port.
+    let design = resolve(concat!(
+        "module leaf({a, b}); input a; input b; endmodule\n",
+        "module top; logic x, y; leaf u(x, y); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:35: error: `leaf` declares one port; ordered connection 2 (`y`) has no port"],
+    );
+    // An interface port is a position too, and a connection past the last
+    // port of the header has none, whichever it would reach.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+        "module top; logic c; bus_a a(); leaf u(a, c, c); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:46: error: `leaf` declares 2 ports; ordered connection 3 (`c`) has no port"],
+    );
+    // A program is checked as a module is, each instance on its own.
+    let design = resolve(concat!(
+        "program leaf(input logic a); endprogram\n",
+        "module top; logic x, y; leaf u(x, y), v(x, y, y); endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:35: error: `leaf` declares one port; ordered connection 2 (`y`) has no port",
+            "t.sv:2:44: error: `leaf` declares one port; ordered connection 2 (`y`) has no port",
+            "t.sv:2:47: error: `leaf` declares one port; ordered connection 3 (`y`) has no port",
+        ]
+    );
+    // The names of a reported connection are still resolved.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top; logic x, y; leaf u(x, y, z); endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:38: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port",
+            "t.sv:2:38: error: `z` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import",
+        ]
+    );
+}
+
+#[test]
+fn a_typed_interface_port_takes_its_own_interface_only() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(bus_a p); endmodule module top; bus_b b(); leaf u(.p(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+    );
+    // An instance of the interface, a modport of it and an interface port of
+    // the instantiating module each give the port its interface.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; modport m (input x); endinterface ",
+        "module leaf(bus_a p, bus_a q); wire w = p.x, y = q.x; endmodule ",
+        "module mid(bus_a r); leaf u(.p(r), .q(r.m)); endmodule ",
+        "module top; bus_a a(); mid m1(.r(a)); leaf u(.p(a), .q(a.m)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_takes_no_implicit_connection() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; bus_a ib(); leaf u(.ib); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:123: error: an implicit connection cannot give the generic interface port `ib` of `leaf` an interface; connect it by name, `.ib(expr)` (.ib)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib, input logic c); wire w = ib.x & c; endmodule ",
+        "module top; logic c; bus_a ib(); leaf u(.*); endmodule",
+    ));
+    one_error(&design, &["connect it by name, `.ib(expr)` (.*)"]);
+    let design = resolve(concat!(
+        "module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; leaf u(.ib); endmodule",
+    ));
+    one_error(
+        &design,
+        &["an implicit connection cannot give the generic interface port `ib` of `leaf` an interface"],
+    );
+    // The other ports may still be connected implicitly (§25.3.3).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib, input logic c); wire w = ib.x & c; endmodule ",
+        "module top; logic c; bus_a b(); leaf u(.*, .ib(b)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_no_connection_gives_an_interface_is_reported_at_its_use() {
+    let design = resolve("module top(interface ib); assign ib.x = 1; endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:34: error: `ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+    );
+    let design = resolve("module leaf(interface ib); assign ib.x = 1; endmodule\nmodule top; leaf u(.ib()); endmodule");
+    one_error(&design, &["nothing is connected to it (ib.x)"]);
+    // A blank positional connection leaves the port unconnected (§23.3.2.1).
+    let design = resolve("module leaf(interface ib, input logic c);\n  assign ib.x = c;\nendmodule\nmodule top;\n  logic c;\n  leaf u(, c);\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:10: error: `ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+    );
+    // Only one of two instances is left without a connection.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; bus_a a(); leaf u(.ib(a)); leaf v(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is a generic interface port, and nothing is connected to it in the instance `top.v` (ib.x)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.v".to_owned(), None),
+        ]
+    );
+    // A port nothing reads needs no interface.
+    let design =
+        resolve("module leaf(interface ib); wire w; endmodule module top; leaf u(); endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_passes_its_interface_down_through_ports() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module mid(interface ib); leaf u(.ib(ib)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); mid m(.ib(a)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.m.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); leaf u(.ib(ib)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`x` is not declared in interface `bus_b` (ib.x in the instance `top.m2.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.m1.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.m2.u".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_generic_interface_port_connected_on_to_an_open_port_is_reported_at_its_use() {
+    let design = resolve(concat!(
+        "module mid(interface bus); leaf u(.ib(bus)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; mid m(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is connected to the generic interface port `bus` of the instance `top.m`, which has nothing connected to it (ib.x)"],
+    );
+}
+
+#[test]
+fn a_modport_a_generic_interface_port_names_is_read_in_the_connected_interface() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; modport m (input x); endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(interface.m ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; logic y; modport m (input x); endinterface ",
+        "module leaf(interface.m ib); wire w = ib.x, z = ib.y; endmodule ",
+        "module top; bus_a a(); leaf u(.ib(a)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+    );
+    assert!(matches!(target(&design, "ib.x"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_modport_the_connection_names_restricts_a_generic_interface_port() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; logic y; modport m (input x); endinterface ",
+        "interface bus_b; logic x; logic y; endinterface ",
+        "module leaf(interface ib); wire w = ib.x, z = ib.y; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a.m)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y in the instance `top.u`)"],
+    );
+}
+
+// "If a port connection specifies a modport list name in both the module
+// instance and module header declaration, then the two modport list names
+// shall be identical" (IEEE 1800 §25.5).
+
+#[test]
+fn a_connection_names_the_modport_the_port_names() {
+    let bus = "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n";
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.n)"),
+        ("bus.m p", "a.n"),
+        ("interface.m p", ".p(a.n)"),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "{bus}module leaf({formal}); wire w = p.x; endmodule\n\
+                 module top; bus a(); leaf u({connection}); endmodule"
+            )),
+            &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (a.n)"],
+        );
+    }
+    // The same modport at the connection and in the header, and a connection
+    // that names none, leave the port the modport it declares.
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.m)"),
+        ("bus.m p", "a.m"),
+        ("bus.m p", "a"),
+        ("interface.m p", ".p(a.m)"),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf({formal}); wire w = p.x, z = p.y; endmodule\n\
+             module top; bus a(); leaf u({connection}); endmodule"
+        ));
+        one_error(
+            &design,
+            &["`y` is not declared in modport `m` of interface `bus`, the port `p` names (p.y)"],
+        );
+        assert!(matches!(target(&design, "p.x"), Target::Symbol(_)));
+    }
+    // A port forwarded through a port carries its modport to the connection.
+    for (forwarded, error) in [
+        (
+            "bus.n q",
+            Some("`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (q)"),
+        ),
+        ("bus.m q", None),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module mid({forwarded}); leaf u(.p(q)); endmodule\n\
+             module top; bus a(); mid m(a); endmodule"
+        ));
+        match error {
+            Some(error) => one_error(&design, &[error]),
+            None => clean(&design),
+        }
+    }
+    // A generic port takes the modport of each connection: the instance that
+    // names another than the port's is reported, and the other is not.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(interface.m p); endmodule\n\
+             module top; bus a(); bus b(); leaf u(.p(a.m)); leaf v(.p(b.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `b.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (b.n)".to_owned()],
+    );
+    // The report is at the modport the connection names.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module top; bus a(); leaf u(.p(a.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `a.n` specifies modport `n` of interface `bus`".to_owned()],
+    );
+}
+
+#[test]
+fn an_interface_instance_array_is_connected_to_an_interface_port_by_its_index() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a arr[2](); leaf u(.ib(arr[1])); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve("interface bus_a; logic x; endinterface\nmodule leaf(interface ib); wire w = ib.x; endmodule\nmodule top; bus_a arr[2](); leaf u(.ib(arr)); endmodule");
+    one_error(
+        &design,
+        &["t.sv:3:40: error: instance array `arr` requires an index (arr)"],
+    );
+    // An array of interface ports takes a whole instance array.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib[2]); wire w = ib[1].x; endmodule ",
+        "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn an_array_port_reports_the_first_excess_index_on_an_interface_actual() {
+    for (instance, actual, error) in [
+        ("a()", "a[0]", "`a` is not an array and cannot be indexed"),
+        (
+            "a[2]()",
+            "a[1][0]",
+            "instance array `a` requires 1 index, found 2",
+        ),
+        (
+            "a[2]()",
+            "a[1][0].m",
+            "instance array `a` requires 1 index, found 2",
+        ),
+    ] {
+        for connection in [actual.to_owned(), format!(".p({actual})")] {
+            let line = format!("module top; bus {instance}; leaf u({connection}); endmodule");
+            let column = line.find("[0]").unwrap() + 1;
+            let design = resolve(&format!(
+                "interface bus; wire x; modport m(input x); endinterface\nmodule leaf(interface p[2]); wire w = p[0].x; endmodule\n{line}"
+            ));
+            one_error(&design, &[&format!("t.sv:3:{column}: error: {error}")]);
+            assert_eq!(reference(&design, "p[0].x").target, None);
+        }
+    }
+}
+
+#[test]
+fn an_array_port_can_select_the_modport_of_an_interface_array_row() {
+    let connect = |dimensions, actual, reads| {
+        resolve(&format!(
+            "interface bus; wire x, hidden; modport m(input x); endinterface\nmodule leaf(interface p[2]); {reads} endmodule\nmodule top; bus a{dimensions}(); leaf u({actual}); endmodule"
+        ))
+    };
+    for actual in ["a[0].m", ".p(a[0].m)"] {
+        let design = connect("[2][2]", actual, "wire w = p[0].x, z = p[1].hidden;");
+        one_error(&design, &["`hidden` is not declared in modport `m`"]);
+        assert_eq!(
+            target(&design, "p[0].x"),
+            interface_member(&design, "bus", "x")
+        );
+    }
+
+    // A range can be the array actual itself. Before a dot, each
+    // select in the instance path must be a single index.
+    clean(&connect("[2]", "a[0:1]", "wire w = p[0].x;"));
+    one_error(
+        &connect("[2][2]", "a[0:1].m", "wire w = p[0].x;"),
+        &["a range select cannot select one element"],
+    );
+}
+
+#[test]
+fn a_select_on_a_modport_is_reported_at_the_select() {
+    for (formal, instance, actual) in [
+        ("interface p", "a()", "a.m[0]"),
+        ("bus p", "a()", ".p(a.m[3:0])"),
+        ("interface p", "a[2]()", "a[0].m[0]"),
+        ("interface p[2]", "a[2]()", ".p(a.m[0])"),
+    ] {
+        let line = format!("module top; bus {instance}; leaf u({actual}); endmodule");
+        let column = line.find("m[").unwrap() + 2;
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); endmodule\n{line}"
+        ));
+        one_error(
+            &design,
+            &[
+                &format!("t.sv:3:{column}:"),
+                "`m` is not an array and cannot be indexed",
+            ],
+        );
+    }
+}
+
+#[test]
+fn an_interface_array_can_connect_through_its_modport() {
+    for (formal, actual, member) in [
+        ("interface p[2]", "a.m", "p[0].x"),
+        ("bus p[2]", ".p((a.m))", "p[1].x"),
+        ("interface p", "a[0].m", "p.x"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); wire y={member}; endmodule\nmodule top; bus a[2](); leaf u({actual}); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, member),
+            interface_member(&design, "bus", "x")
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; wire x, hidden; modport m(input x); endinterface\n",
+        "module leaf(interface p[2]); wire y = p[0].x, z = p[1].hidden; endmodule\n",
+        "module mid(interface q[2]); leaf u(q.m); endmodule\n",
+        "module top; bus a[2](); mid v(a); endmodule",
+    ));
+    one_error(&design, &["`hidden` is not declared in modport `m`"]);
+    assert_eq!(
+        target(&design, "p[0].x"),
+        interface_member(&design, "bus", "x")
+    );
+
+    for (formal, actual) in [
+        ("interface p", "a.m"),
+        ("interface p[2]", "a.x"),
+        ("interface p[2]", "a.m.x"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); endmodule\nmodule top; bus a[2](); leaf u({actual}); endmodule"
+        ));
+        one_error(&design, &["instance array `a` requires an index"]);
+    }
+}
+
+#[test]
+fn an_interface_port_array_takes_an_actual_with_as_many_dimensions() {
+    // `@` marks the name the mismatch is reported at.
+    let connect = |formal: &str, instance: &str, actual: &str, named: bool| {
+        let member = if formal.contains("][") {
+            "p[0][1].x"
+        } else {
+            "p[0].x"
+        };
+        let connection = if named {
+            format!(".p({actual})")
+        } else {
+            actual.to_owned()
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule",);
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let dimensions = |count: usize| {
+        if count == 1 {
+            "1 dimension".to_owned()
+        } else {
+            format!("{count} dimensions")
+        }
+    };
+    for (formal, instance, actual, of_actual) in [
+        (
+            "interface p[2]",
+            "[2][2]",
+            "@a",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2]",
+            "[2][2][2]",
+            "@a[0]",
+            "is an array of 2 dimensions",
+        ),
+        // A range select keeps its dimension (§25.3).
+        (
+            "interface p[2]",
+            "[2][2]",
+            "@a[0:1]",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2]",
+            "[2][2]",
+            "a.@m",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2][2]",
+            "[2]",
+            "@a",
+            "is an array of 1 dimension",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][2][2]",
+            "@a[0][1]",
+            "is an array of 1 dimension",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][2][2]",
+            "a[0][1].@m",
+            "is an array of 1 dimension",
+        ),
+        ("interface p[2]", "[2]", "@a[0]", "is not an array"),
+        ("interface p[2]", "[2]", "a[0].@m", "is not an array"),
+    ] {
+        for named in [true, false] {
+            let (column, design) = connect(formal, instance, actual, named);
+            let written = actual.replace('@', "");
+            one_error(
+                &design,
+                &[&format!(
+                    "t.sv:3:{column}: error: `{written}` {of_actual}; the port `p` of `leaf` is an array of {} of interface ports ({written})",
+                    dimensions(formal.matches('[').count())
+                )],
+            );
+        }
+    }
+    for (formal, instance, actual) in [
+        ("interface p[2]", "[2]", "a"),
+        ("interface p[2]", "[2][2]", "a[0]"),
+        ("interface p[2]", "[2][2]", "a[0].m"),
+        ("interface p[2][2]", "[2][2]", "a[0:1]"),
+        ("interface p[2]", "[2]", "a[0:1]"),
+        ("interface p[2]", "[4]", "a[0+:2]"),
+    ] {
+        for named in [true, false] {
+            let (_, design) = connect(formal, instance, actual, named);
+            clean(&design);
+        }
+    }
+}
+
+#[test]
+fn the_dimensions_of_an_array_port_are_compared_for_every_connection() {
+    // `@` marks the name the mismatch is reported at.
+    let connect = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        let program = lines.join("\n").replace('@', "");
+        (columns, resolve(&program))
+    };
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus a[2][2](); leaf u(.p(@a)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)",
+            columns[2]
+        )],
+    );
+    // A port that declares another interface reports that first.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "interface other; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; other a[2][2](); leaf u(.p(@a)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:4:{}: error: `a` is an instance of interface `other`; the port `p` of `leaf` is an instance of interface `bus` (a)",
+            columns[3]
+        )],
+    );
+    // An implicit `.name` connection reads the name of the port.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus p[2][2](); leaf u(@.p); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `p` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (p)",
+            columns[2]
+        )],
+    );
+    let (_, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus p[2](); leaf u(.p); endmodule",
+    ]);
+    clean(&design);
+    // An interface port array forwarded through a port of the instantiating
+    // element keeps its dimensions.
+    let forwarded = |port: &str, instance: &str| {
+        connect(&[
+            "interface bus; wire x; endinterface",
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            &format!("module mid(bus q{port}); leaf u(.p(@q)); endmodule"),
+            &format!("module top; bus a{instance}(); mid v(.q(a)); endmodule"),
+        ])
+    };
+    let (columns, design) = forwarded("[2][2]", "[2][2]");
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `q` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (q)",
+            columns[2]
+        )],
+    );
+    let (_, design) = forwarded("[2]", "[2]");
+    clean(&design);
+    // The instances of an instantiation connected wrongly are named unless
+    // all of them are: `a.m` resolves upward in each instance of `mid`.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; modport m(input x); endinterface",
+        "module leaf(interface p[2]); wire w = p[0].x; endmodule",
+        "module mid; leaf u(.p(a.@m)); endmodule",
+        "module p1; bus a[2](); mid m(); endmodule",
+        "module p2; bus a[2][2](); mid m(); endmodule",
+        "module top; p1 x(); p2 y(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a.m` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a.m in the instance `top.y.m.u`)",
+            columns[2]
+        )],
+    );
+    // A non-ANSI port declares its dimensions in the body.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(p, c); bus p[2]; input c; endmodule",
+        "module top; logic c; bus a[2][2](); leaf u(.p(@a), .c(c)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)",
+            columns[2]
+        )],
+    );
+}
+
+#[test]
+fn each_dimension_of_an_array_port_has_the_size_of_the_actual() {
+    // `@` marks the name the mismatch is reported at.
+    let bus = "interface bus; wire x; modport m(input x); endinterface";
+    let connect = |formal: &str, instance: &str, connection: &str| {
+        let member = if formal.contains("][") {
+            "p[0][1].x"
+        } else {
+            "p[0].x"
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule");
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "{bus}\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let mismatch = |written: &str, actual: &str, declared: &str| {
+        format!(
+            "error: `{written}` is an array of {actual}; the port `p` of `leaf` is an array of interface ports with {declared} ({written})"
+        )
+    };
+    // A dimension of the port has the size of the dimension of the actual it
+    // corresponds to (§23.3.3.5): a whole array by name or by position and
+    // the array a modport selects, a range of the size it selects, and each
+    // dimension of a multidimensional port and of a subarray.
+    for (formal, instance, connection, written, actual, declared) in [
+        (
+            "interface p[2]",
+            "[3]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2]",
+            "[3]",
+            "@a",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        ("bus p[2]", "[3]", ".p(@a)", "a", "3 elements", "2 elements"),
+        (
+            "interface p[1]",
+            "[2]",
+            ".p(@a)",
+            "a",
+            "2 elements",
+            "1 element",
+        ),
+        // The report is at the last name of the expression.
+        (
+            "interface p[2]",
+            "[3]",
+            ".p(a.@m)",
+            "a.m",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[4]",
+            "[2]",
+            ".p(@a[0:1])",
+            "a[0:1]",
+            "2 elements",
+            "4 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2]",
+            ".p(@a[0:1])",
+            "a[0:1]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[4]",
+            ".p(@a[1+:2])",
+            "a[1+:2]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[4]",
+            ".p(@a[2-:2])",
+            "a[2-:2]",
+            "2 elements",
+            "3 elements",
+        ),
+        // A dimension written as a range has its size, whichever way it runs.
+        (
+            "bus p[0:1]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "bus p[1:0]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2][3]",
+            "[2][2]",
+            ".p(@a)",
+            "a",
+            "2x2 elements",
+            "2x3 elements",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][3]",
+            ".p(@a)",
+            "a",
+            "2x3 elements",
+            "2x2 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[0])",
+            "a[0]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[0:1][0])",
+            "a[0:1][0]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[1][0:1])",
+            "a[1][0:1]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[2][2]",
+            "[3][2][3]",
+            ".p(@a[0:2][1][0:1])",
+            "a[0:2][1][0:1]",
+            "3x2 elements",
+            "2x2 elements",
+        ),
+    ] {
+        let (column, design) = connect(formal, instance, connection);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: {}",
+                mismatch(written, actual, declared)
+            )],
+        );
+    }
+    for (formal, instance, connection) in [
+        ("interface p[2]", "[2]", ".p(a)"),
+        ("interface p[2]", "[2]", "a"),
+        ("bus p[1:0]", "[0:1]", ".p(a)"),
+        // A range of the size of the port's dimension.
+        ("interface p[2]", "[4]", ".p(a[0:1])"),
+        ("interface p[2]", "[4]", ".p(a[2:3])"),
+        ("interface p[3]", "[4]", ".p(a[1+:3])"),
+        // The sizes agree; that the range is past the dimension is for the
+        // index checks of clause 27.
+        ("interface p[3]", "[2]", ".p(a[0:2])"),
+        ("interface p[2][2]", "[2][2]", ".p(a)"),
+        ("interface p[2]", "[2][2]", ".p(a[0])"),
+        ("interface p[2]", "[2][2]", ".p(a[0:1][0])"),
+        ("interface p[2]", "[2][2]", ".p(a[1][0:1])"),
+        ("interface p[2][2]", "[3][2][3]", ".p(a[0:1][1][0:1])"),
+        ("interface p[2]", "[3][2]", ".p(a[1].m)"),
+    ] {
+        let (_, design) = connect(formal, instance, connection);
+        clean(&design);
+    }
+
+    // The program of `lines`, which reports `expected` at the `@` of its
+    // line `line`.
+    fn reported(lines: &[&str], line: usize, expected: &str) {
+        let column = lines[line - 1].find('@').unwrap() + 1;
+        one_error(
+            &resolve(&lines.join("\n").replace('@', "")),
+            &[&format!("t.sv:{line}:{column}: {expected}")],
+        );
+    }
+    let interface = "interface bus; wire x; endinterface";
+    let leaf = "module leaf(interface p[2]); wire w = p[0].x; endmodule";
+    let wrong = |written: &str| {
+        format!(
+            "error: `{written}` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements ({written})"
+        )
+    };
+    // An implicit `.name` connection reads the array of the port's name.
+    reported(
+        &[
+            interface,
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module top; bus p[3](); leaf u(@.p); endmodule",
+        ],
+        3,
+        &wrong("p"),
+    );
+    // The size is the value of the dimension expression in the instance: a
+    // parameter of the port's element, overridden or not, gives the port's
+    // size, and one of the instantiating element gives the actual's.
+    let parameterized =
+        "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule";
+    for (port, top, expected) in [
+        (
+            parameterized,
+            "module top; bus a[3](); leaf #(.N(2)) u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            parameterized,
+            "module top; bus a[3](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            parameterized,
+            "module top; bus a[3](); leaf #(.N(3)) u(.p(@a)); endmodule",
+            None,
+        ),
+        (
+            leaf,
+            "module top; parameter N = 3; bus a[N](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module top; localparam N = 3; bus a[N-1:0](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module top; localparam N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+            None,
+        ),
+        (
+            "module leaf #(parameter N = 4)(interface p[$clog2(N)]); wire w = p[0].x; endmodule",
+            "module top; bus a[3](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            "module leaf #(parameter W = 1)(bus p[2*W+1]); wire w = p[0].x; endmodule",
+            "module top; parameter N = 2; bus a[N+2](); leaf #(.W(1)) u(.p(@a)); endmodule",
+            Some(("a", "4 elements", "3 elements")),
+        ),
+        (
+            "module leaf #(parameter W = 1)(bus p[2*W+1]); wire w = p[0].x; endmodule",
+            "module top; parameter N = 2; bus a[N+1](); leaf u(.p(@a)); endmodule",
+            None,
+        ),
+        // The range of a select is read at the connection.
+        (
+            leaf,
+            "module top; parameter W = 3; bus a[4](); leaf u(.p(@a[0:W-1])); endmodule",
+            Some(("a[0:W-1]", "3 elements", "2 elements")),
+        ),
+        // A non-ANSI port declares its dimensions in the body.
+        (
+            "module leaf(p, c); bus p[2]; input c; endmodule",
+            "module top; logic c; bus a[3](); leaf u(.p(@a), .c(c)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        // An interface written as a typed declarator is an instance array.
+        (
+            leaf,
+            "module top; parameter N = 3; bus a[N]; leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        // An interface port array forwarded through a port keeps its size,
+        // a generic one included.
+        (
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module mid(bus q[3]); leaf u(.p(@q)); endmodule\nmodule top; bus a[3](); mid v(.q(a)); endmodule",
+            Some(("q", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module mid(interface q[3]); leaf u(.p(@q)); endmodule\nmodule top; bus a[3](); mid v(.q(a)); endmodule",
+            Some(("q", "3 elements", "2 elements")),
+        ),
+        (
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module mid(bus q[2]); leaf u(.p(@q)); endmodule\nmodule top; bus a[2](); mid v(.q(a)); endmodule",
+            None,
+        ),
+    ] {
+        let lines = [interface, port, top];
+        let design = resolve(&lines.join("\n").replace('@', ""));
+        if let Some((written, actual, declared)) = expected {
+            let column = top.find('@').unwrap() + 1;
+            one_error(
+                &design,
+                &[&format!(
+                    "t.sv:3:{column}: error: `{written}` is an array of {actual}; the port `p` of `leaf` is an array of interface ports with {declared} ({written})"
+                )],
+            );
+        } else {
+            clean(&design);
+        }
+    }
+    // A declaration in a generate block is read in the block's scope.
+    reported(
+        &[
+            interface,
+            leaf,
+            "module top;",
+            "  if (1) begin : g",
+            "    localparam W = 3; bus a[W]();",
+            "    leaf u(.p(@a));",
+            "  end",
+            "endmodule",
+        ],
+        6,
+        &wrong("a"),
+    );
+    // A hierarchical actual has the size its declaration gives it in the
+    // instance it is declared in.
+    let typed = "module leaf(bus p[2]); wire w = p[0].x; endmodule";
+    let holder = "module holder; parameter H = 3; bus a[H](); endmodule";
+    reported(
+        &[
+            interface,
+            typed,
+            holder,
+            "module top; parameter H = 2; holder h(); leaf u(.p(h.@a)); endmodule",
+        ],
+        4,
+        "error: `h.a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (h.a)",
+    );
+    let design = resolve(&format!(
+        "{interface}\n{typed}\n{holder}\nmodule top; parameter H = 3; holder #(.H(2)) h(); leaf u(.p(h.a)); endmodule"
+    ));
+    clean(&design);
+    // A port of an interface is compared too.
+    reported(
+        &[
+            interface,
+            "interface outer(bus p[2]); wire w = p[0].x; endinterface",
+            "module top; bus a[3](); outer o(.p(@a)); endmodule",
+        ],
+        3,
+        "error: `a` is an array of 3 elements; the port `p` of `outer` is an array of interface ports with 2 elements (a)",
+    );
+}
+
+#[test]
+fn the_size_of_an_array_port_dimension_is_compared_in_each_instance() {
+    // `@` marks the name the mismatch is reported at.
+    let program = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        (columns, resolve(&lines.join("\n").replace('@', "")))
+    };
+    // A parameter overridden in one instance of the element gives the actual
+    // another size there; the instance is named unless all are so.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+        "module top; mid m1(); mid #(.N(3)) m2(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.m2.u`)",
+            columns[2]
+        )],
+    );
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+        "module p1; mid m(); endmodule",
+        "module p2; mid #(.N(3)) m(); endmodule",
+        "module top; p1 x(); p2 y(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.y.m.u`)",
+            columns[2]
+        )],
+    );
+    // Each iteration of a loop that repeats the instantiation is compared
+    // with its own sizes: a port and an actual that take the index of the
+    // iteration agree in every one.
+    let (_, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf #(parameter N)(interface p[N]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 1; i <= 3; i++) begin : g",
+        "    bus a[i]();",
+        "    leaf #(.N(i)) u(.p(a));",
+        "  end",
+        "endmodule",
+    ]);
+    clean(&design);
+    // A size that differs in an iteration is reported for the instance,
+    // with the first iteration that differs.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(interface p[2]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 0; i < 3; i++) begin : g",
+        "    localparam W = i + 2; bus a[W]();",
+        "    leaf u(.p(@a));",
+        "  end",
+        "endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:6:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)",
+            columns[5]
+        )],
+    );
+}
+
+#[test]
+fn a_dimension_the_elaboration_plan_cannot_read_is_not_compared() {
+    // The value of a dimension comes from the elaboration plan, which reads
+    // the parameters of an instance and not those of a package or of `$unit`.
+    for (prefix, top) in [
+        (
+            "package pkg; parameter N = 3; endpackage\n",
+            "module top; import pkg::*; bus a[N](); leaf u(.p(a)); endmodule",
+        ),
+        (
+            "parameter N = 3;\n",
+            "module top; bus a[N](); leaf u(.p(a)); endmodule",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{prefix}interface bus; wire x; endinterface\n\
+             module leaf(interface p[2]); wire w = p[0].x; endmodule\n{top}"
+        ));
+        clean(&design);
+    }
+}
+
+#[test]
+fn an_instance_in_a_generate_block_connects_a_generic_interface_port() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; if (1) begin : g bus_a a(); leaf u(.ib(a)); end endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+}
+
+#[test]
+fn an_upward_name_reaches_a_generic_interface_port_of_an_enclosing_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module mid(interface ib); child c(); endmodule ",
+        "module child; wire z; assign z = ib.x; endmodule ",
+        "module top; bus_a a(); mid m(.ib(a)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.m.c".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); child c(); endmodule ",
+        "module child; wire z; assign z = ib.x; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`x` is not declared in interface `bus_b` (ib.x in the instance `top.m2.c`)"],
+    );
+}
+
+#[test]
+fn a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); leaf u(.q(ib)); endmodule ",
+        "module leaf(bus_a q); wire w = q.x; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is an interface port of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (ib in the instance `top.m2.u`)"],
+    );
+}
+
+#[test]
+fn a_modport_of_an_interface_is_a_name_of_its_scope() {
+    let design = resolve(
+        "interface bus; logic a; modport m (input a); endinterface module top(virtual bus.m v); endmodule",
+    );
+    clean(&design);
+    let bus = element(&design, "bus");
+    assert_eq!(declared(&design, bus, "m"), SymbolKind::Modport);
+    assert_eq!(design.element_by_id(bus).kind, ElementKind::Interface);
+}
+
+// ---- classes (§8), to the extent resolved
+
+#[test]
+fn a_member_of_a_class_variable_is_read_in_its_class() {
+    let design = resolve(
+        "class C; int p; function int f(); return p; endfunction endclass module top; C h; initial $display(h.p, h.f()); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "h.p"), Target::Member(_)));
+}
+
+#[test]
+fn a_member_a_class_does_not_have_is_reported_through_its_base_classes() {
+    let design = resolve(
+        "class A; int p; endclass class B extends A; int q; endclass module top; B b; initial $display(b.p, b.r); endmodule",
+    );
+    one_error(&design, &["`b` is a variable and has no member `r` (b.r)"]);
+}
+
+#[test]
+fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
+    let design = resolve(
+        "class A; int p; endclass class B extends A; int q; function int f(); return this.q + super.p; endfunction endclass module top; initial $display(this.q); endmodule",
+    );
+    one_error(&design, &["`this` is used outside a class (this.q)"]);
+}
+
+// ---- constructs name resolution does not read yet
+
+// ---- configurations (§33.4)
+
+/// The element the name `text` of a configuration resolved to.
+fn cell_of(design: &Design, text: &str) -> usize {
+    match target(design, text) {
+        Target::Symbol(symbol) => match &design.symbol(symbol).kind {
+            SymbolKind::Element(element) => *element,
+            kind => panic!("{text:?} resolved to {kind:?}, not to a design element"),
+        },
+        found => panic!("{text:?} resolved to {found:?}, not to a symbol"),
+    }
+}
+
+/// A configuration around a design of `top`, `leaf` and `leaf2`, with the
+/// rules `clauses` written after its design statement.
+fn configuration(clauses: &str) -> String {
+    format!(
+        concat!(
+            "config cfg;\n",
+            "  design top;\n",
+            "{}",
+            "endconfig\n",
+            "module top; leaf a(); leaf2 b(); endmodule\n",
+            "module leaf; endmodule\n",
+            "module leaf2; endmodule\n",
+        ),
+        clauses
+    )
+}
+
+#[test]
+fn a_configuration_names_the_cells_of_its_design_statement() {
+    let design = resolve(concat!(
+        "config cfg;\n",
+        "  design work.top, leaf;\n",
+        "  default liblist work;\n",
+        "endconfig\n",
+        "module top; endmodule\n",
+        "module leaf; endmodule\n",
+    ));
+    clean(&design);
+    for cell in ["top", "leaf"] {
+        assert_eq!(cell_of(&design, cell), element(&design, cell));
+    }
+    // The cells a cell clause and a use clause name resolve too.
+    let design = resolve(&configuration(
+        "  cell leaf liblist work;\n  instance top.a use work.leaf2;\n",
+    ));
+    clean(&design);
+    assert_eq!(cell_of(&design, "leaf"), element(&design, "leaf"));
+    assert_eq!(cell_of(&design, "leaf2"), element(&design, "leaf2"));
+}
+
+#[test]
+fn a_configuration_shall_have_one_design_statement_before_its_rules() {
+    error_at(
+        "config cfg;\n  default liblist work;\nendconfig\nmodule top; endmodule\n",
+        1,
+        "cfg",
+        &["configuration `cfg` has no design statement: there shall be one and only one (§33.4.1.1)"],
+    );
+    error_at(
+        &configuration("  design top;\n"),
+        3,
+        "design",
+        &["configuration `cfg` has a second design statement: there shall be one and only one, and the first is at 2:3 (§33.4.1.1)"],
+    );
+    error_at(
+        "config cfg;\n  default liblist work;\n  design top;\nendconfig\nmodule top; endmodule\n",
+        3,
+        "design",
+        &["the design statement shall appear before any config rule statement (§33.4.1.1)"],
+    );
+    error_at(
+        "config cfg;\n  design ;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "design",
+        &["the design statement of configuration `cfg` names no cell (§33.4.1.1)"],
+    );
+}
+
+#[test]
+fn a_design_statement_names_top_level_cells_that_are_not_configurations() {
+    error_at(
+        "config cfg;\n  design nosuch;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "nosuch",
+        &[
+            "`nosuch` is not a cell of the compilation: no module, interface, program, primitive or configuration is declared with that name (§33.2.1)",
+        ],
+    );
+    error_at(
+        concat!(
+            "config other; design top; endconfig\n",
+            "config cfg;\n  design other;\nendconfig\n",
+            "module top; endmodule\n",
+        ),
+        3,
+        "other",
+        &["`other` is a configuration: the cells a design statement names cannot be configurations (§33.4.1.1)"],
+    );
+    for (cell, declared, what) in [
+        ("pk", "package pk; endpackage", "a package"),
+        (
+            "u1",
+            "primitive u1(out, a); output out; input a; table 0 : 0; endtable endprimitive",
+            "a primitive",
+        ),
+        ("c", "class c; endclass", "a class"),
+        ("chk", "checker chk; endchecker", "a checker"),
+    ] {
+        let expected = format!(
+            "`{cell}` is {what}: the design statement names a top-level module, an interface or a program of the design (§33.4.1.1)"
+        );
+        error_at(
+            &format!(
+                "config cfg;\n  design {cell};\nendconfig\nmodule top; endmodule\n{declared}\n"
+            ),
+            2,
+            cell,
+            &[&expected],
+        );
+    }
+    clean(&resolve(concat!(
+        "config cfg;\n  design top, itf, prog;\nendconfig\n",
+        "module top; endmodule\ninterface itf; endinterface\nprogram prog; endprogram\n",
+    )));
+}
+
+#[test]
+fn a_cell_of_a_configuration_is_named_in_the_library_work_only() {
+    clean(&resolve(&configuration(concat!(
+        "  cell work.leaf use work.leaf2;\n",
+        "  instance top.a use work.leaf2;\n",
+        "  default liblist work;\n",
+    ))));
+    let library = "library `rtlLib` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)";
+    error_at(
+        "config cfg;\n  design rtlLib.top;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  cell rtlLib.leaf use work.leaf2;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  instance top.a use rtlLib.leaf2;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  default liblist rtlLib;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+}
+
+#[test]
+fn a_default_clause_takes_one_liblist_only() {
+    error_at(
+        &configuration("  default use leaf2;\n"),
+        3,
+        "use",
+        &["the use expansion clause cannot be used with a default selection clause (§33.4.1.2)"],
+    );
+    error_at(
+        &configuration("  default liblist work;\n  default liblist work;\n"),
+        4,
+        "default",
+        &["a second default clause for a liblist in configuration `cfg`: there cannot be more than one default clause that specifies the expansion clause, and the first is at 3:3 (§33.4.1.2)"],
+    );
+}
+
+#[test]
+fn a_cell_clause_with_a_library_name_shall_not_have_a_liblist() {
+    error_at(
+        &configuration("  cell work.leaf liblist work;\n"),
+        3,
+        "work",
+        &["a cell clause that names a library shall not have a liblist clause (§33.4.1.4)"],
+    );
+    clean(&resolve(&configuration(
+        "  cell work.leaf use work.leaf2;\n",
+    )));
+}
+
+#[test]
+fn a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_configuration() {
+    let bound = configuration(concat!(
+        "  cell leaf liblist work;\n",
+        "  cell leaf use leaf2;\n",
+        "  instance top.a use leaf2;\n",
+        "  instance top.a use other;\n",
+        "  instance top.a use other:config;\n",
+    )) + "config other; design top; endconfig\n";
+    clean(&resolve(&bound));
+    error_at(
+        &configuration("  instance top.a use leaf:config;\n"),
+        3,
+        "leaf",
+        &["`leaf` is a module: `:config` names a configuration (§33.4.1.6)"],
+    );
+    // A module of the same name does not hide the configuration.
+    let with_config = configuration("  instance top.a use leaf:config;\n")
+        + "config leaf; design top; endconfig\n";
+    let design = resolve(&with_config);
+    clean(&design);
+    assert_eq!(
+        design.element("leaf").map(|element| element.kind),
+        Some(ElementKind::Module)
+    );
+    assert!(
+        design.references().iter().any(|reference| {
+            reference.node.text() == "leaf"
+                && matches!(reference.target, Some(Target::Symbol(symbol)) if matches!(
+                    design.symbol(symbol).kind,
+                    SymbolKind::Element(found) if design.element_by_id(found).kind == ElementKind::Config
+                ))
+        }),
+        "no name `leaf` resolves to the configuration: {design}"
+    );
+    error_at(
+        &configuration("  instance top.a use nosuch:config;\n"),
+        3,
+        "nosuch",
+        &["`nosuch` is not a cell of the compilation"],
+    );
+    for (clause, cell, declared, what) in [
+        (
+            "  instance top.a use pk;\n",
+            "pk",
+            "package pk; endpackage",
+            "a package",
+        ),
+        (
+            "  cell pk liblist work;\n",
+            "pk",
+            "package pk; endpackage",
+            "a package",
+        ),
+        (
+            "  instance top.a use klass;\n",
+            "klass",
+            "class klass; endclass",
+            "a class",
+        ),
+        (
+            "  cell klass liblist work;\n",
+            "klass",
+            "class klass; endclass",
+            "a class",
+        ),
+    ] {
+        let rule = if clause.contains("use") {
+            "a use clause binds an instance to a module, a primitive, an interface, a program or a configuration (§33.4, §33.4.1.6)"
+        } else {
+            "a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)"
+        };
+        error_at(
+            &(configuration(clause) + declared + "\n"),
+            3,
+            cell,
+            &[&format!("`{cell}` is {what}: {rule}")],
+        );
+    }
+}
+
+#[test]
+fn a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_program() {
+    const SELECTS: &str =
+        "a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)";
+    const OTHER: &str = "config other; design top; endconfig\n";
+    error_at(
+        concat!(
+            "module leaf; endmodule\nmodule top; leaf a(); endmodule\n\n",
+            "config other; design top; endconfig\n",
+            "config cfg;\n  design top;\n  cell other liblist work;\nendconfig\n",
+        ),
+        7,
+        "other",
+        &["`other` is a configuration: ", SELECTS],
+    );
+    error_at(
+        &(configuration("  cell work.other use leaf2;\n") + OTHER),
+        3,
+        "other",
+        &["`other` is a configuration: ", SELECTS],
+    );
+    clean(&resolve(
+        &(configuration(concat!(
+            "  cell leaf liblist work;\n",
+            "  cell u1 liblist work;\n",
+            "  cell itf use leaf2;\n",
+            "  cell prog liblist work;\n",
+        )) + concat!(
+            "primitive u1(out, a); output out; input a; table 0 : 0; endtable endprimitive\n",
+            "interface itf; endinterface\nprogram prog; endprogram\n",
+        )),
+    ));
+    // A configuration a use clause binds instances to is not a selection.
+    let design = resolve(
+        &(configuration(concat!(
+            "  cell leaf use other;\n",
+            "  cell leaf use work.other:config;\n",
+            "  instance top.a use other;\n",
+            "  instance top.a use work.other:config;\n",
+        )) + OTHER),
+    );
+    clean(&design);
+    let bound: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "other")
+        .collect();
+    assert_eq!(
+        bound.len(),
+        4,
+        "each use clause names `other` once: {design}"
+    );
+    assert!(
+        bound.iter().all(|reference| matches!(reference.target, Some(Target::Symbol(symbol)) if matches!(
+            design.symbol(symbol).kind,
+            SymbolKind::Element(found) if design.element_by_id(found).kind == ElementKind::Config
+        ))),
+        "a name `other` of a use clause does not resolve to the configuration: {design}"
+    );
+    // A configuration of the same name does not hide the cell selected.
+    let shared = resolve(concat!(
+        "config cfg;\n  design top;\n  cell leaf liblist work;\nendconfig\n",
+        "config leaf; design top; endconfig\n",
+        "module top; endmodule\nmodule leaf; endmodule\n",
+    ));
+    clean(&shared);
+    assert!(
+        matches!(target(&shared, "leaf"), Target::Symbol(symbol) if matches!(
+            shared.symbol(symbol).kind,
+            SymbolKind::Element(found) if shared.element_by_id(found).kind == ElementKind::Module
+        )),
+        "the cell clause selects module `leaf`, not the configuration: {shared}"
+    );
+}
+
+#[test]
+fn an_instance_clause_starts_at_a_cell_of_the_design_statement() {
+    clean(&resolve(&configuration(concat!(
+        "  instance top.a liblist work;\n",
+        "  instance top use leaf2;\n",
+    ))));
+    error_at(
+        &configuration("  instance tb.a liblist work;\n"),
+        3,
+        "tb",
+        &["`tb` is not a cell the design statement of configuration `cfg` names: an instance clause starts at a top-level cell it names, `top` (§33.4.1.3)"],
+    );
+    error_at(
+        &configuration("  instance top.*.a liblist work;\n"),
+        3,
+        "*",
+        &["`*` names no instance: the instance name of an instance clause is a path of instance identifiers (top.*.a) (A.1.5)"],
+    );
+    error_at(
+        &configuration("  instance * liblist work;\n"),
+        3,
+        "*",
+        &["`*` names no instance: an instance clause starts at a top-level cell the design statement names, `top` (§33.4.1.3)"],
+    );
+    error_at(
+        &configuration("  instance liblist work;\n"),
+        3,
+        "instance",
+        &["an instance clause of configuration `cfg` names no instance (§33.4.1.3)"],
+    );
+}
+
+#[test]
+fn each_name_of_an_instance_path_is_an_instance_declared_in_the_element_before() {
+    const DESIGN: &str = concat!(
+        "module top; leaf a(); leaf u[3:0](); and g(); wire w; generate if (1) begin : gen leaf n(); end endgenerate endmodule\n",
+        "module leaf; leaf2 l(); endmodule\nmodule leaf2; endmodule\n",
+    );
+    let design = resolve(&format!(
+        "config cfg;\n  design top;\n  instance top.a.l liblist work;\n  instance top.u liblist work;\n  instance top.g liblist work;\nendconfig\n{DESIGN}"
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let instance = |name: &str| {
+        design
+            .references()
+            .iter()
+            .find(|reference| {
+                reference.node.text() == name
+                    && matches!(reference.target, Some(Target::Symbol(symbol)) if design.symbol(symbol).scope == top)
+            })
+            .unwrap_or_else(|| panic!("no reference to the instance `{name}` of `top`"))
+    };
+    for name in ["a", "u", "g"] {
+        assert!(
+            matches!(instance(name).target, Some(Target::Symbol(symbol)) if matches!(design.symbol(symbol).kind, SymbolKind::Instance { .. }))
+        );
+    }
+    for (path, name, expected) in [
+        ("top.nosuch", "nosuch", "`nosuch` is not declared in module `top` (top.nosuch): the instance name of an instance clause is a path of instances (§33.4.1.3)"),
+        ("top.a.nosuch", "nosuch", "`nosuch` is not declared in module `leaf` (top.a.nosuch): the instance name of an instance clause is a path of instances (§33.4.1.3)"),
+        ("top.w", "w", "`w` is a net, not an instance (top.w) (§33.4.1.3)"),
+        ("top.gen.n", "gen", "`gen` is a generate block, not an instance (top.gen.n) (§33.4.1.3)"),
+        ("top.g.q", "g", "`g` is a gate instance, which has no instance in it (top.g.q) (§33.4.1.3)"),
+    ] {
+        error_at(
+            &format!("config cfg;\n  design top;\n  instance {path} liblist work;\nendconfig\n{DESIGN}"),
+            3,
+            name,
+            &[expected],
+        );
+    }
+}
+
+#[test]
+fn an_instance_clause_does_not_reach_into_a_hierarchy_another_configuration_specifies() {
+    const DESIGN: &str = "module top; bot bot(); leaf a(); endmodule\nmodule bot; leaf a1(); endmodule\nmodule leaf; leaf2 l(); endmodule\nmodule leaf2; endmodule\n";
+    const NOT_REACHED: &str = "names an instance within the hierarchy configuration `bot` specifies for `top.bot`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)";
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config bot; design bot; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  instance top.bot use work.bot:config;\n",
+                "  instance top.bot.a1 liblist work;\n",
+                "endconfig\n",
+            )
+        ),
+        5,
+        "a1",
+        &["`top.bot.a1`", NOT_REACHED],
+    );
+    // The order of the two clauses does not matter.
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config bot; design bot; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  instance top.bot.a1 liblist work;\n",
+                "  instance top.bot use work.bot:config;\n",
+                "endconfig\n",
+            )
+        ),
+        4,
+        "a1",
+        &["`top.bot.a1`", NOT_REACHED],
+    );
+    // An instance of a cell a cell clause binds to a configuration is in
+    // that hierarchy too.
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config sub2; design leaf; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  cell leaf use sub2:config;\n",
+                "  instance top.a.l liblist work;\n",
+                "endconfig\n",
+            )
+        ),
+        5,
+        "l",
+        &["`top.a.l` names an instance within the hierarchy configuration `sub2` specifies for `top.a`"],
+    );
+    clean(&resolve(&format!(
+        "{}{DESIGN}",
+        concat!(
+            "config bot; design bot; endconfig\n",
+            "config cfg;\n",
+            "  design top;\n",
+            "  instance top.bot use work.bot:config;\n",
+            "  instance top.a liblist work;\n",
+            "endconfig\n",
+        )
+    )));
+}
+
+#[test]
+fn a_configuration_shares_its_name_with_a_module_and_not_with_another_configuration() {
+    clean(&resolve(concat!(
+        "config top;\n  design top;\n  default liblist work;\nendconfig\n",
+        "module top; leaf l(); endmodule\nmodule leaf; endmodule\n",
+    )));
+    error_at(
+        "config cfg; design top; endconfig\nconfig cfg;\n  design top;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "config",
+        &["`cfg` is already declared in this scope as a design element; the first declaration is at 1:1"],
+    );
+}
+
+#[test]
+fn a_clause_of_a_configuration_that_names_nothing_is_reported() {
+    error_at(
+        &configuration("  cell liblist work;\n"),
+        3,
+        "cell",
+        &["a cell clause of configuration `cfg` names no cell (§33.4.1.4)"],
+    );
+    error_at(
+        &configuration("  instance top.a use ;\n"),
+        3,
+        "use",
+        &["a use clause of a configuration names no cell (§33.4.1.6)"],
+    );
+    error_at(
+        &configuration("  instance lib1.lib2.top liblist work;\n"),
+        3,
+        "lib1",
+        &["`lib1` is not a cell the design statement of configuration `cfg` names"],
+    );
+}
+
+#[test]
+fn an_asterisk_names_no_cell_of_a_configuration() {
+    let star =
+        "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)";
+    error_at(
+        "config cfg;\n  design *;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "*",
+        &[star],
+    );
+    error_at(
+        "config cfg;\n  design work.*;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "*",
+        &[star],
+    );
+    error_at(&configuration("  instance top.a use *;\n"), 3, "*", &[star]);
+    error_at(
+        &configuration("  cell work.* use work.leaf2;\n"),
+        3,
+        "*",
+        &[star],
+    );
+    error_at(
+        &configuration("  cell *.* use work.leaf2;\n"),
+        3,
+        "*",
+        &["`*` names no library: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"],
+    );
+}
+
+#[test]
+fn a_configuration_names_the_cells_declared_in_every_file_of_the_compilation() {
+    let configuration = SourceFile::systemverilog(
+        "cfg.sv",
+        "config cfg;\n  design top;\n  instance top.a use leaf;\nendconfig\n",
+    );
+    let design_text = "module top; leaf a(); endmodule\nmodule leaf; endmodule\n";
+    for files in [
+        vec![
+            configuration.clone(),
+            SourceFile::systemverilog("top.sv", design_text),
+        ],
+        vec![
+            SourceFile::systemverilog("top.sv", design_text),
+            configuration,
+        ],
+    ] {
+        let design = Design::resolve(files);
+        clean(&design);
+        assert_eq!(
+            design.element("cfg").map(|element| element.kind),
+            Some(ElementKind::Config)
+        );
+    }
+}
+
+/// A configuration that declares the local parameters `P` and `Q` before
+/// its design statement, then the rules `rules`, over a `top` that
+/// instantiates `leaf`, which declares the parameter `W`, the type
+/// parameter `T` and the local parameter `L`, and `leaf2`, which declares
+/// the parameter `X`.
+fn configuration_with_parameters(rules: &str) -> String {
+    format!(
+        concat!(
+            "config cfg;\n",
+            "  localparam P = 4, Q = 5;\n",
+            "  design top;\n",
+            "{}",
+            "endconfig\n",
+            "module top; leaf a(); leaf2 b(); endmodule\n",
+            "module leaf #(parameter W = 1, parameter type T = int) (); localparam L = 2; endmodule\n",
+            "module leaf2 #(parameter X = 1) (); endmodule\n",
+        ),
+        rules
+    )
+}
+
+/// The symbol of the name `name` declared in the element `owner`.
+fn symbol_of(design: &Design, owner: &str, name: &str) -> SymbolId {
+    let scope = design.element_by_id(element(design, owner)).scope;
+    design.symbols_of(scope)[name]
+}
+
+/// Fails unless exactly one diagnostic is at line `line`, at the first
+/// character of `at` in that line, and contains each fragment of
+/// `expected`; other diagnostics may be reported elsewhere.
+fn an_error_at(program: &str, line: usize, at: &str, expected: &[&str]) {
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    let prefix = format!("t.sv:{line}:{column}: error:");
+    let rendered = rendered(&resolve(program));
+    let found: Vec<&String> = rendered.iter().filter(|d| d.starts_with(&prefix)).collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "one diagnostic at {prefix}, got {rendered:#?}"
+    );
+    for fragment in expected {
+        assert!(
+            found[0].contains(fragment),
+            "{} does not contain {fragment:?}",
+            found[0]
+        );
+    }
+}
+
+#[test]
+fn a_configuration_declares_its_local_parameters_in_itself() {
+    // `{ local_parameter_declaration ; }` comes before the design statement
+    // (A.1.5): the local parameters are names of the configuration
+    // (§33.4.3), and what their types and their values name is read there.
+    let design = resolve(concat!(
+        "config cfg;\n",
+        "  localparam P = 4, Q = -5;\n",
+        "  localparam int R = 'h10;\n",
+        "  localparam S = \"text\";\n",
+        "  localparam type T2 = logic [P-1:0];\n",
+        "  design top;\n",
+        "endconfig\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    let scope = design.element_by_id(element(&design, "cfg")).scope;
+    let symbol = |name: &str| design.symbols_of(scope)[name];
+    for (name, kind) in [
+        ("P", SymbolKind::Param { local: true }),
+        ("Q", SymbolKind::Param { local: true }),
+        ("R", SymbolKind::Param { local: true }),
+        ("T2", SymbolKind::TypeParam { local: true }),
+    ] {
+        assert_eq!(design.symbol(symbol(name)).kind, kind, "{name}");
+    }
+    assert_eq!(
+        nth_reference(&design, "P", 0),
+        Some(Target::Symbol(symbol("P")))
+    );
+    // What a type names is read in the configuration and in what encloses
+    // it, the compilation unit here.
+    let design = resolve(concat!(
+        "typedef int t;\n",
+        "config cfg;\n",
+        "  localparam t Q = 3;\n",
+        "  design top;\n",
+        "endconfig\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    let unit = *design.symbols_of(design.unit()).get("t").unwrap();
+    assert_eq!(target(&design, "t"), Target::Symbol(unit));
+    // A local parameter is assigned a literal value (§33.4.3).
+    // A sign is one operator on a number: two are an expression.
+    for (initializer, at) in [("P + 1", "P"), ("U", "U"), ("2 * 3", "2"), ("- -1", "- -1")] {
+        let program = format!(
+            concat!(
+                "int U = 3;\n",
+                "config cfg;\n",
+                "  localparam P = 4;\n",
+                "  localparam Q = {};\n",
+                "  design top;\n",
+                "endconfig\n",
+                "module top; endmodule\n",
+            ),
+            initializer
+        );
+        an_error_at(
+            &program,
+            4,
+            at,
+            &["local parameter `Q` of a configuration is not a literal"],
+        );
+    }
+    // The local parameters come before the design statement: the parser
+    // reports one after it.
+    assert!(!iapyx_syntax::Language::SystemVerilog
+        .parse("config cfg;\n  design top;\n  localparam P = 4;\nendconfig\n")
+        .is_ok());
+    // A local parameter is declared once, and a type names what is declared.
+    error_at(
+        concat!(
+            "config cfg;\n",
+            "  localparam P = 1;\n",
+            "  localparam P = 2;\n",
+            "  design top;\n",
+            "endconfig\n",
+            "module top; endmodule\n",
+        ),
+        3,
+        "P",
+        &[
+            "`P` is already declared in this scope as a local parameter; the first declaration is at 2:14",
+        ],
+    );
+    error_at(
+        concat!(
+            "config cfg;\n",
+            "  localparam NOSUCH P = 1;\n",
+            "  design top;\n",
+            "endconfig\n",
+            "module top; endmodule\n",
+        ),
+        2,
+        "NOSUCH",
+        &["`NOSUCH` is not declared: no declaration in this scope"],
+    );
+    // A local parameter is visible in its configuration only: not in
+    // another one and not in a module.
+    let program = concat!(
+        "config cfg;\n",
+        "  localparam P = 4;\n",
+        "  design top;\n",
+        "endconfig\n",
+        "config other;\n",
+        "  design top;\n",
+        "  instance top.a use leaf.W(P);\n",
+        "endconfig\n",
+        "module top; leaf a(); initial $display(P); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    an_error_at(program, 7, "P", &["`P` is not declared"]);
+    an_error_at(program, 9, "P", &["`P` is not declared"]);
+    assert_eq!(rendered(&resolve(program)).len(), 2);
+}
+
+#[test]
+fn a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names() {
+    // Each named parameter assignment of a use clause names a parameter of
+    // the cell the clause binds to, and its value is read in the
+    // configuration, where its local parameters are declared (§33.4.1.6,
+    // §33.4.3, A.1.5).
+    let design = resolve(&configuration_with_parameters(concat!(
+        "  instance top.a use leaf.W(P), .T(bit);\n",
+        "  instance top.b use work.leaf2.X(Q + 1);\n",
+        "  cell leaf use leaf2.X(8);\n",
+        "  instance top.b use leaf.W();\n",
+    )));
+    clean(&design);
+    for (name, owner) in [("W", "leaf"), ("T", "leaf"), ("X", "leaf2")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(symbol_of(&design, owner, name)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        nth_reference(&design, "P", 0),
+        Some(Target::Symbol(symbol_of(&design, "cfg", "P")))
+    );
+    assert_eq!(
+        target(&design, "Q"),
+        Target::Symbol(symbol_of(&design, "cfg", "Q"))
+    );
+    // The assignments come before a `:config` (A.1.5).
+    clean(&resolve(
+        &(configuration_with_parameters("  instance top.a use sub.Q(P):config;\n")
+            + "config sub; design leaf; endconfig\n"),
+    ));
+    // A type parameter takes a type (§6.20.3).
+    error_at(
+        &configuration_with_parameters("  instance top.a use leaf.T(4);\n"),
+        4,
+        "4",
+        &["a type parameter override requires a type"],
+    );
+    error_at(
+        &configuration_with_parameters("  instance top.a use leaf.T(P);\n"),
+        4,
+        "P",
+        &["`P` is a local parameter, not a type"],
+    );
+    for (rule, name, expected) in [
+        (
+            "  instance top.a use leaf.NOSUCH(4);\n",
+            "NOSUCH",
+            "parameter `NOSUCH` is not declared by `leaf`",
+        ),
+        (
+            "  instance top.a use leaf.L(4);\n",
+            "L",
+            "local parameter `L` of `leaf` cannot be overridden",
+        ),
+        (
+            "  cell leaf use leaf2.NOSUCH(4);\n",
+            "NOSUCH",
+            "parameter `NOSUCH` is not declared by `leaf2`",
+        ),
+        (
+            "  instance top.a use work.leaf.NOSUCH(4);\n",
+            "NOSUCH",
+            "parameter `NOSUCH` is not declared by `leaf`",
+        ),
+    ] {
+        error_at(&configuration_with_parameters(rule), 4, name, &[expected]);
+    }
+    // What a value names is read in the configuration.
+    error_at(
+        &configuration_with_parameters("  instance top.a use leaf.W(NOSUCH);\n"),
+        4,
+        "NOSUCH",
+        &["`NOSUCH` is not declared"],
+    );
+    error_at(
+        &configuration_with_parameters("  instance top.a use leaf.W(4), .X(1);\n"),
+        4,
+        "X",
+        &["parameter `X` is not declared by `leaf`"],
+    );
+    // A clause may override parameters and name no cell: the names are
+    // those of the instance or of the cell the clause selects (A.1.5).
+    let design = resolve(&configuration_with_parameters(concat!(
+        "  instance top.a use .W(4), .T();\n",
+        "  cell leaf2 use .X(P);\n",
+    )));
+    clean(&design);
+    for (name, owner) in [("W", "leaf"), ("T", "leaf"), ("X", "leaf2")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(symbol_of(&design, owner, name)),
+            "{name}"
+        );
+    }
+    for (rule, name, expected) in [
+        (
+            "  instance top.a use .NOSUCH(4);\n",
+            "NOSUCH",
+            "parameter `NOSUCH` is not declared by `leaf`",
+        ),
+        (
+            "  instance top.b use .W(4);\n",
+            "W",
+            "parameter `W` is not declared by `leaf2`",
+        ),
+        (
+            "  instance top.a use .L(4);\n",
+            "L",
+            "local parameter `L` of `leaf` cannot be overridden",
+        ),
+        (
+            "  cell leaf use .X(4);\n",
+            "X",
+            "parameter `X` is not declared by `leaf`",
+        ),
+    ] {
+        error_at(&configuration_with_parameters(rule), 4, name, &[expected]);
+    }
+    // No cell and no overrides names nothing.
+    error_at(
+        &configuration_with_parameters("  instance top.a use :config;\n"),
+        4,
+        "use",
+        &["a use clause of a configuration names no cell (§33.4.1.6)"],
+    );
+    // `.T()` gives a type parameter its default; an actual is checked.
+    clean(&resolve(&configuration_with_parameters(
+        "  instance top.a use leaf.T();\n",
+    )));
+    error_at(
+        &configuration_with_parameters("  instance top.a use .T(4);\n"),
+        4,
+        "4",
+        &["a type parameter override requires a type"],
+    );
+    // A name the configuration does not declare is read in the scope the
+    // selected instance is in; a hierarchical identifier of a design
+    // parameter stands alone (§33.4.3).
+    let program = concat!(
+        "config cfg;\n",
+        "  localparam P = 4;\n",
+        "  design top;\n",
+        "  instance top.a use .W(WIDTH);\n",
+        "  instance top.b use .X(P);\n",
+        "endconfig\n",
+        "module top; parameter WIDTH = 8; leaf a(); leaf2 b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "module leaf2 #(parameter X = 1) (); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "WIDTH"),
+        Target::Symbol(symbol_of(&design, "top", "WIDTH"))
+    );
+    // The parameter of another scope is not seen from the configuration.
+    an_error_at(
+        &program.replace(".X(P)", ".X(WIDTH2)"),
+        5,
+        "WIDTH2",
+        &["`WIDTH2` is not declared"],
+    );
+    clean(&resolve(&program.replace(".W(WIDTH)", ".W(top.WIDTH)")));
+    an_error_at(
+        &program.replace(".W(WIDTH)", ".W(top.WIDTH + 7)"),
+        4,
+        "top.WIDTH",
+        &["hierarchical identifier `top.WIDTH` is part of an expression"],
+    );
+    clean(&resolve(&program.replace(".W(WIDTH)", ".W(WIDTH + P)")));
+    // IEEE 1364-2005 writes no parameter override in a use clause
+    // (§13.3.1.6, A.1.5): a list in parentheses after the cell is read as
+    // an error, and `use leaf;` is read.
+    let verilog = concat!(
+        "module top; leaf a(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use leaf;\n",
+        "endconfig\n",
+    );
+    clean(&Design::resolve(vec![SourceFile::verilog2005(
+        "t.v", verilog,
+    )]));
+    let listed = verilog.replace("use leaf;", "use leaf(W = 4);");
+    assert!(
+        !iapyx_syntax::Language::Verilog2005.parse(&listed).is_ok(),
+        "a parameter list in a use clause of Verilog-2005 is a syntax error"
+    );
+    // A use clause with `:config` binds an instance to a configuration: its
+    // values are read in the configuration, and its names name parameters
+    // the standard does not identify, so they are not compared.
+    clean(&resolve(
+        &(configuration_with_parameters("  instance top.a use sub.Q(P):config;\n")
+            + "config sub; design leaf; endconfig\n"),
+    ));
+    error_at(
+        &(configuration_with_parameters("  instance top.a use sub.Q(NOSUCH):config;\n")
+            + "config sub; design leaf; endconfig\n"),
+        4,
+        "NOSUCH",
+        &["`NOSUCH` is not declared"],
+    );
+}
+
+#[test]
+fn an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_of_the_instance() {
+    // The compilation unit that encloses the configuration does not hide the
+    // parent's declaration (§33.4.3).
+    let program = concat!(
+        "parameter WIDTH = 13;\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W(WIDTH);\n",
+        "endconfig\n",
+        "module top #(parameter type PT = int); parameter WIDTH = 8; leaf a(); sib s(); endmodule\n",
+        "module leaf #(parameter W = 1, parameter type T = int) (); endmodule\n",
+        "module sib #(parameter SIZE = 2) (); endmodule\n",
+    );
+    let top_width = |design: &Design| Target::Symbol(symbol_of(design, "top", "WIDTH"));
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(target(&design, "WIDTH"), top_width(&design));
+    // A name relative to the parent, a type parameter of the parent, and a
+    // cell rule whose only instance is in the parent.
+    let design = resolve(&program.replace(".W(WIDTH)", ".W(s.SIZE)"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "s.SIZE"),
+        Target::Symbol(symbol_of(&design, "sib", "SIZE"))
+    );
+    let design = resolve(&program.replace(".W(WIDTH)", ".T(PT)"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "PT"),
+        Target::Symbol(symbol_of(&design, "top", "PT"))
+    );
+    let design = resolve(&program.replace("instance top.a use", "cell leaf use"));
+    clean(&design);
+    assert_eq!(target(&design, "WIDTH"), top_width(&design));
+    // A local parameter of the configuration is found first.
+    let design =
+        resolve(&program.replace("config cfg;\n", "config cfg;\n  localparam WIDTH = 4;\n"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "WIDTH"),
+        Target::Symbol(symbol_of(&design, "cfg", "WIDTH"))
+    );
+    // A name neither declares is not declared.
+    an_error_at(
+        &program.replace(".W(WIDTH)", ".W(NOSUCH)"),
+        4,
+        "NOSUCH",
+        &["`NOSUCH` is not declared"],
+    );
+}
+
+#[test]
+fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
+    let program = concat!(
+        "parameter UNIT_IDX = 1;\n",
+        "config cfg;\n",
+        "  localparam K = 1;\n",
+        "  design top;\n",
+        "  instance top.a use .W(top.WIDTH);\n",
+        "endconfig\n",
+        "module top; parameter WIDTH = 8; parameter FLAGS = 4'b0101; int dynamic_value;\n",
+        "  leaf a(); sib bank [1:0] ();\n",
+        "  if (1) begin : g localparam K = 3; end\n",
+        "endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "module sib #(parameter SIZE = 2) (); endmodule\n",
+    );
+    let with = |value: &str| program.replace("top.WIDTH", value);
+    for value in ["top.WIDTH", "top.FLAGS[1]", "top.FLAGS[K]"] {
+        clean(&resolve(&with(value)));
+    }
+    let design = resolve(program);
+    assert_eq!(
+        target(&design, "top.WIDTH"),
+        Target::Symbol(symbol_of(&design, "top", "WIDTH"))
+    );
+    for (value, at, expected) in [
+        ("top.g.K", "g", "resolves through the generate block"),
+        (
+            "top.bank[0].SIZE",
+            "bank",
+            "resolves through the arrayed instance `bank`",
+        ),
+        (
+            "top.FLAGS[UNIT_IDX]",
+            "[UNIT_IDX]",
+            "is not a literal or a local parameter of the configuration",
+        ),
+        ("top.dynamic_value", "dynamic_value", "not a parameter"),
+    ] {
+        an_error_at(&with(value), 5, at, &[expected]);
+    }
+}
+
+#[test]
+fn only_a_built_in_constant_system_function_is_called_in_an_override() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W($clog2(8));\n",
+        "endconfig\n",
+        "module top; leaf a(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "function int cf(int n); return n + 1; endfunction\n",
+    );
+    clean(&resolve(program));
+    an_error_at(
+        &program.replace("$clog2(8)", "cf(1)"),
+        3,
+        "cf",
+        &["`cf` is called in the value of an override"],
+    );
+}
+
+#[test]
+fn an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W(4):config;\n",
+        "endconfig\n",
+        "config leaf; design leaf; endconfig\n",
+        "module top; leaf a(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    clean(&resolve(program));
+    clean(&resolve(
+        &program.replace("instance top.a use", "cell leaf use"),
+    ));
+    // The configuration of that name shall exist.
+    let missing = program.replace("config leaf; design leaf; endconfig\n", "");
+    an_error_at(&missing, 3, "use", &["`leaf` names no configuration"]);
+    // A suffix with nothing to bind is still reported.
+    error_at(
+        &program.replace(".W(4)", ""),
+        3,
+        "use",
+        &["a use clause of a configuration names no cell"],
+    );
+}
+
+#[test]
+fn the_label_of_endconfig_names_the_configuration() {
+    // `endconfig [ : config_identifier ]` (A.1.5).
+    let design = resolve("config cfg;\n  design top;\nendconfig : cfg\nmodule top; endmodule\n");
+    clean(&design);
+    assert_eq!(cell_of(&design, "cfg"), element(&design, "cfg"));
+    // A configuration may share its name with a module (§33.2.1).
+    clean(&resolve(
+        "config top;\n  design top;\nendconfig : top\nmodule top; endmodule\n",
+    ));
+    let mismatch = "does not name the configuration `cfg` it closes";
+    error_at(
+        "config cfg;\n  design top;\nendconfig : other\nmodule top; endmodule\n",
+        3,
+        "other",
+        &[mismatch],
+    );
+    // Another configuration of that name does not make the label right.
+    error_at(
+        concat!(
+            "config other; design top; endconfig\n",
+            "config cfg;\n  design top;\nendconfig : other\nmodule top; endmodule\n",
+        ),
+        4,
+        "other",
+        &[mismatch],
+    );
+}
+
+// ---- covergroups (§19.3–§19.10)
+
+/// `one_error_at`, with the fragments of the diagnostic as literals.
+fn error_at(program: &str, line: usize, at: &str, expected: &[&str]) {
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|fragment| fragment.to_string())
+        .collect();
+    one_error_at(program, line, at, &expected);
+}
+
+/// The scope of the body of the first covergroup of the design.
+fn covergroup_scope(design: &Design) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Covergroup)
+        .unwrap_or_else(|| panic!("no covergroup in the design"))
+}
+
+/// The coverage item `name` of the first covergroup, when it declares one.
+fn coverage_item(design: &Design, name: &str) -> Option<usize> {
+    design.scopes()[covergroup_scope(design)]
+        .coverage
+        .get(name)
+        .copied()
+}
+
+/// The kind of the coverage item `name` of the covergroup named `group`.
+fn coverage_kind_in(design: &Design, group: &str, name: &str) -> SymbolKind {
+    let scope = design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            scope.kind == ScopeKind::Covergroup && scope.name.as_deref() == Some(group)
+        })
+        .unwrap_or_else(|| panic!("no covergroup {group:?} in the design"));
+    let symbol = design.scopes()[scope]
+        .coverage
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| panic!("no coverage item {name:?} in {group:?}"));
+    design.symbol(symbol).kind.clone()
+}
+
+/// The kind of the coverage item `name` of the first covergroup.
+fn coverage_kind(design: &Design, name: &str) -> SymbolKind {
+    design
+        .symbol(coverage_item(design, name).unwrap_or_else(|| panic!("no coverage item {name:?}")))
+        .kind
+        .clone()
+}
+
+#[test]
+fn a_covergroup_is_a_scope_for_its_formals_and_what_it_covers() {
+    let design = resolve(concat!(
+        "module top; logic [3:0] x; logic clk;\n",
+        "  covergroup cg(ref logic [3:0] v, input int lim) @(posedge clk);\n",
+        "    option.goal = lim;\n",
+        "    cp: coverpoint v iff (lim > 0) { bins low = {[0:3]}; }\n",
+        "  endgroup\n",
+        "  cg c = new(x, 8);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    assert_eq!(design.scopes()[group].name.as_deref(), Some("cg"));
+    assert_eq!(design.scopes()[group].parent, Some(body(&design, "top")));
+    assert_eq!(
+        declared(&design, element(&design, "top"), "cg"),
+        SymbolKind::Covergroup
+    );
+    for name in ["v", "lim"] {
+        let symbol = design.lookup(group, name).unwrap();
+        assert_eq!(design.symbol(symbol).scope, group, "{name}");
+    }
+    for (name, written) in [("v", "v"), ("lim", "lim"), ("clk", "clk")] {
+        let symbol = design.lookup(group, name).unwrap();
+        let use_ = design
+            .references()
+            .iter()
+            .find(|reference| reference.scope == group && reference.node.text() == written)
+            .unwrap_or_else(|| panic!("no use of {name:?} in the covergroup"));
+        assert_eq!(use_.target, Some(Target::Symbol(symbol)), "{name}");
+    }
+    // The clocking event is in the scope of the covergroup (§19.3).
+    let event = design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text() == "clk")
+        .unwrap();
+    assert_eq!(event.scope, group);
+}
+
+#[test]
+fn a_name_used_in_a_covergroup_is_resolved_in_the_scope_the_covergroup_is_declared_in() {
+    let design = resolve(concat!(
+        "package p; parameter W = 2; int pw; endpackage\n",
+        "module top; import p::*; int mw; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    option.weight = W;\n",
+        "    a: coverpoint mw;\n",
+        "    b: coverpoint pw;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["W", "mw", "pw"] {
+        let symbol = design
+            .lookup(group, name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_ne!(
+            design.symbol(symbol).scope,
+            group,
+            "{name} is declared outside"
+        );
+        assert_eq!(
+            read_in(&design, group, name),
+            Some(Target::Symbol(symbol)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_where_it_is_used_in_a_covergroup() {
+    let design = resolve(concat!(
+        "module top; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    a: coverpoint nowhere;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    error_at(
+        "module top; logic clk;\n  covergroup cg @(posedge clk);\n    a: coverpoint nowhere;\n  endgroup\nendmodule\n",
+        3,
+        "nowhere",
+        &["`nowhere` is not declared: no declaration in this scope"],
+    );
+    assert_eq!(read_in(&design, covergroup_scope(&design), "nowhere"), None);
+}
+
+#[test]
+fn a_covergroup_may_be_declared_in_a_package_an_interface_a_program_a_checker_or_the_unit() {
+    let design = resolve(concat!(
+        "package p; covergroup pg; coverpoint 8'hff; endgroup endpackage\n",
+        "interface ifc; logic clk; covergroup ig @(posedge clk); coverpoint clk; endgroup endinterface\n",
+        "program pgm; int v; covergroup qg; coverpoint v; endgroup endprogram\n",
+        "checker ck(int v); covergroup kg; coverpoint v; endgroup endchecker\n",
+        "int uv;\n",
+        "covergroup ug; coverpoint uv; endgroup\n",
+        "module top; pgm p(); ck k(1); ug u = new(); endmodule\n",
+    ));
+    clean(&design);
+    let groups: Vec<_> = design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.kind == ScopeKind::Covergroup)
+        .map(|scope| scope.name.clone().unwrap())
+        .collect();
+    let mut sorted = groups.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["ig", "kg", "pg", "qg", "ug"]);
+    let checker = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Checker)
+        .unwrap();
+    let in_checker = design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            scope.kind == ScopeKind::Covergroup && scope.name.as_deref() == Some("kg")
+        })
+        .unwrap();
+    // A covergroup in a checker reads the checker's names (§17.6).
+    assert_eq!(design.scopes()[in_checker].parent, Some(checker));
+    assert!(read_in(&design, in_checker, "v").is_some());
+}
+
+#[test]
+fn a_formal_argument_of_a_covergroup_is_an_input_or_a_ref() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg(output int a);\n",
+            "    cp: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        2,
+        "output",
+        &[
+            "`output` is written before a formal argument of a covergroup: an output or an inout is illegal as a formal argument of a covergroup (§19.3)",
+        ],
+    );
+    error_at(
+        "module top; int a;\n  covergroup cg(inout int a);\n    cp: coverpoint a;\n  endgroup\nendmodule\n",
+        2,
+        "inout",
+        &["`inout` is written before a formal argument of a covergroup"],
+    );
+}
+
+#[test]
+fn the_formals_of_the_sample_method_belong_to_the_covergroup() {
+    error_at(
+        "module top; int v; bit b;\n  covergroup C1 (int v) with function sample (int v, bit b);\n    coverpoint v;\n  endgroup\nendmodule\n",
+        2,
+        "int v, bit b",
+        &["`v` is already declared in this scope as a variable; the first declaration is at 2:18"],
+    );
+    let design = resolve(concat!(
+        "module top; bit b;\n",
+        "  covergroup C1 (int w) with function sample (bit b);\n",
+        "    coverpoint b;\n",
+        "    cx: cross b, w;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["w", "b"] {
+        let symbol = design.lookup(group, name).unwrap();
+        assert_eq!(design.symbol(symbol).scope, group);
+    }
+    error_at(
+        "module top;\n  covergroup C1 with function sample (output int v);\n    coverpoint v;\n  endgroup\nendmodule\n",
+        2,
+        "output",
+        &[
+            "`output` is written before a formal argument of a covergroup: a formal argument of the sample method does not take an output direction (§19.8.1)",
+        ],
+    );
+}
+
+#[test]
+fn a_coverpoint_is_named_by_its_label_or_by_the_variable_it_covers() {
+    let design = resolve(concat!(
+        "module top; int x, y; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    a: coverpoint x;\n",
+        "    coverpoint y;\n",
+        "    coverpoint x + y;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial $display(c.a, c.y);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(coverage_kind(&design, "a"), SymbolKind::Coverpoint);
+    assert_eq!(coverage_kind(&design, "y"), SymbolKind::Coverpoint);
+    // A coverpoint of an expression that is not one variable has no name
+    // the language can use (§19.5).
+    assert_eq!(coverage_item(&design, "x"), None);
+    assert!(matches!(
+        target(&design, "c.y"),
+        Target::Member(symbol) if design.symbol(symbol).kind == SymbolKind::Coverpoint
+    ));
+    // The label and the variable are in two name spaces.
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg; a: coverpoint a; b: cross a; endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_coverpoint_or_a_cross_declared_twice_in_a_covergroup_is_reported_at_the_second() {
+    let design = resolve(concat!(
+        "module top; int x, y;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    b: coverpoint y;\n",
+        "    a: cross x, y;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`a` is already a coverpoint of this covergroup; the first declaration is at 3:5"],
+    );
+    let design = resolve(concat!(
+        "module top; int x;\n",
+        "  covergroup cg;\n",
+        "    coverpoint x;\n",
+        "    x: coverpoint x;\n",
+        "  endgroup\n",
+        "endgroup\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is already a coverpoint of this covergroup; the first declaration is at 3:16"],
+    );
+}
+
+#[test]
+fn a_coverpoint_with_a_data_type_is_named_by_its_label() {
+    let design = resolve(concat!(
+        "module top; int x;\n",
+        "  covergroup cg;\n",
+        "    bit [7:0] d: coverpoint x[31:24];\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(coverage_kind(&design, "d"), SymbolKind::Coverpoint);
+    error_at(
+        "module top; int x;\n  covergroup cg;\n    bit [7:0] coverpoint x[31:24];\n  endgroup\nendmodule\n",
+        3,
+        "bit",
+        &["a coverpoint with a data type is named by its label (§19.5)"],
+    );
+}
+
+#[test]
+fn a_coverpoint_name_is_read_in_a_cross_in_a_hierarchical_name_and_after_scope_resolution_only() {
+    // In the expression of a coverpoint, `a` is not the coverpoint `a`.
+    error_at(
+        "module top; int x, w;\n  covergroup cg;\n    a: coverpoint x;\n    b: coverpoint a;\n  endgroup\nendmodule\n",
+        4,
+        "a;",
+        &["`a` is not declared"],
+    );
+    let design = resolve(concat!(
+        "module top; int x, w;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    b: cross a;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial begin\n",
+        "    w = c.a;\n",
+        "    w = c.a.get_inst_coverage();\n",
+        "    w = c.b.get_coverage();\n",
+        "    w = cg::a::get_coverage();\n",
+        "    cg::b::type_option.weight = 1;\n",
+        "    c.a.option.weight = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    let item = coverage_item(&design, "a").unwrap();
+    assert_eq!(read_in(&design, group, "a"), Some(Target::Symbol(item)));
+    assert_eq!(target(&design, "c.a"), Target::Member(item));
+    for name in [
+        "c.a.get_inst_coverage",
+        "c.b.get_coverage",
+        "cg::a::get_coverage",
+        "cg::b::type_option.weight",
+        "c.a.option.weight",
+    ] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    // A covergroup variable reaches its coverage items only.
+    error_at(
+        concat!(
+            "module top; int x, w;\n",
+            "  covergroup cg; a: coverpoint x; endgroup\n",
+            "  cg c = new();\n",
+            "  initial c.zz.option.weight = 2;\n",
+            "endmodule\n",
+        ),
+        4,
+        "zz",
+        &["`c` is a variable and has no member `zz`"],
+    );
+}
+
+#[test]
+fn a_cross_lists_the_coverpoints_of_its_covergroup_and_variables() {
+    let design = resolve(concat!(
+        "module top; int x, y;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    xr: cross a, y;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial $display(c.y, c.xr);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    let a = coverage_item(&design, "a").unwrap();
+    assert_eq!(read_in(&design, group, "a"), Some(Target::Symbol(a)));
+    // A variable that is crossed gets a coverpoint named after it (§19.6).
+    let y = coverage_item(&design, "y").unwrap();
+    assert_ne!(y, design.lookup(group, "y").unwrap());
+    assert_eq!(read_in(&design, group, "y"), Some(Target::Symbol(y)));
+    assert_eq!(coverage_kind(&design, "y"), SymbolKind::Coverpoint);
+    assert_eq!(coverage_kind(&design, "xr"), SymbolKind::Cross);
+    assert!(
+        matches!(target(&design, "c.y"), Target::Member(symbol) if symbol == coverage_item(&design, "y").unwrap())
+    );
+    assert!(
+        matches!(target(&design, "c.xr"), Target::Member(symbol) if symbol == coverage_item(&design, "xr").unwrap())
+    );
+}
+
+#[test]
+fn a_cross_item_that_is_no_coverpoint_and_no_variable_is_reported() {
+    error_at(
+        concat!(
+            "module top; int x;\n",
+            "  covergroup cg;\n",
+            "    a: coverpoint x;\n",
+            "    xr: cross a, nowhere;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "nowhere",
+        &[
+            "`nowhere` is neither a coverpoint of covergroup `cg` nor a variable visible in it: a cross lists coverpoints of its own covergroup and variables (§19.6)",
+        ],
+    );
+    // A coverpoint of another covergroup does not take part (§19.6).
+    error_at(
+        concat!(
+            "module top; int x, y;\n",
+            "  covergroup cg1; p1: coverpoint x; endgroup\n",
+            "  covergroup cg2; p2: coverpoint y; xr: cross p1, p2; endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "p1, p2",
+        &["`p1` is neither a coverpoint of covergroup `cg2`"],
+    );
+    // Nor a name that is neither a coverpoint nor a variable.
+    error_at(
+        concat!(
+            "module top; int x;\n",
+            "  function f; return 1; endfunction\n",
+            "  covergroup cg; a: coverpoint x; xr: cross a, f; endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "f; endgroup",
+        &["`f` is a function; a cross of covergroup `cg` lists its coverpoints and variables (§19.6)"],
+    );
+}
+
+#[test]
+fn binsof_names_a_coverpoint_the_cross_lists_or_a_bin_of_one() {
+    let design = resolve(concat!(
+        "module top; logic [7:0] a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a { bins low[] = {[0:127]}; }\n",
+        "    coverpoint b { bins two[] = {[0:1]}; }\n",
+        "    X: cross a, b { bins c1 = binsof(a.low) || binsof(b); ignore_bins i = binsof(a); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let low = design
+        .symbol(coverage_item(&design, "a").unwrap())
+        .members
+        .map(|bins| design.symbols_of(bins)["low"])
+        .unwrap();
+    assert_eq!(target(&design, "a.low"), Target::Member(low));
+    let b = coverage_item(&design, "b").unwrap();
+    assert!(design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "b")
+        .any(|reference| reference.target == Some(Target::Symbol(b))));
+    error_at(
+        concat!(
+            "module top; logic [7:0] a, b;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a { bins low[] = {[0:127]}; }\n",
+            "    coverpoint b;\n",
+            "    X: cross a, b { bins c1 = binsof(a.nosuch) || binsof(b); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "nosuch",
+        &["`nosuch` is not a bin of coverpoint `a` of covergroup `cg` (a.nosuch)"],
+    );
+    error_at(
+        concat!(
+            "module top; logic [7:0] a, b, c;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a;\n",
+            "    coverpoint c;\n",
+            "    X: cross a, b { bins c1 = binsof(c); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "c);",
+        &[
+            "`c` is not a coverpoint cross `X` lists; `binsof` names a coverpoint of the cross, or a bin of one (c)",
+        ],
+    );
+}
+
+#[test]
+fn the_selection_of_a_bin_names_its_own_coverpoint_or_cross_only() {
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a;\n",
+        "    b2: coverpoint a { bins f[] = b2 with (item % 2 == 0); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "b2"),
+        Some(Target::Symbol(coverage_item(&design, "b2").unwrap()))
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a;\n",
+            "    b2: coverpoint a { bins f[] = b with (item % 2 == 0); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "b with",
+        &[
+            "`b` is not the coverpoint this bin is declared in; the selection of a bin of a coverpoint names that coverpoint only (§19.5.1.1)",
+        ],
+    );
+    // In a cross, the selection names the cross itself (§19.6.1.2).
+    let design = resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a;\n",
+        "    coverpoint b;\n",
+        "    X: cross a, b { bins one = X with (a + b < 4); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "X"),
+        Some(Target::Symbol(coverage_item(&design, "X").unwrap()))
+    );
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a;\n",
+            "    coverpoint b;\n",
+            "    Y: cross a, b;\n",
+            "    X: cross a, b { bins one = Y with (a + b < 4); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        6,
+        "Y with",
+        &[
+            "`Y` is not the cross this bin is declared in; the selection of a bin of a cross names that cross only (§19.6.1.2)",
+        ],
+    );
+}
+
+#[test]
+fn item_in_the_filter_of_a_coverpoint_bin_is_the_candidate_value() {
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a { bins m[] = {[0:255]} with (item % 3 == 0); }\n",
+        "    c: coverpoint a { bins n[] = {[0:255]} with (item % 2); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "item"), Target::Builtin);
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { bins m[] = {[0:255]} with (itm % 3 == 0); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "itm",
+        &["`itm` is not declared"],
+    );
+}
+
+#[test]
+fn a_coverage_option_is_read_at_its_level_specified_once_and_with_its_value() {
+    let design = resolve(concat!(
+        "module top; int a, w; string s;\n",
+        "  covergroup cg;\n",
+        "    option.comment = s;\n",
+        "    option.weight = w;\n",
+        "    type_option.strobe = 1;\n",
+        "    b: coverpoint a { option.auto_bin_max = 8; option.weight = 2; type_option.weight = 3; }\n",
+        "    X: cross a, b { option.cross_num_print_missing = 4; option.goal = 90; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(design.lookup(covergroup_scope(&design), "w").is_some());
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { option.name = \"b\"; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "name",
+        &["`option.name` is an option of a covergroup, not of a coverpoint (§19.7)"],
+    );
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a;\n",
+        "    X: cross a, b { option.auto_bin_max = 4; }\n",
+        "    b2: coverpoint a { type_option.strobe = 1; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].contains("`option.auto_bin_max` is an option of a covergroup or a coverpoint, not of a cross (§19.7)"),
+        "{}",
+        rendered[0]
+    );
+    assert!(
+        rendered[1].contains(
+            "`type_option.strobe` is an option of a covergroup, not of a coverpoint (§19.7)"
+        ),
+        "{}",
+        rendered[1]
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    option.foo = 1;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "foo",
+        &["`option.foo` names no coverage option; `option` has the members name, weight, goal, comment, at_least, auto_bin_max"],
+    );
+    // An option is specified once for one item (§19.7).
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    option.weight = 1;\n",
+            "    option.weight = 2;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "weight",
+        &["`option.weight` is specified twice for this covergroup; an option is specified once (§19.7)"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { option.goal = 1; option.goal = 2; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "goal = 2",
+        &["`option.goal` is specified twice for this coverpoint; an option is specified once (§19.7)"],
+    );
+}
+
+#[test]
+fn an_embedded_covergroup_declares_an_instance_variable_that_reads_the_class() {
+    let design = resolve(concat!(
+        "class xyz;\n",
+        "  bit [3:0] m_x;\n",
+        "  int m_y;\n",
+        "  bit m_z;\n",
+        "  covergroup cov1 @m_z;\n",
+        "    coverpoint m_x;\n",
+        "    cp_y: coverpoint this.m_y;\n",
+        "    option.comment = \"c\";\n",
+        "  endgroup\n",
+        "  function new(); cov1 = new; endfunction\n",
+        "endclass\n",
+        "module top; xyz o = new(); initial begin o.cov1.sample(); $display(o.cov1.m_x); end endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        declared(&design, element(&design, "xyz"), "cov1"),
+        SymbolKind::Var
+    );
+    let group = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Covergroup)
+        .unwrap();
+    assert_eq!(design.scopes()[group].parent, Some(body(&design, "xyz")));
+    for name in ["m_x", "m_z"] {
+        assert!(read_in(&design, group, name).is_some(), "{name}");
+    }
+    assert!(matches!(target(&design, "this.m_y"), Target::Symbol(_)));
+    assert_eq!(target(&design, "o.cov1.sample"), Target::Builtin);
+    assert!(matches!(target(&design, "o.cov1.m_x"), Target::Member(_)));
+}
+
+#[test]
+fn a_covergroup_variable_has_the_methods_of_a_covergroup() {
+    let design = resolve(concat!(
+        "module top; int a, r;\n",
+        "  covergroup cg(ref int a);\n",
+        "    option.per_instance = 1;\n",
+        "    b: coverpoint a;\n",
+        "  endgroup\n",
+        "  cg c = new(a);\n",
+        "  initial begin\n",
+        "    c.sample();\n",
+        "    c.set_inst_name(\"n\");\n",
+        "    c.start();\n",
+        "    c.stop();\n",
+        "    r = c.get_coverage();\n",
+        "    r = c.get_inst_coverage();\n",
+        "    r = c.b.get_inst_coverage();\n",
+        "    c.b.start();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for name in [
+        "c.sample",
+        "c.set_inst_name",
+        "c.start",
+        "c.stop",
+        "c.get_coverage",
+        "c.get_inst_coverage",
+        "c.b.get_inst_coverage",
+        "c.b.start",
+    ] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    // A method a covergroup does not have is reported.
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg; b: coverpoint a; endgroup\n",
+            "  cg c = new();\n",
+            "  initial c.b.sample();\n",
+            "endmodule\n",
+        ),
+        4,
+        "sample",
+        &["`b` is a coverpoint and has no member `sample` (c.b.sample)"],
+    );
+}
+
+#[test]
+fn a_formal_argument_of_a_covergroup_is_not_reached_by_a_hierarchical_name() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg(ref int r);\n",
+            "    cp: coverpoint r;\n",
+            "  endgroup\n",
+            "  cg c = new(a);\n",
+            "  initial $display(c.r);\n",
+            "endmodule\n",
+        ),
+        6,
+        "r);",
+        &["`c` is a variable and has no member `r` (c.r)"],
+    );
+}
+
+#[test]
+fn the_bins_of_a_coverpoint_are_declared_in_its_own_scope() {
+    let design = resolve(concat!(
+        "module top; int a, lo;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a { bins lo = {[0:3]}; bins hi[] = {[lo:9]}; ignore_bins ig = {7}; }\n",
+        "    c: coverpoint a { bins lo = {1}; }\n",
+        "  endgroup\n",
+        "  cg obj = new();\n",
+        "  initial $display(obj.b.hi);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let b = coverage_item(&design, "b").unwrap();
+    let bins = design.symbol(b).members.unwrap();
+    assert_eq!(design.scopes()[bins].kind, ScopeKind::Coverpoint);
+    let kinds: Vec<_> = design
+        .symbols_of(bins)
+        .values()
+        .map(|&symbol| design.symbol(symbol).kind.clone())
+        .collect();
+    assert!(kinds.iter().all(|kind| *kind == SymbolKind::Bin));
+    assert_eq!(design.symbols_of(bins).len(), 3);
+    assert!(
+        matches!(target(&design, "obj.b.hi"), Target::Member(symbol) if design.symbol(symbol).kind == SymbolKind::Bin)
+    );
+    // A bin name is not visible to an expression (§19.5.1.2).
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "lo").map(|t| match t {
+            Target::Symbol(symbol) => design.symbol(symbol).scope,
+            _ => usize::MAX,
+        }),
+        Some(body(&design, "top"))
+    );
+    // The same bin name in two coverpoints is two bins.
+    let c = coverage_item(&design, "c").unwrap();
+    assert_ne!(b, c);
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { bins lo = {[0:3]}; bins lo = {[4:9]}; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "lo = {[4:9]}",
+        &["`lo` is already declared in this scope as a bins; the first declaration is at 3:28"],
+    );
+}
+
+#[test]
+fn the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins() {
+    // The example of §19.6.1.2, with its `intersect` in parentheses left
+    // out, which the parser does not read yet.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic [0:7] a, b;\n",
+        "  parameter [0:7] mask = 8'h0f;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a\n",
+        "    {\n",
+        "      bins low[] = {[0:127]};\n",
+        "      bins high = {[128:255]};\n",
+        "    }\n",
+        "    coverpoint b\n",
+        "    {\n",
+        "      bins two[] = b with (item % 2 == 0);\n",
+        "      bins three[] = b with (item % 3 == 0);\n",
+        "    }\n",
+        "    X: cross a,b\n",
+        "    {\n",
+        "      bins apple = X with (a+b < 257) matches 127;\n",
+        "      bins cherry = binsof(b) intersect {[0:50]} && binsof(a.low) intersect {[0:50]} with (a==b);\n",
+        "      bins plum = binsof(b.two) with (b > 12)\n",
+        "               || binsof(a.low) with (a & b & mask);\n",
+        "    }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["a", "b", "X"] {
+        assert!(coverage_item(&design, name).is_some(), "{name}");
+    }
+    assert_eq!(
+        read_in(&design, group, "X"),
+        Some(Target::Symbol(coverage_item(&design, "X").unwrap()))
+    );
+    assert!(matches!(target(&design, "b.two"), Target::Member(_)));
+    assert!(matches!(target(&design, "mask"), Target::Symbol(_)));
+}
+
+#[test]
+fn the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints() {
+    // The examples of §19.3 and §19.5.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  bit [3:0] pixel_adr, pixel_offset, pixel_hue;\n",
+        "  enum { red, green, blue } color;\n",
+        "  logic clk;\n",
+        "  int c;\n",
+        "  covergroup g2 @(posedge clk);\n",
+        "    Hue: coverpoint pixel_hue;\n",
+        "    Offset: coverpoint pixel_offset;\n",
+        "    AxC: cross color, pixel_adr;\n",
+        "    all: cross color, Hue, Offset;\n",
+        "  endgroup\n",
+        "  covergroup cg (ref int x, ref int y, input int c);\n",
+        "    coverpoint x;\n",
+        "    b: coverpoint y;\n",
+        "    cx: coverpoint x;\n",
+        "    option.weight = c;\n",
+        "    bit [7:0] d: coverpoint y[31:24];\n",
+        "    e: coverpoint x { option.weight = 2; }\n",
+        "    cross x, y { option.weight = c; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for name in ["x", "y", "cx", "d", "e"] {
+        assert_eq!(
+            coverage_kind_in(&design, "cg", name),
+            SymbolKind::Coverpoint,
+            "{name}"
+        );
+    }
+    for name in ["Hue", "Offset", "AxC", "all", "color", "pixel_adr"] {
+        assert_eq!(
+            coverage_kind_in(&design, "g2", name),
+            if matches!(name, "AxC" | "all") {
+                SymbolKind::Cross
+            } else {
+                SymbolKind::Coverpoint
+            },
+            "{name}"
+        );
+    }
+}
+
+// ---- checkers (§17.2, §17.3)
+
+/// What the use of `name` written in `scope` resolved to.
+fn read_in(design: &Design, scope: usize, name: &str) -> Option<Target> {
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.scope == scope && reference.node.text() == name)
+        .unwrap_or_else(|| panic!("no reference to {name:?} in scope {scope}"))
+        .target
+}
+
+/// The scope of the body of the one checker of the design, wherever it is
+/// declared.
+fn checker_scope(design: &Design) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Checker)
+        .unwrap_or_else(|| panic!("no checker in the design"))
+}
+
+#[test]
+fn a_checker_is_a_scope_for_its_formals_and_what_its_body_declares() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); int v; initial begin : blk int w; w = a; end endchecker\n",
+        "module top(input logic x, y); c ck(x, y); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(design.scopes()[body(&design, "c")].kind, ScopeKind::Checker);
+    let checker = element(&design, "c");
+    for name in ["a", "b"] {
+        assert_eq!(
+            declared(&design, checker, name),
+            SymbolKind::Port {
+                direction: Direction::Input
+            }
+        );
+    }
+    assert_eq!(declared(&design, checker, "v"), SymbolKind::Var);
+    assert_eq!(declared(&design, checker, "blk"), SymbolKind::Scope);
+}
+
+#[test]
+fn a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in() {
+    let design = resolve(concat!(
+        "module top; int v = 1; checker c(logic a); int w; ",
+        "initial $display(a, v, w); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let checker = checker_scope(&design);
+    let top = body(&design, "top");
+    assert_eq!(
+        read_in(&design, checker, "a"),
+        Some(Target::Symbol(design.symbols_of(checker)["a"]))
+    );
+    assert_eq!(
+        read_in(&design, checker, "v"),
+        Some(Target::Symbol(design.symbols_of(top)["v"]))
+    );
+    assert_eq!(
+        read_in(&design, checker, "w"),
+        Some(Target::Symbol(design.symbols_of(checker)["w"]))
+    );
+    let design = resolve(concat!(
+        "module top; int v = 1; checker c(logic a); int v; ",
+        "initial $display(v); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let checker = checker_scope(&design);
+    assert_eq!(
+        read_in(&design, checker, "v"),
+        Some(Target::Symbol(design.symbols_of(checker)["v"]))
+    );
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker() {
+    one_error_at(
+        "checker c(logic a); wire w = a & nosuch; endchecker\nmodule top(input logic x); c ck(x); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+    let design = resolve(concat!(
+        "checker c(logic a); initial $display(v); int v; endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`v` is used before its declaration: the variable is declared at 1:46"],
+    );
+}
+
+#[test]
+fn a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it() {
+    let design = resolve(concat!(
+        "checker c(logic a, b, output bit f, g, input logic h); endchecker\n",
+        "module top(input logic x, y, z); c ck(.a(x), .b(x), .f(y), .g(y), .h(z)); endmodule\n",
+    ));
+    clean(&design);
+    let checker = element(&design, "c");
+    for (name, direction) in [
+        ("a", Direction::Input),
+        ("b", Direction::Input),
+        ("f", Direction::Output),
+        ("g", Direction::Output),
+        ("h", Direction::Input),
+    ] {
+        assert_eq!(
+            declared(&design, checker, name),
+            SymbolKind::Port { direction },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it() {
+    let design = resolve(concat!(
+        "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+        "checker c(pair_t p, q, r); pair_t s; wire [3:0] w = p.hi & q.lo & r.hi & s.hi; endchecker\n",
+        "module top(input logic [3:0] x); c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    for path in ["p.hi", "q.lo", "r.hi", "s.hi"] {
+        assert!(
+            matches!(target(&design, path), Target::Member(_)),
+            "{path} must resolve to a member"
+        );
+    }
+}
+
+#[test]
+fn the_default_of_a_checker_formal_is_read_in_the_checker() {
+    let design = resolve(concat!(
+        "checker c(logic a, logic en = 1'b1); wire w = a & en; endchecker\n",
+        "module top(input logic x); int q; c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    let design = resolve(concat!(
+        "checker c(logic a, logic en = q); wire w = a & en; endchecker\n",
+        "module top(input logic x); int q; c ck(x); endmodule\n",
+    ));
+    one_error(&design, &["`q` is not declared"]);
+}
+
+#[test]
+fn what_a_checker_declares_in_its_items_is_resolved() {
+    let design = resolve(concat!(
+        "checker c(logic a, event clock);\n",
+        "  default clocking @clock; endclocking\n",
+        "  function automatic logic f(logic x); return ~x; endfunction\n",
+        "  property p(logic sig); sig |-> f(sig); endproperty\n",
+        "  sequence s(logic x); x ##1 x; endsequence\n",
+        "  if (1) begin : g int k; initial k = 1; end\n",
+        "  for (genvar i = 0; i < 2; i++) begin : h int m; initial m = i; end\n",
+        "  a1: assert property (@clock a |-> f(a));\n",
+        "endchecker\n",
+        "module top(input logic x, clk); c ck(x, posedge clk); endmodule\n",
+    ));
+    clean(&design);
+    let checker = body(&design, "c");
+    let named = |name: &str, kind: ScopeKind| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| {
+                scope.parent == Some(checker)
+                    && scope.kind == kind
+                    && scope.name.as_deref() == Some(name)
+            })
+            .unwrap_or_else(|| panic!("no scope of kind {:?} named {name:?}", kind.as_str()))
+    };
+    let function = named("f", ScopeKind::Function);
+    let property = named("p", ScopeKind::Block);
+    let sequence = named("s", ScopeKind::Block);
+    let block = named("g", ScopeKind::GenerateBlock);
+    let loop_ = named("h", ScopeKind::GenerateLoop);
+    for (scope, name) in [
+        (function, "x"),
+        (property, "sig"),
+        (sequence, "x"),
+        (block, "k"),
+        (loop_, "i"),
+    ] {
+        assert_eq!(
+            read_in(&design, scope, name),
+            Some(Target::Symbol(design.symbols_of(scope)[name])),
+            "{name:?} in scope {scope}"
+        );
+    }
+    assert_eq!(
+        read_in(&design, checker, "clock"),
+        Some(Target::Symbol(design.symbols_of(checker)["clock"]))
+    );
+}
+
+#[test]
+fn a_checker_instance_connects_its_formals_as_a_module_instance_does() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.b(y), .a(x)); endmodule\n",
+    ));
+    clean(&design);
+    let checker = body(&design, "c");
+    for formal in ["a", "b"] {
+        let Target::Symbol(symbol) = target(&design, formal) else {
+            panic!(".{formal} must bind the formal {formal}");
+        };
+        assert_eq!(symbol, design.symbols_of(checker)[formal]);
+    }
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(y, x); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_checker_connection_to_a_formal_the_checker_does_not_declare_is_reported() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), .nosuch(y)); endmodule\n",
+    ));
+    one_error(&design, &["port `nosuch` is not declared by `c`"]);
+}
+
+#[test]
+fn an_ordered_checker_connection_past_the_last_formal_is_reported() {
+    one_error_at(
+        "checker c(logic a, b); endchecker\nmodule top(input logic x, y); c ck(x, y, x); endmodule\n",
+        2,
+        "x);",
+        &["`c` declares 2 ports; ordered connection 3 (`x`) has no port".to_owned()],
+    );
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    one_error_at(
+        "checker c; int v; endchecker\nmodule top(input logic x, y); c ck(x); endmodule\n",
+        2,
+        "x);",
+        &["`c` declares no ports; ordered connection 1 (`x`) has no port".to_owned()],
+    );
+}
+
+#[test]
+fn positional_and_named_checker_connections_are_not_mixed() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), y); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["positional and named port connections shall not be mixed in one instantiation of `c`"],
+    );
+}
+
+#[test]
+fn a_checker_formal_connected_more_than_once_is_reported() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), .a(y)); endmodule\n",
+    ));
+    one_error(&design, &["port `a` is connected more than once"]);
+}
+
+#[test]
+fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic a, b); c ck(.a, .b), ck2(.*); endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let checker = body(&design, "c");
+    for name in ["a", "b"] {
+        // `.a` binds the formal `a` and reads `a` in `top` (§23.3.2.3).
+        let bound: Vec<Option<Target>> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .map(|reference| reference.target)
+            .collect();
+        assert!(bound.contains(&Some(Target::Symbol(design.symbols_of(checker)[name]))));
+        assert!(bound.contains(&Some(Target::Symbol(design.symbols_of(top)[name]))));
+    }
+    let wildcard: Vec<Option<Target>> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(wildcard.len(), 2);
+    for name in ["a", "b"] {
+        assert!(
+            wildcard.contains(&Some(Target::Symbol(design.symbols_of(top)[name]))),
+            "`.*` must read {name} in `top`"
+        );
+    }
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x); c ck(.*); endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    for name in ["a", "b"] {
+        assert!(
+            rendered.iter().any(|line| line.contains(&format!(
+                "`.*` finds no `{name}` in scope for the port of `c`"
+            ))),
+            "{}",
+            rendered.join("\n")
+        );
+    }
+}
+
+#[test]
+fn a_checker_is_named_through_its_package() {
+    let design = resolve(concat!(
+        "package p; checker c(logic a); endchecker endpackage\n",
+        "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
+        "import p::*; c ck3(x); endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(named) = target(&design, "p::c") else {
+        panic!("`p::c` must resolve");
+    };
+    let SymbolKind::Element(checker) = design.symbol(named).kind else {
+        panic!("`p::c` must name a design element");
+    };
+    assert_eq!(design.element_by_id(checker).kind, ElementKind::Checker);
+    for name in ["ck", "ck2", "ck3"] {
+        assert_eq!(
+            declared(&design, element(&design, "top"), name),
+            SymbolKind::CheckerInstance { target: checker },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_checker_may_be_declared_in_a_module_a_package_or_a_checker() {
+    let design = resolve(concat!(
+        "checker inner(logic a); endchecker\n",
+        "checker outer(logic b); inner i(b); endchecker\n",
+        "module top(input logic x, y); checker helper(logic c); endchecker ",
+        "helper l(x); outer o(y); endmodule\n",
+    ));
+    clean(&design);
+    let inner = element(&design, "inner");
+    assert_eq!(
+        declared(&design, element(&design, "outer"), "i"),
+        SymbolKind::CheckerInstance { target: inner }
+    );
+    let SymbolKind::Element(helper) = declared(&design, element(&design, "top"), "helper") else {
+        panic!("`helper` must be declared in `top`");
+    };
+    assert_eq!(design.element_by_id(helper).kind, ElementKind::Checker);
+    assert_eq!(
+        design.scopes()[design.element_by_id(helper).scope].parent,
+        Some(body(&design, "top"))
+    );
+    assert_eq!(
+        declared(&design, element(&design, "top"), "l"),
+        SymbolKind::CheckerInstance { target: helper }
+    );
+    let design = resolve(concat!(
+        "package p; checker c(logic a); endchecker endpackage\n",
+        "module top(input logic x); import p::*; c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    let package = body(&design, "p");
+    let SymbolKind::Element(packaged) = design.symbol(design.symbols_of(package)["c"]).kind else {
+        panic!("`c` must be declared in `p`");
+    };
+    assert_eq!(design.element_by_id(packaged).kind, ElementKind::Checker);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "ck"),
+        SymbolKind::CheckerInstance { target: packaged }
+    );
+}
+
+#[test]
+fn a_hierarchical_name_does_not_reach_into_a_checker() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); int v; endchecker\n",
+        "module top(input logic x, y); c ck(x, y); initial $display(ck.v, c.v); endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(rendered[0].contains(
+        "`ck` is an instance of checker `c`; a hierarchical name does not reach into a checker (ck.v)"
+    ));
+    assert!(rendered[1]
+        .contains("`c` is a checker; a hierarchical name does not reach into a checker (c.v)"));
+}
+
+#[test]
+fn a_module_is_not_instantiated_in_a_checker() {
+    let design = resolve(concat!(
+        "module child; endmodule\n",
+        "checker c(logic a); child u(); endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`child` is a module; a module, an interface or a program shall not be instantiated in a checker"],
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_checker_is_searched_from_the_scope_it_is_declared_in() {
+    let design = resolve(concat!(
+        "checker c(logic a); initial $display(u.q); endchecker\n",
+        "module leaf; int q; endmodule\n",
+        "module top; leaf u(); c ck(1); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`u` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (u.q)"],
+    );
+    let design = resolve(concat!(
+        "module leaf; int q; endmodule\n",
+        "module top; leaf u(); checker c(logic a); initial $display(u.q); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let leaf = body(&design, "leaf");
+    assert_eq!(
+        target(&design, "u.q"),
+        Target::Symbol(design.symbols_of(leaf)["q"])
+    );
+}
+
+#[test]
+fn a_checker_instantiation_naming_no_checker_is_reported() {
+    let design = resolve("module top(input logic x); int v; nosuch ck(x); v ck2(x); endmodule\n");
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("unknown module type `nosuch`")));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("unknown module type `v`")));
+}
+
+#[test]
+fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
+    let design = resolve(concat!(
+        "module top(input logic x, clk);\n",
+        "  sequence s(logic y); y ##1 y; endsequence\n",
+        "  property p(logic sig); sig |-> sig; endproperty\n",
+        "  let is_high(logic v) = v == 1'b1;\n",
+        "  a1: assert property (@(posedge clk) p(x));\n",
+        "  always_comb if (is_high(x[0])) top.x = 1'b0;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let scope_of = |name: &str| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| scope.parent == Some(top) && scope.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no scope named {name:?}"))
+    };
+    for (name, formal) in [("s", "y"), ("p", "sig"), ("is_high", "v")] {
+        let scope = scope_of(name);
+        assert_eq!(
+            read_in(&design, scope, formal),
+            Some(Target::Symbol(design.symbols_of(scope)[formal])),
+            "{formal:?} must be read in {name:?}"
+        );
+    }
+    // Each `y` of the sequence is read once, in the sequence, and not again
+    // in the module.
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "y")
+        .map(|reference| reference.scope)
+        .collect();
+    assert_eq!(reads, vec![scope_of("s"); 2]);
+}
+
+// ---- the other language
+
+#[test]
+fn verilog_2005_is_read_with_its_own_keywords() {
+    let design = Design::resolve(vec![SourceFile::verilog2005(
+        "t.v",
+        "module top; reg logic; always @(posedge clk) logic = 1'b1; endmodule",
+    )]);
+    one_error(&design, &["t.v:1:41: error: `clk` is not declared"]);
+}
+
+#[test]
+fn a_scope_of_each_kind_is_built() {
+    let design = resolve(
+        "package p; endpackage interface i; endinterface module top; task t; begin : b end endtask initial begin end for (int i = 0; i < 2; i++) begin end if (1) begin : g end for (genvar k = 0; k < 2; k++) begin : l end endmodule",
+    );
+    let kinds: Vec<ScopeKind> = design.scopes().iter().map(|scope| scope.kind).collect();
+    for kind in [
+        ScopeKind::Unit,
+        ScopeKind::Package,
+        ScopeKind::Interface,
+        ScopeKind::Module,
+        ScopeKind::Task,
+        ScopeKind::Block,
+        ScopeKind::GenerateBlock,
+        ScopeKind::GenerateLoop,
+    ] {
+        assert!(
+            kinds.contains(&kind),
+            "no scope of kind {:?}",
+            kind.as_str()
+        );
+    }
+    assert_eq!(
+        design.element_by_id(element(&design, "top")).scopes.len(),
+        7
+    );
+}
+
+#[test]
+fn a_bad_modport_allows_resolution_to_continue() {
+    let design = resolve("interface bus; wire a; endinterface module top(bus.bad p); wire ok; initial $display(p.a, ok); endmodule");
+    one_error(&design, &["interface `bus` has no modport `bad`"]);
+    assert_eq!(reference(&design, "p.a").target, None);
+    assert!(matches!(target(&design, "ok"), Target::Symbol(_)));
+}
+
+#[test]
+fn select_expressions_resolve_in_the_referencing_scope() {
+    let design = resolve("module leaf; logic [7:0] a; int idx; endmodule module top; leaf u(); int idx; initial $display(u.a[idx], u.a[missing]); endmodule");
+    one_error(&design, &["`missing` is not declared"]);
+    assert_eq!(
+        target(&design, "idx"),
+        Target::Symbol(design.symbols_of(body(&design, "top"))["idx"])
+    );
+    assert_eq!(reference(&design, "missing").target, None);
+}
+
+#[test]
+fn a_module_definition_and_its_instance_may_share_a_name() {
+    let design = resolve("module leaf; wire sig; endmodule module top; leaf leaf(); initial $display(leaf.sig); endmodule");
+    clean(&design);
+    assert_eq!(
+        reference(&design, "leaf.sig").instance,
+        Some(top_and_child(&design).1)
+    );
+}
+
+#[test]
+fn a_definition_name_only_reaches_an_enclosing_or_top_instance() {
+    let design = resolve("module leaf; wire sig; initial $display(leaf.sig); endmodule module top; leaf u(); initial $display(u.sig, leaf.sig); endmodule");
+    one_error(&design, &["`leaf` is not declared", "leaf.sig"]);
+    assert_eq!(
+        reference(&design, "u.sig").instance,
+        Some(top_and_child(&design).1)
+    );
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "leaf.sig" && r.target.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn explicit_imports_retain_the_original_declaration() {
+    let design = resolve("package a; typedef struct packed { logic s; } word_t; endpackage package b; import a::word_t; export a::word_t; endpackage module top; import a::word_t; import b::word_t; word_t x; initial $display(x.s); endmodule");
+    clean(&design);
+    let original = design.symbols_of(body(&design, "a"))["word_t"];
+    assert_eq!(target(&design, "word_t"), Target::Symbol(original));
+    assert!(matches!(target(&design, "x.s"), Target::Member(_)));
+}
+
+#[test]
+fn distinct_explicit_imports_collide() {
+    let design = resolve("package a; parameter N=1; endpackage package b; parameter N=2; endpackage module top; import a::N; import b::N; endmodule");
+    one_error(&design, &["`N`", "different declarations"]);
+}
+
+#[test]
+fn an_explicit_import_is_private_until_exported() {
+    let design = resolve("package p; parameter V=1; endpackage package q; import p::V; endpackage module top; initial $display(q::V); endmodule");
+    one_error(&design, &["`V` is not exported by package `q`"]);
+}
+
+#[test]
+fn ansi_data_ports_inherit_the_direction_and_type() {
+    let design = resolve("package p; typedef struct packed {logic [3:0] s;} word_t; endpackage module top import p::*; (word_t a, b, output logic [3:0] c, d); initial $display(a.s, b.s); endmodule");
+    clean(&design);
+    for (name, direction) in [
+        ("a", iapyx::names::Direction::Inout),
+        ("b", iapyx::names::Direction::Inout),
+        ("c", iapyx::names::Direction::Output),
+        ("d", iapyx::names::Direction::Output),
+    ] {
+        assert_eq!(
+            declared(&design, element(&design, "top"), name),
+            SymbolKind::Port { direction }
+        );
+    }
+    assert_eq!(target(&design, "a.s"), target(&design, "b.s"));
+}
+
+#[test]
+fn continuation_ports_inherit_the_interface_and_modport() {
+    let design = resolve("interface bus; logic s, hidden; modport reader(input s); endinterface module leaf(bus.reader p, q); initial $display(q.s, q.hidden); endmodule");
+    one_error(&design, &["`hidden` is not declared in modport `reader`"]);
+    assert_eq!(
+        target(&design, "q.s"),
+        Target::Symbol(design.symbols_of(body(&design, "bus"))["s"])
+    );
+}
+
+#[test]
+fn conditional_alternatives_can_share_a_label() {
+    let design = resolve("module top #(parameter A=1); if(A) begin : impl wire s; wire x=s; end else begin : impl wire s; wire y=s; end endmodule");
+    clean(&design);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "s")
+        .map(|r| r.target.unwrap())
+        .collect();
+    assert_eq!(targets.len(), 2);
+    assert_ne!(targets[0], targets[1]);
+
+    let design = resolve(
+        "module top; if(1) begin : impl wire s; end if(1) begin : impl wire t; end endmodule",
+    );
+    one_error(&design, &["`impl` is already declared"]);
+}
+
+#[test]
+fn descending_through_a_loop_generate_requires_its_index() {
+    let design = resolve("module leaf; wire s; endmodule module top; for (genvar i=0;i<2;i++) begin : blk leaf u(); end initial $display(blk.u.s, blk[0].u.s); endmodule");
+    one_error(&design, &["`blk`", "index", "blk.u.s"]);
+    assert!(matches!(target(&design, "blk[0].u.s"), Target::Symbol(_)));
+}
+
+#[test]
+fn unit_qualification_bypasses_a_shadowing_declaration() {
+    let design = resolve(
+        "parameter W=1; module top; parameter W=2; initial $display($unit::W, W); endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "$unit::W"),
+        Target::Symbol(design.symbols_of(design.unit())["W"])
+    );
+    assert_ne!(target(&design, "W"), target(&design, "$unit::W"));
+}
+
+#[test]
+fn unit_declarations_keep_their_source_file_and_range() {
+    let second = "\n\n\n\nint x;\nint x;\n";
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; endmodule"),
+        SourceFile::systemverilog("b.sv", second),
+    ]);
+    one_error(&design, &["b.sv:6:5", "first declaration is at 5:5"]);
+    let (start, end) = design.diagnostics()[0].range.as_usize();
+    assert_eq!(&second[start..end], "x");
+    assert_eq!(design.symbol(design.symbols_of(design.unit())["x"]).file, 1);
+}
+
+#[test]
+fn a_unit_value_and_a_module_definition_can_share_a_name() {
+    let design = resolve("int leaf; module leaf; wire sig; endmodule module top; leaf u(); initial $display(u.sig, $unit::leaf); endmodule");
+    clean(&design);
+    assert_eq!(
+        target(&design, "u.sig"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["sig"])
+    );
+    assert_eq!(
+        target(&design, "$unit::leaf"),
+        Target::Symbol(design.symbols_of(design.unit())["leaf"])
+    );
+}
+
+#[test]
+fn a_named_export_imports_its_candidate_and_retains_its_origin() {
+    let design = resolve("package p; parameter V=1; endpackage package q; import p::*; export p::V; endpackage package r; export *::*; import q::V; endpackage module top; import r::V; initial $display(V, r::V); endmodule");
+    clean(&design);
+    let v = Target::Symbol(design.symbols_of(body(&design, "p"))["V"]);
+    assert_eq!(target(&design, "V"), v);
+    assert_eq!(target(&design, "r::V"), v);
+    let design = resolve("package p; parameter V=1; endpackage package q; export p::V; endpackage");
+    one_error(&design, &["cannot export `p::V`"]);
+}
+
+#[test]
+fn shared_labels_resolve_inside_each_conditional_branch() {
+    let design = resolve("module top #(parameter A=1); if (A) begin : impl wire s; wire x=impl.s; end else case(A) 1: begin : impl wire s; wire y=impl.s; end default: begin : impl wire s; wire z=impl.s; end endcase initial $display(impl.s); endmodule");
+    one_error(
+        &design,
+        &["active generate block `impl` requires elaboration"],
+    );
+    let mut symbols = std::collections::BTreeSet::new();
+    for reference in design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "impl.s")
+    {
+        if let Some(Target::Symbol(id)) = reference.target {
+            assert_eq!(design.symbol(id).scope, reference.scope);
+            symbols.insert(id);
+        }
+    }
+    assert_eq!(symbols.len(), 3);
+}
+
+#[test]
+fn instance_arrays_and_interface_port_arrays_require_an_index() {
+    let design = resolve(concat!(
+        "module leaf; wire s; endmodule\n",
+        "interface bus; logic s; modport reader(input s); endinterface\n",
+        "module reader(bus.reader p[1:0]); initial $display(p.s, p[0].s); endmodule\n",
+        "module top; leaf u[1:0](); bus b[1:0](); reader r(b);\n",
+        "initial $display(u.s, u[0].s, b.s, b[0].s, r.p.s, r.p[0].s); endmodule",
+    ));
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 4, "{}", design.render());
+    for (path, selected, owner) in [
+        ("p.s", "p[0].s", "bus"),
+        ("u.s", "u[0].s", "leaf"),
+        ("b.s", "b[0].s", "bus"),
+        ("r.p.s", "r.p[0].s", "bus"),
+    ] {
+        assert!(diagnostics.iter().any(|message| {
+            message.contains("requires an index") && message.ends_with(&format!("({path})"))
+        }));
+        assert_eq!(reference(&design, path).target, None);
+        assert_eq!(
+            target(&design, selected),
+            Target::Symbol(design.symbols_of(body(&design, owner))["s"]),
+        );
+    }
+}
+
+#[test]
+fn dotted_package_paths_cannot_expose_private_imports() {
+    let design = resolve(concat!(
+        "package p; parameter V=1; endpackage\n",
+        "package q; import p::V; parameter W=2; endpackage\n",
+        "module top; initial $display(q.V, q::W); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`q` is a package", "q.V"]);
+    assert_eq!(reference(&design, "q.V").target, None);
+    assert_eq!(
+        target(&design, "q::W"),
+        Target::Symbol(design.symbols_of(body(&design, "q"))["W"]),
+    );
+}
+
+#[test]
+fn a_single_item_generate_loop_has_its_own_genvar_and_body_scope() {
+    let design = resolve(concat!(
+        "module leaf #(parameter V=0) (); endmodule\n",
+        "module top; for (genvar i=0; i<2; ++i) leaf #(.V(i)) u();\n",
+        "initial $display(i); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`i` is not declared"]);
+    let top = body(&design, "top");
+    let loop_scope = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+        .unwrap();
+    let genvar = design.symbols_of(loop_scope)["i"];
+    assert_eq!(design.symbol(genvar).kind, SymbolKind::Genvar);
+    assert!(design.lookup(top, "u").is_none());
+    let (_, child) = top_and_child(&design);
+    assert_eq!(design.instance(child).scope, loop_scope);
+    let bindings: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "i" && reference.scope == loop_scope)
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(bindings, vec![Some(Target::Symbol(genvar)); 4]);
+}
+
+#[test]
+fn qualified_types_and_alias_chains_keep_the_original_members() {
+    let design = resolve(concat!(
+        "package p; typedef struct packed {logic flag;} rec_t; ",
+        "typedef rec_t pkg_alias_t; endpackage\n",
+        "module top; typedef p::pkg_alias_t alias_t; typedef alias_t alias2_t; ",
+        "p::rec_t direct; alias2_t via_alias; ",
+        "wire a=direct.flag; wire b=via_alias.flag; endmodule",
+    ));
+    clean(&design);
+    let original = design.symbols_of(body(&design, "p"))["rec_t"];
+    let members = design.symbol(original).members.unwrap();
+    let field = design.symbols_of(members)["flag"];
+    assert_eq!(target(&design, "p::rec_t"), Target::Symbol(original));
+    assert_eq!(target(&design, "direct.flag"), Target::Member(field));
+    assert_eq!(target(&design, "via_alias.flag"), Target::Member(field));
+}
+
+#[test]
+fn modport_aliases_bind_in_the_modport_and_the_backing_expression_binds_in_the_interface() {
+    let design = resolve(concat!(
+        "interface bus; logic s, v; modport m(input .v(s)); modport n(input v); endinterface\n",
+        "module leaf(bus.m bus, bus.n other); initial $display(bus.v, other.v, bus.s); endmodule",
+    ));
+    one_error(&design, &["`s` is not declared in modport `m`", "bus.s"]);
+    let body = body(&design, "bus");
+    assert_eq!(
+        target(&design, "s"),
+        Target::Symbol(design.symbols_of(body)["s"])
+    );
+    assert_eq!(
+        target(&design, "other.v"),
+        Target::Symbol(design.symbols_of(body)["v"])
+    );
+    let Target::Symbol(alias) = target(&design, "bus.v") else {
+        panic!("expected a modport alias");
+    };
+    assert_eq!(design.symbol(alias).name, "v");
+    assert_eq!(design.symbol(alias).node.text(), ".v(s)");
+}
+
+#[test]
+fn an_interface_type_and_its_port_can_share_a_name() {
+    let design = resolve(concat!(
+        "interface bus; logic s; modport m(input s); endinterface\n",
+        "module leaf(bus.m bus); wire a=bus.s; endmodule\n",
+        "module plain(bus bus); wire a=bus.s; endmodule",
+    ));
+    clean(&design);
+    let signal = Target::Symbol(design.symbols_of(body(&design, "bus"))["s"]);
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "bus.s")
+            .map(|r| r.target)
+            .collect::<Vec<_>>(),
+        vec![Some(signal), Some(signal)],
+    );
+}
+
+#[test]
+fn package_enum_literals_are_importable_with_their_declaration_identity() {
+    let design = resolve(concat!(
+        "package p; typedef enum {IDLE, BUSY} state_t; endpackage\n",
+        "module top; import p::*; state_t s; initial s=IDLE; ",
+        "initial s=p::BUSY; endmodule",
+    ));
+    clean(&design);
+    let package = design.symbols_of(body(&design, "p"));
+    assert_eq!(target(&design, "IDLE"), Target::Symbol(package["IDLE"]));
+    assert_eq!(target(&design, "p::BUSY"), Target::Symbol(package["BUSY"]));
+}
+
+#[test]
+fn an_unknown_array_method_is_diagnosed_at_the_member() {
+    let design = resolve("module top; int a[2]; initial a.nonexistent(); endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:1:33:",
+            "`a` is a variable and has no member `nonexistent`",
+        ],
+    );
+    assert_eq!(reference(&design, "a.nonexistent").target, None);
+}
+
+#[test]
+fn static_subprogram_locals_are_reachable_only_through_their_scopes() {
+    let design = resolve(concat!(
+        "module top; function int f(); int local_v; return local_v; endfunction\n",
+        "task static t(); int val; endtask\n",
+        "initial $display(f.local_v, top.t.val, local_v); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`local_v` is not declared"]);
+    for (path, name, local) in [("f.local_v", "f", "local_v"), ("top.t.val", "t", "val")] {
+        let subprogram = design
+            .scopes()
+            .iter()
+            .find(|scope| scope.name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(
+            target(&design, path),
+            Target::Symbol(subprogram.symbols[local])
+        );
+    }
+}
+
+#[test]
+fn an_automatic_subprogram_local_cannot_be_reached_hierarchically() {
+    let design = resolve(concat!(
+        "module automatic top; function int f(); int local_v; return local_v; endfunction\n",
+        "initial $display(f.local_v); endmodule",
+    ));
+    one_error(&design, &["t.sv:2:", "automatic local", "f.local_v"]);
+    assert_eq!(reference(&design, "f.local_v").target, None);
+}
+
+#[test]
+fn a_subprogram_local_can_override_the_default_lifetime() {
+    let design = resolve(concat!(
+        "module top; function automatic int f(); static int kept; return kept; endfunction\n",
+        "task static t(); automatic int temporary; endtask\n",
+        "initial $display(f.kept, t.temporary); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "automatic local", "t.temporary"]);
+    assert!(matches!(target(&design, "f.kept"), Target::Symbol(_)));
+    assert_eq!(reference(&design, "t.temporary").target, None);
+}
+
+#[test]
+fn a_non_ansi_output_can_have_a_separate_net_or_variable_declaration() {
+    for declaration in ["output y; wire y;", "reg y; output y;"] {
+        let source = format!("module top(y); {declaration} endmodule");
+        let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", &source)]);
+        clean(&design);
+        let port = design.symbols_of(body(&design, "top"))["y"];
+        assert!(matches!(design.symbol(port).kind, SymbolKind::Port { .. }));
+        assert_eq!(target(&design, "y"), Target::Symbol(port));
+    }
+
+    let design = resolve("module top(y); output y; wire y; wire y; endmodule");
+    one_error(&design, &["`y` is already declared in this scope"]);
+    let design = resolve("module top(output y); wire y; endmodule");
+    one_error(&design, &["`y` is already declared in this scope"]);
+}
+
+#[test]
+fn an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue() {
+    let source = concat!(
+        "`default_nettype wire\n",
+        "module top(output y);\n",
+        "assign x=1'b0;\n",
+        "assign y=x;\n",
+        "endmodule",
+    );
+    let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", source)]);
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    assert!(diagnostics[0].starts_with("legacy.v:3:8: error:"));
+    assert!(diagnostics[0].contains("implicit nets in continuous assignments"));
+    assert!(diagnostics[1].starts_with("legacy.v:4:10: error:"));
+    assert_eq!(reference(&design, "x").target, None);
+}
+
+#[test]
+fn an_enum_range_reports_that_it_requires_constant_evaluation() {
+    let design = resolve("module top; typedef enum { BUSY[3] } state_t; endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:1:",
+            "range of enum literal `BUSY` requires constant evaluation",
+        ],
+    );
+    assert!(design.lookup(body(&design, "top"), "BUSY").is_none());
+}
+
+#[test]
+fn nets_arguments_and_parameters_keep_their_declared_aggregate_type() {
+    let design = resolve(concat!(
+        "package pkg; typedef struct packed { logic flag; } rec_t; endpackage\n",
+        "module top #(parameter pkg::rec_t H=1, J=1, parameter int N=1);\n",
+        "import pkg::*; wire rec_t w, v; localparam rec_t R=1, S=1;\n",
+        "function logic f(input rec_t a, b); return a.flag | b.flag; endfunction\n",
+        "task t(input pkg::rec_t c); $display(c.flag); endtask\n",
+        "wire y=w.flag | v.flag | R.flag | S.flag | H.flag | J.flag; endmodule",
+    ));
+    clean(&design);
+    let ty = design.symbols_of(body(&design, "pkg"))["rec_t"];
+    let flag = design.symbols_of(design.symbol(ty).members.unwrap())["flag"];
+    for value in ["w", "v", "R", "S", "H", "J", "a", "b", "c"] {
+        assert_eq!(
+            target(&design, &format!("{value}.flag")),
+            Target::Member(flag)
+        );
+    }
+    assert!(design
+        .symbol(design.symbols_of(body(&design, "top"))["N"])
+        .members
+        .is_none());
+}
+
+#[test]
+fn lexical_class_lookup_checks_base_classes_before_enclosing_scopes() {
+    let design = resolve(concat!(
+        "module top; int a; class base; int a, b, c; endclass\n",
+        "class mid extends base; endclass class derived extends mid;\n",
+        "int c; function int f(); return a + b + c; endfunction endclass endmodule",
+    ));
+    clean(&design);
+    let top = design.symbols_of(body(&design, "top"));
+    let members = |name: &str| design.symbols_of(design.symbol(top[name]).members.unwrap());
+    for field in ["a", "b", "c"] {
+        let symbol = if field == "c" {
+            members("derived")[field]
+        } else {
+            members("base")[field]
+        };
+        let reference = reference(&design, field);
+        assert_eq!(reference.target, Some(Target::Symbol(symbol)));
+        assert_eq!(design.lookup(reference.scope, field), Some(symbol));
+    }
+}
+
+// A method of a class is a task or a function, which may be referenced
+// before its declaration (IEEE 1800 §13.7, §23.8.1), in the class body.
+
+#[test]
+fn a_class_method_is_found_before_its_declaration_in_the_class_body() {
+    let design = resolve(concat!(
+        "class C; int w;\n",
+        "  function void a(); b(); this.b(); endfunction\n",
+        "  function void c(int p = q()); endfunction\n",
+        "  function void b(); endfunction function int q(); return 1; endfunction\n",
+        "endclass\n",
+        "module top; C c; initial c.a(); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (name, method) in [("b", "b"), ("this.b", "b"), ("q", "q")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(class[method]),
+            "{name}"
+        );
+    }
+}
+
+// "An out-of-block method declaration shall be able to access all
+// declarations of the class in which the corresponding prototype is
+// declared"; it "shall be declared in the same scope as the class
+// declaration and shall follow the class declaration", shall match the
+// prototype, and "It shall be an error if more than one out-of-block
+// declaration is provided for a particular extern method" (IEEE 1800
+// §8.24).
+
+#[test]
+fn a_method_declared_outside_its_class_is_read_in_the_class() {
+    let design = resolve(concat!(
+        "parameter W = 4;\n",
+        "class C;\n",
+        "  local int q = W;\n",
+        "  extern function int m(int i, int j = 2);\n",
+        "  int later;\n",
+        "endclass\n",
+        "function int C::m(int i, int j = 2);\n",
+        "  int k = 1;\n",
+        "  return i + j + k + q + later + W;\n",
+        "endfunction\n",
+        "module top; C c; int z = c.m(1); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    let scope = design.symbol(class["m"]).members.unwrap();
+    let body = design.symbols_of(scope);
+    for (name, declared) in [
+        ("q", class["q"]),
+        ("later", class["later"]),
+        ("i", body["i"]),
+        ("j", body["j"]),
+        ("k", body["k"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    assert_eq!(
+        nth_reference(&design, "W", 1),
+        Some(Target::Symbol(design.symbols_of(design.unit())["W"]))
+    );
+    // The name of the class is a reference to the class.
+    assert_eq!(
+        reference(&design, "C::m").target,
+        Some(Target::Symbol(design.lookup(design.unit(), "C").unwrap()))
+    );
+    // A task, a method of a nested scope of the body, and a static method
+    // called through its class.
+    let design = resolve(concat!(
+        "class C; extern task t(int i); extern static function int f(int p); endclass\n",
+        "task C::t(int i); begin : b int q = i; end endtask\n",
+        "function int C::f(int p); return p * 2; endfunction\n",
+        "module top; initial begin C c = new; c.t(1); $display(C::f(3)); end endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "c.t"), Target::Member(_)));
+}
+
+#[test]
+fn an_external_method_resolves_locals_and_reports_errors_in_its_definition_file() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "class.sv",
+            "class C; extern function int f(int arg); endclass",
+        ),
+        SourceFile::systemverilog(
+            "body.sv",
+            concat!(
+                "function int C::f(int arg);\n",
+                "  int value = arg;\n",
+                "  return value + missing;\n",
+                "endfunction"
+            ),
+        ),
+    ]);
+    one_error(&design, &["body.sv:3:18:", "`missing` is not declared"]);
+    let method = design.symbols_of(body(&design, "C"))["f"];
+    let locals = design.symbols_of(design.symbol(method).members.unwrap());
+    for name in ["arg", "value"] {
+        let reference = reference(&design, name);
+        assert_eq!(reference.file, 1);
+        assert_eq!(reference.target, Some(Target::Symbol(locals[name])));
+    }
+}
+
+/// The class a class declares as a member, `class D` in `class C`.
+fn nested_class(design: &Design, class: usize, name: &str) -> usize {
+    let symbol = design.symbols_of(class)[name];
+    match design.symbol(symbol).kind.clone() {
+        SymbolKind::Element(element) => element,
+        kind => panic!("{name:?} is {}, not a class", kind.as_str()),
+    }
+}
+
+// A nested class is a member of the outer class and is named through it
+// outside the outer class, `C::D` (IEEE 1800 §8.23).
+#[test]
+fn a_nested_class_is_a_member_of_its_outer_class() {
+    let design = resolve(concat!(
+        "class C;\n",
+        "  int q;\n",
+        "  class D;\n",
+        "    int r;\n",
+        "  endclass\n",
+        "endclass\n",
+        "class E extends C::D; int s; endclass\n",
+        "module top;\n",
+        "  C::D d;\n",
+        "  E e;\n",
+        "  initial $display(d.r, e.r, e.s);\n",
+        "endmodule",
+    ));
+    clean(&design);
+    let class = body(&design, "C");
+    let d = nested_class(&design, class, "D");
+    assert_eq!(design.element_by_id(d).name, "D");
+    assert_eq!(
+        design.scopes()[design.element_by_id(d).scope].parent,
+        Some(class)
+    );
+    assert_eq!(
+        design.scopes()[design.element_by_id(d).scope]
+            .name
+            .as_deref(),
+        Some("D")
+    );
+    assert_eq!(
+        target(&design, "C::D"),
+        Target::Symbol(design.symbols_of(class)["D"])
+    );
+    assert_eq!(design.element_by_id(element(&design, "E")).base, Some(d));
+    let d_members = design.symbols_of(design.element_by_id(d).scope);
+    let e_members = design.symbols_of(design.element_by_id(element(&design, "E")).scope);
+    for (name, members, declared) in [
+        ("d.r", &d_members, "r"),
+        ("e.r", &d_members, "r"),
+        ("e.s", &e_members, "s"),
+    ] {
+        assert_eq!(
+            target(&design, name),
+            Target::Member(members[declared]),
+            "{name}"
+        );
+    }
+    // Inside the outer class the nested class has its simple name, and
+    // outside it a class the outer class does not declare is reported.
+    clean(&resolve(concat!(
+        "class C; class D; int r; endclass D d; endclass\n",
+        "module top; C::D d; initial $display(d.r); endmodule",
+    )));
+    one_error_at(
+        concat!(
+            "class C; class D; endclass endclass\n",
+            "module top; C::D d; initial $display(C::E); endmodule",
+        ),
+        2,
+        "E)",
+        &["`E` is not declared in class `C` (C::E)".to_owned()],
+    );
+}
+
+#[test]
+fn a_method_declared_outside_a_nested_class_is_read_in_the_nested_class() {
+    // The definition is in the scope that declares the nested class, as
+    // `D::m` after `endclass` of `D`; a static property of the outer class
+    // is read by its name (IEEE 1800 §8.24, §8.23).
+    let design = resolve(concat!(
+        "class C;\n",
+        "  static int q = 1;\n",
+        "  class D;\n",
+        "    int r = 2;\n",
+        "    extern function int m(int i, int j = 2);\n",
+        "    int later;\n",
+        "  endclass\n",
+        "  function int D::m(int i, int j = 2);\n",
+        "    int k = 1;\n",
+        "    return i + j + k + r + q + later;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C::D d; int z = d.m(1); endmodule",
+    ));
+    clean(&design);
+    let class = body(&design, "C");
+    let c = design.symbols_of(class);
+    let d = nested_class(&design, class, "D");
+    let nested = design.symbols_of(design.element_by_id(d).scope);
+    let scope = design.symbol(nested["m"]).members.unwrap();
+    let locals = design.symbols_of(scope);
+    for (name, declared) in [
+        ("r", nested["r"]),
+        ("later", nested["later"]),
+        ("q", c["q"]),
+        ("i", locals["i"]),
+        ("j", locals["j"]),
+        ("k", locals["k"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    // The name of the nested class is a reference to it.
+    assert_eq!(
+        reference(&design, "D::m").target,
+        Some(Target::Symbol(c["D"]))
+    );
+    // A class nested twice, and the same name nested in two classes: each
+    // body is read in the class its name says.
+    let design = resolve(concat!(
+        "class A; class D; int v = 1; extern function int m(); endclass\n",
+        "  function int D::m(); return v; endfunction endclass\n",
+        "class B; class D; int v = 2; extern function int m(); endclass\n",
+        "  function int D::m(); return v; endfunction endclass\n",
+        "class C; class D; class E; int w = 3; extern task t(); endclass\n",
+        "  task E::t(); $display(w); endtask endclass endclass\n",
+    ));
+    clean(&design);
+    let a = design.symbols_of(
+        design
+            .element_by_id(nested_class(&design, body(&design, "A"), "D"))
+            .scope,
+    );
+    let b = design.symbols_of(
+        design
+            .element_by_id(nested_class(&design, body(&design, "B"), "D"))
+            .scope,
+    );
+    let d_of_c = design
+        .element_by_id(nested_class(&design, body(&design, "C"), "D"))
+        .scope;
+    let e = nested_class(&design, d_of_c, "E");
+    let e_members = design.symbols_of(design.element_by_id(e).scope);
+    assert_eq!(nth_reference(&design, "v", 0), Some(Target::Symbol(a["v"])));
+    assert_eq!(nth_reference(&design, "v", 1), Some(Target::Symbol(b["v"])));
+    assert_eq!(target(&design, "w"), Target::Symbol(e_members["w"]));
+    for (index, class) in ["A", "B"].into_iter().enumerate() {
+        let outer = design.symbols_of(body(&design, class));
+        assert_eq!(
+            nth_reference(&design, "D::m", index),
+            Some(Target::Symbol(outer["D"])),
+            "{class}"
+        );
+    }
+    assert_eq!(
+        reference(&design, "E::t").target,
+        Some(Target::Symbol(design.symbols_of(d_of_c)["E"]))
+    );
+}
+
+// The definition of a method of a nested class is in the scope that
+// declares the class (IEEE 1800 §8.24): `D::m` in `C`, not `C::D::m` after
+// both classes.
+#[test]
+fn a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it() {
+    for (program, line, at, written, class) in [
+        (
+            "class C; class D; extern function int m(); endclass endclass\n\
+             function int C::D::m(); return 1; endfunction\n",
+            2,
+            "C::D::m",
+            "C::D::m",
+            "D",
+        ),
+        (
+            "class C; class D; class E; extern task t(); endclass endclass endclass\n\
+             task C::D::E::t(); endtask\n",
+            2,
+            "C::D::E::t",
+            "C::D::E::t",
+            "E",
+        ),
+        (
+            "class C; class D; class E; extern task t(); endclass endclass\n\
+             task D::E::t(); endtask endclass\n",
+            2,
+            "D::E::t",
+            "D::E::t",
+            "E",
+        ),
+    ] {
+        one_error_at(
+            program,
+            line,
+            at,
+            &[format!(
+                "`{written}` is declared in another scope than the class `{class}`: \
+                 a declaration outside the class shall be in the scope of the class \
+                 ({written})"
+            )],
+        );
+    }
+}
+
+// A nested class has no handle to an instance of its outer class: a bare
+// name of a non-static property of the outer class is an error, and a
+// static property or a property through a handle is not (IEEE 1800 §8.23).
+#[test]
+fn a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name() {
+    let message =
+        "`q` is a property of the class `C`, which a nested class reads through an object";
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  int q = 1;\n",
+            "  class D;\n",
+            "    extern function int m();\n",
+            "  endclass\n",
+            "  function int D::m();\n",
+            "    return q;\n",
+            "  endfunction\n",
+            "endclass\n",
+        ),
+        7,
+        "q;",
+        &[message.to_owned()],
+    );
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  int q = 1;\n",
+            "  class D; function int f(); return q; endfunction endclass\n",
+            "endclass\n",
+        ),
+        3,
+        "q;",
+        &[message.to_owned()],
+    );
+    clean(&resolve(concat!(
+        "class C;\n",
+        "  int q = 1;\n",
+        "  static int s = 2;\n",
+        "  class D;\n",
+        "    C outer;\n",
+        "    function int f(); return outer.q + s; endfunction\n",
+        "  endclass\n",
+        "  function int g(); return q; endfunction\n",
+        "endclass\n",
+        "class B; int q; endclass\n",
+        "class E extends B; class F; endclass function int h(); return q; endfunction endclass\n",
+    )));
+}
+
+// The receiver check applies where the member is bound: a first segment of
+// a longer path, a property inherited by the outer class and a method.
+#[test]
+fn a_nested_class_does_not_reach_an_outer_instance_member_through_a_path_or_a_method() {
+    let message = |name: &str, what: &str, class: &str| {
+        format!("`{name}` is a {what} of the class `{class}`, which a nested class reads through an object")
+    };
+    for (outer, body, name, what, class) in [
+        (
+            "class P; int v; endclass\nclass C; P p; class D; function int m(); return p.v; endfunction endclass endclass\n",
+            "p.v;",
+            "p",
+            "property",
+            "C",
+        ),
+        (
+            "class B; int q; endclass\nclass C extends B; class D; function int m(); return q; endfunction endclass endclass\n",
+            "q;",
+            "q",
+            "property",
+            "C",
+        ),
+        (
+            "class C;\n  function int h(); return 1; endfunction\n  class D; function int m(); return h(); endfunction endclass\nendclass\n",
+            "h()",
+            "h",
+            "method",
+            "C",
+        ),
+    ] {
+        let line = outer.lines().enumerate().filter(|(_, l)| l.contains("return ") && l.contains(body)).last().unwrap().0 + 1;
+        one_error_at(outer, line, body, &[message(name, what, class)]);
+    }
+    clean(&resolve(concat!(
+        "class P; int v; endclass\n",
+        "class B; int q; endclass\n",
+        "class C;\n",
+        "  static function int sg(); return 1; endfunction\n",
+        "  class D extends B;\n",
+        "    C outer;\n",
+        "    function int m(); return outer.p.v + q + sg(); endfunction\n",
+        "  endclass\n",
+        "  P p;\n",
+        "endclass\n",
+    )));
+}
+
+// A nested class can read a static outer member by name (§8.9, §8.10,
+// §8.23). A constant property can carry the qualifier after `const`
+// (A.1.9). After `var`, `function` or `task`, `static` gives the lifetime
+// (§6.21, A.2.1.1, A.1.4).
+#[test]
+fn a_static_lifetime_does_not_make_a_member_of_an_outer_class_static() {
+    let nested = |member: &str, body: &str| {
+        format!(
+            "class C; {member}\n  class D; function int f(); {body} endfunction endclass endclass\n"
+        )
+    };
+    let through = |name: &str, what: &str| {
+        format!(
+            "`{name}` is a {what} of the class `C`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
+        )
+    };
+    let lifetime =
+        "`g` is a method of the class `C`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it (g)";
+    // The qualifier: each member is static, and the nested class reads it by
+    // its name.
+    for (program, name) in [
+        (
+            nested(
+                "static function int g(); return 1; endfunction",
+                "return g();",
+            ),
+            "g",
+        ),
+        (nested("static task g(); endtask", "g(); return 1;"), "g"),
+        (nested("static int q;", "return q;"), "q"),
+        (nested("static var int q;", "return q;"), "q"),
+        (nested("const static int q = 1;", "return q;"), "q"),
+        (nested("local static int q;", "return q;"), "q"),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        let member = design.symbols_of(body(&design, "C"))[name];
+        assert_eq!(target(&design, name), Target::Symbol(member), "{program}");
+    }
+    // The lifetime after `function` or `task`: the method is not static, so
+    // the call by name is reported, and the lifetime itself is (§6.21).
+    for (program, call) in [
+        (
+            nested(
+                "function static int g(); return 1; endfunction",
+                "return g();",
+            ),
+            "g();",
+        ),
+        (nested("task static g(); endtask", "g(); return 1;"), "g();"),
+    ] {
+        let declared = program.lines().next().unwrap().find("static").unwrap() + 1;
+        let called = program.lines().nth(1).unwrap().find(call).unwrap() + 1;
+        let design = resolve(&program);
+        assert_eq!(
+            rendered(&design),
+            [
+                format!("t.sv:1:{declared}: error: {lifetime}"),
+                format!("t.sv:2:{called}: error: {}", through("g", "method")),
+            ],
+            "{program}"
+        );
+    }
+    // An `automatic` lifetime is legal and is no qualifier either.
+    one_error_at(
+        &nested(
+            "function automatic int g(); return 1; endfunction",
+            "return g();",
+        ),
+        2,
+        "g();",
+        &[through("g", "method")],
+    );
+    // After `var`, the lifetime applies even when the declaration starts with `const`.
+    for property in ["var static int q = 1;", "const var static int q = 1;"] {
+        one_error_at(
+            &nested(property, "return q;"),
+            2,
+            "q;",
+            &[through("q", "property")],
+        );
+    }
+}
+
+// A method of a class does not take a static lifetime (IEEE 1800 §6.21):
+// `static` after `function` or `task` is reported at the lifetime, in a
+// declaration, in a constructor and in an `extern` prototype. The same
+// lifetime is legal in a task or a function of a module, and `automatic` is
+// legal in a class.
+#[test]
+fn a_method_of_a_class_cannot_have_a_static_lifetime() {
+    let message = |name: &str, class: &str| {
+        format!(
+            "`{name}` is a method of the class `{class}`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it ({name})"
+        )
+    };
+    for (program, at, name, class) in [
+        (
+            "class C; function static int g(); return 1; endfunction endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        (
+            "class C; task static g(); endtask endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        (
+            "class C; function static new(); endfunction endclass\n",
+            "static",
+            "new",
+            "C",
+        ),
+        (
+            "class C; extern function static int g(); endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        // The qualifier before `function` does not excuse the lifetime after it.
+        (
+            "class C; static function static int g(); return 1; endfunction endclass\n",
+            "static int g",
+            "g",
+            "C",
+        ),
+        (
+            "class C; class D; task static t(); endtask endclass endclass\n",
+            "static",
+            "t",
+            "D",
+        ),
+    ] {
+        one_error_at(program, 1, at, &[message(name, class)]);
+    }
+    clean(&resolve(concat!(
+        "module top; function static int g(); static int n = 0; return n; endfunction\n",
+        "task static t(); endtask endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; function automatic int g(); return 1; endfunction endclass\n",
+        "class D; static function automatic int g(); return 1; endfunction endclass\n",
+    )));
+}
+
+// An escaped nested class name is the name its symbol is declared under.
+#[test]
+fn an_escaped_nested_class_name_is_named_through_its_outer_class() {
+    clean(&resolve(concat!(
+        "class C; class \\D ; int field; endclass endclass\n",
+        "module top; C::D d; initial $display(d.field); endmodule\n",
+    )));
+}
+
+#[test]
+fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
+    for (prototype, outside, message) in [
+        (
+            "extern function int m();",
+            "function int D::none(); return 1; endfunction",
+            "`D` declares no method `none` for the declaration outside the class to give a body (D::none)",
+        ),
+        (
+            "function int m(); return 1; endfunction",
+            "function int D::m(); return 2; endfunction",
+            "the method `m` of `D` has its body in the class, and `D::m` declares it again (D::m)",
+        ),
+        (
+            "extern function int m();",
+            "task D::m(); endtask",
+            "the prototype of `m` in `D` is a function and `D::m` a task; the declaration outside the class shall match the prototype (D::m)",
+        ),
+        (
+            "extern function int m(int i);",
+            "function int D::m(int i, int j); return j; endfunction",
+            "`D::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (D::m)",
+        ),
+        (
+            "extern function int m();",
+            "function int D::m(); return 1; endfunction function int D::m(); return 2; endfunction",
+            "`D::m` is declared outside the class again: the first declaration is at 2:1 (D::m)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "class C; class D; {prototype} endclass\n{outside} endclass"
+        ));
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:2:{}: error: {message}",
+                outside.rfind("D::").unwrap() + 1
+            )],
+        );
+    }
+    // Each name before the method is a class declared in the class before it.
+    for members in ["", "int E;"] {
+        one_error_at(
+            &format!(
+                "class C; class D; extern function int m(); endclass {members} endclass\n\
+                 function int C::E::m(); return 1; endfunction"
+            ),
+            2,
+            "C::E::m",
+            &[
+                "`C::E::m` names `E`, which the class `C` does not declare as a class: \
+                 a declaration outside the class names the class that declares the method \
+                 (C::E::m)"
+                    .to_owned(),
+            ],
+        );
+    }
+    // The outer class is found in the scope of the declaration, and the
+    // declaration follows it.
+    one_error_at(
+        concat!(
+            "function int C::D::m(); return 1; endfunction\n",
+            "class C; class D; extern function int m(); endclass endclass\n",
+        ),
+        1,
+        "C::D::m",
+        &[
+            "`C::D::m` is declared before the class `C`: a declaration outside the class \
+             shall follow the class declaration (C::D::m)"
+                .to_owned(),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "module mod; class C; class D; extern function int m(); endclass endclass endmodule\n",
+            "function int C::D::m(); return 1; endfunction\n",
+        ),
+        2,
+        "C::D::m",
+        &[
+            "`C::D::m` is declared in another scope than the class `C`: a declaration \
+             outside the class shall be in the scope of the class (C::D::m)"
+                .to_owned(),
+        ],
+    );
+}
+
+// The types in the header of a declaration outside the class: the type
+// before the name is read where the declaration is, so a type the class
+// declares is written in the scope of the class, `function C::T C::f()`;
+// the arguments and the body are read in the class (IEEE 1800 §8.24, A.1.4,
+// A.2.2.2).
+#[test]
+fn a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class() {
+    let design = resolve(concat!(
+        "class C;\n",
+        "  typedef int T;\n",
+        "  class D;\n",
+        "    typedef int U;\n",
+        "    extern function U m();\n",
+        "  endclass\n",
+        "  extern function T f();\n",
+        "  extern function D g();\n",
+        "  function D::U D::m(); return 2; endfunction\n",
+        "endclass\n",
+        "function C::T C::f(); return 1; endfunction\n",
+        "function C::D C::g(); C::D d; return d; endfunction\n",
+        "module top; initial $display(1); endmodule",
+    ));
+    clean(&design);
+    let class = body(&design, "C");
+    let c = design.symbols_of(class);
+    let d = nested_class(&design, class, "D");
+    let nested = design.symbols_of(design.element_by_id(d).scope);
+    assert_eq!(
+        reference(&design, "C::T").target,
+        Some(Target::Symbol(c["T"]))
+    );
+    assert_eq!(
+        reference(&design, "D::U").target,
+        Some(Target::Symbol(nested["U"]))
+    );
+    // The nested class is a type of the class: as the type of what `g`
+    // returns and as the type of a variable of its body.
+    assert_eq!(
+        nth_reference(&design, "C::D", 0),
+        Some(Target::Scope(design.element_by_id(d).scope))
+    );
+    assert_eq!(
+        nth_reference(&design, "C::D", 1),
+        Some(Target::Symbol(c["D"]))
+    );
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "C::D")
+            .count(),
+        2
+    );
+    // A type the class does not declare is reported at its name.
+    one_error_at(
+        concat!(
+            "class C; extern function int f(); endclass\n",
+            "function C::T C::f(); return 1; endfunction\n",
+        ),
+        2,
+        "T C::f",
+        &[
+            "t.sv:2:13: error:".to_owned(),
+            "`T` is not declared in class `C` (C::T)".to_owned(),
+        ],
+    );
+    // The type before the name is not read in the class: `T` is reported
+    // where the declaration is, and `C::T` is the form that names it.
+    let design = resolve(concat!(
+        "class C; typedef int T; extern function T f(); endclass\n",
+        "function T C::f(); return 1; endfunction\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].starts_with("t.sv:2:10: error:"),
+        "{}",
+        rendered[0]
+    );
+    // The types of the arguments are read in the class, written with or
+    // without its scope, and the body too.
+    clean(&resolve(concat!(
+        "class C; class D; typedef int T; extern function int f(T x, D d);\n",
+        "  extern function int g(D::T x); endclass\n",
+        "  function int D::f(T x, D d); T y = x; return y; endfunction\n",
+        "  function int D::g(D::T x); return x; endfunction\n",
+        "endclass\n",
+    )));
+}
+
+#[test]
+fn the_class_lists_blocks_declared_in_its_external_methods() {
+    let design = resolve(concat!(
+        "class C; extern task t(); endclass\n",
+        "task C::t(); begin : b int x; end endtask",
+    ));
+    clean(&design);
+    let class = design.element("C").unwrap();
+    let method = design
+        .symbol(design.symbols_of(class.scope)["t"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|s| s.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(method));
+    assert_eq!(class.scopes, [class.scope, method, block]);
+}
+
+#[test]
+fn external_methods_match_argument_directions_and_written_defaults() {
+    for (prototype, definition, message) in [
+        ("input int x", "output int x", "direction"),
+        ("output int x, y", "output int x, input int y", "direction"),
+        ("const ref int x", "ref int x", "direction"),
+        ("int x = 1", "int x = 2", "default"),
+        ("int x", "int x = 1", "default"),
+        ("int x = 1 + 1", "int x = 2", "default"),
+    ] {
+        let design = resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        ));
+        one_error(&design, &["t.sv:2:6:", "C::t", message]);
+    }
+
+    for (prototype, definition) in [
+        ("int x = 2", "input int x"),
+        ("input int x = const'(1)", "int x"),
+        ("int x = 1 + 1", "int x = 1/*same expression*/+1"),
+        ("output int x, y", "output int x, output int y"),
+        ("input int x", "int x"),
+    ] {
+        clean(&resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        )));
+    }
+}
+
+#[test]
+fn external_methods_match_plain_and_escaped_formal_names() {
+    let design = resolve(concat!(
+        "class C; extern function int f(input int x); extern task t(input int \\x ); endclass\n",
+        "function int C::f(input int \\x ); return x; endfunction\n",
+        "task C::t(input int x); $display(x); endtask",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (index, method) in ["f", "t"].into_iter().enumerate() {
+        let scope = design.symbol(class[method]).members.unwrap();
+        assert_eq!(
+            nth_reference(&design, "x", index),
+            Some(Target::Symbol(design.symbols_of(scope)["x"]))
+        );
+    }
+}
+
+#[test]
+fn repeated_external_method_defaults_resolve_to_the_same_declarations() {
+    for (prototype, definition) in [
+        (
+            "extern function int f(int x = V);",
+            "function int C::f(int x = V); return x; endfunction",
+        ),
+        ("extern task f(int x = V);", "task C::f(int x = V); endtask"),
+    ] {
+        let source = format!(
+            "parameter int V = 1;\nmodule top;\nclass C; {prototype} endclass\n\
+             int V = 2;\n{definition}\nendmodule"
+        );
+        one_error_at(
+            &source,
+            5,
+            "C::f",
+            &[
+                "default for argument `x`".to_owned(),
+                "different declaration".to_owned(),
+            ],
+        );
+        let same_binding = source.replace("int V = 2;", "");
+        clean(&resolve(&same_binding));
+        clean(&resolve(&same_binding.replacen("= V", "= \\V ", 1)));
+    }
+
+    let source = concat!(
+        "class Box; int value; endclass\n",
+        "Box holder;\n",
+        "module top;\n",
+        "class C; extern function int f(int x = holder.value); endclass\n",
+        "Box holder;\n",
+        "function int C::f(int x = holder.value); return x; endfunction\n",
+        "endmodule",
+    );
+    one_error_at(
+        source,
+        6,
+        "C::f",
+        &["`holder.value` resolves to a different declaration".to_owned()],
+    );
+}
+
+#[test]
+fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
+    for (prototype, outside, message) in [
+        (
+            "extern function int m();",
+            "function int C::none(); return 1; endfunction",
+            "`C` declares no method `none` for the declaration outside the class to give a body (C::none)",
+        ),
+        (
+            "function int m(); return 1; endfunction",
+            "function int C::m(); return 2; endfunction",
+            "the method `m` of `C` has its body in the class, and `C::m` declares it again (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "task C::m(); endtask",
+            "the prototype of `m` in `C` is a function and `C::m` a task; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i, int j);",
+            "function int C::m(int i, int n); return n; endfunction",
+            "`C::m` declares the argument `n` where the prototype of `m` declares `j`; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i);",
+            "function int C::m(int i, int j); return j; endfunction",
+            "`C::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "function int C::m(); return 1; endfunction function int C::m(); return 2; endfunction",
+            "`C::m` is declared outside the class again: the first declaration is at 2:1 (C::m)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("class C; {prototype} endclass\n{outside}")),
+            &[&format!("t.sv:2:{}: error: {message}", outside.rfind("C::").unwrap() + 1)],
+        );
+    }
+    // The declaration follows the class, in the scope of the class.
+    one_error(
+        &resolve(concat!(
+            "function int C::m(); return 1; endfunction\n",
+            "class C; extern function int m(); endclass\n",
+        )),
+        &["t.sv:1:14: error: `C::m` is declared before the class `C`: a declaration outside the class shall follow the class declaration (C::m)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module mod; class C; extern function int m(); endclass endmodule\n",
+            "function int C::m(); return 1; endfunction\n",
+        )),
+        &["t.sv:2:14: error: `C::m` is declared in another scope than the class `C`: a declaration outside the class shall be in the scope of the class (C::m)"],
+    );
+    // The same compilation unit in two files: the body may follow the class
+    // in a later file, and a second one names the file of the first.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "class C; extern function int m(); endclass\n"),
+        SourceFile::systemverilog("b.sv", "function int C::m(); return 1; endfunction\n"),
+        SourceFile::systemverilog("c.sv", "function int C::m(); return 2; endfunction\n"),
+    ]);
+    one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
+}
+
+#[test]
+fn hierarchical_descent_requires_one_single_index_per_dimension() {
+    let design = resolve(concat!(
+        "module leaf; wire s; endmodule interface bus; logic s; endinterface\n",
+        "module reader(bus p[2][3], q[2]); initial $display(p[0][1].s, p[0].s, p[0][0+:1].s, q[1:0].s, q[0][1].s, q[1].s); endmodule\n",
+        "module top; leaf u[1:0](); for(genvar i=0;i<1;i++) begin : g wire s; end\n",
+        "initial $display(u[1:0].s, u[0][0].s, u[0].s, g[1-:1].s, g[0][0].s, g[0].s); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 8, "{}", design.render());
+    for (path, error) in [
+        ("u[1:0].s", "range select"),
+        ("u[0][0].s", "requires 1"),
+        ("g[1-:1].s", "range select"),
+        ("g[0][0].s", "requires 1"),
+        ("p[0].s", "requires 2"),
+        ("q[1:0].s", "range select"),
+        ("q[0][1].s", "requires 1"),
+        ("p[0][0+:1].s", "range select"),
+    ] {
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains(error) && message.ends_with(&format!("({path})"))),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None);
+    }
+    for path in ["p[0][1].s", "q[1].s"] {
+        assert_eq!(
+            target(&design, path),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["s"])
+        );
+    }
+    assert_eq!(
+        target(&design, "u[0].s"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["s"])
+    );
+    assert!(matches!(target(&design, "g[0].s"), Target::Symbol(_)));
+}
+
+#[test]
+fn modport_items_bind_to_the_interface_declarations() {
+    let design = resolve(concat!(
+        "interface bus; modport m(input a, import t, clocking cb);\n",
+        "logic a; task t(); endtask clocking cb @(posedge a); endclocking endinterface",
+    ));
+    clean(&design);
+    let interface = design.symbols_of(body(&design, "bus"));
+    for name in ["a", "t", "cb"] {
+        assert_eq!(target(&design, name), Target::Symbol(interface[name]));
+    }
+}
+
+#[test]
+fn modport_diagnoses_duplicate_and_unresolved_items_at_the_name() {
+    for (member, column, message) in [
+        ("input a, output a", 27, "duplicate member `a`"),
+        ("input .v(a), output v", 31, "duplicate member `v`"),
+        ("input missing", 17, "`missing`, which is not a signal"),
+        (
+            "import missing",
+            18,
+            "`missing`, which is not a task or function",
+        ),
+        (
+            "clocking missing",
+            20,
+            "`missing`, which is not a clocking block",
+        ),
+        ("import a", 18, "`a`, which is not a task or function"),
+    ] {
+        let design = resolve(&format!(
+            "int missing; interface bus; logic a;\nmodport m({member}); endinterface"
+        ));
+        one_error(&design, &[&format!("t.sv:2:{column}:"), message]);
+    }
+}
+
+#[test]
+fn generate_dependent_recursion_reports_the_elaboration_limit() {
+    for text in [
+        "module top; if (0) begin : g top u(); end endmodule",
+        "module top #(parameter N=2); if (N>0) top #(.N(N-1)) u(); endmodule",
+        "module a; b v(); endmodule module b; if (0) a u(); endmodule",
+        "module b; if (0) a u(); endmodule module a; b v(); endmodule",
+        "module top; for(genvar i=0;i<0;i++) begin : g top u(); end endmodule",
+    ] {
+        let design = resolve(text);
+        one_error(&design, &["`u`", "requires generate elaboration"]);
+        let start = design.diagnostics()[0].range.start.as_usize();
+        assert!(text[start..].starts_with("u()"));
+    }
+    let design = resolve("module top; if (0) top maybe(); top always_here(); endmodule");
+    let errors = rendered(&design);
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].contains("requires generate elaboration"));
+    assert!(errors[1].contains("an element cannot contain itself"));
+}
+
+#[test]
+fn a_class_declared_in_a_package_is_built_once() {
+    let design = resolve("package p; class A; int x; endclass endpackage module top; endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_qualified_base_class_is_resolved_from_the_whole_path() {
+    let design = resolve("package p; class A; endclass endpackage module top; class B extends p::A; endclass endmodule");
+    clean(&design);
+    let design = resolve(
+        "package p; class A; int x; endclass endpackage module top; class B extends p::A; function int f(); return x; endfunction endclass endmodule",
+    );
+    clean(&design);
+    let design =
+        resolve("package p; endpackage module top; class B extends p::Missing; endclass endmodule");
+    assert_eq!(rendered(&design).len(), 1, "{}", design.render());
+}
+
+#[test]
+fn an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope() {
+    let design =
+        resolve("module child(input logic x); endmodule module top; child u(.x); endmodule");
+    one_error(&design, &["`x` is not declared"]);
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic x; child u(.x); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "x"), Target::Symbol(_)));
+    let design =
+        resolve("module child(input logic x); endmodule module top; child u(.x()); endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
+    let child = "module child(input logic x, output logic y); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 2, "{}", design.render());
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*, .y()); endmodule"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_named_port_connection_the_element_does_not_declare_is_reported() {
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic w; child u(.z(w)); endmodule",
+    );
+    one_error(&design, &["port `z` is not declared by `child`"]);
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic w; child u(.x(w)); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_named_parameter_override_the_element_does_not_declare_is_reported() {
+    let leaf = "module leaf #(parameter int P = 1) (); endmodule ";
+    let design = resolve(&format!("{leaf}module top; leaf #(.Q(3)) u(); endmodule"));
+    one_error(&design, &["parameter `Q` is not declared by `leaf`"]);
+    let design = resolve(&format!("{leaf}module top; leaf #(.P(3)) u(); endmodule"));
+    clean(&design);
+}
+
+#[test]
+fn a_module_definition_is_not_a_value() {
+    let design = resolve("module leaf; endmodule module top; leaf u(); wire z = leaf; endmodule");
+    one_error(&design, &["`leaf` is not declared"]);
+    let design = resolve(
+        "module leaf; endmodule module top; wire leaf = 1'b0; leaf u(); wire z = leaf; endmodule",
+    );
+    assert!(
+        !rendered(&design)
+            .iter()
+            .any(|line| line.contains("`leaf` is not declared")),
+        "{}",
+        design.render()
+    );
+}
+
+#[test]
+fn renamed_ports_expose_the_header_name_and_bind_the_backing_expression() {
+    let child = "module child(.ext(inner), plain); input inner, plain; endmodule\n";
+    let design = resolve(&format!(
+        "{child}module top; wire w, ext, plain; child u(.ext(w), .plain()), v(.*); endmodule"
+    ));
+    clean(&design);
+    let child_scope = body(&design, "child");
+    let top_scope = body(&design, "top");
+    let Target::Symbol(alias) = target(&design, "ext") else {
+        panic!("expected the external port declaration");
+    };
+    assert_eq!(design.symbol(alias).scope, child_scope);
+    assert_eq!(design.symbol(alias).name, "ext");
+    assert_eq!(
+        target(&design, "inner"),
+        Target::Symbol(design.symbols_of(child_scope)["inner"])
+    );
+    assert!(design.lookup(child_scope, "ext").is_none());
+    for name in ["ext", "plain"] {
+        let actual = design.symbols_of(top_scope)[name];
+        assert!(design.references().iter().any(|reference| {
+            reference.node.text() == ".*" && reference.target == Some(Target::Symbol(actual))
+        }));
+    }
+
+    let design = resolve(&format!(
+        "{child}module top; wire w; child u(.inner(w)); endmodule"
+    ));
+    one_error(&design, &["port `inner` is not declared by `child`"]);
+
+    // An explicit ANSI port name is independent of the following port's type.
+    let design = resolve(concat!(
+        "module child(input .ext(inner), x); wire inner; endmodule\n",
+        "module top; wire ext, x; child u(.*); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn named_connections_bind_formals_and_actuals_in_their_respective_scopes() {
+    let design = resolve(concat!(
+        "module child #(parameter P=1) (input x); endmodule\n",
+        "module top; localparam P=0; wire x, w; child #(.P(3)) u(.x(w)), v(.x); endmodule",
+    ));
+    clean(&design);
+    let formals = design.symbols_of(body(&design, "child"));
+    let actuals = design.symbols_of(body(&design, "top"));
+    assert_eq!(target(&design, "P"), Target::Symbol(formals["P"]));
+    assert_eq!(target(&design, "w"), Target::Symbol(actuals["w"]));
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "x")
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|t| **t == Some(Target::Symbol(formals["x"])))
+            .count(),
+        2
+    );
+    assert!(targets.contains(&Some(Target::Symbol(actuals["x"]))));
+}
+
+#[test]
+fn type_parameters_are_types_and_can_be_overridden_by_name() {
+    let design = resolve(concat!(
+        "module child #(parameter type T=logic, U=int, parameter P=2) (); T x; U y; endmodule\n",
+        "module top; child #(.T(int)) u(); endmodule",
+    ));
+    clean(&design);
+    let child = body(&design, "child");
+    for name in ["T", "U"] {
+        let symbol = design.symbols_of(child)[name];
+        assert!(design.references().iter().any(|reference| {
+            reference.scope == child
+                && reference.node.text() == name
+                && reference.target == Some(Target::Symbol(symbol))
+        }));
+    }
+    let top = body(&design, "top");
+    assert!(design.references().iter().any(|reference| {
+        reference.scope == top
+            && reference.node.text() == "T"
+            && reference.target == Some(Target::Symbol(design.symbols_of(child)["T"]))
+    }));
+    let design = resolve("module m #(parameter type T=int, parameter P=2) (); P x; endmodule");
+    one_error(&design, &["`P` is a parameter", "not a type"]);
+}
+
+#[test]
+fn body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list() {
+    for header in ["#(parameter P=1)", "#()"] {
+        let design = resolve(&format!(
+            "module child {header} (); parameter Q=2; endmodule\nmodule top; child #(.Q(3)) u(); endmodule"
+        ));
+        one_error(&design, &["t.sv:2:22:", "local parameter `Q`"]);
+    }
+    let design = resolve(concat!(
+        "module child (); parameter Q=2; localparam L=1; endmodule\n",
+        "module top; child #(.Q(3), .L(3)) u(); endmodule",
+    ));
+    one_error(&design, &["local parameter `L`"]);
+    assert_eq!(
+        target(&design, "Q"),
+        Target::Symbol(design.symbols_of(body(&design, "child"))["Q"])
+    );
+}
+
+#[test]
+fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() {
+    let design = resolve(concat!(
+        "module child(input x); endmodule\n",
+        "module top; wire a,b; child u(.x(a), .x(b)), v(.x(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:39:", "port `x` is connected more than once"],
+    );
+}
+
+#[test]
+fn a_non_ansi_interface_port_is_an_interface_port_not_an_instance() {
+    let design = resolve(concat!(
+        "interface bus; logic s; endinterface\n",
+        "module child(p); bus p; endmodule\n",
+        "module top; bus b(); child u(.p(b)); endmodule",
+    ));
+    clean(&design);
+    let child = body(&design, "child");
+    let port = design.symbols_of(child)["p"];
+    assert!(matches!(
+        design.symbols()[port].kind,
+        SymbolKind::InterfacePort { .. }
+    ));
+    let names: Vec<_> = design
+        .instances()
+        .iter()
+        .map(|instance| instance.name.as_str())
+        .collect();
+    assert!(!names.contains(&"p"), "{names:?}");
+}
+
+#[test]
+fn a_value_is_not_a_type_parameter_actual() {
+    let design = resolve(concat!(
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; localparam int BAD=1; child #(.T(BAD)) u(); endmodule",
+    ));
+    one_error(&design, &["t.sv:2:", "`BAD`", "not a type"]);
+    let design = resolve(concat!(
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; typedef int GOOD; child #(.T(GOOD)) u(); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn names_in_type_parameter_dimensions_are_value_references() {
+    for actual in ["logic [W-1:0]", "type(W)"] {
+        let design = resolve(&format!(
+            "module child #(parameter type T=int) (); T x; endmodule\n\
+             module top; localparam int W=4; child #(.T({actual})) u(); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "W"),
+            Target::Symbol(design.symbols_of(body(&design, "top"))["W"])
+        );
+    }
+}
+
+#[test]
+fn qualified_type_parameter_actuals_must_name_types() {
+    let source = concat!(
+        "package p; localparam int BAD=1; typedef int GOOD; endpackage\n",
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; child #(.T(p::GOOD)) u(); endmodule",
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::GOOD"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["GOOD"])
+    );
+    let design = resolve(&source.replace("p::GOOD", "p::BAD"));
+    one_error(&design, &["t.sv:3:27:", "`p::BAD`", "not a type"]);
+    assert_eq!(reference(&design, "p::BAD").target, None);
+    let design = resolve(&source.replace("p::GOOD", "p::BAD + 1"));
+    one_error(&design, &["t.sv:3:24:", "override requires a type"]);
+    assert_eq!(
+        target(&design, "p::BAD"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["BAD"])
+    );
+}
+
+#[test]
+fn named_subprogram_arguments_bind_to_the_formals() {
+    let source =
+        "module t; task show(input int a); $display(a); endtask initial show(.a(1)); endmodule";
+    clean(&resolve(source));
+    let design = resolve(&source.replace(".a(1)", ".miss(1)"));
+    one_error(&design, &["argument `miss`", "`show`"]);
+}
+
+#[test]
+fn named_subprogram_arguments_exclude_locals() {
+    for (declaration, call, callee) in [
+        (
+            "task show(input int a=0); int hidden; $display(a); endtask",
+            "show(.a(1));",
+            "show",
+        ),
+        (
+            "function int read; input int a; int hidden; return a; endfunction",
+            "$display(read(.a(1)));",
+            "read",
+        ),
+    ] {
+        let source = format!("module top; {declaration} initial {call} endmodule");
+        let design = resolve(&source);
+        clean(&design);
+        let subprogram = design.symbols_of(body(&design, "top"))[callee];
+        let formals = design.symbol(subprogram).members.unwrap();
+        let formal = design.symbols_of(formals)["a"];
+        let spelling = source.rfind(".a(1)").unwrap() + 1;
+        let argument = design
+            .references()
+            .iter()
+            .find(|reference| reference.node.text_range().start.as_usize() == spelling)
+            .expect("the named argument should have a reference");
+        assert_eq!(argument.target, Some(Target::Symbol(formal)));
+
+        let design = resolve(&source.replace(".a(1)", ".hidden(1)"));
+        one_error(&design, &["argument `hidden`", callee]);
+        assert_eq!(reference(&design, "hidden").target, None);
+    }
+}
+
+#[test]
+fn a_header_name_needs_a_port_declaration() {
+    let design = resolve(concat!(
+        "module child(a); wire a; endmodule\n",
+        "module top; wire a; child u(.a(a)); endmodule",
+    ));
+    one_error(&design, &["port `a` is not declared by `child`"]);
+    let design = resolve(concat!(
+        "module child(a); input a; endmodule\n",
+        "module top; wire a; child u(.a(a)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_non_ansi_typedef_variable_needs_a_port_direction() {
+    for connection in [".a(a)", ".*"] {
+        let source = format!(
+            "module child(a); typedef logic bit_t; bit_t a; endmodule\n\
+             module top; wire a; child u({connection}); endmodule"
+        );
+        let design = resolve(&source);
+        let diagnostics = rendered(&design);
+        assert!(diagnostics
+            .iter()
+            .any(|message| message.contains("non-ANSI port `a` requires a port direction")));
+        let child = body(&design, "child");
+        assert_eq!(
+            design.symbol(design.symbols_of(child)["a"]).kind,
+            SymbolKind::Var
+        );
+        if connection == ".*" {
+            assert!(!design
+                .references()
+                .iter()
+                .any(|reference| reference.node.text() == ".*"));
+        } else {
+            let top = body(&design, "top");
+            let formal = design
+                .references()
+                .iter()
+                .find(|reference| reference.scope == top && reference.node.text() == "a")
+                .expect("the named port should have a reference");
+            assert_eq!(formal.target, None);
+        }
+
+        let directed = resolve(&source.replace("bit_t a;", "input bit_t a;"));
+        clean(&directed);
+        let (connected, scope) = if connection == ".*" {
+            (".*", "top")
+        } else {
+            ("a", "child")
+        };
+        assert_eq!(
+            target(&directed, connected),
+            Target::Symbol(directed.symbols_of(body(&directed, scope))["a"])
+        );
+    }
+}
+
+#[test]
+fn a_declared_primitive_is_an_instantiation_target() {
+    let design = resolve(concat!(
+        "primitive inv(o,i); output o; input i; table 0:1; 1:0; endtable endprimitive\n",
+        "module top; wire i,o; inv u(o,i); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn the_enum_name_method_resolves_and_a_misspelling_does_not() {
+    let source = concat!(
+        "module t; typedef enum {RED, BLUE} color_t; color_t color;\n",
+        "initial $display(color.name()); endmodule",
+    );
+    clean(&resolve(source));
+    one_error(
+        &resolve(&source.replace("name()", "nam()")),
+        &["no member `nam`"],
+    );
+}
+
+#[test]
+fn a_generate_branch_a_constant_condition_does_not_take_has_no_instances() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (0) begin : dead child c(); end endmodule",
+    ));
+    clean(&design);
+    assert_eq!(reference(&design, "l.q").sites.len(), 1);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (0) begin : dead leaf l(); end else begin : live child c(); end endmodule",
+    ));
+    one_error(&design, &["`l` is not declared: "]);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; case (2) 1: begin : one child c(); end 2: begin : two leaf l(); child c(); end ",
+        "default: begin : other child d(); end endcase endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generate_case_uses_case_equality_to_choose_lookup_sites() {
+    for (selector, label) in [("4'shf", "4'hf"), ("4'b10xz", "4'b10xz")] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top;
+               case ({selector})
+                 {label}: begin : bad child c(); end
+                 default: begin : unused leaf l(); child c(); end
+               endcase
+             endmodule"
+        ));
+        one_error(&design, &["`l` is not declared", "(l.q)"]);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            design
+                .scope(design.instance(sites[0].instance).scope)
+                .name
+                .as_deref(),
+            Some("bad")
+        );
+        assert_eq!(sites[0].target, None);
+    }
+}
+
+#[test]
+fn inactive_generated_children_do_not_contribute_lookup_sites() {
+    for inactive in [
+        "if (OFF) begin : dead child c(); end",
+        "for (genvar i=0; i<OFF; i++) begin : dead child c(); end",
+    ] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top; localparam OFF = 0;
+               if (1) begin : live leaf l(); child c(); end
+               {inactive}
+             endmodule"
+        ));
+        clean(&design);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert!(sites[0].target.is_some());
+    }
+}
+
+#[test]
+fn a_parameter_override_selects_the_child_lookup_sites() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module parent #(parameter COUNT=0); for (genvar i=0; i<COUNT; ++i) child c(); endmodule ",
+        "module top; if (1) begin : live leaf l(); parent #(.COUNT(1)) a(); end ",
+        "parent b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.a.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn upward_lookup_uses_only_instances_with_an_active_reference() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child #(parameter ON=0); if (ON) begin : g function int f(); return l.q; endfunction end endmodule ",
+        "module good; leaf l(); child #(.ON(1)) c(); endmodule ",
+        "module other; child c(); endmodule ",
+        "module top; other a(); good b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.b.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites() {
+    for source in [
+        "module child; if (0) begin : dead wire z = missing.q; end endmodule
+         module top; child a(); child b(); endmodule",
+        "module child; wire z = missing.q; endmodule
+         module top; if (0) begin : gone child c(); end endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, "missing.q");
+        assert!(found.sites.is_empty());
+        assert_eq!(found.target, None);
+    }
+}
+
+#[test]
+fn a_declared_interface_instance_uses_its_active_generate_scopes() {
+    let design = resolve(concat!(
+        "interface bus; localparam OFF=0; if (OFF) begin : dead wire z=missing.q; end endinterface ",
+        "module top; bus b; endmodule",
+    ));
+    clean(&design);
+    assert!(reference(&design, "missing.q").sites.is_empty());
+}
+
+#[test]
+fn an_unevaluable_generate_control_reports_its_location() {
+    let source = "module child; wire z = missing.q; endmodule
+                  package p; parameter ON = 1; endpackage
+                  module top; if (p::ON) child c(); endmodule";
+    let design = resolve(source);
+    one_error(&design, &["cannot determine the active generate scopes"]);
+    let range = design.diagnostics()[0].range;
+    assert_eq!(
+        source[range.start.as_usize()..range.end.as_usize()].trim(),
+        "p::ON"
+    );
+}
+
+#[test]
+fn a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides() {
+    // A string literal in an expression is an unsigned vector of eight bits
+    // a character, and a generate condition is true when it is nonzero
+    // (IEEE 1800-2017 §5.9, §11.4.7, §27.5).
+    let design = resolve(concat!(
+        "module top; wire w; ",
+        "if (\"abc\") begin : g wire y; end ",
+        "assign w = g.y; endmodule",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "g.y") else {
+        panic!("`g.y` does not name a declaration");
+    };
+    let top = body(&design, "top");
+    let block = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .find(|(_, scope)| scope.parent == Some(top) && scope.name.as_deref() == Some("g"))
+        .map(|(id, _)| id)
+        .expect("the generate block `g`");
+    assert_eq!(design.symbol(symbol).scope, block);
+
+    // An empty string is a zero vector, so the else arm is the active one.
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (\"\") begin : gone leaf l(); child c(); end ",
+        "else begin : live child c(); end endmodule",
+    ));
+    one_error(&design, &["`l` is not declared"]);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        design
+            .scope(design.instance(sites[0].instance).scope)
+            .name
+            .as_deref(),
+        Some("live")
+    );
+}
+
+#[test]
+fn an_unnamed_generate_block_identifies_the_failing_instance() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module top; if (1) begin leaf l(); child c(); end ",
+        "if (1) begin child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.genblk2.c`"],
+    );
+}
+
+#[test]
+fn a_failing_generated_instance_is_named_through_its_generate_blocks() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (1) begin : dead child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.dead.c`: "],
+    );
+}
+
+#[test]
+fn a_member_every_parent_lacks_is_reported_once() {
+    let design = resolve(concat!(
+        "module leaf; wire r; endmodule ",
+        "module parent; leaf l(); child c(); endmodule ",
+        "module top; parent a(); parent b(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert_eq!(reference(&design, "l.q").sites.len(), 2);
+}
+
+#[test]
+fn named_arguments_are_bound_for_each_upward_callee() {
+    let source = concat!(
+        "module leaf1; function int f(int x); return x; endfunction endmodule ",
+        "module leaf2; function int f(int y); return y; endfunction endmodule ",
+        "module p1; leaf1 l(); child c(); endmodule ",
+        "module p2; leaf2 l(); child c(); endmodule ",
+        "module child; int z; initial z = l.f(.x(1)); endmodule ",
+    );
+    for top in [
+        "module top; p1 a(); p2 b(); endmodule",
+        "module top; p2 a(); p1 b(); endmodule",
+    ] {
+        let design = resolve(&format!("{source}{top}"));
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("argument `x` is not declared by `f`"),
+            "{}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn a_forbidden_hop_is_refused_when_the_receiving_port_is_open() {
+    // The receiving port is never used, so no downstream use masks the hop.
+    for top in [
+        "holder h[2](); leaf u(h.p);",
+        "holder h[2](); leaf u(h[0].p);",
+        "if (1) begin : g holder h(); end leaf u(g.h.p);",
+        "for (genvar i = 0; i < 2; i++) begin : g holder h(); end leaf u(g[0].h.p);",
+    ] {
+        let program = format!(
+            "module holder(interface p); endmodule\nmodule leaf(interface q); endmodule\nmodule top; {top} endmodule\n"
+        );
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn an_unindexed_array_keeps_the_first_forbidden_hop_to_a_nested_interface() {
+    let design = "interface bus_a; endinterface\n\
+                  interface wrapper; bus_a a(); endinterface\n\
+                  module leaf(interface p); endmodule\n";
+    for top in [
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h.a);",
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h[0].a);",
+        "wrapper h[2](); leaf u(h.a);",
+        "wrapper h[2](); leaf u(h[0].a);",
+    ] {
+        let program = format!("{design}module top; {top} endmodule\n");
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+        assert!(
+            !rendered[0].contains("requires an index"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn a_path_through_an_interface_array_reports_the_first_generate_block() {
+    for (wrapper, member) in [
+        ("if (1) begin : inner bus a(); end", "inner.a"),
+        ("", "p"),
+        ("wire x; modport m(input x);", "m"),
+    ] {
+        for array in ["h", "h[0]"] {
+            let actual = format!("outer.{array}.{member}");
+            let program = format!(
+                "interface bus; endinterface\n\
+                 interface wrapper(bus p); {wrapper} endinterface\n\
+                 module leaf(interface q); endmodule\n\
+                 module top; bus b(); if (1) begin : outer wrapper h[2](b); end\n\
+                 leaf u({actual}); endmodule"
+            );
+            one_error_at(
+                &program,
+                5,
+                "outer",
+                &[resolves_through(
+                    &actual,
+                    "generate block `outer`",
+                    "q",
+                    "leaf",
+                )],
+            );
+        }
+    }
+}
+
+// A qualified method name the parser recovers from has no class to look up;
+// name resolution leaves it to the syntax diagnostic and does not stop.
+#[test]
+fn an_incomplete_qualified_method_name_does_not_stop_name_resolution() {
+    for program in [
+        "class C; extern function int f(); endclass\nfunction int ::f(); return 1; endfunction\n",
+        "class C; extern function int f(); endclass\nfunction int C::(); return 1; endfunction\n",
+        "class C; extern function int f(); endclass\nfunction int ::::f(); return 1; endfunction\n",
+        "class C; class D; extern function int m(); endclass endclass\nfunction int C::::m(); return 1; endfunction\n",
+    ] {
+        let _ = resolve(program);
+    }
+}
+
+// ---- bind directives (§23.11)
+
+/// The references of `name` written in `scope`.
+fn read_in_scope(design: &Design, scope: usize, name: &str) -> Vec<Option<Target>> {
+    design
+        .references()
+        .iter()
+        .filter(|reference| reference.scope == scope && reference.node.text() == name)
+        .map(|reference| reference.target)
+        .collect()
+}
+
+#[test]
+fn a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it() {
+    let design = resolve(concat!(
+        "program fpu_props(input a, b, c); endprogram\n",
+        "module cpu; logic a, b, c; endmodule\n",
+        "module top; cpu cpu1(); cpu cpu2(); endmodule\n",
+        "bind cpu fpu_props fpu_rules_1(a, b, c);\n",
+    ));
+    clean(&design);
+    let cpu = element(&design, "cpu");
+    let fpu_props = element(&design, "fpu_props");
+    let Some(Target::Symbol(named)) = read_in(&design, design.unit(), "cpu") else {
+        panic!("the target of the bind does not resolve");
+    };
+    assert_eq!(design.symbol(named).kind, SymbolKind::Element(cpu));
+    for (port, name) in ["a", "b", "c"].iter().zip(["a", "b", "c"]) {
+        let symbol = *design.symbols_of(body(&design, "cpu")).get(name).unwrap();
+        assert_eq!(
+            read_in_scope(&design, body(&design, "cpu"), port),
+            vec![Some(Target::Symbol(symbol))]
+        );
+    }
+    assert_eq!(
+        declared(&design, cpu, "fpu_rules_1"),
+        SymbolKind::Instance {
+            target: Some(fpu_props),
+            gate: false
+        }
+    );
+    for path in ["top.cpu1.fpu_rules_1", "top.cpu2.fpu_rules_1"] {
+        let instance = instance_at(&design, path);
+        assert_eq!(design.instance(instance).element, Some(fpu_props));
+    }
+}
+
+#[test]
+fn the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic a; logic q; cpu c(); endmodule\n",
+        "bind cpu sub s(q);\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+    );
+    // The same name in the scope of the directive and in the target binds
+    // to the declaration of the target.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic a; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    let cpu = *design.symbols_of(body(&design, "cpu")).get("a").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "cpu"), "a"),
+        vec![Some(Target::Symbol(cpu))]
+    );
+    // The instance is as at the very end of the target scope: a
+    // declaration written after the directive is visible to it.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; bind cpu sub s(a); logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "logic q;\n",
+        "module cpu; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(q);\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"],
+    );
+}
+
+#[test]
+fn a_bind_target_scope_is_a_module_or_an_interface() {
+    for (target, expected) in [
+        (
+            "program prog; logic a; endprogram\nbind prog sub s(a);",
+            "`prog` is a program: a bind target scope shall be a module or an interface (§23.11)",
+        ),
+        (
+            "package pk; logic a; endpackage\nbind pk sub s(a);",
+            "`pk` is a package, not a module or an interface: a bind target scope shall be one of them (§23.11)",
+        ),
+        (
+            "logic v;\nmodule top; endmodule\nbind v sub s(1);",
+            "`v` is a variable, not an instance of a module or an interface: a bind target instance shall be one (§23.11)",
+        ),
+        (
+            "bind nosuch sub s(a);",
+            "`nosuch` is not declared: a bind shall name a target scope, a module or an interface, or a target instance",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n{target}\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "interface sub(input x); logic y; endinterface\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; bus b(); endmodule\n",
+        "bind bus sub s(a);\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn an_interface_is_bound_an_interface_or_a_checker() {
+    for (instantiation, expected) in [
+        (
+            "module sub(input x); endmodule\n",
+            "`sub` is a module: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+        (
+            "program sub(input logic x); endprogram\n",
+            "`sub` is a program: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{instantiation}interface bus; logic a; endinterface\n\
+             module top; bus b(); endmodule\nbind bus sub s(a);\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "checker chk(input x); a1: assert #0 (x == 0); endchecker\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; bus b(); endmodule\n",
+        "bind bus chk k(a);\n",
+    ));
+    clean(&design);
+    // "If ... the bind_target_instance is an interface_instance_identifier,
+    // then the bind_instantiation shall be an interface_instantiation or a
+    // checker_instantiation" (Syntax 23-9).
+    for (instantiation, expected) in [
+        (
+            "module sub(input x); endmodule\n",
+            "`sub` is a module: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+        (
+            "program sub(input logic x); endprogram\n",
+            "`sub` is a program: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{instantiation}interface bus; logic a; endinterface\n\
+             module top; bus b(); bind b sub s(a); endmodule\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "checker chk(input x); a1: assert #0 (x == 0); endchecker\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; bus b(); bind b chk k(a); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_instantiation_clashes_with_a_name_of_its_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; logic s; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    one_error(
+        &design,
+        &["`s` clashes with a variable in the module name space of `cpu`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"],
+    );
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\nbind cpu sub s(a);\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:5:14: error: `s` clashes with an instance in the module name space of `cpu`"],
+    );
+    // A name of the scope the directive is written in is not in the module
+    // name space of the target.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic s; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    // The target scope of a directive that names target instances is the
+    // scope of each instance it binds into.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; logic s; endmodule\n",
+        "module top; logic s; cpu c(); bind c sub s(a); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`s` clashes with a variable in the module name space of `cpu`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"],
+    );
+    assert!(!has_instance(&design, "top.c.s"));
+    // A clash in one target does not prevent placement in another.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(a); bind cpu: c1, c2 sub s(a); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`s` clashes with an instance in the module name space of `cpu`"],
+    );
+    assert!(has_instance(&design, "top.c1.s"));
+    assert!(has_instance(&design, "top.c2.s"));
+}
+
+#[test]
+fn a_bind_is_in_a_module_an_interface_or_the_compilation_unit() {
+    for (place, expected) in [
+        (
+            "program pg; bind cpu sub s(a); endprogram\n",
+            "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)",
+        ),
+        (
+            "package pk; bind cpu sub s(a); endpackage\n",
+            "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu c(); endmodule\n{place}"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; bind cpu sub s(a); endmodule\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+    let design = resolve(concat!(
+        "interface sub(input x); endinterface\n",
+        "interface bus; logic a; bind bus sub s(a); endinterface\n",
+        "module top; bus b(); endmodule\n",
+    ));
+    clean(&design);
+}
+
+/// Whether the design has an instance at `path`, written `a.b.c` from
+/// `$root`.
+fn has_instance(design: &Design, path: &str) -> bool {
+    design
+        .instances()
+        .iter()
+        .enumerate()
+        .any(|(id, _)| design.instance_path(id).join(".") == path)
+}
+
+/// The instances in which the name `text` is read, by path.
+fn read_in_instances(design: &Design, text: &str) -> Vec<String> {
+    reference(design, text)
+        .sites
+        .iter()
+        .map(|site| design.instance_path(site.instance).join("."))
+        .collect()
+}
+
+#[test]
+fn a_bind_names_the_instances_of_its_target_scope_that_it_lists() {
+    let design = resolve(concat!(
+        "program fpu_props(input a, b, c); endprogram\n",
+        "module cpu; logic a, b, c; endmodule\n",
+        "module top; cpu cpu1(), cpu2(), cpu3();\n",
+        "  bind cpu: cpu1, cpu2 fpu_props fpu_rules_1(a, b, c);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let cpu = element(&design, "cpu");
+    let fpu_props = element(&design, "fpu_props");
+    assert_eq!(
+        declared(&design, cpu, "fpu_rules_1"),
+        SymbolKind::Instance {
+            target: Some(fpu_props),
+            gate: false
+        }
+    );
+    for path in ["top.cpu1.fpu_rules_1", "top.cpu2.fpu_rules_1"] {
+        assert_eq!(
+            design.instance(instance_at(&design, path)).element,
+            Some(fpu_props)
+        );
+    }
+    assert!(!has_instance(&design, "top.cpu3.fpu_rules_1"));
+    for port in ["a", "b", "c"] {
+        let symbol = *design.symbols_of(body(&design, "cpu")).get(port).unwrap();
+        assert_eq!(
+            read_in_scope(&design, body(&design, "cpu"), port),
+            vec![Some(Target::Symbol(symbol))]
+        );
+    }
+    // A listed instance is a hierarchical identifier, `$root` included.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); endmodule\n",
+        "bind cpu: top.c1, $root.top.c2 sub s(a);\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.c1.s"));
+    assert!(has_instance(&design, "top.c2.s"));
+    // Only the instances the directive names are bound.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); endmodule\n",
+        "bind cpu: top.c1 sub s(a);\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.c1.s"));
+    assert!(!has_instance(&design, "top.c2.s"));
+}
+
+#[test]
+fn an_instance_a_bind_lists_is_an_instance_of_its_target_scope() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module other; endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); other u(); bind cpu: top.c, top.u sub s(a); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "`top.u` is an instance of `other`, not of `cpu`, the target scope: an instance in the list of a bind directive shall be an instance of the target scope (§23.11)",
+        ],
+    );
+    // The instance that is one of the target scope is still bound.
+    assert!(has_instance(&design, "top.c.s"));
+}
+
+#[test]
+fn the_second_form_of_bind_binds_into_the_instance_its_name_resolves_to() {
+    let design = resolve(concat!(
+        "program fpu_props(input a, b, c); endprogram\n",
+        "module cpu; logic a, b, c; endmodule\n",
+        "module top; cpu cpu1(), cpu2(); bind cpu1 fpu_props fpu_rules_1(a, b, c); endmodule\n",
+    ));
+    clean(&design);
+    let cpu = element(&design, "cpu");
+    let fpu_props = element(&design, "fpu_props");
+    assert_eq!(
+        declared(&design, cpu, "fpu_rules_1"),
+        SymbolKind::Instance {
+            target: Some(fpu_props),
+            gate: false
+        }
+    );
+    assert!(has_instance(&design, "top.cpu1.fpu_rules_1"));
+    assert!(!has_instance(&design, "top.cpu2.fpu_rules_1"));
+    assert!(matches!(
+        target(&design, "cpu1"),
+        Target::Instance(id) if design.instance_path(id) == ["top", "cpu1"]
+    ));
+    // The instance is named by a hierarchical identifier from where the
+    // directive is written, `$root` included.
+    for name in ["top.cpu1", "$root.top.cpu1"] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu cpu1(), cpu2(); endmodule\nbind {name} sub s(a);\n"
+        ));
+        clean(&design);
+        assert!(has_instance(&design, "top.cpu1.s"), "{name}");
+        assert!(!has_instance(&design, "top.cpu2.s"), "{name}");
+    }
+}
+
+#[test]
+fn an_instance_bound_into_one_instance_is_in_no_other() {
+    let design = resolve(concat!(
+        "module sub(input x); wire y; endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(a); wire w = c1.s.y; endmodule\n",
+        "module other; wire z = top.c1.s.y; endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "c1.s.y"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "top.c1.s.y"), Target::Symbol(_)));
+    let design = resolve(concat!(
+        "module sub(input x); wire y; endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(a); wire w = c2.s.y; endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`s` is not an instance in `c2`: a `bind` directive binds it into the instances it names (c2.s.y)"],
+    );
+}
+
+#[test]
+fn a_name_that_is_both_an_instance_and_a_module_names_the_instance() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module other; logic a; endmodule\n",
+        "module cpu; logic q; endmodule\n",
+        "module top; other cpu(); bind cpu sub s(a); endmodule\n",
+    ));
+    clean(&design);
+    let sub = element(&design, "sub");
+    // "binding shall only occur to the specified instance": the instance
+    // `cpu` of `other`, not the module `cpu`.
+    assert!(has_instance(&design, "top.cpu.s"));
+    assert!(design.symbols_of(body(&design, "cpu")).get("s").is_none());
+    assert_eq!(
+        declared(&design, element(&design, "other"), "s"),
+        SymbolKind::Instance {
+            target: Some(sub),
+            gate: false
+        }
+    );
+    let a = *design.symbols_of(body(&design, "other")).get("a").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "other"), "a"),
+        vec![Some(Target::Symbol(a))]
+    );
+    // By the upward search as well: the top-level instance is named after
+    // its module, so binding to it binds to the instance.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    assert!(matches!(
+        target(&design, "cpu"),
+        Target::Instance(id) if design.instance_path(id) == ["cpu"]
+    ));
+    assert!(has_instance(&design, "cpu.s"));
+}
+
+#[test]
+fn a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive() {
+    // In each instance of the element the directive is written in.
+    let design = resolve(concat!(
+        "module other(input x); endmodule\n",
+        "module sub; wire w; endmodule\n",
+        "module leaf; sub u(); bind u other s(w); endmodule\n",
+        "module top; leaf l1(), l2(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.l1.u.s"));
+    assert!(has_instance(&design, "top.l2.u.s"));
+    // Upward through the instance that encloses the directive.
+    let design = resolve(concat!(
+        "module other(input x); endmodule\n",
+        "module cpu; wire c; endmodule\n",
+        "module leaf; bind c other x(); endmodule\n",
+        "module top; cpu c(); leaf u(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.c.x"));
+    // Lexical lookup reaches $unit before searching the enclosing instances.
+    for target in ["c", "cpu: c"] {
+        let design = resolve(&format!(
+            "logic c;\nmodule other; endmodule\nmodule cpu; endmodule\n\
+             module leaf; bind {target} other x(); endmodule\n\
+             module top; cpu c(); leaf u(); endmodule\n"
+        ));
+        one_error(
+            &design,
+            &["`c` is a variable, not an instance of a module or an interface"],
+        );
+        assert!(!has_instance(&design, "top.c.x"));
+    }
+    // Through a generate block and as a whole instance array.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c[2](); if (1) begin : g cpu u(); end\n",
+        "  bind cpu: g.u, c sub s(a);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.u.s"));
+    assert!(has_instance(&design, "top.c.s"));
+    // An index that selects no element is reported as any instance select
+    // is (§23.6).
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c[2](); bind c[2] sub s(a); endmodule\n",
+    ));
+    one_error(&design, &["index 2 of instance array `c` is out of range"]);
+}
+
+#[test]
+fn a_bind_target_instance_is_an_instance_of_a_module_or_an_interface() {
+    let preamble = "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n";
+    for (program, at, expected) in [
+        (
+            format!("{preamble}module top; cpu c1(), c2(); endmodule\nbind c9 sub s(1);\n"),
+            "c9 sub",
+            "`c9` is not declared: a bind shall name a target scope, a module or an interface, or a target instance, an instance of a module or an interface visible from the directive (§23.11)",
+        ),
+        (
+            format!("{preamble}module top; logic q; cpu c1(), c2(); bind q sub s(1); endmodule\n"),
+            "q sub",
+            "`q` is a variable, not an instance of a module or an interface: a bind target instance shall be one (§23.11)",
+        ),
+        (
+            format!("{preamble}logic q;\nmodule top; cpu c1(), c2(); endmodule\nbind q sub s(1);\n"),
+            "q sub",
+            "`q` is a variable, not an instance of a module or an interface: a bind target instance shall be one (§23.11)",
+        ),
+        (
+            format!("{preamble}program pg; endprogram\nmodule top; cpu c1(), c2(); endmodule\nbind pg sub s(1);\n"),
+            "pg sub",
+            "`pg` is a program: a bind target scope shall be a module or an interface (§23.11)",
+        ),
+        (
+            format!("{preamble}program pg; endprogram\nmodule top; cpu c1(), c2(); pg p(); endmodule\nbind top.p sub s(1);\n"),
+            "top.p sub",
+            "`top.p` is an instance of a program: a bind target instance shall be an instance of a module or an interface (§23.11)",
+        ),
+        (
+            format!("{preamble}module top; cpu c1(), c2(); endmodule\nbind top.c1.zzz sub s(1);\n"),
+            "zzz",
+            "`zzz` is not declared in `c1` (top.c1.zzz)",
+        ),
+    ] {
+        let line = program.trim_end().lines().count();
+        one_error_at(&program, line, at, &[expected.to_owned()]);
+    }
+}
+
+#[test]
+fn the_names_of_a_bind_that_names_target_instances_are_read_in_those_instances() {
+    // From the viewpoint of the target instance, not of the directive.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic q; cpu c1(), c2(); bind c1 sub s(q); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+    );
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(q); endmodule\n",
+        "logic q;\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is declared in the compilation unit: a `bind` directive reads its names in its target scope"],
+    );
+    // A hierarchical name is read from the target instance, in each
+    // instance the directive binds into and in no other.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic z; cpu c1(), c2(); bind c1 sub s(top.z); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(read_in_instances(&design, "top.z"), vec!["top.c1"]);
+    // The other instance of `cpu` has no generate block `g`, and is not
+    // read.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu #(parameter W = 1)();\n",
+        "  if (W == 1) begin : g logic x; end\n",
+        "endmodule\n",
+        "module top; cpu #(.W(1)) c1(); cpu #(.W(2)) c2(); bind c1 sub s(g.x); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_that_no_instance_reads_binds_nothing() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); if (0) begin : g bind c sub s(a); end endmodule\n",
+    ));
+    clean(&design);
+    assert!(!has_instance(&design, "top.c.s"));
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); if (0) begin : g bind cpu sub s(a); end endmodule\n",
+    ));
+    clean(&design);
+    assert!(!has_instance(&design, "top.c.s"));
+}
+
+#[test]
+fn a_directive_in_an_element_bound_into_one_instance_is_read_in_that_instance() {
+    let design = resolve(concat!(
+        "module other; endmodule\n",
+        "module sub; bind c2 other x(); endmodule\n",
+        "module cpu; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(); endmodule\n",
+    ));
+    clean(&design);
+    // `sub` exists as `top.c1.s` alone, from where `c2` is the instance
+    // `top.c2`: the directive binds there and not into `top.c1`.
+    assert!(has_instance(&design, "top.c2.x"));
+    assert!(!has_instance(&design, "top.c1.x"));
+}
+
+#[test]
+fn a_bind_processes_readers_created_by_later_directives() {
+    let reader = "module reader; bind c sub s(); endmodule";
+    let top = "module top; cpu c(); reader r(); holder h(); bind h reader extra(); endmodule";
+    for modules in [[reader, top], [top, reader]] {
+        let design = resolve(&format!(
+            "module cpu; endmodule\nmodule sub; endmodule\nmodule holder; cpu c(); endmodule\n{}",
+            modules.join("\n")
+        ));
+        clean(&design);
+        for path in ["top.c.s", "top.h.extra", "top.h.c.s"] {
+            assert!(has_instance(&design, path), "{path}");
+        }
+        assert_eq!(read_in_instances(&design, "c"), ["top.h.extra", "top.r"]);
+    }
+}
+
+#[test]
+fn disjoint_bind_targets_can_declare_the_same_name() {
+    for prefix in ["", "cpu: "] {
+        let design = resolve(&format!(
+            "module left; wire x; endmodule\nmodule right; wire y; endmodule\nmodule cpu; endmodule\n\
+             module top; cpu a(), b(); bind {prefix}a left s(); bind {prefix}b right s();\n\
+             wire x = a.s.x; wire y = b.s.y; endmodule"
+        ));
+        clean(&design);
+        for (path, module) in [("top.a.s", "left"), ("top.b.s", "right")] {
+            assert_eq!(
+                design.instance(instance_at(&design, path)).element,
+                Some(element(&design, module))
+            );
+        }
+    }
+    // The second declaration has its own connections as well as its own type.
+    let design = resolve(concat!(
+        "interface bus; endinterface\nmodule sub(bus p); endmodule\n",
+        "module cpu; bus good(); endmodule\nmodule top; cpu a(), b();\n",
+        "bind a sub s(good); bind b sub s(42); endmodule",
+    ));
+    one_error(&design, &["`42` is not an interface instance"]);
+}
+
+#[test]
+fn repeated_bind_targets_place_each_child_once() {
+    for directives in [
+        "module top; cpu c(); bind cpu: c, c sub s(); endmodule",
+        "module binder; bind top.c sub s(); endmodule module top; binder p(), q(); cpu c(); endmodule",
+    ] {
+        let design = resolve(&format!(
+            "module sub; wire y; endmodule\nmodule cpu; endmodule\n{directives}\n\
+             module probe; wire y = top.c.s.y; endmodule"
+        ));
+        clean(&design);
+        let children = (0..design.instances().len())
+            .filter(|&id| design.instance_path(id) == ["top", "c", "s"]);
+        assert_eq!(children.count(), 1);
+    }
+}
+
+#[test]
+fn an_indexed_bind_target_reports_the_select_without_placing_a_child() {
+    for prefix in ["", "cpu: "] {
+        for (index, expected) in [
+            ("I", "indexed bind target"),
+            ("MISSING", "`MISSING` is not declared"),
+        ] {
+            for path in [
+                format!("c[{index}]"),
+                format!("h[{index}].u"),
+                format!("g[{index}].u"),
+            ] {
+                let source = format!(
+                    "module sub; endmodule\nmodule cpu; endmodule\nmodule holder; cpu u(); endmodule\n\
+                     module top; parameter I = 0; cpu c[2](); holder h[2]();\n\
+                     for (genvar n = 0; n < 2; n++) begin : g cpu u(); end\n\
+                     bind {prefix}{path} sub s(); endmodule"
+                );
+                let design = resolve(&source);
+                let at = if index == "I" { "[" } else { "MISSING" };
+                let column = source.lines().last().unwrap().find(at).unwrap() + 1;
+                one_error(&design, &[&format!("t.sv:6:{column}: error:"), expected]);
+                assert!(design
+                    .instances()
+                    .iter()
+                    .all(|instance| instance.name != "s"));
+                if index == "I" {
+                    assert!(matches!(target(&design, "I"), Target::Symbol(_)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bound_checker_name_is_visible_only_in_its_targets() {
+    let design = resolve(concat!(
+        "checker prop; endchecker\nmodule cpu; endmodule\n",
+        "module top; cpu a(), b(); bind a prop s(); initial $display(a.s, b.s); endmodule"
+    ));
+    one_error(&design, &["`s` is not an instance in `b`", "b.s"]);
+    assert!(
+        matches!(target(&design, "a.s"), Target::Symbol(id) if matches!(design.symbol(id).kind, SymbolKind::CheckerInstance { .. }))
+    );
+    let design = resolve(concat!(
+        "checker prop; endchecker\nmodule cpu; initial $display(s); endmodule\n",
+        "module top; cpu a(), b(); bind a prop s(); endmodule",
+    ));
+    one_error(&design, &["`s` is not declared in the instance `top.b`"]);
+}
+
+#[test]
+fn the_instances_a_bind_places_are_in_the_order_of_the_tree() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; sub2 t(); endmodule\n",
+        "module sub2; endmodule\n",
+        "module wide; if (1) begin : g logic q; end endmodule\n",
+        "module top; wide a(); cpu c1(), c2(); if (1) begin : g sub2 aa(); end endmodule\n",
+        "bind cpu sub s(a);\n",
+        "bind top.c1 sub2 u();\n",
+    ));
+    clean(&design);
+    // Each parent before its children, and the instances of one scope in
+    // the order of their names, those a directive places included.
+    assert_eq!(
+        design
+            .instances()
+            .iter()
+            .enumerate()
+            .map(|(id, _)| design.instance_path(id).join("."))
+            .collect::<Vec<_>>(),
+        vec![
+            "", "top", "top.a", "top.c1", "top.c1.s", "top.c1.t", "top.c1.u", "top.c2", "top.c2.s",
+            "top.c2.t", "top.aa",
+        ]
+    );
+}
+
+#[test]
+fn a_bind_does_not_bind_underneath_another_bind_instantiation() {
+    let design = resolve(concat!(
+        "module sub; endmodule\nmodule other; endmodule\nmodule cpu; endmodule\n",
+        "bind cpu sub s();\nbind sub other x();\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:5:1: error: a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)",
+        ],
+    );
+    assert!(!has_instance(&design, "top.c.s.x"));
+    // A directive written in a module that is bound is read where it binds.
+    let design = resolve(concat!(
+        "module sub; endmodule\nmodule other; endmodule\nmodule cpu; endmodule\n",
+        "bind cpu sub s();\nbind cpu other x();\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+    // A directive that names, as its target, an instance a directive binds
+    // or one underneath it.
+    let design = resolve(concat!(
+        "module sub; sub2 u(); endmodule\nmodule sub2; endmodule\nmodule other; endmodule\n",
+        "module cpu; endmodule\n",
+        "module top; cpu c1(); bind c1 sub s(); bind c1.s other x(); bind c1.s.u other y(); endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        vec![
+            "t.sv:5:45: error: a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)",
+            "t.sv:5:66: error: a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)",
+        ]
+    );
+    assert!(has_instance(&design, "top.c1.s"));
+    assert!(has_instance(&design, "top.c1.s.u"));
+    assert!(!has_instance(&design, "top.c1.s.x"));
+    assert!(!has_instance(&design, "top.c1.s.u.y"));
+    // A directive written inside an instance a directive binds into, and
+    // naming an instance that is not underneath it.
+    let design = resolve(concat!(
+        "module sub; bind c2 sub2 t(); endmodule\nmodule sub2; endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(has_instance(&design, "top.c2.t"));
+}
+
+#[test]
+fn a_bind_reads_the_parameters_and_the_imports_of_its_target() {
+    let design = resolve(concat!(
+        "module sub #(parameter W = 1)(input x); endmodule\n",
+        "package p; logic V; endpackage\n",
+        "module cpu; parameter P = 4; import p::*; logic V; endmodule\n",
+        "module top; parameter P = 8; cpu #(.P(2)) c(); endmodule\n",
+        "bind cpu sub #(.W(P)) s(V);\n",
+    ));
+    clean(&design);
+    let cpu = body(&design, "cpu");
+    let parameter = *design.symbols_of(cpu).get("P").unwrap();
+    let logic = *design.symbols_of(cpu).get("V").unwrap();
+    assert_eq!(
+        read_in_scope(&design, cpu, "P"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    assert_eq!(
+        read_in_scope(&design, cpu, "V"),
+        vec![Some(Target::Symbol(logic))]
+    );
+    let sub = body(&design, "sub");
+    let width = *design.symbols_of(sub).get("W").unwrap();
+    assert_eq!(
+        read_in_scope(&design, cpu, "W"),
+        vec![Some(Target::Symbol(width))]
+    );
+}
+
+#[test]
+fn a_hierarchical_name_of_a_bind_is_read_from_the_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic z; cpu c(); endmodule\n",
+        "bind cpu sub s(top.z);\n",
+    ));
+    clean(&design);
+    assert!(matches!(
+        read_in(&design, body(&design, "cpu"), "top.z"),
+        Some(Target::Symbol(_))
+    ));
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(top.z);\n",
+    ));
+    assert!(
+        rendered(&design).iter().all(|line| line.contains("`z`")),
+        "{}",
+        design.render()
+    );
+}
+
+#[test]
+fn the_connections_of_a_bind_are_checked_as_any_instantiation() {
+    for (connections, expected) in [
+        (
+            ".y(a)",
+            "port `y` is not declared by `sub`",
+        ),
+        (
+            "a, .x(a)",
+            "positional and named port connections shall not be mixed in one instantiation of `sub`",
+        ),
+        (
+            "a, a",
+            "has no port",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu c(); endmodule\nbind cpu sub s({connections});\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "module sub #(parameter W = 1)(); endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu c(); endmodule\nbind cpu sub #(.Z(1)) s();\n",
+    ));
+    one_error(&design, &["parameter `Z` is not declared by `sub`"]);
+    // As is a directive that names its target instance.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(a, a); endmodule\n",
+    ));
+    one_error(&design, &["ordered connection 2 (`a`) has no port"]);
+    let design = resolve(concat!(
+        "module sub #(parameter W = 1)(); endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub #(.Z(1)) s(); endmodule\n",
+    ));
+    one_error(&design, &["parameter `Z` is not declared by `sub`"]);
+}
+
+#[test]
+fn a_checker_is_bound_into_every_instance_of_its_target() {
+    let design = resolve(concat!(
+        "checker chk(input x); a1: assert #0 (x == 0); endchecker\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); endmodule\n",
+        "bind cpu chk k(a);\n",
+    ));
+    clean(&design);
+    let chk = element(&design, "chk");
+    assert_eq!(
+        declared(&design, element(&design, "cpu"), "k"),
+        SymbolKind::CheckerInstance { target: chk }
+    );
+    assert!(design
+        .instances()
+        .iter()
+        .all(|instance| instance.name != "k"));
+    assert_eq!(read_in_scope(&design, body(&design, "cpu"), "a").len(), 1);
+}
+
+#[test]
+fn a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in() {
+    let design = resolve(concat!(
+        "module sub(input x); wire y = c.a; initial $display(top.q); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic q; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "top.q"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "c.a"), Target::Symbol(_)));
+}
+
+// ---- covergroup review findings (§19.5–§19.10)
+
+#[test]
+fn an_unnamed_coverpoint_keeps_the_scope_and_the_context_of_its_bins() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a + b { bins evens[] = {[0:7]} with (item % 2 == 0); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    cross pa, pb { bins low = binsof(pa); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a + 1 { bins lo = {1}; bins lo = {2}; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "lo = {2}",
+        &["`lo` is already declared in this scope as a bins"],
+    );
+}
+
+#[test]
+fn a_cross_filter_reads_the_crossed_values_by_their_labels() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    X: cross pa, pb {\n",
+        "      bins pos = X with (pa > pb);\n",
+        "      bins q = binsof(pa) with (pa > pb);\n",
+        "    }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn item_in_a_filter_is_the_head_of_a_path() {
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins x[] = pa with (item[0] == 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    \\pa : coverpoint a { bins x[] = \\pa  with (\\item  > 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn an_imported_variable_crossed_is_a_coverpoint_a_hierarchical_name_reaches() {
+    for import in ["import p::x;", "import p::*;"] {
+        clean(&resolve(&format!(
+            concat!(
+                "package p; int x; endpackage\n",
+                "module top; {} int y;\n",
+                "  covergroup cg; py: coverpoint y; X: cross x, py; endgroup\n",
+                "  cg c = new();\n",
+                "  initial c.x.get_coverage();\n",
+                "endmodule\n",
+            ),
+            import
+        )));
+    }
+}
+
+#[test]
+fn a_cross_lists_coverpoints_and_variables_only() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    pa: coverpoint a; pb: coverpoint b;\n",
+            "    ab: cross pa, pb;\n",
+            "    bad: cross ab, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "ab",
+        &["`ab` is a cross of covergroup `cg`"],
+    );
+    error_at(
+        concat!(
+            "module top; parameter P = 1; int b;\n",
+            "  covergroup cg;\n",
+            "    pb: coverpoint b;\n",
+            "    bad: cross P, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "P",
+        &["`P` is a parameter; a cross of covergroup `cg` lists its coverpoints and variables"],
+    );
+}
+
+#[test]
+fn a_member_of_option_is_checked_on_a_hierarchical_path() {
+    for (written, member) in [
+        ("c.option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.unknown_option = 0;", "unknown_option"),
+        ("cg::type_option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.name = \"x\";", "name"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a;\n",
+                "  covergroup cg; pa: coverpoint a; endgroup\n",
+                "  cg c = new();\n",
+                "  initial begin {} end\n",
+                "endmodule\n",
+            ),
+            written
+        );
+        error_at(&program, 4, member, &["option"]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg; pa: coverpoint a; endgroup\n",
+        "  cg c = new();\n",
+        "  initial begin\n",
+        "    c.option.weight = 1; c.pa.option.auto_bin_max = 2;\n",
+        "    cg::type_option.strobe = 1; c.option.name = \"x\";\n",
+        "  end\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn the_type_and_the_label_of_a_typed_coverpoint_are_checked() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [3:0] coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "bit",
+        &["a coverpoint with a data type is named by its label"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [BAD:0] pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "BAD",
+        &["`BAD` is not declared"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    absent_t pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "absent_t",
+        &["`absent_t` is not declared"],
+    );
+}
+
+#[test]
+fn the_whole_argument_of_binsof_is_checked_and_names_are_canonical() {
+    for (argument, shown) in [
+        ("pa.lo.missing", "pa.lo.missing"),
+        ("pa + nowhere", "pa + nowhere"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument
+        );
+        error_at(&program, 4, "(", &[shown]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins lo = {1}; } pb: coverpoint b;\n",
+        "    cross \\pa , pb { bins z = binsof(pa.lo); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_comment_inside_the_parentheses_of_binsof_is_white_space() {
+    // A comment separates tokens as white space does (§5.3), wherever it
+    // falls in the argument.
+    for (argument, written, bin) in [
+        ("pa /* c */", "pa", false),
+        ("/* c */ pa", "pa", false),
+        ("pa // c\n", "pa", false),
+        ("\\pa /* c */", "\\pa", false),
+        ("pa /* c */ . /* c */ lo", "pa /* c */ . /* c */ lo", true),
+    ] {
+        let design = resolve(&format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({argument}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument = argument
+        ));
+        clean(&design);
+        let pa = coverage_item(&design, "pa").unwrap();
+        let expected = if bin {
+            let bins = design.symbol(pa).members.unwrap();
+            Target::Member(design.symbols_of(bins)["lo"])
+        } else {
+            Target::Symbol(pa)
+        };
+        assert!(
+            design
+                .references()
+                .iter()
+                .filter(|reference| reference.node.text() == written)
+                .any(|reference| reference.target == Some(expected)),
+            "binsof({argument}): {written} does not resolve to {expected:?}"
+        );
+    }
+    // What is not a coverpoint and a bin of one is still refused, comment or no comment.
+    for (argument, shown) in [
+        ("pa /* c */ + nowhere", "pa /* c */ + nowhere"),
+        ("(pa /* c */)", "pa /* c */"),
+        ("pa /* c */, pb", "pa /* c */, pb"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({argument}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument = argument
+        );
+        error_at(&program, 4, "(", &[shown]);
+    }
+}
+
+#[test]
+fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    X: cross a, b;\n",
+            "    X: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "X",
+        &["`X` is already a cross of this covergroup"],
+    );
+}

@@ -28,11 +28,30 @@ jobs:
           # The spec-route check diffs the pull request's base against its head.
           fetch-depth: 0
 
-      # deny.toml names the licences allowed and crates.io as the only source.
-      # The action's image is pinned by digest and carries cargo-deny 0.22.2.
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      # cargo-deny 0.22.2, the version CI pins, installed from its GitHub
+      # release by a composite action: no image is built and nothing is pulled
+      # from Docker Hub, so a registry throttle cannot fail the gate. The
+      # action retries a transient download error and verifies the archive
+      # against the checksum in the manifest its commit pins, for each Linux
+      # runner image the repository's workflows name:
+      #   x86_64-unknown-linux-musl
+      #     9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+      #   aarch64-unknown-linux-musl
+      #     e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
+      # A failed install fails this step, never the check after it.
+      # `fallback: none` lets it install by no other route and hands the
+      # action no token.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          command-arguments: licenses sources
+          tool: cargo-deny@0.22.2
+          fallback: none
+
+      # deny.toml names the licences allowed and crates.io as the only source.
+      # --all-features is part of the command: without it, a package behind an
+      # optional feature is not in the graph checked (CONTRIBUTING.md).
+      - name: Dependency licence and source check (cargo deny)
+        run: cargo deny --all-features check licenses sources
 
       - name: Copyleft notice scan
         run: scripts/check-copyleft-notice.sh

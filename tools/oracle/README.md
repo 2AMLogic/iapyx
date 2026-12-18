@@ -8,9 +8,14 @@ build and run the same pair.
 |---|---|
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
-| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests each include with `#[path]` |
+| [`../pinned.py`](../pinned.py) | The pin-file line reader, and the pinned-archive download, digest check and safe unpack, that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path; every tool that needs another one takes it from here, and [`tools/tests`](../tests) tests it |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, and the lookups the differential tests share that report a simulator missing from `PATH`: a local run skips it and a run under `IAPYX_REQUIRE_ORACLES` fails. The lookup on `PATH` is one function, which passes over a file that cannot be executed. The value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests, the syntax parser's and elaboration's conformance tests and `result-compare`'s test against the references each include the file with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
+| [`iverilog.rs`](iverilog.rs) | The compile-and-run sequence (`iverilog -g2012`, then `vvp -n`) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`verilator.rs`](verilator.rs) | The build-and-run sequence (`verilator --binary`, then the model) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`scratch.rs`](scratch.rs) | The scratch directory for the sources one test generates, at `<temp_dir>/<prefix>-<tag>-<pid>` and removed on drop unless `IAPYX_DIFF_KEEP` is set to any value, that the value library's, the elaboration and name resolution's and the typing's differential tests and the elaboration's conformance test each include with `#[path]` |
+| [`strip_comments.rs`](strip_comments.rs) | The text of a test without its comments, a line break kept where one was, that the syntax parser's and the elaboration's conformance tests each include with `#[path]` |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
 
@@ -107,31 +112,37 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
-`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
-library's and the preprocessor's differential tests against the pinned pair.
-With that variable set, a simulator missing from `PATH` fails these two
-tests, because in that job a missing wrapper is a defect and not a machine
-without the simulator, and a simulator that reports another version than the
-pinned one fails them too, so a required run never measures another build.
-Locally, without the variable, the same two tests print `SKIP` for each
+and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
+`cargo test -p iapyx-preproc --test differential -- --nocapture`,
+`cargo test -p iapyx --test elaboration_differential -- --nocapture`,
+`cargo test -p iapyx --test typing_differential -- --nocapture` and
+`cargo test -p iapyx --test name_resolution_differential -- --nocapture`. These
+compare the value library, preprocessor, elaboration, typing and name resolution
+with the pinned simulators. With that variable set, the tests fail if a required
+simulator is missing from `PATH` or reports a version different from the
+pinned one.
+Locally, without the variable, the same tests print `SKIP` for each
 simulator that is not installed and pass, whatever version they find.
 
-A third step runs under the same variable: once the pinned conformance suite
+The conformance step runs under the same variable: once the pinned conformance suite
 is fetched, `cargo test -p iapyx-syntax --test conformance -- --nocapture`,
 the syntax parser's differential parse of that suite against `iverilog` in
 its Verilog-2005 mode ([`tools/conformance`](../conformance/README.md)). It
 requires `iverilog` and the fetched suite, so a missing one fails the step,
-but it does not compare the `iverilog` version with `pins.toml`: it prints the
-version it finds, and it measures the pinned build only because the job has
-put the wrapper first on `PATH` (`IAPYX_CONFORMANCE_IVERILOG` overrides the
-lookup). Without the variable a missing `iverilog` or suite prints
-`skipped: ...` and the test passes. To run the value and
-preprocessor tests against the pinned builds:
+and an `iverilog` that reports another version
+than the pinned one fails it too; the test prints the version it finds, so
+a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
+of the binary that is measured, and the version check reads that same
+binary. Without
+the variable a missing `iverilog` or suite prints `skipped: ...` and the
+test passes. To run the value, preprocessor, elaboration and typing tests against the
+pinned builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-preproc --test differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test elaboration_differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test typing_differential -- --nocapture
 ```
 
 ## Bumping a pin

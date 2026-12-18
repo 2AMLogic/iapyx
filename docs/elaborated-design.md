@@ -1,0 +1,525 @@
+# The elaborated design
+
+The design note for the elaborated design representation, `iapyx::design`,
+and for the elaborator that builds it, `iapyx::elab`. The elaborator reads
+the typed view of the syntax tree ([syntax.md](syntax.md)) and produces the
+design the kernel runs. Which constructs it reads is tracked by language
+section in [elaboration-coverage.md](elaboration-coverage.md); this note
+holds the shape of the representation, the rules elaboration follows
+where it reads a construct, and what it shares with
+[capsaicin](https://github.com/2AMLogic/capsaicin).
+
+## What the kernel reads
+
+A [`Design`](../iapyx/src/design/mod.rs) owns everything it holds, in
+tables an index points into. The indices are plain `u32` newtypes
+(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`), cheap to copy
+and free of lifetimes, and every part of the design says where it was
+written. The kernel reads the tables and nothing else: a design holds no
+syntax, so running one never looks at the text it came from.
+
+| Table | What it holds | Key fields |
+|---|---|---|
+| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
+| scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
+| types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
+| processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
+| expressions and statements | Trees of indices | see below |
+
+The names in a scope resolve to an object of the instance whatever the
+order of declaration, because a body is read in two passes: the first
+declares, the second lowers. `Design::find` resolves paths such as
+`top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
+`scope_path` and `object_path` to render names.
+
+An expression is one of these: a constant, with its value (an integer as
+a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
+its escape sequences decoded, or a time literal); a reference to an
+object; a unary, binary or conditional operator over its operands; a
+concatenation or a replication; a select of a name, of a concatenation or of
+a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
+of a system task or function by the name after the `$`, or of a function by
+name; a `min:typ:max` triple; or
+an unread expression, which elaboration reports where it stands. A
+statement is one of the statements of Verilog-2005 (IEEE 1364-2005
+clause 9): assignments with their intra-assignment timing control,
+`if`, the three `case` kinds, the four loops, delay and event controls,
+`wait`, `disable`, event triggers, the procedural continuous assignments,
+the sequential and parallel blocks, and a call; or an unread statement.
+
+A continuous assignment is one process per statement, holding each of its
+`lvalue = expression` pairs with the drive strength and the delay; a
+declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
+assignment for a net (IEEE 1364-2005 §6.1). A variable declaration
+uses `Construct::VariableInit` so the kernel can apply its assignment
+before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). A gate instantiation is one instance of the gate's built-in
+definition and one process per instance, with the gate's drive strength
+and delay on the process and its terminals, in order, on the instance.
+
+The hierarchy pass evaluates parameters and generate conditions before
+lowering each selected scope. A parameter object records its evaluated
+constant, the location of its declared default, and the source and origin
+of its value; a specparam object records its value. Parameters and
+specparams are declared as they are written, so a name the scope declares
+twice is reported at its second declaration. Two kinds of constant belong
+to parameters alone: a type parameter's object is of the data type it
+names and holds that type as its value, and an unpacked array parameter's
+object holds its elements in order, from the left bound of its first
+dimension, while its type names the dimensions. In a loop, the implicit
+localparam records that iteration’s genvar value. Declaration bounds use
+the parameters visible in the declaring scope.
+
+What the representation leaves to compilation, the stage after it:
+
+- **The type of every expression.** Objects have types; an expression
+  does not yet record the width and signedness its operands give it.
+- **State numbering.** Objects are not numbered into the state vector;
+  the kernel numbers them once per run, in the layout it chooses.
+- **The sensitivity of a process.** `@*` is recorded as implicit; which
+  objects a process reads follows from its tree, and the kernel lists
+  them when it lowers the process.
+
+## Where a design came from
+
+Every object, instance, process, expression and statement carries a
+[`Loc`](../iapyx/src/design/source.rs): a unit and a half-open byte range
+in the text that was parsed. The units are the design's `Sources`: a file
+parsed as it is, or the preprocessed text of a compilation unit with the
+preprocessor's map ([`iapyx-preproc`](../iapyx-preproc/README.md)). The
+locations round-trip both ways:
+
+- from the source to the design: elaboration records where each part was
+  written;
+- from the design back to the source: `Design::place` resolves a location
+  to the file, the one-based line and column, the text of that line, and
+  every macro expansion around it, innermost first, with the use site and
+  the definition of each.
+
+A location therefore points at the original file through an `` `include ``
+and through a macro expansion, which is what a diagnostic needs
+([What is reported](#what-is-reported)). The text a location covers is
+`Sources::text`, sliced from the parsed text, and the expression or the
+statement it names prints as Verilog again (`Design::expr_text`,
+`Design::stmt_text`) for a message.
+
+## The rules elaboration follows
+
+Each is cited where it is implemented, and each was checked against what
+the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
+2026-12-16. Where the two disagree, the table says so.
+
+- **Top-level modules.** Without a named top, every module that no
+  module instantiates is a top-level module (IEEE 1364-2005 §12.1); a
+  module that instantiates itself, directly or through others, is
+  reported. Icarus Verilog compiles a design whose modules instantiate
+  one another and reports no top; Verilator rejects the recursion;
+  iapyx reports that the design has no top-level module.
+- **Ports.** A header of port declarations declares its ports with their
+  direction and type; a port that inherits the direction of the
+  declaration before it, the `b` of `input a, b`, inherits its whole
+  declaration (IEEE 1364-2005 §12.3.3). A header of names takes the
+  direction from the
+  `input`, `output` or `inout` declaration of the body, and the net or
+  variable declaration of the body has to agree with it: one range in
+  both or in neither, the same net type, the same signing (IEEE 1364-2005
+  §12.3.3). For a Verilog-2005 non-ANSI input with a separate `reg`
+  declaration, Verilator accepts the variable and Icarus Verilog and
+  iapyx report an error. In SystemVerilog, input and inout ports default
+  to the current net type, even with an explicit data type. An output
+  with an explicit data type defaults to a variable. An explicit net
+  kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
+  A `ref` port aliases a connected variable of equivalent type (IEEE
+  1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
+  IDs. Given either ID, including the `ExprKind::Ref` in a child
+  assignment, `Design::variable_storage` returns the same storage owner.
+  A rejected reference connection has no storage owner. A port of the
+  header that nothing declares is reported. A concatenated port
+  expression is reported as unread.
+- **Connections.** Connections bind by order or by name; `.name` stands
+  for `.name(name)` and `.name()` connects nothing; `.*` connects every
+  port left to the object of its name (IEEE 1800 clause 23). More
+  connections than ports, a port the module does not have, a port
+  connected twice, and something that cannot take a value connected to an
+  `output` or `inout` port are reported, as both references report them.
+- **Implicit nets.** A name nothing declares in a port expression or on
+  the left of a continuous assignment is declared a scalar net of the
+  `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
+  1800 §6.10); after `` `default_nettype none `` it is an error.
+- **Literals.** An integer literal's bits, width and signedness are read
+  from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
+  extended with zeros, or with `x` or `z` when its leftmost digit is one
+  of them, and truncated to its size; an unsized one is at least 32 bits;
+  `?` is `z`. An unbased unsized literal keeps its fill bit for
+  context-dependent extension (IEEE 1800 §5.7.1). A string's escape sequences are decoded (§2.6.1; IEEE 1800
+  adds `\v`, `\f`, `\a` and `\xhh`). An escape sequence the standard does
+  not define is reported: Verilator rejects it, and Icarus Verilog drops
+  the backslash and prints the character, which is what the design holds
+  after the report.
+- **Selects of a constant.** An out-of-range bit-select or one with an
+  `x` or `z` in its index reads `0` for a two-state constant and `x` for
+  a four-state constant (IEEE 1800-2017 §11.5.1). A genvar is four-state.
+  For a part-select, §11.5.1 specifies `x` for out-of-range bits. iapyx
+  reads those bits as `0` in a two-state result, consistent with §6.11.2.
+  A concatenation joins bits into an unsigned packed vector, and a
+  replication repeats its contents (§11.4.12, §11.4.12.1, §11.8.1). A
+  replication with a count of zero has no bits and is ignored beside an
+  operand of a positive size, leaving the state type of the vector to the
+  operands that remain; alone in its braces or outside them it is reported.
+  §11.3.4 describes the possible result values. iapyx interprets the
+  vector's type as two-state when every operand is two-state and four-state
+  when any operand is four-state. The evaluator reads the type of each
+  operand's expression: a named constant, a select of one, an operator over
+  two-state operands, or a nested concatenation or replication. A cast to
+  a data type has that type's state. A `signed'` or `unsigned'` cast keeps
+  the state its operand would give a concatenation. A call has the state
+  of its result, an `int` for `$bits`, `$clog2`, the bit counts and the
+  array query functions, an `integer` for `$rtoi` and a `time` for
+  `$realtobits`, and a constant function's declared return type. A bare number literal gives
+  four-state behavior (§5.7), including when selected by a min:typ:max
+  expression or kept by a signing cast. An operand is also four-state if its
+  evaluation produces an unknown bit that a later operation may mask, or if
+  the scope reports its call, since its type is then not read. A
+  conditional evaluates the branch its condition selects when the condition
+  is known, so the branch left produces no unknown bit (IEEE 1800 §11.4.11);
+  it is still read for its diagnostics and for the width and the signedness
+  of the result. A parameter with no written type has the state of its
+  value's type (IEEE 1800 §6.20.2), two-state when that type is and the
+  value holds no unknown bit, and four-state otherwise. The typing layer
+  reads the same operands by the same rule, which
+  [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
+  states. Icarus Verilog 13.0 reads `x` for an out-of-range
+  select of a two-state named constant too, and Verilator 5.054 stops with
+  an internal error on a constant unknown index. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
+  clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,
+  `pmos` and their resistive forms exactly three, `cmos` four, `tran`
+  two and `tranif` three, `pullup` and `pulldown` one or more. Icarus
+  Verilog gives these verdicts; Verilator stops at the syntax, and does
+  not read `cmos` or the `tran` switches at all.
+- **Type parameters.** A type parameter's value is a data type (IEEE 1800
+  §6.20.3): the default of its declaration, a data type written in an
+  override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another
+  type parameter of the instantiating scope (IEEE 1800 §23.10.2); an empty
+  override, `#(.T())`, keeps the default. A declaration may name the
+  parameter as its data type, `T x;`, and another parameter may be of that
+  type, `parameter T P = 1;`. In a constant expression `$bits(T)` gives the
+  bits of an integral type, as `$bits` of a data type written as its
+  argument does, the array query functions read `T` as a type, and `T'(x)`
+  casts to the type. An expression that
+  is not a type given to a type parameter, and a defparam naming one, are
+  errors, as both references report them. `$bits` of a real, a string or an
+  event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
+  64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Fixed-size queries of nets and variables.** `$bits` of an operand that
+  names a net or a variable reads its declared type and none of its value,
+  in a parameter initializer, a range bound, a generate condition, an
+  instance override and a defparam (IEEE 1800 §11.2.1, §20.6.2), as it does
+  for a specparam: the typing layer types the operand, alone, selected,
+  concatenated or as an unpacked array. The nearest declaration decides how
+  a name is read, so a localparam of a generate block is read by its value
+  where a net of the module is read by its type. A real, a string or a name
+  that declares nothing is an error at the operand, and a net or a variable
+  read by its value still is. A hierarchical name is not read yet. Icarus
+  Verilog 13.0 and Verilator 5.054 agree on the fixed-size operands
+  measured on 2026-12-18: each gives `8` for `$bits(n)` of `wire [7:0] n`
+  and `5` for `$bits(v)` of `logic [4:0] v`. They disagree on the real and
+  the string operand and on a net declared after the query, in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Signedness functions and size casts.** `$signed(x)` and `$unsigned(x)`
+  keep the bits of an integral `x` at the width of `x` and read them with
+  that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7). A size cast
+  `N'(x)` gives the low `N` bits of `x` with the signedness of `x` (IEEE
+  1800 §6.24.1): `x` is read as the right side of an assignment to `N` bits
+  is (IEEE 1364-2005 §5.5.2), so a sum keeps its carry when `N` is the
+  wider and a shift keeps the width of its left operand. A real operand is
+  rounded to the nearest integer, away from zero at a half (IEEE 1364-2005
+  §4.8.2), and a string literal is the unsigned constant it stands for
+  (§2.6.1). The size shall be a positive constant integer and the operand
+  an integral value; each is an error where it is written. Both are read in
+  a parameter initializer, a range bound, a generate condition, an instance
+  override, a defparam value and a probe. A size cast also keeps its
+  operand's signedness inside a constant function. Icarus Verilog
+  13.0 refuses a real operand, which Verilator 5.054 rounds, and
+  elaboration follows Verilator. A `string` parameter given to `$signed`
+  is refused by Icarus Verilog and read as 0 by Verilator, and
+  elaboration refuses it. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Constant system functions.** The mathematical functions give a real of
+  their arguments (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The array
+  query functions `$size`, `$left`, `$right`, `$high`, `$low`,
+  `$increment`, `$dimensions` and `$unpacked_dimensions` give a dimension
+  of the declared type of a parameter, of a data type or of a type
+  parameter, and of the width of another integral value (IEEE 1800-2017
+  §20.7): the unpacked dimensions first and the packed ones after, an
+  integer type's implicit bit range included, and dimension 1 the
+  outermost. A query of a fixed-size function result reads the return
+  shape without executing the function. String dimensions are read from
+  the value, with a minimum of one packed byte for an empty string.
+  `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
+  integer and a real and between a real and its bits (IEEE 1364-2005
+  §17.4; IEEE 1800-2017 §20.4). Each is read in a parameter initializer, a
+  range bound, a generate condition, an instance override, a defparam
+  value and a probe, with the definition the typing layer gives the same
+  call inside a constant function. `$rtoi` of an integral argument extends it by its
+  signedness or keeps the low 32 bits directly. An integral value becomes
+  a real by reading `x` and `z` bits as zero and rounding the whole
+  magnitude once. This applies to real operators, real conditionals and
+  arguments to system functions. The array query functions are of
+  IEEE 1800 alone, the conversions of a `shortreal` are not read, and
+  neither are array queries of a net or a variable outside a constant
+  function. The references disagree on the value of a real beyond
+  the range of an `integer`, on `$itor` of a real argument, on
+  `$dimensions` of a packed vector and on the size of a value without a
+  dimension; elaboration follows the standard and, where the standard
+  leaves room, Icarus Verilog 13.0. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Unpacked array parameters.** A parameter with unpacked dimensions
+  (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
+  per position, from the left bound of each dimension, or the name of
+  another array parameter with as many elements, whose elements take the
+  same positions and are converted to the element type. A pattern with
+  another number of elements is an error. In a constant expression,
+  `[index]` after the parameter's name selects an element, one select per
+  dimension; an index out of range or not known reads the default of the
+  element type, `0` for a two-state element and unknown for a four-state
+  one (IEEE 1800-2017 §11.5.1, Table 6-7). A pattern takes one form
+  throughout (IEEE 1800-2017 §10.9): positional, where a replication
+  `N { ... }` gives the values of its list `N` times over where it
+  stands; or keyed, where an index gives its element a value, counted
+  from the left bound of the range whichever way the range runs, and a
+  `default` gives every other element its value. A default can initialize
+  an entire unpacked row with a pattern or an array value. A scalar default
+  fills the row recursively in the type of each innermost element.
+  Elaboration checks the default even when explicit keys fill every slot.
+  An index outside the range, one given twice and an element left with no
+  `default` are errors. A type key and a pattern of both forms are not read
+  yet. Grouping parentheses preserve the target type of a pattern.
+  A packed vector or an integer atom type takes one value per bit, starting
+  at the declared left bound, with each value converted to one bit of its
+  element type. A scalar `logic` or `bit` declaration cannot take an
+  assignment pattern. An explicit one-bit vector can.
+  Icarus Verilog 13.0 follows the declared left bound for a positional
+  pattern on an ascending packed vector. Verilator 5.054 reverses the
+  bit order for positional and keyed patterns on that range. Verilator
+  5.054 reads unpacked array parameters and keyed and replicated patterns,
+  which Icarus Verilog 13.0 rejects.
+- **String parameters.** A parameter declared `string` keeps a string
+  (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
+  dropped wherever they stand, leading, embedded or trailing. A string
+  literal given to an integer parameter is its bytes as an unsigned value
+  (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
+  Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
+  Verilator 5.054 takes its bytes, as elaboration does.
+- **An integral value given to a real parameter.** A real parameter, an
+  element of an array of reals and a cast to `real` read an integral value
+  by its known bits, each `x` and each `z` bit 0 and the others kept with
+  their sign, as a real operator reads it (IEEE 1364-2005 §4.8.2, §5.4.1;
+  IEEE 1800 §6.24.1): `localparam real R = 8'hx1;` is 1.0. A string given
+  to either is the unsigned constant it stands for (§2.6.1), so a cast of
+  the string literal `"AB"` to `real` is 16706.0. Icarus Verilog 13.0 and
+  Verilator 5.054 read an unsigned value the same way; of a signed value
+  with an unknown bit they disagree, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A cast to `real` of a value that is no number is an error at
+  the operand.
+- **A real given to an integer parameter.** The real is rounded to the
+  nearest integer, away from zero at a half, and written in two's
+  complement in the parameter's width (IEEE 1364-2005 §4.8.2, §5.4.1): a
+  negative value is extended with ones above bit 127 as below it, so
+  `localparam signed [199:0] X = -2.5;` is −3, and a value beyond 128
+  bits keeps every bit of the integer it rounds to, as `1e40` does in a
+  parameter of 200 bits. A NaN or an infinity is unknown: `x` in a
+  four-state parameter and `0` in a two-state one (IEEE 1800 §6.11.2).
+  Icarus Verilog 13.0 and Verilator 5.054 give the same values, with the
+  disagreements
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records.
+- **Constant functions.** A function called in a constant expression runs
+  on its arguments, read where the call is written, and the free names of
+  its body are read where the function was declared, each in the instance
+  at hand (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4): a parameter the body
+  reads takes the value the instance gives it, and a cycle through the call
+  is reported. A declaration's packed and unpacked bounds can call a
+  constant function. The nearest declaration supplies the callee or
+  argument name. A named generate or procedural block can hide a function
+  in an enclosing scope. Time literals use the module's effective time scale.
+  A call to a function declared in a generate block is an error
+  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  including through a nested call, is read. When a `defparam` changes the
+  hierarchy, function uses come from the final hierarchy and from resolving
+  the targets and values of the applied overrides. An unused function, a task, and a
+  call of either outside a constant expression are reported as unread.
+  Constant calls require input ports. In `input integer a, b`, both
+  formals are integers. In `input integer a, input b`, `b` is one bit.
+  A timing control, parallel block, nonblocking assignment, hierarchical
+  value reference, or read of a module variable is diagnosed at its source
+  even in an untaken branch. A type query such as `$bits(v)` can use a
+  module variable's declared width. In a statement the call does not run,
+  an index of a path is checked for the names in it alone, and needs a
+  constant value where the statement runs. An untaken branch still has to
+  resolve names and match user-function arguments to their ports. It does
+  not evaluate the arguments or their defaults. A `disable` can exit an
+  enclosing named block. Disabling the function itself is an error.
+  Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
+  the function; Verilator 5.054 and iapyx read it, as they read a
+  parameter declared after the expression that uses it.
+- **Specparams.** A module-body specparam is declared in each instance and
+  evaluated in the instance's scope. It takes its declared range or the
+  type of its initializer. A module-body specparam must precede every
+  reference to it, including a type query. Its initializer can read parameters
+  and earlier specparams, including earlier assignments in the same declaration
+  (IEEE 1364-2005 §3.12 and IEEE 1800 §6.20.5). The names share
+  the module namespace and are reserved when implicit generate blocks
+  receive their names (§27.6).
+  Delays, input terminals and process expressions can read specparams.
+  In processes they can supply bit indices, indexed-select bases, constant
+  part-select bounds and widths, and replication counts (§11.5.1,
+  §11.4.12.1 and A.8.4).
+  A fixed-size `$bits` query reads the type at elaboration time
+  (§11.2.1 and §20.6.2), including in a parameter initializer, a
+  declaration range or a constant function. A replication count or select width
+  inside the query still needs a value, which a subsequent specparam initializer
+  can read. Parameter initializers,
+  overrides, declaration ranges and constant functions reject direct
+  reads of the specparam value. The hierarchy evaluator also rejects
+  direct reads in generate conditions. Assignments, driven connections
+  and parameter overrides cannot change a specparam.
+  A specparam in a generate region belongs to the enclosing module, as a
+  parameter of one does. A specparam inside a generate block is an error at
+  its declaration, reported once with its definition wherever the block is
+  written, in a branch no instance takes too: a specparam is declared in
+  the body of a module or in a specify block, and both references refuse
+  it there.
+  A specparam in an interface or in a program is an error of the design
+  for the same reason (IEEE 1800 §6.20.5, A.1.6 and A.1.7): it is
+  reported at each assignment in the written body, even when no instance
+  reaches it, a program follows its extern declaration, or the program
+  is nested inside a module or interface.
+  `PATHPULSE$` specparams and specparams in specify blocks receive
+  unsupported diagnostics.
+- **Time scale.** A module's delays are read in the scale of the
+  `` `timescale `` in force where it starts, of the compilation unit's
+  `timeunit`, with the module's own `timeunit` and `timeprecision` over
+  them (IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2). A precision
+  coarser than the unit reads as the unit.
+- **Operator assignments and increments.** An operator assignment `a op= b`
+  lowers to the blocking assignment it stands for, `a = a op b`, and `++a`,
+  `a++`, `--a` and `a--` as statements to `a = a + 1` and `a = a - 1` (IEEE
+  1800 §11.4.1): the left-hand side is read again as the operand, the
+  operation stands where the operator was written, and the same forms in
+  the header of a `for` lower the same way. Neither is of Verilog-2005:
+  read as Verilog-2005, the operator is an error, `` `+=` requires
+  SystemVerilog ``. An increment or a decrement inside an expression,
+  `y = x++`, is not read. Verilator 5.054 prints the same for the two
+  writings; Icarus Verilog 13.0 reads `/=`, `%=` and the shift assignments
+  otherwise than the assignments written out when the right-hand side is
+  wider, or signed and narrower, reads an operator assignment under
+  `-g2005`, and refuses `{a, b}++`, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records.
+- **Generate constructs.** The initialization and the step of a loop
+  generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
+  A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2
+  `genvar_initialization`, `genvar_iteration`): a second assignment is a
+  syntax error at its comma, which both references make too. A case
+  generate construct takes `case` alone, and `casez` or `casex` there is a
+  syntax error at the keyword, which both references make too. In a generate
+  case, a real selector or item makes every numeric comparison real. Item
+  values are evaluated in source order until the first match. An integral
+  operand converts by its own signedness with each X or Z bit read as zero,
+  whether it is written as a literal or named by a parameter.
+  [The reference results](elaboration-coverage.md#where-the-references-disagree)
+  cover both forms and an integral match before a later real item.
+
+## What is reported
+
+One elaboration reports in one list: the parser's diagnostics, passed on
+with their positions, and its own. Each diagnostic has a severity, a code
+(`Syntax`, `Unsupported`, `Undeclared`, `Duplicate`, `Port`, `Connection`,
+`Definition`, `Recursion`, `Literal`, `Range`, `Parameter`, `Gate`,
+`TimeScale`), a message, a position, and for an unsupported construct the
+section of the language it belongs to. It renders as a compiler prints
+it, with a note per macro expansion:
+
+```
+defs.vh:1:30: error: the system function `$shortrealtobits` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+top.v:3:3: note: in this expansion of macro `LIMIT`
+defs.vh:1:9: note: macro `LIMIT` defined here
+```
+
+A construct elaboration does not read is reported once, under its
+section, where it stands: a module instantiated many times reports its
+unsupported statement once, not once per instance. The design keeps the
+positions of everything it could not read (`Design::unread`), and
+`Design::is_complete` says whether there are none. A design with an error
+is not run.
+
+## What capsaicin's netlist layer holds, and what is shared
+
+Capsaicin's netlist layer was read at commit `dc8a5c3` on 2026-12-16: the
+crate `capsaicin-netlist` (lexer, parser, parameter expressions, the
+expander, the source map, the error type and the printer, with no
+dependencies) and the flattened circuit it produces, which lives in the
+`capsaicin` crate. It is MIT and open to all
+([sources.md](sources.md)). The two layers were compared concern by
+concern:
+
+| Concern | capsaicin | iapyx | Decision |
+|---|---|---|---|
+| A source range | `source::Span { file, start, end }`, a byte range in one file | `design::Loc { unit, start, end }`, a byte range in one parsed text | The same shape. iapyx's carries a macro-expansion chain, which capsaicin's text never has. |
+| A resolved position | `source::Location { path, line, column }` | `design::Position { file, line, column }` and `Place`, with the line's text and the expansions | The same shape; iapyx's resolves through `` `include `` and macros. |
+| Files of one parse | `source::SourceMap` over the files a deck `` `include `` d | `design::Sources` over the parsed texts | The same role. |
+| A diagnostic | `error::Error { kind, span, location, message }`, rendered `path:line:column: error[kind]: message` | `Diagnostic { severity, code, loc, message, notes }`, rendered `file:line:column: error: message`, with notes | The same shape and nearly the same rendering; iapyx's three stages print no `[kind]`. |
+| Hierarchy | `.subckt` definitions, `X` instances, bodies inlined with names prefixed `x1.x2.` | module definitions, an instance tree that is kept, names `top.u1.q` | The same convention, a path-qualified name per instance; the languages fix their own separators. |
+| Parameters | `.param` and subcircuit parameters evaluated to `f64` before the solver runs | per-instance parameter values and source locations | Both designs resolve parameters before the engine runs. |
+| What the engine consumes | `Circuit`: a flat list of elements with nodes by name and values as numbers | the `Design` tables above | capsaicin flattens; iapyx keeps the hierarchy the kernel and the VPI need. |
+| Elements | `R L C V I K E F G H X` and four source waveforms | nets, variables, gates, processes and statements | Nothing in common: different languages. |
+| Reading the text back | `printer.rs`, with `parse(print(parse(d))) == parse(d)` | locations and `expr_text`, `stmt_text` for diagnostics | iapyx prints parts for messages, not the design as source. |
+
+The overlap is in shape, not in code either project could take today.
+**Nothing is shared by pinned reference in this change**, for two reasons
+that were checked, not assumed:
+
+- `capsaicin-netlist` is not published. On 2026-12-16 the crates.io
+  registry held no crate of that name and one `0.0.0` placeholder release
+  of `capsaicin`.
+- Both repositories admit crates.io as the only source of a dependency
+  (`deny.toml` in each denies every git source, and `CONTRIBUTING.md` in
+  each says so), so a dependency pinned to a commit is not admissible
+  in either.
+
+What to take once it can be taken, and when:
+
+1. When `capsaicin-netlist` is published at a version, iapyx can pin it
+   and take its `source` module in place of the first half of
+   `design::source` (the span and the resolved position), keeping the
+   expansion chain, which only iapyx's preprocessor produces. That is a
+   change to `design::source` and to nothing else, and the tests of
+   [elaboration-coverage.md](elaboration-coverage.md) and of the locations
+   (`iapyx/tests/elaboration.rs`) hold it to the same behaviour.
+2. The reverse order works as well: if iapyx publishes first, capsaicin
+   can pin `iapyx` for the same two types. Which comes first is a
+   maintainer's decision; until one is published the two are kept alike
+   by this table.
+3. The diagnostic shape is the second candidate, after its rendering is
+   agreed: whether a diagnostic prints its code, as capsaicin does, or
+   not, as iapyx's three stages do.
+
+Until then the record of what was compared is the register row for
+capsaicin in [sources.md](sources.md), which names the commit read.
+
+## Keeping this note true
+
+- `iapyx/tests/elaboration.rs` holds the design to what this note says
+  it holds: the tables and their fields, the two passes, the rules above,
+  the round trip through an include and a macro, and what is reported.
+- `iapyx/tests/elaboration_coverage.rs` reads
+  [elaboration-coverage.md](elaboration-coverage.md) with the code and
+  fails when the two disagree.
+- `iapyx/tests/design_boundary.rs` fails if the `design` module imports
+  the syntax tree, which is what keeps the kernel from re-parsing.
+- `cargo run -p iapyx --example elaborate -- --tree FILE...` prints a
+  design from files, for reading one by hand.

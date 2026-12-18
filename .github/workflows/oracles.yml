@@ -73,6 +73,21 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Run elaboration's differential test against the pinned references
+        run: cargo test -p iapyx --test elaboration_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
+      - name: Run the typing differential test against the pinned references
+        run: cargo test -p iapyx --test typing_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
+      - name: Run name resolution's differential test against the pinned references
+        run: cargo test -p iapyx --test name_resolution_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Test the conformance runner
         run: python3 -m unittest discover -s tools/conformance/tests -v
 
@@ -85,7 +100,12 @@ jobs:
           tools/conformance/conformance fetch
 
       - name: Run the syntax parser's conformance test against the pinned suite
-        run: cargo test -p iapyx-syntax --test conformance -- --nocapture
+        run: cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
+      - name: Run elaboration's conformance test against the pinned suite
+        run: cargo test -p iapyx --test elaboration_conformance -- --nocapture
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 

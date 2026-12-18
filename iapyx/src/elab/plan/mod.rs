@@ -1,0 +1,628 @@
+//! Resolve instance and generate scopes before lowering them into the design tables.
+
+pub mod eval;
+pub mod param;
+pub(super) mod probe;
+pub mod value;
+
+mod hierarchy;
+mod timing;
+
+pub(super) use hierarchy::const_fn::{call_resolved, operand_bits_resolved};
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use iapyx_syntax::ast::{self, AstNode, Item};
+use iapyx_syntax::TextRange;
+
+use super::SourceFile;
+use param::Declared;
+pub(super) use value::Value;
+
+#[cfg(test)]
+mod tests;
+
+use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
+
+#[cfg(test)]
+use crate::design::{path_segments, PathSegment};
+
+/// Which kind of definition a scope is an instance of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefinitionKind {
+    Module,
+    Interface,
+    Program,
+    /// A user-defined primitive (IEEE 1364-2005 clause 8).
+    Primitive,
+}
+
+/// A module, interface, program or primitive the design declares.
+#[derive(Clone, Debug)]
+pub struct Definition {
+    pub kind: DefinitionKind,
+    pub name: String,
+    /// The file the definition is in.
+    pub file: usize,
+    /// The parameters an instantiation may override and the localparams, the
+    /// header's first, in the order they are declared. A parameter declared
+    /// inside a generate block belongs to the block's scopes instead.
+    pub params: Vec<Declared>,
+    /// The specparams of the body of a module, in the order they are
+    /// declared (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). No instantiation
+    /// overrides them. A specparam anywhere else is an error of the design,
+    /// which the definitions report: a generate block, an interface and a
+    /// program are no place to declare one.
+    pub specparams: Vec<Declared>,
+    has_parameter_ports: bool,
+    port_names: Vec<String>,
+    ports: Option<ast::PortList>,
+    /// The items of the body, in order.
+    pub items: Vec<Item>,
+    pub(super) time_scale: Option<TimeScale>,
+    pub(super) time_diagnostics: Vec<Diagnostic>,
+}
+
+/// The generate construct a block was taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerateConstruct {
+    If,
+    Case,
+    For,
+    /// A `begin : name` block that stands in a generate region or a body,
+    /// taken by no construct.
+    Block,
+}
+
+/// What a scope of the hierarchy is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// A root: a module nobody instantiates, or the top the caller named.
+    Top,
+    /// An instance of a definition, one element of an instance array included.
+    Instance { definition: usize },
+    /// A gate, switch or pull instance (IEEE 1364-2005 §7).
+    Gate { kind: String },
+    /// A generate block: named, or `genblk<n>` when it is not. A block of a
+    /// loop carries its genvar and the value the iteration gives it.
+    Generate {
+        construct: GenerateConstruct,
+        named: bool,
+        genvar: Option<(String, i128)>,
+    },
+}
+
+use crate::design::ParameterOrigin as Origin;
+
+/// A parameter with its value in one scope.
+#[derive(Clone, Debug)]
+pub struct Parameter {
+    pub name: String,
+    pub value: Value,
+    pub(super) packed_range: Option<(i128, i128)>,
+    /// The parameter's type once its dimensions are read, which names the
+    /// type of an array and of a type parameter.
+    pub(super) ty: param::ResolvedType,
+    pub(super) declared: Declared,
+    /// A `localparam`.
+    pub local: bool,
+    pub origin: Origin,
+    pub value_loc: Option<crate::design::Loc>,
+}
+
+/// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800
+/// §6.20.5). It gives a delay or a timing check its value; a constant
+/// expression, which gives a parameter, a range bound or a generate
+/// condition a value, does not read it.
+#[derive(Clone, Debug)]
+pub struct Specparam {
+    pub name: String,
+    pub value: Value,
+    /// The specparam's type once its range is read.
+    pub(super) ty: param::ResolvedType,
+    pub(super) declared: Declared,
+}
+
+/// One scope of the hierarchy: a root, an instance, a gate or a generate
+/// block.
+#[derive(Clone, Debug)]
+pub struct Scope {
+    /// The scope's own name: `top`, `u0`, `u[2]`, `blk` or `genblk3`.
+    pub name: String,
+    segment: ScopeSegment,
+    pub kind: ScopeKind,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    /// Controls in this scope whose active generate blocks could not be determined.
+    pub incomplete_generates: Vec<TextRange>,
+    /// The file the scope's definition or construct is in.
+    pub file: usize,
+    /// The parameters and localparams in effect here. An instance holds its
+    /// own; a generate block holds those declared inside it.
+    pub params: Vec<Parameter>,
+    /// The specparams declared in the scope: those of the module body an
+    /// instance is of.
+    pub specparams: Vec<Specparam>,
+    /// The genvars declared directly in this scope.
+    pub genvars: Vec<String>,
+    /// The processes (`initial`, `always`, `final`) declared directly in
+    /// this scope, their nodes.
+    pub processes: Vec<iapyx_syntax::SyntaxNode>,
+    pub(super) items: Vec<ast::GenerateKind>,
+    pub(super) instantiation: Option<ast::Instantiation>,
+    /// The instance or construct the scope comes from.
+    pub node: Option<iapyx_syntax::SyntaxNode>,
+}
+
+impl Scope {
+    /// The identifier of the scope before any array or loop index.
+    pub(crate) fn identifier(&self) -> &str {
+        &self.segment.identifier
+    }
+
+    fn lexical_parent(&self) -> Option<ScopeId> {
+        match self.kind {
+            ScopeKind::Generate { .. } => self.parent,
+            _ => None,
+        }
+    }
+
+    fn loop_index(&self, name: &str) -> Option<i128> {
+        match &self.kind {
+            ScopeKind::Generate {
+                genvar: Some((variable, value)),
+                ..
+            } if variable == name => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The index of the scope in the array of instances or of generate
+    /// blocks it is an element of (IEEE 1800 §23.6, §27.4).
+    pub(crate) fn index(&self) -> Option<i128> {
+        self.segment.index
+    }
+}
+
+/// One component of a path. An index is distinct from brackets in an escaped
+/// identifier, and a dot in an escaped identifier is part of that component.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ScopeSegment {
+    identifier: String,
+    index: Option<i128>,
+}
+
+impl ScopeSegment {
+    fn new(identifier: impl Into<String>, index: Option<i128>) -> Self {
+        Self {
+            identifier: identifier.into(),
+            index,
+        }
+    }
+
+    fn local_name(&self) -> String {
+        match self.index {
+            Some(_) => self.to_string(),
+            None => self.identifier.clone(),
+        }
+    }
+}
+
+impl fmt::Display for ScopeSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.identifier)?;
+        if self.identifier.starts_with('\\') {
+            f.write_str(" ")?;
+        }
+        if let Some(index) = self.index {
+            write!(f, "[{index}]")?;
+        }
+        Ok(())
+    }
+}
+
+fn render_path(segments: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    segments
+        .into_iter()
+        .map(|segment| segment.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+pub type ScopeId = usize;
+
+/// The path of a scope from its root to it, borrowing the segments of the
+/// scopes `record` gives by ID. The builder and the finished plan keep the
+/// same scope record, so every path consumer reads one root-to-leaf order.
+fn scope_path<'a>(scope: ScopeId, record: impl Fn(ScopeId) -> &'a Scope) -> Vec<&'a ScopeSegment> {
+    let mut segments = Vec::new();
+    let mut current = Some(scope);
+    while let Some(id) = current {
+        let scope = record(id);
+        segments.push(&scope.segment);
+        current = scope.parent;
+    }
+    segments.reverse();
+    segments
+}
+
+/// The elaborated design.
+#[derive(Clone)]
+pub struct Plan {
+    pub files: Vec<SourceFile>,
+    pub definitions: Vec<Definition>,
+    pub scopes: Vec<Scope>,
+    pub roots: Vec<ScopeId>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// The declarations checked as constant functions (IEEE 1364-2005 §10.3.5). A function no constant expression
+    /// called is not read for its body, and elaboration reports it.
+    pub(super) constant_functions: HashSet<Loc>,
+}
+
+/// Parses nothing and elaborates everything: the definitions of `files`, and
+/// the hierarchy from `top` when it is named, else from every module no
+/// other module instantiates (IEEE 1364-2005 §12.1.3).
+pub(super) fn build(files: Vec<SourceFile>, top: Option<&str>) -> Plan {
+    let mut plan = Plan::collect(files);
+    let roots = hierarchy::root_definitions(&mut plan, top);
+    plan.resolve_roots(&roots)
+}
+
+impl Plan {
+    /// Builds the hierarchy from the caller's selected root definitions.
+    pub(crate) fn resolve_roots(mut self, roots: &[usize]) -> Self {
+        hierarchy::run(&mut self, roots);
+        self
+    }
+
+    /// Collects the definitions of `files` without building the hierarchy.
+    pub(crate) fn collect(files: Vec<SourceFile>) -> Plan {
+        let mut design = Plan {
+            files,
+            definitions: Vec::new(),
+            scopes: Vec::new(),
+            roots: Vec::new(),
+            diagnostics: Vec::new(),
+            constant_functions: HashSet::new(),
+        };
+        let timing: Vec<_> = design
+            .files
+            .iter()
+            .enumerate()
+            .map(|(file, source)| {
+                timing::UnitTiming::collect(&source.parse.syntax(), file, &mut design.diagnostics)
+            })
+            .collect();
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
+        let entries: Vec<(usize, String, DefinitionKind, iapyx_syntax::SyntaxNode)> = design
+            .files
+            .iter()
+            .enumerate()
+            .flat_map(|(file, source)| {
+                let root = source.parse.syntax();
+                ast::SourceFile::from_syntax(root)
+                    .descriptions()
+                    .filter_map(|description| {
+                        let (kind, node) = match &description {
+                            ast::Description::Module(module) => {
+                                (DefinitionKind::Module, module.syntax())
+                            }
+                            ast::Description::Interface(interface) => {
+                                (DefinitionKind::Interface, interface.syntax())
+                            }
+                            ast::Description::Program(program) => {
+                                (DefinitionKind::Program, program.syntax())
+                            }
+                            ast::Description::Udp(udp) => (DefinitionKind::Primitive, udp.syntax()),
+                            ast::Description::Config(config) => {
+                                unsupported.push((
+                                    file,
+                                    config.syntax().text_range(),
+                                    "not supported yet: a configuration and its library mapping"
+                                        .to_owned(),
+                                ));
+                                return None;
+                            }
+                            ast::Description::Package(_)
+                            | ast::Description::Class(_)
+                            | ast::Description::Checker(_) => return None,
+                        };
+                        Some((file, simple_name(description.name()?), kind, node.clone()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (file, range, message) in unsupported {
+            design.diagnostics.push(
+                Diagnostic::error(Code::Unsupported, loc(file, range), message)
+                    .in_section(Section::Config),
+            );
+        }
+        for (file, name, kind, node) in entries {
+            if let Some(&first) = seen.get(name.as_str()) {
+                design.diagnostics.push(Diagnostic::error(
+                    Code::Duplicate,
+                    loc(file, node.text_range()),
+                    format!(
+                        "the {} `{name}` is declared twice; the first declaration is in {}",
+                        kind_name(kind),
+                        design.files[first].name
+                    ),
+                ));
+                continue;
+            }
+            seen.insert(name.clone(), file);
+            let mut definition = Definition {
+                kind,
+                name,
+                file,
+                params: Vec::new(),
+                specparams: Vec::new(),
+                has_parameter_ports: false,
+                port_names: Vec::new(),
+                ports: None,
+                items: Vec::new(),
+                time_scale: None,
+                time_diagnostics: Vec::new(),
+            };
+            if kind != DefinitionKind::Primitive {
+                definition.time_scale = timing[file].module(
+                    &ast::ModuleDecl::from_syntax(node.clone()),
+                    file,
+                    &mut definition.time_diagnostics,
+                );
+                let items: Vec<Item> = match kind {
+                    DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
+                        .items()
+                        .collect(),
+                    _ => ast::ModuleDecl::from_syntax(node.clone()).items().collect(),
+                };
+                let header = match kind {
+                    DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node).header(),
+                    _ => ast::ModuleDecl::from_syntax(node).header(),
+                };
+                if let Some(header) = header {
+                    if let Some(params) = header.params() {
+                        definition.has_parameter_ports = true;
+                        for declared in param::collect(&params, true) {
+                            push_param(&mut design.diagnostics, &mut definition, declared, file);
+                        }
+                    }
+                    definition.ports = header.ports();
+                    if let Some(ports) = &definition.ports {
+                        for port in ports.ports() {
+                            if let Some(name) = ast::Port::cast(port.clone())
+                                .and_then(|port| port.name().map(str::to_owned))
+                            {
+                                definition.port_names.push(name);
+                            }
+                            definition.port_names.extend(
+                                port.child_nodes(iapyx_syntax::SyntaxKind::DECL_ITEM)
+                                    .filter_map(ast::DeclItem::cast)
+                                    .filter_map(|decl| decl.name().map(str::to_owned)),
+                            );
+                        }
+                    }
+                }
+                for item in body_items(&items) {
+                    match item {
+                        ast::GenerateKind::Item(Item::Param(decl)) => {
+                            for mut declared in param::collect(&decl, false) {
+                                // With a parameter port list, a parameter of the body is a
+                                // localparam (IEEE 1800 §6.20.4).
+                                declared.local |= definition.has_parameter_ports;
+                                push_param(
+                                    &mut design.diagnostics,
+                                    &mut definition,
+                                    declared,
+                                    file,
+                                );
+                            }
+                        }
+                        // A specparam is read in the body of a module (IEEE
+                        // 1364-2005 §3.12; IEEE 1800 §6.20.5). In an
+                        // interface or a program it is an error of the
+                        // design, which the definitions report.
+                        ast::GenerateKind::Item(Item::Specparam(decl))
+                            if kind == DefinitionKind::Module =>
+                        {
+                            definition
+                                .specparams
+                                .extend(param::collect_specparam(&decl));
+                        }
+                        _ => {}
+                    }
+                }
+                definition.items = items;
+            }
+            design.definitions.push(definition);
+        }
+        design
+    }
+
+    /// The definitions of a file, in order.
+    pub fn definition(&self, name: &str) -> Option<usize> {
+        self.definitions
+            .iter()
+            .position(|definition| definition.name == name)
+    }
+
+    /// The hierarchical name of a scope, `top.u0.blk[2].x`. An escaped
+    /// identifier keeps its backslash and ends at the space that terminates
+    /// it (IEEE 1364-2005 §2.7.1), so a dot inside it is not a separator.
+    pub fn path(&self, scope: ScopeId) -> String {
+        render_path(self.scope_path(scope))
+    }
+
+    fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
+        scope_path(scope, |id| &self.scopes[id])
+    }
+
+    /// The scope a hierarchical name names, when the design has one.
+    #[cfg(test)]
+    pub fn find(&self, path: &str) -> Option<ScopeId> {
+        let mut at: Option<ScopeId> = None;
+        for PathSegment { identifier, index } in path_segments(path)? {
+            let segment = ScopeSegment::new(identifier, index);
+            let candidates = match at {
+                Some(parent) => &self.scopes[parent].children,
+                None => &self.roots,
+            };
+            at = Some(
+                *candidates
+                    .iter()
+                    .find(|&&candidate| self.scopes[candidate].segment == segment)?,
+            );
+        }
+        at
+    }
+
+    /// The value of the parameter `name` in `scope`, or in the generate
+    /// blocks that enclose it up to its module instance.
+    #[cfg(test)]
+    pub fn parameter(&self, scope: ScopeId, name: &str) -> Option<&Parameter> {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name == name) {
+                return Some(parameter);
+            }
+            match self.scopes[id].kind {
+                ScopeKind::Generate { .. } => current = self.scopes[id].parent,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The specparam `name` of `scope`, or of the generate blocks that
+    /// enclose it up to its module instance.
+    #[cfg(test)]
+    pub fn specparam(&self, scope: ScopeId, name: &str) -> Option<&Specparam> {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if let Some(specparam) = self.scopes[id].specparams.iter().find(|s| s.name == name) {
+                return Some(specparam);
+            }
+            match self.scopes[id].kind {
+                ScopeKind::Generate { .. } => current = self.scopes[id].parent,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Every scope, roots first, each before its children.
+    pub fn scopes(&self) -> impl Iterator<Item = ScopeId> {
+        let mut order = Vec::with_capacity(self.scopes.len());
+        let mut stack: Vec<ScopeId> = self.roots.clone();
+        stack.reverse();
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            stack.extend(self.scopes[id].children.iter().rev().copied());
+        }
+        order.into_iter()
+    }
+
+    /// The diagnostics, each as `file:line:column: error: message`, sorted by
+    /// position.
+    pub fn render_diagnostics(&self) -> String {
+        let mut out = String::new();
+        for (file, source) in self.files.iter().enumerate() {
+            let mine: Vec<iapyx_syntax::Diagnostic> = self
+                .diagnostics
+                .iter()
+                .filter_map(|diagnostic| {
+                    let loc = diagnostic.loc?;
+                    (loc.unit as usize == file).then(|| {
+                        let range = TextRange::new(
+                            iapyx_syntax::TextSize::new(loc.start),
+                            iapyx_syntax::TextSize::new(loc.end),
+                        );
+                        iapyx_syntax::Diagnostic::error(range, diagnostic.message.clone())
+                    })
+                })
+                .collect();
+            if !mine.is_empty() {
+                out.push_str(&iapyx_syntax::diagnostics::render_all(
+                    &mine,
+                    &source.name,
+                    source.parse.source(),
+                    source.parse.line_index(),
+                ));
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field(
+                "definitions",
+                &self.definitions.iter().map(|d| &d.name).collect::<Vec<_>>(),
+            )
+            .field("diagnostics", &self.diagnostics)
+            .finish()
+    }
+}
+
+/// Adds a declared parameter to a definition, reporting a name that the
+/// definition's header or body already declares.
+fn push_param(
+    diagnostics: &mut Vec<Diagnostic>,
+    definition: &mut Definition,
+    declared: Declared,
+    file: usize,
+) {
+    if definition
+        .params
+        .iter()
+        .any(|existing| existing.name == declared.name)
+    {
+        diagnostics.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, declared.decl.text_range()),
+            format!(
+                "the parameter `{}` is declared twice in `{}`",
+                declared.name, definition.name
+            ),
+        ));
+    } else {
+        definition.params.push(declared);
+    }
+}
+
+fn kind_name(kind: DefinitionKind) -> &'static str {
+    match kind {
+        DefinitionKind::Module => "module",
+        DefinitionKind::Interface => "interface",
+        DefinitionKind::Program => "program",
+        DefinitionKind::Primitive => "primitive",
+    }
+}
+
+// A generate region contributes its items directly to the enclosing scope.
+fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
+    items.iter().flat_map(|item| match item {
+        Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
+        item => vec![ast::GenerateKind::Item(item.clone())],
+    })
+}
+
+/// The lookup key for an identifier in the hierarchy.
+pub(crate) fn simple_name(text: &str) -> String {
+    crate::typing::scope::identifier_key(text).to_owned()
+}
+
+/// IEEE 1800 §6.20.5 requires a module-body specparam to precede its references.
+pub(super) fn specparam_order_error(name: &str, declared: Loc, used: Loc) -> Option<String> {
+    (used.unit == declared.unit && used.start < declared.start)
+        .then(|| format!("`{name}` is used before its specparam declaration"))
+}
+
+fn loc(file: usize, range: TextRange) -> Loc {
+    Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
+}

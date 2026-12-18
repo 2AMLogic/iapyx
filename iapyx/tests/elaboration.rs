@@ -1,0 +1,10224 @@
+//! The elaborator: what a design holds after elaboration, where every
+//! part of it came from, and what is reported.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use iapyx::design::{
+    BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
+    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
+    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp,
+};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
+use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
+use iapyx_syntax::{parse, Language};
+use iapyx_value::{Bit, Vec4};
+
+/// Elaborates text read as Verilog-2005 from one file.
+fn plain(text: &str) -> Elaborated {
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    elaborate(vec![SourceFile::with_source(parse(text), unit)], None)
+}
+
+/// Elaborates text read as IEEE 1800 from one file.
+fn systemverilog(text: &str) -> Elaborated {
+    let unit = SourceUnit::file("top.sv", Arc::from(text));
+    elaborate(
+        vec![SourceFile::with_source(
+            Language::SystemVerilog.parse(text),
+            unit,
+        )],
+        None,
+    )
+}
+
+/// Sources held in memory, so a test needs no files on disk.
+#[derive(Default)]
+struct Memory(BTreeMap<String, String>);
+
+impl Memory {
+    fn new(sources: &[(&str, &str)]) -> Self {
+        Memory(
+            sources
+                .iter()
+                .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn run(&self, files: &[&str]) -> Preprocessed {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        preprocess_with(self, &files, &Preprocess::default())
+    }
+}
+
+impl Loader for Memory {
+    fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0
+            .get(path.to_string_lossy().as_ref())
+            .map(|text| text.as_bytes().to_vec())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.contains_key(path.to_string_lossy().as_ref())
+    }
+}
+
+/// Preprocesses sources read as Verilog-2005 and elaborates the result.
+fn preprocessed(sources: &[(&str, &str)], files: &[&str]) -> Elaborated {
+    let out = Memory::new(sources).run(files);
+    assert!(
+        !out.has_errors(),
+        "the preprocessor reported: {:?}",
+        out.diagnostics
+    );
+    let unit = SourceUnit::preprocessed(Arc::from(out.text.as_str()), Arc::new(out.map));
+    elaborate(vec![SourceFile::with_source(parse(&out.text), unit)], None)
+}
+
+/// Every diagnostic rendered, one per line.
+fn lines(found: &Elaborated) -> Vec<String> {
+    found.render().lines().map(str::to_owned).collect()
+}
+
+/// The diagnostics of a severity, as `position: message`.
+fn problems(found: &Elaborated, severity: Severity) -> Vec<String> {
+    found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == severity)
+        .map(|diagnostic| {
+            let position = diagnostic.loc.and_then(|loc| found.design.position(loc));
+            format!(
+                "{}: {}",
+                position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                diagnostic.message
+            )
+        })
+        .collect()
+}
+
+fn instance(found: &Elaborated, path: &str) -> iapyx::design::InstanceId {
+    match found.design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
+    }
+}
+
+fn object(found: &Elaborated, path: &str) -> iapyx::design::ObjectId {
+    match found.design.find(path) {
+        Some(Found::Object(object)) => object,
+        other => panic!("`{path}` is {other:?}, not an object"),
+    }
+}
+
+fn names(found: &Elaborated, path: &str) -> Vec<String> {
+    found
+        .design
+        .objects_of(instance(found, path))
+        .iter()
+        .map(|object| found.design.object(*object).name.clone())
+        .collect()
+}
+
+/// The assignments of every continuous assignment of an instance.
+fn assigns(found: &Elaborated, path: &str) -> Vec<(ExprId, ExprId)> {
+    let mut all = Vec::new();
+    for process in found.design.processes_of(instance(found, path)) {
+        if let ProcessKind::Continuous { assigns, .. } = &found.design.process(process).kind {
+            all.extend(assigns.iter().map(|a| (a.lhs, a.rhs)));
+        }
+    }
+    assert!(!all.is_empty(), "`{path}` has no continuous assignment");
+    all
+}
+
+/// The construct and the statement of the `index`th procedural process of
+/// an instance.
+fn procedural(found: &Elaborated, path: &str, index: usize) -> (Construct, StmtId) {
+    found
+        .design
+        .processes_of(instance(found, path))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Procedural { construct, body } => Some((*construct, *body)),
+            _ => None,
+        })
+        .nth(index)
+        .unwrap_or_else(|| panic!("`{path}` has no procedural process {index}"))
+}
+
+fn expr(found: &Elaborated, id: ExprId) -> &iapyx::design::Expr {
+    found.design.expr(id)
+}
+
+fn stmt(found: &Elaborated, id: StmtId) -> &iapyx::design::Stmt {
+    found.design.stmt(id)
+}
+
+/// The object an expression names.
+fn refers(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object(*object).name.clone(),
+        kind => panic!("`{kind:?}` names no object"),
+    }
+}
+
+/// The width, the bits and the signedness of an integer constant.
+fn integer(found: &Elaborated, id: ExprId) -> (u32, String, bool) {
+    match &expr(found, id).kind {
+        Const(Const::Int { value, signed }) => (value.width(), value.to_string(), *signed),
+        kind => panic!("`{kind:?}` is not an integer"),
+    }
+}
+
+/// Every object a statement tree reads or writes, in source order.
+fn references(found: &Elaborated, id: StmtId, out: &mut Vec<iapyx::design::ObjectId>) {
+    for expr in stmt(found, id).exprs() {
+        expression(found, expr, out);
+    }
+    for child in stmt(found, id).children() {
+        references(found, child, out);
+    }
+}
+
+fn expression(found: &Elaborated, id: ExprId, out: &mut Vec<iapyx::design::ObjectId>) {
+    if let Ref(object) = &expr(found, id).kind {
+        out.push(*object);
+    }
+    for operand in expr(found, id).operands() {
+        expression(found, operand, out);
+    }
+}
+
+// ---- what a design holds --------------------------------------------------
+
+#[test]
+fn a_design_holds_its_instances_their_objects_and_their_processes() {
+    let found = plain(concat!(
+        "module top(input wire clk, input wire [3:0] d, output reg [3:0] q, output wire y);\n",
+        "  wire n;\n",
+        "  reg [7:0] count;\n",
+        "  sub u1 (.a(clk), .y(n));\n",
+        "  always @(posedge clk) begin q <= d; count <= count + 8'd1; end\n",
+        "  assign y = ^q & n;\n",
+        "endmodule\n",
+        "module sub(input a, output y); assign y = ~a; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let [top] = design.roots()[..] else {
+        panic!("one top-level instance, found {:?}", design.roots());
+    };
+    assert_eq!(design.instance_path(top), "top");
+    assert_eq!(design.def(design.instance(top).def).name, "top");
+    assert_eq!(names(&found, "top"), ["clk", "d", "q", "y", "n", "count"]);
+    assert_eq!(names(&found, "top.u1"), ["a", "y"]);
+    assert_eq!(design.instance_path(instance(&found, "top.u1")), "top.u1");
+
+    let d = object(&found, "top.d");
+    let d = design.object(d);
+    assert_eq!(d.port, Some(Direction::Input));
+    assert_eq!(design.r#type(d.ty).width(), Some(4));
+    assert_eq!(design.r#type(d.ty).to_string(), "logic [3:0]");
+    assert!(!d.implicit);
+    let q = design.object(object(&found, "top.q"));
+    assert_eq!((q.port, &q.kind), (Some(Direction::Output), &ObjKind::Var));
+    let count = design.object(object(&found, "top.count"));
+    assert_eq!(design.r#type(count.ty).width(), Some(8));
+    assert_eq!(count.port, None);
+    assert_eq!(design.object_path(object(&found, "top.count")), "top.count");
+    assert_eq!(design.object_path(object(&found, "top.u1.y")), "top.u1.y");
+    assert_eq!(
+        design.find("top.u1"),
+        Some(Found::Instance(instance(&found, "top.u1")))
+    );
+    assert!(design.find("top.u1.q").is_none());
+    assert!(design.find("bot").is_none());
+
+    let processes: Vec<&iapyx::design::Process> = design
+        .processes_of(top)
+        .map(|id| design.process(id))
+        .collect();
+    assert_eq!(processes.len(), 2);
+    assert!(matches!(processes[1].kind, ProcessKind::Continuous { .. }));
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Always);
+    let StmtKind::Event { control, body } = &stmt(&found, body).kind else {
+        panic!("the always opens with an event control");
+    };
+    assert!(!control.implicit);
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(control.items[0].edge, Some(Edge::Posedge));
+    assert_eq!(refers(&found, control.items[0].expr), "clk");
+    let StmtKind::Block { name: None, stmts } = &stmt(&found, body.unwrap()).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(stmts.len(), 2);
+    let StmtKind::Assign {
+        blocking,
+        lhs,
+        rhs,
+        control,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("an assignment");
+    };
+    assert!(!blocking && control.is_none());
+    assert_eq!(refers(&found, *lhs), "count");
+    let Binary { op, lhs, rhs } = &expr(&found, *rhs).kind else {
+        panic!("a sum");
+    };
+    assert_eq!(*op, BinaryOp::Add);
+    assert_eq!(refers(&found, *lhs), "count");
+    assert_eq!(integer(&found, *rhs), (8, "00000001".to_owned(), false));
+    assert_eq!(design.stmt_text(stmts[1]), "count <= count + 8'd1;");
+
+    let [(lhs, rhs)] = assigns(&found, "top")[..] else {
+        panic!("one continuous assignment");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(design.expr_text(rhs), "^q & n");
+    let Binary { op, .. } = &expr(&found, rhs).kind else {
+        panic!("an `and`");
+    };
+    assert_eq!(*op, BinaryOp::BitAnd);
+
+    let [(lhs, rhs)] = assigns(&found, "top.u1")[..] else {
+        panic!("one continuous assignment");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(design.expr_text(rhs), "~a");
+    assert_eq!(problems(&found, Severity::Warning), Vec::<String>::new());
+}
+
+#[test]
+fn every_statement_of_verilog_2005_lowers_to_a_tree() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] r;\n",
+        "  reg mem [0:7];\n",
+        "  integer i;\n",
+        "  event ev;\n",
+        "  wire w;\n",
+        "  initial begin : outer\n",
+        "    r = 4'd3;\n",
+        "    r <= r;\n",
+        "    r = #2 r;\n",
+        "    r <= @(negedge w) r;\n",
+        "    if (r) r = 1; else r = 2;\n",
+        "    case (r) 1, 2: r = 3; default: r = 4; endcase\n",
+        "    casez (r) 2'b1?: r = 3; endcase\n",
+        "    casex (r) 1'bx: r = 3; endcase\n",
+        "    for (i = 0; i < 4; i = i + 1) r = r + 1;\n",
+        "    while (i) i = i - 1;\n",
+        "    repeat (3) #1 r = 1;\n",
+        "    forever @w r = ~r;\n",
+        "    wait (w) -> ev;\n",
+        "    begin : inner r = 0; disable inner; end\n",
+        "    fork r = 1; r = 2; join\n",
+        "    assign r = 1;\n",
+        "    deassign r;\n",
+        "    force r = 0;\n",
+        "    release r;\n",
+        "    $display(\"v=%0d\", r);\n",
+        "    $finish;\n",
+        "    mem[i] = r[i +: 2];\n",
+        "    r[2] = mem[3];\n",
+        "    ;\n",
+        "    r = {r[1:0], {2{w, r[0]}}};\n",
+        "    r = (r) ? r[1] : mem[0][1];\n",
+        "    disable outer;\n",
+        "  end\n",
+        "  initial #1;\n",
+        "  initial @(w or posedge r[0]);\n",
+        "  always @* r = w;\n",
+        "  always @(*) r = w;\n",
+        "  always #5 r = 1;\n",
+        "  assign #(1, 2:3:4) w = r[0], w = r[1];\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { name, stmts } = &stmt(&found, body).kind else {
+        panic!("the block `outer`");
+    };
+    assert_eq!(name.as_deref(), Some("outer"));
+    assert_eq!(stmts.len(), 27);
+    let text: Vec<String> = stmts.iter().map(|id| found.design.stmt_text(*id)).collect();
+    for (found, wanted) in text.iter().zip(EXPECTED) {
+        assert_eq!(found, wanted, "{found:?} is not {wanted:?}");
+    }
+    assert_eq!(text.len(), EXPECTED.len());
+    const EXPECTED: [&str; 27] = [
+        "r = 4'd3;",
+        "r <= r;",
+        "r = #2 r;",
+        "r <= @(negedge w) r;",
+        "if (r) r = 1; else r = 2;",
+        "case (r) 1, 2: r = 3; default: r = 4; endcase",
+        "casez (r) 2'b1z: r = 3; endcase",
+        "casex (r) 1'bx: r = 3; endcase",
+        "for (i = 0; i < 4; i = i + 1) r = r + 1;",
+        "while (i) i = i - 1;",
+        "repeat (3) #1 r = 1;",
+        "forever @(w) r = ~r;",
+        "wait (w) -> ev;",
+        "begin : inner r = 0; disable inner; end",
+        "fork r = 1; r = 2; join",
+        "assign r = 1;",
+        "deassign r;",
+        "force r = 0;",
+        "release r;",
+        "$display(\"v=%0d\", r);",
+        "$finish();",
+        "mem[i] = r[i +: 2];",
+        "r[2] = mem[3];",
+        ";",
+        "r = {r[1:0], {2{w, r[0]}}};",
+        "r = r ? r[1] : mem[0][1];",
+        "disable outer;",
+    ];
+    let StmtKind::Case {
+        kind,
+        arms,
+        default,
+        ..
+    } = &stmt(&found, stmts[5]).kind
+    else {
+        panic!("a case");
+    };
+    assert_eq!(*kind, CaseKind::Case);
+    assert_eq!(arms.len(), 1);
+    assert_eq!(arms[0].patterns.len(), 2);
+    assert!(default.is_some());
+    let StmtKind::Block { name, stmts: inner } = &stmt(&found, stmts[13]).kind else {
+        panic!("the block `inner`");
+    };
+    assert_eq!(name.as_deref(), Some("inner"));
+    let StmtKind::Disable { name, target } = &stmt(&found, inner[1]).kind else {
+        panic!("a disable");
+    };
+    assert_eq!((name.as_str(), *target), ("inner", Some(stmts[13])));
+    let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, stmts[21]).kind else {
+        panic!("an assignment");
+    };
+    let ExprKind::Select { base, select } = &expr(&found, *rhs).kind else {
+        panic!("a select");
+    };
+    assert!(matches!(select, Select::Up { .. }));
+    assert_eq!(refers(&found, *base), "r");
+    let ExprKind::Select { base, select } = &expr(&found, *lhs).kind else {
+        panic!("a select");
+    };
+    assert!(matches!(select, Select::Bit(_)));
+    assert_eq!(refers(&found, *base), "mem");
+    let StmtKind::Disable { target, .. } = &stmt(&found, stmts[26]).kind else {
+        panic!("a disable");
+    };
+    assert_eq!(*target, Some(body));
+    assert_eq!(
+        found.design.object_path(object(&found, "top.mem")),
+        "top.mem"
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.mem")).ty)
+            .to_string(),
+        "logic [0:7]"
+    );
+}
+
+#[test]
+fn statements_with_attributes_keep_their_bodies() {
+    let source = "\
+module top;
+  reg [3:0] r;
+  reg a;
+  initial begin
+    (* k1 *) (* k2 = 1 *) a = 1;
+    a = 0;
+    if (a) (* k *) r = 1; else r = 2;
+    case (a) 1'b0: (* k *) r = 3; default: r = 4; endcase
+    while (a) (* k *) r = 5;
+    for (r = 0; r < 2; r = r + 1) (* k *) a = 1;
+    #1 (* k *) r = 6;
+    (* k *) ;
+    if (a) ;
+  end
+endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("expected an initial block");
+        };
+        let text: Vec<_> = stmts.iter().map(|id| found.design.stmt_text(*id)).collect();
+        assert_eq!(
+            text,
+            [
+                "a = 1;",
+                "a = 0;",
+                "if (a) r = 1; else r = 2;",
+                "case (a) 1'd0: r = 3; default: r = 4; endcase",
+                "while (a) r = 5;",
+                "for (r = 0; r < 2; r = r + 1) a = 1;",
+                "#1 r = 6;",
+                ";",
+                "if (a) ;",
+            ]
+        );
+    }
+}
+
+#[test]
+fn statements_with_unrecognized_syntax_are_reported() {
+    for invalid in ["", "+;"] {
+        let found = plain(&format!(
+            "module top;\ninitial begin\n  (* k *) {invalid}\nend\nendmodule\n"
+        ));
+        assert!(found.has_errors());
+        assert!(!found.design.is_complete());
+        let diagnostic = found
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.section == Some(Section::Statements))
+            .expect("a diagnostic for the unrecognized statement");
+        let loc = diagnostic.loc.expect("a statement location");
+        let position = found.design.position(loc).unwrap();
+        assert_eq!((position.file.as_str(), position.line), ("top.v", 3));
+        assert!(found.design.unread().contains(&loc));
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("expected an initial block");
+        };
+        assert!(matches!(stmt(&found, stmts[0]).kind, StmtKind::Unsupported));
+    }
+}
+
+// ---- literals ---------------------------------------------------------------
+
+/// The bits of `value` in `width` bits, most significant first.
+fn bits(width: u32, value: u128) -> String {
+    format!("{value:0width$b}", width = width as usize)
+}
+
+#[test]
+fn integer_literals_take_the_size_the_base_and_the_digits_give() {
+    // The values are the ones Icarus Verilog 13.0 prints for the same
+    // literals on 2026-12-16, and the ones Verilator 5.054 prints for
+    // those whose bits are all known.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  initial begin\n",
+        "    r = 12'h0Fx1; r = 'hFF; r = 9'sd3; r = 4'shf; r = 2147483648;\n",
+        "    r = 8589934592; r = 3'd9; r = 4'bx; r = 'b1; r = 4'bx1;\n",
+        "    r = 4'bz1; r = 1_000; r = 64'hFFFFFFFFFFFFFFFF; r = 12'o7777;\n",
+        "    r = 4'b?01?;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let values: Vec<(u32, String, bool)> = stmts
+        .iter()
+        .map(|id| match &stmt(&found, *id).kind {
+            StmtKind::Assign { rhs, .. } => integer(&found, *rhs),
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    let all = |width: u32| "1".repeat(width as usize);
+    assert_eq!(
+        values,
+        [
+            (12, "1111xxxx0001".to_owned(), false),
+            (32, bits(32, 255), false),
+            (9, bits(9, 3), true),
+            (4, bits(4, 15), true),
+            (33, bits(33, 1 << 31), true),
+            (35, bits(35, 1 << 33), true),
+            (3, bits(3, 1), false),
+            (4, "xxxx".to_owned(), false),
+            (32, bits(32, 1), false),
+            (4, "xxx1".to_owned(), false),
+            (4, "zzz1".to_owned(), false),
+            (32, bits(32, 1000), true),
+            (64, all(64), false),
+            (12, all(12), false),
+            (4, "z01z".to_owned(), false),
+        ]
+    );
+    let warnings = problems(&found, Severity::Warning);
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    assert!(warnings[0].starts_with("top.v:4:9: the literal"));
+    assert!(
+        warnings[1].starts_with("top.v:5:25: the literal"),
+        "{warnings:#?}"
+    );
+    assert!(problems(&found, Severity::Error).is_empty());
+}
+
+#[test]
+fn elaboration_and_typing_agree_on_integer_literal_bits() {
+    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Sign, Value};
+
+    let scope = MapScope::new();
+    for literal in [
+        "0",
+        "1_000",
+        "2147483647",
+        "'h1_0000_0000",
+        "3'd9",
+        "8'sd255",
+        "4'bx1",
+        "4'b?01?",
+        "8'Oz",
+        "7'sHXf",
+        "5'o777",
+        "4'h0f",
+        "'d?",
+    ] {
+        let source = format!("module m; wire y = {literal}; endmodule");
+        let found = plain(&source);
+        assert!(problems(&found, Severity::Error).is_empty(), "{literal}");
+        let (_, rhs) = assigns(&found, "m")[0];
+        let Const(Const::Int { value, signed }) = &expr(&found, rhs).kind else {
+            panic!("expected an integer for {literal}");
+        };
+
+        let node = parse(&source)
+            .syntax()
+            .descendant(iapyx_syntax::SyntaxKind::NUMBER)
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let typed = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        let sign = if *signed {
+            Sign::Signed
+        } else {
+            Sign::Unsigned
+        };
+        assert_eq!(typed, Some(Value::Int(value.clone(), sign)), "{literal}");
+        assert!(!diagnostics.has_errors(), "{literal}");
+    }
+}
+
+#[test]
+fn invalid_literal_sizes_report_errors_and_recover_at_the_width_limits() {
+    let found = plain("module m; wire a = 0'b1, b = 1048577'h1; endmodule");
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == Code::Literal)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "an integer literal has size zero",
+            "an integer literal of more than 1048576 bits",
+        ]
+    );
+    let widths: Vec<_> = assigns(&found, "m")
+        .into_iter()
+        .map(|(_, rhs)| match &expr(&found, rhs).kind {
+            Const(Const::Int { value, .. }) => value.width(),
+            kind => panic!("expected an integer, got {kind:?}"),
+        })
+        .collect();
+    assert_eq!(widths, [0, 1_048_576]);
+}
+
+#[test]
+fn real_string_and_time_literals_take_their_values() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  real x;\n",
+        "  string s;\n",
+        "  initial begin\n",
+        "    x = 2.5e-2; x = 1e3; x = 1.5;\n",
+        "    s = \"a\\nb\\101\\x41\";\n",
+        "    #1ns; x = 2.1ms;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let reals: Vec<f64> = stmts[..3]
+        .iter()
+        .map(|id| match &stmt(&found, *id).kind {
+            StmtKind::Assign { rhs, .. } => match &expr(&found, *rhs).kind {
+                Const(Const::Real(value)) => *value,
+                kind => panic!("{kind:?}"),
+            },
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(reals, [0.025, 1000.0, 1.5]);
+    assert_eq!(
+        match &expr(&found, rhs_of(&found, stmts[3])).kind {
+            Const(Const::Str(bytes)) => bytes.clone(),
+            kind => panic!("{kind:?}"),
+        },
+        b"a\nbAA".to_vec()
+    );
+    let StmtKind::Delay { delay, .. } = &stmt(&found, stmts[4]).kind else {
+        panic!("a delay");
+    };
+    assert!(matches!(
+        &expr(&found, delay.values[0]).kind,
+        Const(Const::Time {
+            value: 1.0,
+            unit: TimeUnit::Ns
+        })
+    ));
+    assert!(matches!(
+        &expr(&found, rhs_of(&found, stmts[5])).kind,
+        Const(Const::Time {
+            value: 2.1,
+            unit: TimeUnit::Ms
+        })
+    ));
+}
+
+fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
+    match &stmt(found, id).kind {
+        StmtKind::Assign { rhs, .. } => *rhs,
+        kind => panic!("{kind:?}"),
+    }
+}
+
+#[test]
+fn an_escape_sequence_the_standard_does_not_define_is_reported() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  initial r = \"a\\qb\";\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:3:17: unknown escape sequence `\\q`".to_owned()]
+    );
+    // The backslash is dropped, as Icarus Verilog 13.0 drops it.
+    let (_, body) = procedural(&found, "top", 0);
+    assert!(matches!(
+        &expr(&found, rhs_of(&found, body)).kind,
+        Const(Const::Str(bytes)) if *bytes == b"aqb".to_vec()
+    ));
+    assert_eq!(lines(&found).len(), 1);
+}
+
+// ---- where a design came from -----------------------------------------------
+
+#[test]
+fn a_location_resolves_through_an_include_and_a_macro_expansion() {
+    let found = preprocessed(
+        &[
+            (
+                "defs.vh",
+                "`define COUNTER reg [7:0] count; assign tick = count[0];\n",
+            ),
+            (
+                "top.v",
+                concat!(
+                    "`include \"defs.vh\"\n",
+                    "`timescale 1ns / 10ps\n",
+                    "module top;\n",
+                    "  `COUNTER\n",
+                    "  wire w;\n",
+                    "  assign w = count;\n",
+                    "endmodule\n",
+                ),
+            ),
+        ],
+        &["top.v"],
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    assert_eq!(design.sources().len(), 1);
+    assert_eq!(
+        design.sources().unit(0).map(SourceUnit::name),
+        Some("top.v")
+    );
+
+    let count = design.object(object(&found, "top.count"));
+    let place = design.place(count.loc).expect("count has a place");
+    assert_eq!(place.position.to_string(), "defs.vh:1:27");
+    assert_eq!(
+        place.line,
+        "`define COUNTER reg [7:0] count; assign tick = count[0];"
+    );
+    assert_eq!(place.expansions.len(), 1);
+    assert_eq!(place.expansions[0].name, "COUNTER");
+    assert_eq!(place.expansions[0].use_site.to_string(), "top.v:4:3");
+    assert_eq!(place.expansions[0].definition.to_string(), "defs.vh:1:9");
+
+    let w = design.object(object(&found, "top.w"));
+    let place = design.place(w.loc).expect("w has a place");
+    assert_eq!(place.position.to_string(), "top.v:5:8");
+    assert!(place.expansions.is_empty());
+    assert_eq!(place.line, "  wire w;");
+    assert_eq!(design.sources().text(w.loc), Some("w"));
+    assert_eq!(
+        design
+            .place(design.instance(design.roots()[0]).loc)
+            .map(|place| place.position.to_string()),
+        Some("top.v:3:8".to_owned())
+    );
+
+    // The assignment the macro expansion wrote: its text sits in the
+    // macro's definition, inside the expansion of its use.
+    let assignments = assigns(&found, "top");
+    assert_eq!(assignments.len(), 2);
+    let (tick, rhs) = assignments[0];
+    assert_eq!(refers(&found, tick), "tick");
+    assert!(design.object(object(&found, "top.tick")).implicit);
+    assert_eq!(
+        design.sources().text(expr(&found, rhs).loc),
+        Some("count[0]")
+    );
+    let place = design
+        .place(expr(&found, rhs).loc)
+        .expect("the assignment has a place");
+    assert_eq!(place.position.to_string(), "defs.vh:1:48");
+    assert_eq!(place.expansions[0].use_site.to_string(), "top.v:4:3");
+    // The assignment written in the file itself.
+    let (w, rhs) = assignments[1];
+    assert_eq!(refers(&found, w), "w");
+    let place = design
+        .place(expr(&found, rhs).loc)
+        .expect("the assignment has a place");
+    assert_eq!(place.position.to_string(), "top.v:6:14");
+    assert!(place.expansions.is_empty());
+    let [top] = design.roots()[..] else {
+        panic!("one top");
+    };
+    assert_eq!(
+        design
+            .instance(top)
+            .time_scale
+            .map(|scale| scale.to_string()),
+        Some("1ns/10ps".to_owned())
+    );
+}
+
+#[test]
+fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
+    let found = preprocessed(
+        &[
+            (
+                "defs.vh",
+                "`define LIMIT localparam L = $shortrealtobits(2);\n",
+            ),
+            (
+                "top.v",
+                "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
+            ),
+        ],
+        &["top.v"],
+    );
+    let diagnostics = lines(&found);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert!(diagnostics[0].starts_with("defs.vh:1:"));
+    assert!(diagnostics[0].contains("the system function `$shortrealtobits`"));
+    assert_eq!(
+        diagnostics[1],
+        "top.v:3:3: note: in this expansion of macro `LIMIT`"
+    );
+    assert_eq!(
+        diagnostics[2],
+        "defs.vh:1:9: note: macro `LIMIT` defined here"
+    );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Typing]);
+}
+
+#[test]
+fn timescale_and_default_nettype_apply_from_where_they_stand() {
+    let found = plain(concat!(
+        "`default_nettype wire\n",
+        "module a; assign x = 1; endmodule\n",
+        "`default_nettype none\n",
+        "module b; assign y = 1; endmodule\n",
+        "`default_nettype tri\n",
+        "module c; assign z = 1; endmodule\n",
+        "`timescale 1us / 1ns\n",
+        "module d; wire w; endmodule\n",
+        "`timescale 100ns\n",
+        "module e; wire w; endmodule\n",
+    ));
+    let design = &found.design;
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:18: `y` is not declared, and `default_nettype none` forbids an implicit net"
+                .to_owned()
+        ]
+    );
+    for (path, net) in [("a.x", NetType::Wire), ("c.z", NetType::Tri)] {
+        let x = design.object(object(&found, path));
+        assert_eq!((&x.kind, x.implicit), (&ObjKind::Net(net), true), "{path}");
+    }
+    let scale = |path: &str| design.instance(instance(&found, path)).time_scale;
+    for path in ["a", "b", "c"] {
+        assert_eq!(scale(path), None, "{path}");
+    }
+    assert_eq!(
+        scale("d").map(|scale| scale.to_string()),
+        Some("1us/1ns".to_owned())
+    );
+    assert_eq!(
+        scale("e").map(|scale| scale.to_string()),
+        Some("100ns/100ns".to_owned())
+    );
+}
+
+#[test]
+fn timeunit_and_timeprecision_override_the_directive() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns;\n",
+        "timeprecision 1ps;\n",
+        "module p; wire w; endmodule\n",
+        "`timescale 10ns / 10ns\n",
+        "module q; timeunit 1ps; wire w; endmodule\n",
+        "module r; timeprecision 1fs; wire w; endmodule\n",
+        "module s; wire w; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let scale = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .time_scale
+            .map(|scale| scale.to_string())
+    };
+    assert_eq!(scale("p"), Some("1ns/1ps".to_owned()));
+    // The precision cannot be finer than... coarser than the unit: a
+    // precision coarser than the unit reads as the unit.
+    assert_eq!(scale("q"), Some("1ps/1ps".to_owned()));
+    assert_eq!(scale("r"), Some("10ns/1fs".to_owned()));
+    assert_eq!(scale("s"), Some("10ns/10ns".to_owned()));
+}
+
+// ---- what the kernel reads --------------------------------------------------
+
+#[test]
+fn a_consumer_reads_every_process_through_the_design_alone() {
+    let found = plain(concat!(
+        "module top(input clk, input [3:0] d, output reg [3:0] q, output wire y);\n",
+        "  always @(posedge clk) q <= d;\n",
+        "  assign y = &q;\n",
+        "  and g(y, q[0], clk);\n",
+        "  initial begin : init q = 4'd0; y = 1'b0; end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let top = design.roots()[0];
+    // The objects each process touches, as a kernel lists them to build
+    // its sensitivity: no syntax is read, only the design.
+    let mut touched: Vec<Vec<iapyx::design::ObjectId>> = Vec::new();
+    for process in design.processes_of(top) {
+        let mut objects = Vec::new();
+        match &design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => references(&found, *body, &mut objects),
+            ProcessKind::Continuous { assigns, .. } => {
+                for assign in assigns.iter() {
+                    expression(&found, assign.lhs, &mut objects);
+                    expression(&found, assign.rhs, &mut objects);
+                }
+            }
+            ProcessKind::Gate { instance, .. } => {
+                for connection in design.instance(*instance).connections.iter() {
+                    if let Some(expr) = connection.expr {
+                        expression(&found, expr, &mut objects);
+                    }
+                }
+            }
+        }
+        touched.push(objects);
+    }
+    let names: Vec<Vec<String>> = touched
+        .iter()
+        .map(|objects| {
+            objects
+                .iter()
+                .map(|object| design.object(*object).name.clone())
+                .collect()
+        })
+        .collect();
+    let list = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names,
+        [
+            list(&["clk", "q", "d"]),
+            list(&["y", "q"]),
+            list(&["y", "q", "clk"]),
+            list(&["q", "y"])
+        ]
+    );
+    let gate = design.children(top)[0];
+    assert_eq!(
+        design.def(design.instance(gate).def).kind,
+        iapyx::design::DefKind::Gate(GateKind::And)
+    );
+    assert_eq!(design.instance(gate).name, "g");
+    assert_eq!(design.instance(gate).connections.len(), 3);
+    assert_eq!(design.instance(gate).connections[0].port, Some(0));
+}
+
+// ---- what is reported -------------------------------------------------------
+
+fn has(errors: &[String], needle: &str) -> bool {
+    errors.iter().any(|error| error.contains(needle))
+}
+
+#[test]
+fn ports_of_a_header_of_names_agree_with_their_declarations() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-16. Verilator 5.054
+    // accepts the two an input port declares as a variable as well.
+    let agreed = [
+        (
+            "module m(a); wire [3:0] a; input [3:0] a; endmodule",
+            "wire logic [3:0] input",
+        ),
+        (
+            "module m(a); input a; wire a; endmodule",
+            "wire logic input",
+        ),
+        (
+            "module m(a); output a; reg a; endmodule",
+            "var logic output",
+        ),
+        ("module m(a); input a; tri a; endmodule", "tri logic input"),
+        ("module m(a, b); input a, b; endmodule", "wire logic input"),
+    ];
+    for (text, wanted) in agreed {
+        let found = plain(text);
+        assert!(!found.has_errors(), "{text}: {}", found.render());
+        let a = found.design.object(object(&found, "m.a"));
+        assert_eq!(
+            format!(
+                "{} {} {}",
+                match &a.kind {
+                    ObjKind::Net(net) => net.to_string(),
+                    ObjKind::Var => "var".to_owned(),
+                    kind => panic!("{kind:?}"),
+                },
+                found.design.r#type(a.ty),
+                a.port.map_or_else(String::new, |port| port.to_string())
+            ),
+            wanted,
+            "{text}"
+        );
+    }
+    let disagreed = [
+        ("module m(a); input a; reg a; endmodule", "top.v:1:27: the input port `a` is also declared as a variable"),
+        ("module m(a); input a; integer a; endmodule", "top.v:1:31: the input port `a` is also declared as a variable"),
+        ("module m(a); input a; wire [3:0] a; endmodule", "top.v:1:34: the port `a` has a range in its net or variable declaration and none in its input declaration"),
+        ("module m(a); input [3:0] a; wire a; endmodule", "top.v:1:34: the port `a` has a range in its input declaration and none in its net or variable declaration"),
+        ("module m(a); input a; output a; endmodule", "top.v:1:30: `a` is declared twice as a port"),
+        ("module m(a); input a, a; endmodule", "top.v:1:23: `a` is declared twice as a port"),
+        ("module m(a); input [3:0] a; wire [7:0] a; endmodule", "top.v:1:40: the port `a` is declared as `logic [3:0]` and as `logic [7:0]`"),
+        ("module m(a); reg a; endmodule", "top.v:1:18: the port `a` has no input, output or inout declaration"),
+        ("module m(a); endmodule", "top.v:1:10: the port `a` has no input, output or inout declaration"),
+        ("module m(input [3:0] a); wire [3:0] a; endmodule", "top.v:1:37: `a` is declared twice in one scope"),
+        ("module m(a); input c; endmodule", "top.v:1:20: `c` is not in the port list of the module"),
+        ("module m(a); output [3:0] q; endmodule", "top.v:1:27: `q` is not in the port list of the module"),
+        ("module m(a); output reg a; wire a; endmodule", "top.v:1:33: the output port `a` is also declared as a net"),
+        ("module m(a); input wire a; tri a; endmodule", "top.v:1:32: the port `a` is declared as a `wire` net and as a `tri` net"),
+    ];
+    for (text, wanted) in disagreed {
+        let found = plain(text);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error == wanted),
+            "{text}: wanted {wanted:?} in {errors:#?}"
+        );
+    }
+    let twice = plain("module m(a); input a; output a; endmodule");
+    assert_eq!(lines(&twice)[1], "top.v:1:20: note: it was declared here");
+}
+
+#[test]
+fn a_port_declaration_of_the_body_is_reported_once_per_module() {
+    let found = plain(concat!(
+        "module top; m a(); m b(); m c(); endmodule\n",
+        "module m(x); wire x; endmodule\n",
+    ));
+    assert_eq!(problems(&found, Severity::Error).len(), 1);
+}
+
+#[test]
+fn an_unread_location_is_recorded_once_for_a_repeated_module() {
+    let found = plain(concat!(
+        "module leaf; wire scalared [1:0] v; endmodule\n",
+        "module top; leaf a(); leaf b(); endmodule\n",
+    ));
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Nets]);
+    assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
+}
+
+#[test]
+fn connections_bind_by_order_by_name_and_implicitly() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire a, b, x, y;\n",
+        "  s u1 (x, y);\n",
+        "  s u2 (.a(x), .b(y));\n",
+        "  s u3 (.a(x), .b());\n",
+        "  s u4 (.a, .b);\n",
+        "  s u5 (.b(y), .*);\n",
+        "  s u6 (x);\n",
+        "endmodule\n",
+        "module s(input a, output b); endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let ports = |path: &str| -> Vec<Option<String>> {
+        design
+            .instance(instance(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect()
+    };
+    for path in ["top.u1", "top.u2"] {
+        assert_eq!(
+            ports(path),
+            [Some("x".to_owned()), Some("y".to_owned())],
+            "{path}"
+        );
+    }
+    assert_eq!(ports("top.u3"), [Some("x".to_owned()), None]);
+    assert_eq!(
+        ports("top.u4"),
+        [Some("a".to_owned()), Some("b".to_owned())]
+    );
+    assert_eq!(
+        ports("top.u5"),
+        [Some("a".to_owned()), Some("y".to_owned())]
+    );
+    assert_eq!(ports("top.u6"), [Some("x".to_owned()), None]);
+    assert_eq!(
+        design
+            .instance(instance(&found, "top.u1"))
+            .connections
+            .iter()
+            .map(|connection| connection.port)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(1)]
+    );
+}
+
+#[test]
+fn ref_ports_bind_by_order_and_name() {
+    let found = systemverilog(concat!(
+        "module leaf(ref logic p); initial p = 1; endmodule\n",
+        "module mid(ref logic q); leaf nested(q); endmodule\n",
+        "module top; logic a, b; leaf u(a); leaf v(.p(b)); mid m(a); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, actual) in [
+        ("top.u", "top.a"),
+        ("top.v", "top.b"),
+        ("top.m.nested", "top.a"),
+    ] {
+        let port = object(&found, &format!("{path}.p"));
+        let actual = object(&found, actual);
+        let (_, body) = procedural(&found, path, 0);
+        let StmtKind::Assign { lhs, .. } = found.design.stmt(body).kind else {
+            panic!("expected an assignment in {path}");
+        };
+        let Ref(target) = found.design.expr(lhs).kind else {
+            panic!("expected a variable target")
+        };
+        assert_eq!(target, port);
+        assert_eq!(found.design.variable_storage(target), Some(actual));
+        assert_eq!(found.design.variable_storage(actual), Some(actual));
+    }
+    assert_eq!(
+        found.design.variable_storage(object(&found, "top.m.q")),
+        Some(object(&found, "top.a"))
+    );
+}
+
+#[test]
+fn ref_ports_reject_nets_and_non_equivalent_variables() {
+    for (formal, declaration, connection, reason) in [
+        ("logic p", "wire actual;", "actual", "variable"),
+        ("logic p", "wire actual;", ".p(actual)", "variable"),
+        ("logic p", "logic [1:0] actual;", "actual", "equivalent"),
+        ("logic p", "logic [1:0] actual;", ".p(actual)", "equivalent"),
+        ("event p", "event actual[2];", "actual", "equivalent"),
+        ("event p[2]", "event actual;", ".p(actual)", "equivalent"),
+        ("int p", "int unsigned actual;", "actual", "unsigned"),
+        (
+            "logic [1:0] p",
+            "logic actual[1:0];",
+            ".p(actual)",
+            "unpacked",
+        ),
+    ] {
+        let source = format!(
+            "module leaf(ref {formal}); endmodule\nmodule top; {declaration}\n  leaf u({connection});\nendmodule"
+        );
+        let found = systemverilog(&source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Connection, "{}", found.render());
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], "actual");
+        assert_eq!(loc.start as usize, source.rfind("actual").unwrap());
+        assert!(
+            found.design.instance(instance(&found, "top.u")).connections[0]
+                .expr
+                .is_none()
+        );
+        assert_eq!(
+            found.design.variable_storage(object(&found, "top.u.p")),
+            None
+        );
+    }
+}
+
+#[test]
+fn ref_ports_bind_equivalent_event_arrays() {
+    let found = systemverilog(concat!(
+        "module leaf(ref event p[2][3]); endmodule\n",
+        "module top; event actual[1:0][3:5]; leaf u(.p(actual)); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let actual = object(&found, "top.actual");
+    let port = object(&found, "top.u.p");
+    let design = &found.design;
+    assert_eq!(design.r#type(design.object(actual).ty).elements(), Some(6));
+    assert_eq!(design.variable_storage(port), Some(actual));
+    let connection = &design.instance(instance(&found, "top.u")).connections[0];
+    assert_eq!(design.expr(connection.expr.unwrap()).kind, Ref(actual));
+}
+
+#[test]
+fn ref_ports_leave_unread_dimensions_unbound() {
+    for (formal, declaration, code) in [
+        ("logic p", "logic actual[]", Code::Unsupported),
+        ("logic p[]", "logic actual", Code::Unsupported),
+        ("logic p[$]", "logic actual", Code::Unsupported),
+        ("logic p[int]", "logic actual", Code::Unsupported),
+        ("logic p[2]", "logic actual[2][]", Code::Unsupported),
+        ("logic p", "logic [MISSING:0] actual", Code::Range),
+        ("logic [MISSING:0] p", "logic actual", Code::Range),
+        ("logic p", "logic actual[MISSING:0]", Code::Range),
+        ("logic p[MISSING:0]", "logic actual", Code::Range),
+        ("logic p[0]", "logic actual", Code::Range),
+        ("event p", "event actual[]", Code::Unsupported),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(ref {formal}); endmodule\nmodule top; {declaration}; leaf u(actual); endmodule"
+        ));
+        let design = &found.design;
+        let port = object(&found, "top.u.p");
+        let connection = &design.instance(instance(&found, "top.u")).connections[0];
+        assert_eq!(
+            found.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            [code],
+            "{}",
+            found.render()
+        );
+        assert!(connection.expr.is_none(), "{formal} with {declaration}");
+        assert_eq!(
+            design.variable_storage(port),
+            None,
+            "{formal} with {declaration}"
+        );
+    }
+}
+
+#[test]
+fn ref_ports_report_missing_and_selected_actuals() {
+    let found = systemverilog(concat!(
+        "module leaf(ref logic p); endmodule\n",
+        "module top; logic a[1:0]; leaf missing(); leaf selected(a[0]); endmodule",
+    ));
+    let [missing, selected] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(missing.code, Code::Connection);
+    assert_eq!(selected.section, Some(Section::Ports));
+    assert_eq!(selected.code, Code::Unsupported);
+    for path in ["top.missing.p", "top.selected.p"] {
+        assert_eq!(found.design.variable_storage(object(&found, path)), None);
+    }
+}
+
+#[test]
+fn ref_ports_compare_the_elaborated_types_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W=2) (p); ref logic [W-1:0] p [1:0]; endmodule\n",
+        "module watch_event(ref event e); endmodule\n",
+        "module top; logic [4:5] a [3:4]; bit [4:5] b [3:4]; logic signed [4:5] s [3:4];\n",
+        "  event tick; watch_event watcher(tick);\n",
+        "  logic [4:5] flat; leaf ok(a); leaf #(3) width(a); leaf states(b); leaf signing(s); leaf shape(flat); endmodule",
+    ));
+    let storage = |path| found.design.variable_storage(object(&found, path));
+    assert_eq!(
+        storage("top.watcher.e"),
+        Some(object(&found, "top.tick")),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        storage("top.ok.p"),
+        Some(object(&found, "top.a")),
+        "{}",
+        found.render()
+    );
+    for path in [
+        "top.width.p",
+        "top.states.p",
+        "top.signing.p",
+        "top.shape.p",
+    ] {
+        assert_eq!(storage(path), None, "{path}");
+    }
+    assert_eq!(found.diagnostics.len(), 4, "{}", found.render());
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Connection && d.message.contains("equivalent")),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn a_connection_the_definition_cannot_take_is_reported() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire x, y;\n",
+        "  s u6 (x, y, x);\n",
+        "  s u7 (.c(x), .b(y));\n",
+        "  s u8 (.a(x), .a(y), .b(y));\n",
+        "  s u9 (.b(1'b0), .a(x));\n",
+        "  bad u10 (x);\n",
+        "  s ();\n",
+        "endmodule\n",
+        "module s(input a, output b); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.v:3:15: the instance has more connections than the module `s` has ports",
+        "top.v:4:9: the module `s` has no port `c`",
+        "top.v:5:16: the port `a` is connected twice",
+        "top.v:6:12: `1'd0` cannot take the value of the port `b`",
+        "top.v:7:3: the design defines no module `bad`",
+        "top.v:8:5: an instance of `s` without a name",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    assert_eq!(errors.len(), 6, "{errors:#?}");
+    assert!(found.design.is_complete());
+}
+
+#[test]
+fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  assign x = 1;\n",
+        "  sub u (o, x);\n",
+        "  assign q[3] = x;\n",
+        "  initial r = x;\n",
+        "endmodule\n",
+        "module sub(input a, output b); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.v:4:10: nothing declares `q`",
+        "top.v:5:11: nothing declares `r`",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let design = &found.design;
+    assert_eq!(names(&found, "top"), ["x", "o"]);
+    for path in ["top.x", "top.o"] {
+        let implicit = design.object(object(&found, path));
+        assert!(implicit.implicit, "{path}");
+        assert_eq!(implicit.kind, ObjKind::Net(NetType::Wire));
+        assert_eq!(design.r#type(implicit.ty).width(), Some(1));
+        assert_eq!(implicit.port, None);
+    }
+}
+
+#[test]
+fn an_implicit_net_connects_to_the_port_it_was_declared_for() {
+    let found = plain(concat!(
+        "module top; wire i; sub u (o, i); assign i = 1; endmodule\n",
+        "module sub(input a, output b); assign b = a; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let [a, b] = &design.instance(instance(&found, "top.u")).connections[..] else {
+        panic!("two connections");
+    };
+    let (Some(a), Some(b)) = (a.expr, b.expr) else {
+        panic!("both ports are connected");
+    };
+    assert_eq!(refers(&found, a), "o");
+    assert_eq!(refers(&found, b), "i");
+    assert!(design.object(object(&found, "top.o")).implicit);
+    assert!(!design.object(object(&found, "top.i")).implicit);
+}
+
+// ---- gates, parameters and the instance tree -------------------------------
+
+#[test]
+fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
+    // What a gate with too few terminals does is Icarus Verilog 13.0's
+    // verdict on 2026-12-16; Verilator 5.054 stops at the syntax.
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire y, a, b;\n",
+        "  and g1 (y, a);\n",
+        "  buf b2 (y, y, a);\n",
+        "  not (strong0, weak1) #5 n1 (y, a, a);\n",
+        "  pullup (y);\n",
+        "  buf b1 (y);\n",
+        "  bufif0 bf (y, a);\n",
+        "  and g2 (1'b0, y);\n",
+        "  buf b3[3:0] (y, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:7:7: the gate `buf` takes at least 2 terminals, and has 1".to_owned(),
+            "top.v:8:10: the gate `bufif0` takes 3 terminals, and has 2".to_owned(),
+            "top.v:9:11: `1'd0` cannot take the output of the gate".to_owned(),
+            "top.v:10:9: terminal binding for a gate array (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+        ]
+    );
+    let design = &found.design;
+    let top = design.roots()[0];
+    let gates: Vec<(String, iapyx::design::GateKind, String)> = design
+        .children(top)
+        .iter()
+        .map(|child| {
+            let instance = design.instance(*child);
+            (
+                design.instance_path(*child),
+                match design.def(instance.def).kind {
+                    iapyx::design::DefKind::Gate(kind) => kind,
+                    kind => panic!("{kind:?}"),
+                },
+                instance.name.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            ("top.g1".to_owned(), GateKind::And, "g1".to_owned()),
+            ("top.b2".to_owned(), GateKind::Buf, "b2".to_owned()),
+            ("top.n1".to_owned(), GateKind::Not, "n1".to_owned()),
+            ("top.".to_owned(), GateKind::Pullup, String::new()),
+            ("top.b1".to_owned(), GateKind::Buf, "b1".to_owned()),
+            ("top.bf".to_owned(), GateKind::Bufif0, "bf".to_owned()),
+            ("top.g2".to_owned(), GateKind::And, "g2".to_owned()),
+            ("top.b3[0]".to_owned(), GateKind::Buf, "b3[0]".to_owned()),
+            ("top.b3[1]".to_owned(), GateKind::Buf, "b3[1]".to_owned()),
+            ("top.b3[2]".to_owned(), GateKind::Buf, "b3[2]".to_owned()),
+            ("top.b3[3]".to_owned(), GateKind::Buf, "b3[3]".to_owned()),
+        ]
+    );
+    let mut delays = Vec::new();
+    for process in design.processes_of(top) {
+        if let ProcessKind::Gate {
+            instance,
+            drive,
+            delay,
+        } = &design.process(process).kind
+        {
+            let delay = delay.as_ref().map(|delay| {
+                delay
+                    .values
+                    .iter()
+                    .map(|value| design.expr_text(*value))
+                    .collect::<Vec<_>>()
+            });
+            delays.push((
+                design.instance(*instance).name.clone(),
+                drive.map(|drive| (drive.strength0, drive.strength1)),
+                delay,
+            ));
+        }
+    }
+    let nothing = (String::new(), None, None);
+    assert_eq!(
+        delays,
+        [
+            ("g1".to_owned(), None, None),
+            ("b2".to_owned(), None, None),
+            (
+                "n1".to_owned(),
+                Some((Strength::Strong, Strength::Weak)),
+                Some(vec!["5".to_owned()])
+            ),
+            nothing.clone(),
+            ("b1".to_owned(), None, None),
+            ("bf".to_owned(), None, None),
+            ("g2".to_owned(), None, None),
+        ]
+    );
+    assert_eq!(
+        design
+            .instance(design.children(top)[0])
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect::<Vec<_>>(),
+        [Some("y".to_owned()), Some("a".to_owned())]
+    );
+    assert!(design.find("top.n1").is_some());
+    assert_eq!(design.instance_path(design.children(top)[3]), "top.");
+}
+
+#[test]
+fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
+    use iapyx::design::ParameterOrigin;
+
+    let top = concat!(
+        "module top;\n",
+        "  parameter N = 2;\n",
+        "  for (genvar i = 0; i < N; i++) begin : g\n",
+        "    wire signal;\n",
+        "    child #(.W(i + 3)) u (.a(signal));\n",
+        "    initial $display(\"%0d\", i);\n",
+        "  end\n",
+        "  defparam g[1].u.W = 7;\n",
+        "  if (0) begin : never unknown_module u(); end\n",
+        "endmodule\n",
+    );
+    let child = concat!(
+        "module child #(parameter int W = 1) (input wire a);\n",
+        "  wire [W - 1:0] bus;\n",
+        "endmodule\n",
+    );
+    let found = elaborate(
+        vec![
+            SourceFile::new("top.sv", Language::SystemVerilog.parse(top)),
+            SourceFile::new("child.sv", Language::SystemVerilog.parse(child)),
+        ],
+        Some("top"),
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    assert!(design.is_complete());
+    for (iteration, width, expected_origin) in [
+        (0, 3, ParameterOrigin::Named),
+        (1, 7, ParameterOrigin::Defparam),
+    ] {
+        let path = format!("top.g[{iteration}].u");
+        let id = instance(&found, &path);
+        assert_eq!(design.instance_path(id), path);
+        let found_instance = design.instance(id);
+        let enclosing = found_instance.parent_scope.unwrap();
+        assert_eq!(
+            design.find(&format!("top.g[{iteration}]")),
+            Some(Found::Scope(enclosing))
+        );
+        assert_eq!(design.position(found_instance.loc).unwrap().file, "top.sv");
+        let connection = found_instance.connections[0].expr.unwrap();
+        let ExprKind::Ref(signal) = design.expr(connection).kind else {
+            panic!("a signal reference")
+        };
+        assert_eq!(
+            design.object_path(signal),
+            format!("top.g[{iteration}].signal")
+        );
+        let bus = design.object(object(&found, &format!("{path}.bus")));
+        assert_eq!(design.r#type(bus.ty).width(), Some(width));
+        assert_eq!(design.position(bus.loc).unwrap().file, "child.sv");
+        let parameter = design.object(object(&found, &format!("{path}.W")));
+        let ObjKind::Param {
+            value:
+                Some(Const::Int {
+                    value,
+                    signed: true,
+                }),
+            default: Some(default),
+            origin,
+            value_loc: Some(value_loc),
+            ..
+        } = &parameter.kind
+        else {
+            panic!("an evaluated parameter")
+        };
+        assert_eq!(value.to_u128(), Some(u128::from(width)));
+        assert_eq!(*origin, expected_origin);
+        assert_eq!(design.position(*value_loc).unwrap().file, "top.sv");
+        assert_eq!(design.sources().text(*default), Some("1"));
+    }
+    assert!(design.find("top.never").is_none());
+    let root = design.roots()[0];
+    let paths: Vec<_> = design
+        .processes_of(root)
+        .map(|id| design.scope_path(design.process(id).scope))
+        .collect();
+    assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
+}
+
+/// An escaped identifier ends at the space after it (IEEE 1364-2005
+/// §2.7.1), so the index of an element of an instance array follows that
+/// space, while a dot or brackets inside an escaped name belong to the
+/// name: `top.\a.b [1]` is an element of the array `\a.b` and `top.\a.b[1]`
+/// is the one instance called `\a.b[1]`.
+#[test]
+fn a_path_tells_an_instance_index_from_the_brackets_of_an_escaped_name() {
+    let found = plain(concat!(
+        "module leaf; parameter V = 1, \\p.q = 2; endmodule\n",
+        "module top;\n",
+        "  leaf \\a.b [1:0] ();\n",
+        "  leaf \\a.b[1] ();\n",
+        "  defparam \\a.b [1].V = 9;\n",
+        "  defparam \\a.b[1] .\\p.q = 10;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+
+    let [top] = design.roots() else {
+        panic!("one top-level instance, found {:?}", design.roots());
+    };
+    let children = design.children(*top);
+    let paths: Vec<_> = children
+        .iter()
+        .map(|child| design.instance_path(*child))
+        .collect();
+    assert_eq!(paths, [r"top.\a.b [0]", r"top.\a.b [1]", r"top.\a.b[1] "]);
+    for child in children {
+        let path = design.instance_path(*child);
+        assert_eq!(design.find(&path), Some(Found::Instance(*child)), "{path}");
+    }
+    assert_eq!(
+        design.find(r"top.\a.b [1]"),
+        Some(Found::Instance(children[1]))
+    );
+    assert_eq!(
+        design.find(r"top.\a.b[1] "),
+        Some(Found::Instance(children[2]))
+    );
+    assert_eq!(
+        design.find(r"top.\a.b[1]"),
+        Some(Found::Instance(children[2]))
+    );
+
+    for (path, value) in [
+        (r"top.\a.b [0].V", 1),
+        (r"top.\a.b [1].V", 9),
+        (r"top.\a.b[1] .V", 1),
+        (r"top.\a.b [1].\p.q ", 2),
+        (r"top.\a.b[1] .\p.q ", 10),
+    ] {
+        assert!(
+            matches!(
+                &design.object(object(&found, path)).kind,
+                ObjKind::Param { value: Some(v), .. } if *v == Const::int(value, 32, true)
+            ),
+            "{path}"
+        );
+    }
+    assert!(design.find(r"top.\a").is_none());
+    assert!(design.find(r"top.\a.b [2]").is_none());
+}
+
+/// A generate block has no module definition, so a net, a variable or an
+/// event it declares is declared at once in the block: no port of a
+/// header that lists names collects it.
+#[test]
+fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    wire w;\n",
+        "    reg r;\n",
+        "    event e;\n",
+        "    initial @(e) r = w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let Some(Found::Scope(block)) = design.find("top.g") else {
+        panic!("no generate block: {}", found.render());
+    };
+    for (name, kind) in [
+        ("w", ObjKind::Net(NetType::Wire)),
+        ("r", ObjKind::Var),
+        ("e", ObjKind::Event),
+    ] {
+        let declared = design.object(object(&found, &format!("top.g.{name}")));
+        assert_eq!(declared.kind, kind, "{name}");
+        assert_eq!(declared.scope, block, "{name}");
+        assert!(design.find(&format!("top.{name}")).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_generate_case_stops_evaluating_items_at_the_first_match() {
+    for later in ["4097'hf0", "int'({<<{8'h0f}})"] {
+        let source = format!(
+            "module top;
+               localparam [7:0] MODE = 1;
+               case (MODE)
+                 1: begin : active wire w; end
+                 {later}: begin : other wire w; end
+                 default: begin : fallback wire w; end
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(found.design.is_complete());
+        assert!(found.design.find("top.active.w").is_some());
+        assert!(found.design.find("top.other").is_none());
+        assert!(found.design.find("top.fallback").is_none());
+    }
+}
+
+#[test]
+fn a_generate_case_selects_by_a_real_selector() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real R = 2.5, N = -1.5, Z = -0.0, M = -3.0;\n",
+        "  localparam T = 3;\n",
+        "  localparam [7:0] X = 8'hx5;\n",
+        "  localparam signed [7:0] S = -8'sd3;\n",
+        "  case (R) 2: begin : int_item wire w; end 2.5: begin : equal wire w; end default: begin : fell_back wire w; end endcase\n",
+        "  case (R) 2.0: begin : other wire w; end default: begin : other_fallback wire w; end endcase\n",
+        "  case (N) -1.5: begin : negative wire w; end default: begin : negative_fallback wire w; end endcase\n",
+        "  case (T) 2.5: begin : real_item wire w; end 3.0: begin : whole wire w; end default: begin : whole_fallback wire w; end endcase\n",
+        "  case (Z) 0: begin : signed_zero wire w; end default: begin : signed_zero_fallback wire w; end endcase\n",
+        "  case (R) R: begin : itself wire w; end endcase\n",
+        "  case (1.0 / 0.0) 1.0 / 0.0: begin : infinite wire w; end default: begin : infinite_fallback wire w; end endcase\n",
+        "  case (0.0 / 0.0) 0.0 / 0.0: begin : nan wire w; end default: begin : nan_fallback wire w; end endcase\n",
+        "  case (R) X: begin : unknown wire w; end default: begin : unknown_fallback wire w; end endcase\n",
+        "  case (M) S: begin : signed_item wire w; end default: begin : signed_fallback wire w; end endcase\n",
+        "  case (S) -3.0: begin : signed_selector wire w; end default: begin : signed_selector_fallback wire w; end endcase\n",
+        "  case (R) 5 / 2: begin : quotient wire w; end default: begin : quotient_fallback wire w; end endcase\n",
+        "  localparam signed [7:0] NEG = -1;\n",
+        "  case (NEG) 8'hff: begin : control_match wire w; end default: begin : control_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : int_match wire w; end 0.5: begin : half wire w; end default: begin : mixed_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : early wire w; end (R + 1): begin : sum wire w; end default: begin : sum_fallback wire w; end endcase\n",
+        "  case (5.0) X: begin : real_selector_x wire w; end default: begin : real_selector_x_fallback wire w; end endcase\n",
+        "  case (X) 5.0: begin : real_item_x wire w; end default: begin : real_item_x_fallback wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("int_item", false),
+        ("equal", true),
+        ("fell_back", false),
+        ("other", false),
+        ("other_fallback", true),
+        ("negative", true),
+        ("negative_fallback", false),
+        ("real_item", false),
+        ("whole", true),
+        ("whole_fallback", false),
+        ("signed_zero", true),
+        ("signed_zero_fallback", false),
+        ("itself", true),
+        ("infinite", true),
+        ("infinite_fallback", false),
+        ("nan", false),
+        ("nan_fallback", true),
+        ("unknown", false),
+        ("unknown_fallback", true),
+        ("signed_item", true),
+        ("signed_fallback", false),
+        ("signed_selector", true),
+        ("signed_selector_fallback", false),
+        ("quotient", false),
+        ("quotient_fallback", true),
+        ("control_match", true),
+        ("control_fallback", false),
+        ("int_match", false),
+        ("half", false),
+        ("mixed_fallback", true),
+        ("early", false),
+        ("sum", false),
+        ("sum_fallback", true),
+        ("real_selector_x", true),
+        ("real_selector_x_fallback", false),
+        ("real_item_x", true),
+        ("real_item_x_fallback", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
+    }
+}
+
+/// A type parameter, an unpacked array parameter and a `string` parameter
+/// are read into the design: the type parameter names the type of the
+/// declarations that use it, the array holds its elements in order, and the
+/// string keeps its text.
+#[test]
+fn type_array_and_string_parameters_are_read_into_the_design() {
+    use iapyx::design::{Dim, ParameterOrigin, Type};
+
+    let top = concat!(
+        "module leaf #(type T = int, parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}, ",
+        "parameter string s = \"d\") ();\n",
+        "endmodule\n",
+        "module top #(type T = int) (input T a, output logic [7:0] y);\n",
+        "  parameter type U = logic [7:0];\n",
+        "  T x;\n",
+        "  U z;\n",
+        "  wire [$bits(T) - 1:0] w = a;\n",
+        "  parameter logic [31:0] p [3:0] = '{1, 2, 3, 4};\n",
+        "  parameter q [1:0] = '{1, 0};\n",
+        "  localparam string s = \"bar\";\n",
+        "  leaf #(bit [3:0], '{5, 6, 7, 8}, \"e\") u ();\n",
+        "  leaf #(.p(p), .T(U)) v ();\n",
+        "  leaf n ();\n",
+        "  assign y = x[7:0];\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let type_of = |path: &str| design.object(object(&found, path)).ty;
+    let ty = |path: &str| design.r#type(type_of(path)).clone();
+    assert_eq!(ty("top.T"), Type::of(Element::Int));
+    assert_eq!(ty("top.U"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.x"), Type::of(Element::Int));
+    assert_eq!(ty("top.z"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.a"), Type::of(Element::Int));
+    assert_eq!(ty("top.w"), Type::logic(vec![Dim::new(31, 0)], false));
+    assert_eq!(
+        ty("top.p"),
+        Type {
+            element: Element::Logic,
+            packed: vec![Dim::new(31, 0)],
+            unpacked: vec![Dim::new(3, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(
+        ty("top.q"),
+        Type {
+            element: Element::Logic,
+            packed: Vec::new(),
+            unpacked: vec![Dim::new(1, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.s"), Type::of(Element::String));
+    assert_eq!(
+        ty("top.u.T"),
+        Type {
+            element: Element::Bit,
+            packed: vec![Dim::new(3, 0)],
+            unpacked: Vec::new(),
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.v.T"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.n.T"), Type::of(Element::Int));
+    let parameter = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Param { value, origin, .. } => (value.clone(), *origin),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    // A type parameter's value is the type its object names.
+    assert_eq!(parameter("top.T").0, Some(Const::Type(type_of("top.T"))));
+    assert_eq!(parameter("top.T").1, ParameterOrigin::Default);
+    assert_eq!(parameter("top.u.T").1, ParameterOrigin::Positional);
+    assert_eq!(parameter("top.v.T").1, ParameterOrigin::Named);
+    assert_eq!(
+        parameter("top.u.T").0,
+        Some(Const::Type(type_of("top.u.T")))
+    );
+    let numbers = |from: u64, width: u32| {
+        Some(Const::Array(
+            (from..from + 4)
+                .map(|n| Const::int(n, width, false))
+                .collect(),
+        ))
+    };
+    assert_eq!(parameter("top.p").0, numbers(1, 32));
+    assert_eq!(parameter("top.u.p").0, numbers(5, 32));
+    assert_eq!(parameter("top.v.p").0, numbers(1, 32));
+    assert_eq!(
+        parameter("top.q").0,
+        Some(Const::Array(vec![
+            Const::int(1, 1, false),
+            Const::int(0, 1, false)
+        ]))
+    );
+    assert_eq!(parameter("top.s").0, Some(Const::Str(b"bar".to_vec())));
+    assert_eq!(parameter("top.u.s").0, Some(Const::Str(b"e".to_vec())));
+    // A data type or an assignment pattern written as an override has no
+    // expression; its value is on the child's parameter.
+    let written = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .params
+            .iter()
+            .map(|override_value| (override_value.name.clone(), override_value.value))
+            .collect::<Vec<_>>()
+    };
+    let u = written("top.u");
+    assert_eq!(u.len(), 3);
+    assert_eq!((u[0].0.as_deref(), u[0].1), (None, None));
+    assert_eq!((u[1].0.as_deref(), u[1].1), (None, None));
+    assert_eq!(u[2].0.as_deref(), None);
+    let ExprKind::Const(Const::Str(text)) = &design.expr(u[2].1.unwrap()).kind else {
+        panic!("the override `\"e\"`");
+    };
+    assert_eq!(text, b"e");
+    let v = written("top.v");
+    assert_eq!(v[0].0.as_deref(), Some("p"));
+    let ExprKind::Ref(array) = design.expr(v[0].1.unwrap()).kind else {
+        panic!("the override `p` names the array parameter `p`");
+    };
+    assert_eq!(design.object_path(array), "top.p");
+    assert_eq!(v[1].0.as_deref(), Some("T"));
+    let ExprKind::Ref(source) = design.expr(v[1].1.unwrap()).kind else {
+        panic!("the override `U` names the type parameter `U`");
+    };
+    assert_eq!(design.object_path(source), "top.U");
+    assert!(written("top.n").is_empty());
+}
+
+/// An assignment pattern gives a parameter its values in the type of each
+/// element: by position, by index key with a `default`, by a replication,
+/// and, for a packed parameter, a vector or an integer atom type, one value
+/// per bit from the left bound (IEEE 1800 §10.9). Each instance reads its
+/// own, with its overrides.
+#[test]
+fn assignment_patterns_are_read_in_the_types_of_their_elements() {
+    let top = concat!(
+        "module leaf #(parameter int A[4] = '{default: 1, 1: 5}, ",
+        "parameter int B[4] = '{2{1, 2}}, parameter logic [3:0] P = '{0: 1, default: 0}) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter W = 2;\n",
+        "  leaf u0();\n",
+        "  leaf #(.A('{0: 9, default: 3}), .B('{4{7}}), .P('{3: 1, default: 0})) u1();\n",
+        "  leaf #('{0: 1, default: 2}, '{0, 0, 2{1}}, '{default: 1'bx}) u2();\n",
+        "  localparam int C[3] = '{default: 4};\n",
+        "  localparam int D[0:2] = '{2: 8, 0: 6, default: 1};\n",
+        "  localparam int R[2:0] = '{default: 5, 2: 1, 0: 7};\n",
+        "  localparam logic [1:0] F [2] = '{2{2'b01}};\n",
+        "  localparam int G[2][2] = '{'{default: 1}, '{default: 2}};\n",
+        "  localparam int E[4] = '{W{W, W}};\n",
+        "  localparam byte T = '{8{1'b1}};\n",
+        "  localparam int N = '{default: 1'b0};\n",
+        "  localparam logic [3:0] K = '{default: 1'bx};\n",
+        "  localparam signed [3:0] S = '{4'd3, 4'd2, 4'd1, 4'd0};\n",
+        "  localparam bit [7:0] B2 = '{8'hff, 8'h00, 8'hff, 8'h00, 8'hff, 8'h00, 8'hff, 8'h00};\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone().unwrap_or_else(|| panic!("`{path}`")),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let bits = |path: &str| match value(path) {
+        Const::Int { value, .. } => value.to_string(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let numbers = |path: &str| match value(path) {
+        Const::Array(elements) => elements
+            .iter()
+            .map(|element| match element {
+                Const::Int { value, .. } => value.to_u128().expect("a known value"),
+                other => panic!("`{path}` holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let element_bits = |path: &str| match value(path) {
+        Const::Array(elements) => elements
+            .iter()
+            .map(|element| match element {
+                Const::Int { value, .. } => value.to_string(),
+                other => panic!("`{path}` holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    assert_eq!(numbers("top.u0.A"), [1, 5, 1, 1]);
+    assert_eq!(numbers("top.u1.A"), [9, 3, 3, 3]);
+    assert_eq!(numbers("top.u2.A"), [1, 2, 2, 2]);
+    assert_eq!(numbers("top.u0.B"), [1, 2, 1, 2]);
+    assert_eq!(numbers("top.u1.B"), [7; 4]);
+    assert_eq!(numbers("top.u2.B"), [0, 0, 1, 1]);
+    assert_eq!(bits("top.u0.P"), "0001");
+    assert_eq!(bits("top.u1.P"), "1000");
+    assert_eq!(bits("top.u2.P"), "xxxx");
+    assert_eq!(numbers("top.C"), [4; 3]);
+    assert_eq!(numbers("top.D"), [6, 1, 8]);
+    // From the left bound of the range: `R[2]`, `R[1]`, `R[0]`.
+    assert_eq!(numbers("top.R"), [1, 5, 7]);
+    assert_eq!(element_bits("top.F"), ["01", "01"]);
+    match value("top.G") {
+        Const::Array(rows) => {
+            let rows: Vec<Vec<u128>> = rows
+                .iter()
+                .map(|row| match row {
+                    Const::Array(elements) => elements
+                        .iter()
+                        .map(|element| match element {
+                            Const::Int { value, .. } => value.to_u128().unwrap(),
+                            other => panic!("an element is {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("a row is {other:?}"),
+                })
+                .collect();
+            assert_eq!(rows, [vec![1, 1], vec![2, 2]]);
+        }
+        other => panic!("`top.G` is {other:?}"),
+    }
+    assert_eq!(numbers("top.E"), [2; 4]);
+    assert_eq!(bits("top.T"), "11111111");
+    assert_eq!(bits("top.N"), (0..32).map(|_| "0").collect::<String>());
+    assert_eq!(bits("top.K"), "xxxx");
+    assert_eq!(bits("top.S"), "1010");
+    assert_eq!(bits("top.B2"), "10101010");
+}
+
+#[test]
+fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [0:3] P = '{1'b1, 1'b0, 1'b0, 1'b0};
+  localparam logic [0:3] K = '{0: 1'b1, default: 1'b0};
+  localparam logic [3:0] G = (('{1'b1, 1'b0, 1'b0, 1'b0}));
+  localparam logic [0:0] V = '{1'b1};
+  localparam int A[2][2] = ('{default: 5});
+  localparam int ROW[4:3] = '{3, 7};
+  localparam int B[2][2] = '{default: ROW};
+  localparam int C[2][2] = '{default: ('{4, 8})};
+  localparam int D[2][2][2] = '{default: 9};
+  localparam logic [7:0] F[2][2] = '{default: '1};
+  localparam int E[1] = '{0: 1, default: ROW[4]};
+  localparam BIT_ORDER = P[0] && !P[3] && K[0] && !K[3];
+  localparam FILLED = A[0][0] == 5 && A[0][1] == 5 && A[1][0] == 5 && A[1][1] == 5;
+  localparam WHOLE_ROWS = B[0][0] == 3 && B[1][1] == 7 && C[0][0] == 4 && C[1][1] == 8;
+  localparam DEEP_ROWS = D[0][0][0] == 9 && D[1][1][1] == 9;
+  localparam FILLED_BITS = F[0][0] == 8'hff && F[1][1] == 8'hff;
+  localparam EXPLICIT = E[0] == 1;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, expected) in [
+        ("top.P", "1000"),
+        ("top.K", "1000"),
+        ("top.G", "1000"),
+        ("top.V", "1"),
+        ("top.BIT_ORDER", "1"),
+        ("top.FILLED", "1"),
+        ("top.WHOLE_ROWS", "1"),
+        ("top.DEEP_ROWS", "1"),
+        ("top.FILLED_BITS", "1"),
+        ("top.EXPLICIT", "1"),
+    ] {
+        let ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` has no integer value");
+        };
+        assert_eq!(value.to_string(), expected, "{path}");
+    }
+}
+
+/// A select of a two-state constant reads `0` where one of a four-state
+/// constant reads `x`: a bit past the declared range, a part of it, inside
+/// or beyond either end of it, an index with an `x` or a `z`, and an
+/// element of an array read out of range, which gives the default of the
+/// element type (IEEE 1800-2017 §11.5.1).
+#[test]
+fn a_select_of_a_two_state_constant_past_its_range_reads_zero() {
+    let top = concat!(
+        "module top;\n",
+        "  localparam bit [7:0] BB = 8'hA5;\n",
+        "  localparam logic [7:0] LL = 8'hA5;\n",
+        "  localparam int IN = 32'h5A5A5A5A;\n",
+        "  localparam integer N = 32'd1;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam logic [31:0] L[2] = '{1, 2};\n",
+        "  localparam P1 = BB[9];\n",
+        "  localparam P2 = BB[9:6];\n",
+        "  localparam P3 = BB[3:-2];\n",
+        "  localparam P4 = IN[40];\n",
+        "  localparam P5 = N[40];\n",
+        "  localparam P6 = A[2];\n",
+        "  localparam P7 = BB[2'bxx];\n",
+        "  localparam Q1 = LL[9];\n",
+        "  localparam Q2 = LL[9:6];\n",
+        "  localparam Q3 = LL[3:-2];\n",
+        "  localparam Q6 = L[2];\n",
+        "  localparam Q7 = LL[2'bxx];\n",
+        "  wire [BB[9]:0] w;\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, expected) in [
+        ("top.P1", "0"),
+        ("top.P2", "0010"),
+        ("top.P3", "010100"),
+        ("top.P4", "0"),
+        ("top.P5", "x"),
+        ("top.P7", "0"),
+        ("top.Q1", "x"),
+        ("top.Q2", "xx10"),
+        ("top.Q3", "0101xx"),
+        ("top.Q7", "x"),
+    ] {
+        assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
+    }
+    assert_eq!(bits("top.P6"), Vec4::filled(32, Bit::Zero));
+    assert_eq!(bits("top.Q6"), Vec4::filled(32, Bit::X));
+    // A declaration range reads the same select through the design.
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(0, 0)]
+    );
+}
+
+/// An indexed part select of a constant, `[base+:width]` and `[base-:width]`,
+/// gives the `width` bits from `base` upward or downward (IEEE 1364-2005
+/// §5.2.1): in a parameter, with the default of the type outside the
+/// declared range (IEEE 1800-2017 §11.5.1), in a declaration range, in a
+/// generate condition and as an override. The width shall be a positive
+/// constant integer; one that is not is an error where the width is written,
+/// and a base that is not an integer an error at the base.
+#[test]
+fn an_indexed_part_select_of_a_constant_is_read_from_its_base() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam logic [7:0] L = 8'hA5;\n",
+        "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+        "  localparam BEYOND = L[6+:4];\n",
+        "  wire [P[1+:3]:0] w;\n",
+        "  inner #(P[9-:8]) u();\n",
+        "  if (P[2+:2] == 3) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, expected) in [
+        ("top.UP", "010101"),
+        ("top.DOWN", "111100"),
+        ("top.BEYOND", "xx10"),
+        ("top.u.V", "11110011"),
+    ] {
+        assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(6, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    for (select, column, message) in [
+        (
+            "P[2+:0]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2-:(3-4)]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2+:2'bx]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2.0+:2]",
+            20,
+            "the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{select}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{select}");
+        assert_eq!(found.diagnostics.len(), 1, "{select}");
+    }
+}
+
+/// A select after a parenthesized expression, `(A)[3:1]`, is a syntax
+/// error: `primary` ends a parenthesized expression at its closing
+/// parenthesis, and only a name, a concatenation and a replication take a
+/// select (IEEE 1800-2017 Annex A.8.1). Icarus Verilog 13.0 and Verilator
+/// 5.054 report the error at the bracket, as the parser does here in both
+/// languages, and the parameter keeps nothing of the select.
+#[test]
+fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
+    let text = concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'h5A;\n",
+        "  localparam X1 = (A)[3:1];\n",
+        "endmodule\n",
+    );
+    let at = text.find("[3:1]").unwrap();
+    let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        let found = read(text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{file}:3:{column}: expected `;`, found `[`")],
+            "{file}:\n{}",
+            found.render()
+        );
+        let (width, value) = match &found.design.object(object(&found, "top.X1")).kind {
+            ObjKind::Param {
+                value: Some(Const::Int { value, .. }),
+                ..
+            } => (value.width(), value.clone()),
+            other => panic!("{file}: `top.X1` is {other:?}"),
+        };
+        assert_eq!((width, value.to_u128()), (8, Some(0x5A)), "{file}");
+    }
+}
+
+/// A bit select, a part select and an indexed part select after a
+/// concatenation or after a replication read the operands as one unsigned
+/// vector (IEEE 1800-2017 Annex A.8.1, A.8.4; §11.4.12), as the same select
+/// reads a constant of a name (§11.5.1): a position outside the vector
+/// reads the default of a four-state type, `x`. The select is read in a
+/// parameter, with the width of the select, in a declaration range, as an
+/// override, in a generate condition and on an operand of another
+/// concatenation. Icarus Verilog 13.0 reports a syntax error at each
+/// select; Verilator 5.054 reads `10101001`, `10010110`, `00101101` and
+/// `0` for X2 to X5, a four-state constant being read as `0` outside its
+/// range. The grammar takes one select, written in the direction of the
+/// vector: Verilator 5.054 rejects a second select and a select of a
+/// replication with a count of zero, and reads `[2:9]` as indices 16:9
+/// (the selection of `[9+:8]`), warning that the range is ascending and out
+/// of range.
+///
+/// A replication with a count of zero inside a concatenation, alone or in
+/// its parentheses, has no bits and is ignored beside at least one operand
+/// of a positive size (IEEE 1364-2005 §5.4; IEEE 1800-2017 §11.4.12.1).
+/// Icarus Verilog 13.0 and Verilator 5.054 both read `10100101` for
+/// `{ {0{A}}, B }` and `{ ({0{A}}), B }` and `1010010110100101` for
+/// `{2{ {0{A}}, B }}` in both languages, and reject `{0{A}}`, `{ {0{A}} }`,
+/// `{ ({0{A}}) }`, `{ {0{A}}, {0{B}} }`, `{3{ {0{A}} }}` and a real among
+/// the operands of a replication with a count of zero. The operand of no
+/// bits leaves the state type of the vector to the operands that remain.
+/// A replication with a positive count carries its operands' state type.
+#[test]
+fn a_select_after_a_concatenation_or_a_replication_is_read() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module padded #(parameter N = 0); localparam Z = {{N{1'b0}}, 8'hA5}; endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam bit [7:0] T = 8'hA5;\n",
+        "  localparam Z0 = {{0{1'b0}}, T};\n",
+        "  localparam Z1 = { {0{A}}, B };\n",
+        "  localparam Z2 = { {0{A}}, B, {0{B}} };\n",
+        "  localparam Z3 = { A[7:4], {0{B}}, A[3:0] };\n",
+        "  localparam Z4 = { {0{ {A, B} }}, A };\n",
+        "  localparam Z5 = { {0{A}}, T }[8];\n",
+        "  localparam Z6 = { {2{T}}, T }[24];\n",
+        "  localparam Z7 = {2{ {0{A}}, B }};\n",
+        "  localparam Z8 = {2{ {0{A}}, T }}[16];\n",
+        "  localparam Z9 = {3{ {0{A}}, {0{B}}, B, {0{A}} }};\n",
+        "  localparam ZA = { ({0{A}}), B };\n",
+        "  localparam ZB = { {2{A}}, T }[24];\n",
+        "  padded u0();\n",
+        "  padded #(.N(2)) u2();\n",
+        "  padded #(.N(3)) u3();\n",
+        "  localparam X2 = {A, B}[9:2];\n",
+        "  localparam X3 = {2{A}}[9:2];\n",
+        "  localparam X4 = {A, B}[9+:8];\n",
+        "  localparam X5 = {A, B}[3];\n",
+        "  localparam BITS = $bits({A, B}[9:2]);\n",
+        "  localparam NESTED = { {2{A}}[3:0], B[1:0] };\n",
+        "  wire [{A, B}[11:4]:0] w;\n",
+        "  inner #({2{A}}[6:1]) u();\n",
+        "  if ({A, B}[15:12] == 4'b0101) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.X2", 8, "10101001"),
+        ("top.X3", 8, "10010110"),
+        ("top.X4", 8, "x0101101"),
+        ("top.X5", 1, "0"),
+        ("top.NESTED", 6, "101001"),
+        ("top.u.V", 6, "101101"),
+        ("top.Z0", 8, "10100101"),
+        ("top.Z1", 8, "10100101"),
+        ("top.Z2", 8, "10100101"),
+        ("top.Z3", 8, "01011010"),
+        ("top.Z4", 8, "01011010"),
+        ("top.Z5", 1, "0"),
+        ("top.Z6", 1, "0"),
+        ("top.Z7", 16, "1010010110100101"),
+        ("top.Z8", 1, "0"),
+        ("top.Z9", 24, "101001011010010110100101"),
+        ("top.ZA", 8, "10100101"),
+        ("top.ZB", 1, "x"),
+        ("top.u0.Z", 8, "10100101"),
+        ("top.u2.Z", 10, "0010100101"),
+        ("top.u3.Z", 11, "00010100101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(integer("top.BITS").1.to_u128(), Some(8));
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(170, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    let text = concat!(
+        "module top;\n",
+        "  localparam [7:0] B = 8'hA5;\n",
+        "  parameter [63:0] N = 0;\n",
+        "  localparam Z = {{0{1'b0}}, B};\n",
+        "  localparam ZN = {{N{1'b0}}, B};\n",
+        "  localparam ZE = {B, {0{1'b0}}};\n",
+        "  localparam ZR = {2{ {129'd0{1'b0}}, B }};\n",
+        "endmodule\n",
+    );
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        let found = read(text);
+        assert!(found.diagnostics.is_empty(), "{file}:\n{}", found.render());
+        assert!(found.design.is_complete(), "{file}");
+        for (path, width, expected) in [
+            ("top.Z", 8, "10100101"),
+            ("top.ZN", 8, "10100101"),
+            ("top.ZE", 8, "10100101"),
+            ("top.ZR", 16, "1010010110100101"),
+        ] {
+            let (found_width, value) = match &found.design.object(object(&found, path)).kind {
+                ObjKind::Param {
+                    value: Some(Const::Int { value, .. }),
+                    ..
+                } => (value.width(), value.clone()),
+                other => panic!("{file}: `{path}` is {other:?}"),
+            };
+            assert_eq!(
+                (found_width, value),
+                (width, Vec4::parse(expected).unwrap()),
+                "{file}: {path}"
+            );
+        }
+    }
+
+    for (initializer, reported, what) in [
+        ("{A, B}[2:9]", "[2:9]", "a reversed select of a constant"),
+        (
+            "{0{A}}",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{A}} }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{A}}, {0{B}} }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{3{ {0{A}} }}",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ ({0{A}}) }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{1.5}}, 4'hF }",
+            "1.5",
+            "a real operand in a replication",
+        ),
+        (
+            "{ {0{A}}[3], 4'hF }",
+            "{0{A}}",
+            "a select of a replication with a zero count",
+        ),
+        (
+            "{ {64'hx000_0000_0000_0000{A}}, B }",
+            "{64'hx000_0000_0000_0000{A}}",
+            "a replication whose count is not a known nonnegative integer",
+        ),
+        (
+            "{ {64'h1_0000_0000{A}}, B }",
+            "{64'h1_0000_0000{A}}",
+            "a replication whose count is not a known nonnegative integer",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  localparam [7:0] A = 8'h5A, B = 8'hA5;\n  localparam X = {initializer};\nendmodule\n"
+        );
+        let at = text.find(reported).unwrap();
+        let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{initializer}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{initializer}");
+        assert!(
+            diagnostic.message.contains(what),
+            "{initializer}: {}",
+            diagnostic.message
+        );
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {}", diagnostic.message)],
+            "{initializer}"
+        );
+        assert!(!found.design.is_complete(), "{initializer}");
+    }
+}
+
+/// A, B and C contain only known bits. Under iapyx's interpretation of
+/// IEEE 1800-2017 §11.3.4 and §11.4.12, `{A,B}` and `{2{A}}` are two-state,
+/// while C's declared logic type makes both `{A,C}` and `{C,A}` four-state.
+/// Selecting bit 16 distinguishes the types because §11.5.1 gives an
+/// invalid bit-select `0` or `x`. For `[9+:8]` iapyx reads the out-of-range
+/// bit as `0` in the two-state result and `x` in the mixed result. L1 is a
+/// literal operand, of a four-state type whatever its digits (§5.7); Verilator
+/// 5.054, which holds no `x`, reads `00101101` for it. Operands that are not
+/// names are read by the test that follows.
+#[test]
+fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam logic [7:0] C = 8'h5A, D = 8'hA5;\n",
+        "  localparam int I = 32'h5A5A5A5A;\n",
+        "  localparam P1 = {A, B}[9+:8];\n",
+        "  localparam P2 = {A, B}[16];\n",
+        "  localparam P3 = {A, B}[-2+:4];\n",
+        "  localparam P4 = {2{A}}[9+:8];\n",
+        "  localparam P5 = {A, B}[7:0];\n",
+        "  localparam P6 = {I, I}[64+:8];\n",
+        "  localparam P7 = {(A), B}[9+:8];\n",
+        "  localparam Q1 = {C, D}[9+:8];\n",
+        "  localparam Q2 = {C, D}[16];\n",
+        "  localparam Q3 = {2{C}}[9+:8];\n",
+        "  localparam M1 = {A, C}[9+:8];\n",
+        "  localparam M2 = {C, A}[9+:8];\n",
+        "  localparam M3 = {C, A}[16];\n",
+        "  localparam M4 = {I, C}[64+:8];\n",
+        "  localparam L1 = {8'h5A, 8'hA5}[9+:8];\n",
+        "  wire [{A, B}[17:9]:0] w;\n",
+        "  inner #({2{A}}[9+:8]) u();\n",
+        "  if ({A, B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.P1", 8, "00101101"),
+        ("top.P2", 1, "0"),
+        ("top.P3", 4, "0100"),
+        ("top.P4", 8, "00101101"),
+        ("top.P5", 8, "10100101"),
+        ("top.P6", 8, "00000000"),
+        ("top.P7", 8, "00101101"),
+        ("top.Q1", 8, "x0101101"),
+        ("top.Q2", 1, "x"),
+        ("top.Q3", 8, "x0101101"),
+        ("top.M1", 8, "x0101101"),
+        ("top.M2", 8, "x0101101"),
+        ("top.M3", 1, "x"),
+        ("top.M4", 8, "xxxxxxxx"),
+        ("top.L1", 8, "x0101101"),
+        ("top.u.V", 8, "00101101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(45, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // An operand that is not a name of a constant is reported as it was,
+    // once, at the operand.
+    for (initializer, code, what) in [
+        ("{ $foo, 1'b1 }", Code::Unsupported, "a system name"),
+        (
+            "{ NOSUCH, 1'b1 }",
+            Code::Parameter,
+            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "{ {NOSUCH, 1'b1}, A }",
+            Code::Parameter,
+            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  localparam bit [7:0] A = 8'h5A;\n  localparam X = {initializer};\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{initializer}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, code, "{initializer}");
+        assert!(
+            diagnostic.message.contains(what),
+            "{initializer}: {}",
+            diagnostic.message
+        );
+        assert!(found.has_errors(), "{initializer}");
+    }
+}
+
+/// An operand of a concatenation that is not a name of a constant has the
+/// type of its own expression. Under iapyx's interpretation of IEEE
+/// 1800-2017 §11.4.12 and §6.11.2, an operator, a select, a nested
+/// concatenation and a nested replication over two-state constants give a
+/// two-state type, so a select after the concatenation reads `0` outside
+/// the vector. A call gives the type of its result: `$bits` an `int` and
+/// `mask()` its declared `bit [7:0]`, so T7 to T12 read two-state too. An
+/// operand that reads a four-state constant or whose value holds an unknown
+/// bit gives a four-state type, and the select reads `x`. A number literal
+/// standing as an operand is four-state whatever its digits (§5.7), which
+/// is L1 in the test above.
+/// Verilator 5.054, which holds no `x`, reads `00101101` for R1 to R3 and
+/// `01010010` for R4, a select wholly outside the vector; Icarus Verilog
+/// 13.0 reports a syntax error at each select.
+#[test]
+fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam logic [7:0] C = 8'h5A;\n",
+        "  localparam logic L = 1'b1;\n",
+        "  localparam string S = \"Z\";\n",
+        "  localparam byte unsigned CH = S[0];\n",
+        "  function automatic bit [7:0] mask();\n",
+        "    mask = 8'h5A;\n",
+        "  endfunction\n",
+        "  localparam R1 = {A + 8'd0, B}[9+:8];\n",
+        "  localparam R2 = {A[7:0], B}[9+:8];\n",
+        "  localparam R3 = { {A, B} }[9+:8];\n",
+        "  localparam R4 = { 2{ {A, B} } }[33+:8];\n",
+        "  localparam R5 = { {A + 8'd0, B} }[9+:8];\n",
+        "  localparam R6 = {2{A + 8'd0}}[17:9];\n",
+        "  localparam R7 = { {2{A, B}} }[33+:8];\n",
+        "  localparam R8 = { ~A, B }[9+:8];\n",
+        "  localparam R9 = { (A[3:0]), (B[3:0]) }[6+:4];\n",
+        "  localparam R10 = { A ? B : A, B }[9+:8];\n",
+        "  localparam R11 = {S[0], B}[9+:8];\n",
+        "  localparam R12 = {CH, B}[9+:8];\n",
+        "  localparam R13 = { A ? A : B, B }[9+:8];\n",
+        "  localparam R14 = {(A:A:A), B}[9+:8];\n",
+        "  localparam R15 = {(8'h01 / (8'hff + 8'h01)) & 16'd0, B}[17+:16];\n",
+        "  localparam S11 = {L ? A : B, B}[9+:8];\n",
+        "  localparam T12 = {$bits(B) ? A : B, B}[9+:8];\n",
+        "  localparam S13 = {(A:8'h5a:A), B}[9+:8];\n",
+        "  localparam S14 = {(A / 8'd0) ? A : A, B}[9+:8];\n",
+        "  localparam S15 = {(A / 8'd0) & 8'd0, B}[9+:8];\n",
+        "  localparam S16 = {((A / 8'd0) !== 8'h00), B}[8+:2];\n",
+        "  localparam S17 = {((A / 8'd0) || A), B}[8+:2];\n",
+        "  localparam S18 = {(&((A / 8'd0) & 8'hfe)), B}[8+:2];\n",
+        "  localparam S19 = {(A >> ((A / 8'd0) & 8'd0)), B}[9+:8];\n",
+        "  localparam S1 = {A + C, B}[9+:8];\n",
+        "  localparam S2 = { {A + 8'd0, C}, B }[25:18];\n",
+        "  localparam S3 = { {A, C}, B }[25:18];\n",
+        "  localparam S4 = { {2{A + C}} }[9+:8];\n",
+        "  localparam S5 = { A + 8'hx0, B }[9+:8];\n",
+        "  localparam S6 = { A / 8'd0, B }[9+:8];\n",
+        "  localparam T7 = { $bits(A), B }[40+:8];\n",
+        "  localparam T8 = { A + $bits(A), B }[48+:8];\n",
+        "  localparam T9 = { mask(), B }[9+:8];\n",
+        "  localparam T10 = { A + mask(), B }[9+:8];\n",
+        "  wire [{A + 8'd0, B}[17:9]:0] w;\n",
+        "  inner #({ {A, B} }[9+:8]) u();\n",
+        "  if ({A[7:0], B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.R1", 8, "00101101"),
+        ("top.R2", 8, "00101101"),
+        ("top.R3", 8, "00101101"),
+        ("top.R4", 8, "00000000"),
+        ("top.R5", 8, "00101101"),
+        ("top.R6", 9, "000101101"),
+        ("top.R7", 8, "00000000"),
+        ("top.R8", 8, "01010010"),
+        ("top.R9", 4, "0010"),
+        ("top.R10", 8, "01010010"),
+        ("top.R11", 8, "00101101"),
+        ("top.R12", 8, "00101101"),
+        ("top.R13", 8, "00101101"),
+        ("top.R14", 8, "00101101"),
+        ("top.R15", 16, "0000000000000000"),
+        ("top.S11", 8, "x0101101"),
+        ("top.S13", 8, "x0101101"),
+        ("top.S14", 8, "x0101101"),
+        ("top.S15", 8, "x0000000"),
+        ("top.S16", 2, "x1"),
+        ("top.S17", 2, "x1"),
+        ("top.S18", 2, "x0"),
+        ("top.S19", 8, "x0101101"),
+        ("top.T12", 8, "00101101"),
+        ("top.S1", 8, "x1011010"),
+        ("top.S2", 8, "xx010110"),
+        ("top.S3", 8, "xx010110"),
+        ("top.S4", 8, "x1011010"),
+        ("top.S5", 8, "xxxxxxxx"),
+        ("top.S6", 8, "xxxxxxxx"),
+        ("top.T7", 8, "00000000"),
+        ("top.T8", 8, "00000000"),
+        ("top.T9", 8, "00101101"),
+        ("top.T10", 8, "01011010"),
+        ("top.u.V", 8, "00101101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(45, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+/// `c ? a : b` evaluates the arm its condition selects and not the other
+/// (IEEE 1800-2017 §11.4.11), so where a select after a concatenation reads
+/// the state type of each operand (§11.4.12, §11.5.1, §6.11.2), an unknown
+/// bit that only the evaluation of the arm left would produce is not seen.
+/// The arm left is still read for its diagnostics, and the width and the
+/// signedness of both arms are the conditional's. An unknown bit in the arm
+/// selected, or an arm of a four-state type, is read as before. The typing
+/// layer reads these rows the same way in
+/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`.
+#[test]
+fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects() {
+    for (expression, expected) in [
+        ("{YES ? A : (A / ZERO), B}[9+:8]", "00101101"),
+        ("{YES ? A : {A / ZERO}, B}[9+:8]", "00101101"),
+        ("{NO ? (A / ZERO) : A, B}[9+:8]", "00101101"),
+        ("{NO ? {A / ZERO} : A, B}[9+:8]", "00101101"),
+        ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "0"),
+        ("{YES ? A : (A / ZERO) & ZERO, B}[9+:8]", "00101101"),
+        ("{YES ? A : {A, A / ZERO}, B}[17:9]", "000101101"),
+        ("{YES ? A : ((A / ZERO) == A), B}[8+:2]", "10"),
+        ("{YES ? A : $clog2(X), B}[40+:8]", "00000000"),
+        ("{YES ? A : $signed($clog2(X)), B}[40+:8]", "00000000"),
+        ("{NO ? $unsigned($clog2(X)) : A, B}[40+:8]", "00000000"),
+        ("{NO ? $clog2(X) : A, B}[40+:8]", "00000000"),
+        ("{YES ? A : B, B}[9+:8]", "00101101"),
+        ("{NO ? A : B, B}[9+:8]", "01010010"),
+        // The bits of the arm selected, inside the vector.
+        ("{YES ? A : (A / ZERO), B}[9:2]", "10101001"),
+        ("{NO ? (A / ZERO) : A, B}[9:2]", "10101001"),
+        // An unknown bit in the arm selected, and an arm of a four-state
+        // type, selected or left.
+        ("{YES ? (A / ZERO) : A, B}[9:2]", "xx101001"),
+        ("{YES ? (A / ZERO) : A, B}[9+:8]", "xxxxxxxx"),
+        ("{NO ? A : (A / ZERO), B}[9+:8]", "xxxxxxxx"),
+        ("{YES ? A : C, B}[9+:8]", "x0101101"),
+        ("{NO ? C : A, B}[9+:8]", "x0101101"),
+        ("{YES ? A : 8'hx0, B}[9+:8]", "x0101101"),
+        // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
+        (
+            "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
+            "0000000000101101",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit YES = 1, NO = 0;
+                localparam Q = {expression};
+              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+    // The arm left is still read: a name it does not declare, a construct
+    // elaboration does not read and a branch of another kind are reported
+    // there.
+    for (expression, reason) in [
+        (
+            "{YES ? A : missing, B}[9+:8]",
+            "`missing` does not name a parameter",
+        ),
+        (
+            "{NO ? missing : A, B}[9+:8]",
+            "`missing` does not name a parameter",
+        ),
+        (
+            "{YES ? A : (A inside {B}), B}[9+:8]",
+            "an `inside` expression",
+        ),
+        (
+            "{NO ? 1.5 : A, B}[9+:8]",
+            "a real operand in a concatenation",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam bit YES = 1, NO = 0;
+                localparam Q = {expression};
+              endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|problem| problem.contains(reason)),
+            "{expression}: {:?}",
+            problems(&found, Severity::Error)
+        );
+    }
+    // The width and the signedness of both arms are the conditional's.
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+           localparam bit YES = 1, NO = 0;
+           localparam W = YES ? A : 16'h0000;
+           localparam S = YES ? 8'sh5A : (signed'(A) / signed'(ZERO));
+           localparam U = YES ? A : (A / ZERO);
+           localparam R0 = YES ? A : (A / ZERO), R1 = NO ? (A / ZERO) : A;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width, signed) in [("W", 16, false), ("S", 8, true), ("U", 8, false)] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{name}")))
+            .kind
+        {
+            ObjKind::Param {
+                value:
+                    Some(Const::Int {
+                        value,
+                        signed: found,
+                    }),
+                ..
+            } => {
+                assert_eq!(value.width(), width, "{name}");
+                assert_eq!(*found, signed, "{name}");
+            }
+            other => panic!("`{name}` is {other:?}"),
+        }
+    }
+    for name in ["R0", "R1"] {
+        let Some(Const::Int { value, .. }) = top_parameter(&found, name) else {
+            panic!("`{name}` is not an integral parameter")
+        };
+        assert_eq!(value, Vec4::parse("01011010").unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
+    const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+        localparam bit Y = 1;
+        function automatic int tally(input int n);
+          if (n == 0) return 0;
+          return 1 + tally(n-1);
+        endfunction";
+    let found = systemverilog(&format!(
+        "module top; {DECLARATIONS}
+           localparam L = {{Y ? A : tally(64), B}}[40+:8];
+           localparam R = {{!Y ? tally(64) : A, B}}[40+:8];
+           localparam Nested = {{Y ? A : {{tally(64)}}, B}}[39:32];
+           localparam real Math = Y ? 2.0 : $sqrt(tally(64));
+           localparam real Conversion = Y ? 2.0 : $itor(tally(64));
+           localparam Dimension = Y ? 7 : $size(A, tally(64));
+           localparam W = Y ? A : {{tally(2){{A}}}};
+           function automatic int inner(input int n); return tally(n); endfunction
+           localparam S = Y ? -8'sd1 : tally(inner(64));
+           wire [(Y ? 3 : tally(64)):0] data;
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["L", "R", "Nested"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(0, 8, false)),
+            "{name}"
+        );
+    }
+    for name in ["Math", "Conversion"] {
+        assert_eq!(top_parameter(&found, name), Some(Const::Real(2.0)));
+    }
+    assert_eq!(
+        top_parameter(&found, "Dimension"),
+        Some(Const::int(7, 32, true))
+    );
+    assert_eq!(
+        top_parameter(&found, "W"),
+        Some(Const::int(0x5a, 16, false))
+    );
+    assert_eq!(
+        top_parameter(&found, "S"),
+        Some(Const::int(u32::MAX.into(), 32, true))
+    );
+
+    for (expr, message) in [
+        ("Y ? A : tally(1, 2)", "takes at most 1 argument"),
+        ("Y ? A : tally(missing)", "`missing` is not a name"),
+        ("Y ? A : $sqrt(tally(1, 2))", "takes at most 1 argument"),
+        (
+            "Y ? A : $size(A, $itor(1))",
+            "the dimension shall be a positive constant",
+        ),
+        ("Y ? tally(64) : A", "deeper than 64 levels"),
+        ("1'bx ? A : tally(64)", "deeper than 64 levels"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS} localparam P = {expr}; endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{expr}: {}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(
+        "module top;
+           function automatic int timed(); #1 return 0; endfunction
+           localparam P = 1 ? 42 : timed();
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("a timing control in a constant function")),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_untaken_constant_call_checks_referenced_function_bodies() {
+    for expression in ["1 ? 42 : outer_fn()", "0 ? outer_fn() : 42"] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int inner(); return 7; endfunction
+               function automatic int outer_fn(); return inner(); endfunction
+               localparam P = {expression};
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+    }
+
+    let found = systemverilog(
+        "module top;
+           function automatic int dead(); return 7; endfunction
+           function automatic int outer_fn(); if (0) return dead(); return 5; endfunction
+           localparam P = 1 ? 42 : outer_fn();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+           function automatic int first(); return second(); endfunction
+           function automatic int second(); return first(); endfunction
+           localparam P = 1 ? 42 : first();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+           function automatic int inner(); #1 return 7; endfunction
+           function automatic int outer_fn(); return inner(); endfunction
+           localparam P = 1 ? 42 : outer_fn();
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("a timing control in a constant function")),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
+    const DECLARATIONS: &str = "int runtime_signal;
+        function automatic int id(input int a); return a; endfunction";
+    for expression in [
+        "1 ? 42 : id(runtime_signal)",
+        "0 ? id(runtime_signal) : 42",
+        "1 ? 42 : id(id(runtime_signal))",
+        "1 ? 42 : id(runtime_signal + 1)",
+        "1 ? 42 : id(.a(runtime_signal))",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS} localparam P = {expression}; endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains("`runtime_signal` is a variable")),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+
+    for (expression, message) in [
+        (
+            "id($random())",
+            "`$random` is not a constant system function",
+        ),
+        ("id($time)", "`$time` is not a constant system function"),
+        (
+            "with_bad_system()",
+            "`$CLOG2` is not a system function; did you mean `$clog2`?",
+        ),
+        ("with_default()", "`runtime_signal` is a variable"),
+        ("id(with_default())", "`runtime_signal` is a variable"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS}
+               function automatic int with_default(input int a = runtime_signal);
+                 return a;
+               endfunction
+               function automatic int with_bad_system(); return $CLOG2(8); endfunction
+               localparam P = 1 ? 42 : {expression};
+             endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(&format!(
+        "module top; {DECLARATIONS}
+           function automatic int helper(); return 7; endfunction
+           function automatic int with_default(input int a = helper()); return a; endfunction
+           localparam P = 1 ? 42 : id($bits(runtime_signal));
+           localparam Q = 0 ? id($bits(id(runtime_signal))) : 42;
+           localparam R = 1 ? 42 : id($bits($time));
+           localparam S = 1 ? 42 : with_default();
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["P", "Q", "R", "S"] {
+        assert_eq!(top_parameter(&found, name), Some(Const::int(42, 32, true)));
+    }
+}
+
+/// The eight rows of
+/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
+/// read in a parameter, with the casts and the calls beside them: the
+/// constant evaluator reads a select as the typing layer does (IEEE
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A data type cast uses the state
+/// of that type, so a cast to a two-state type reads `0` outside. A
+/// system function has the state of the type the typing layer gives it,
+/// `int` for `$bits`, `$clog2` and `$countones`, and a constant function the
+/// state of its declared return type. A signing cast keeps the state its
+/// operand would give a concatenation, including that of a computed
+/// operand or a bare literal.
+#[test]
+fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it() {
+    for (expression, expected) in [
+        ("{A + 8'd0, B}[9+:8]", "00101101"),
+        ("{A & 8'hFF, B}[9+:8]", "00101101"),
+        ("{A == B, B}[9+:8]", "00000000"),
+        ("{A ? B : A, B}[9+:8]", "01010010"),
+        ("{bit'(8'h5A), B}[9+:8]", "00000000"),
+        ("{~A, B}[9+:8]", "01010010"),
+        ("{A[7:0], B}[9+:8]", "00101101"),
+        ("{ {A, B} }[9+:8]", "00101101"),
+        ("{A, B}[9+:8]", "00101101"),
+        ("{byte'(8'h5A), B}[9+:8]", "00101101"),
+        ("{byte'(C), B}[9+:8]", "00101101"),
+        ("{bit'(8'hx0), B}[9+:8]", "00000000"),
+        ("{int'(C), B}[40+:8]", "00000000"),
+        ("{unsigned'(A), B}[9+:8]", "00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "00101101"),
+        ("{$bits(A), B}[40+:8]", "00000000"),
+        ("{$clog2(B), B}[40+:8]", "00000000"),
+        ("{$countones(A), B}[40+:8]", "00000000"),
+        ("{mask(), B}[9+:8]", "00101101"),
+        ("{A + mask(), B}[9+:8]", "01011010"),
+        ("{logic'(A), B}[9+:8]", "xxxxxxxx"),
+        ("{integer'(A), B}[40+:8]", "xxxxxxxx"),
+        ("{signed'(8'h5A), B}[9+:8]", "x0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "x0101101"),
+        ("{signed'(A + C), B}[9+:8]", "x1011010"),
+        ("{$onehot(A), B}[8+:2]", "x0"),
+        ("{$clog2(X), B}[40+:8]", "xxxxxxxx"),
+        ("{wide(), B}[9+:8]", "x0101101"),
+        ("{(8'h5A), B}[9+:8]", "x0101101"),
+        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "x0101101"),
+        ("{C, B}[9+:8]", "x0101101"),
+        ("{A + C, B}[9+:8]", "x1011010"),
+        ("{A / 8'd0, B}[9+:8]", "xxxxxxxx"),
+        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "x0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "x0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "xxxxxxxx"),
+        ("{'1, A}[8+:2]", "x1"),
+        ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
+        ("{(A:A:A), B}[9+:8]", "00101101"),
+        ("{A & '1, B}[9+:8]", "00101101"),
+        // The arm a known condition leaves is not evaluated (IEEE 1800-2017
+        // §11.4.11), so an unknown bit only it would produce is not seen;
+        // one in the arm selected is, and so is an arm of a four-state type.
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "00101101"),
+        ("{N ? (A / 8'd0) : A, B}[9+:8]", "00101101"),
+        ("{Y ? A : $clog2(X), B}[40+:8]", "00000000"),
+        ("{Y ? (A / 8'd0) : A, B}[9+:8]", "xxxxxxxx"),
+        ("{Y ? A : C, B}[9+:8]", "x0101101"),
+    ] {
+        // A function no constant expression calls is reported, so the
+        // fixture declares the ones the expression reads.
+        let functions = [
+            (
+                "mask()",
+                "function automatic bit [7:0] mask(); mask = 8'h5a; endfunction",
+            ),
+            (
+                "wide()",
+                "function automatic logic [7:0] wide(); wide = 8'h5a; endfunction",
+            ),
+        ]
+        .into_iter()
+        .filter(|(call, _)| expression.contains(call))
+        .map(|(_, declaration)| declaration)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit Y = 1'b1, N = 1'b0;
+                {functions}
+                localparam Q = {expression};
+              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+}
+
+/// An untyped parameter has the type of its final value (IEEE 1364-2005
+/// §3.11; IEEE 1800-2017 §6.20.2), and the constant evaluator reads a select
+/// of it as the typing layer does (§11.5.1, §6.11.2): a value whose type is
+/// two-state, a `bit` vector, `int` or another integer atom type, gives it a
+/// two-state type when the value holds no unknown bit, so a select outside
+/// its range reads `0`; a number literal is of a four-state type (§5.7), and
+/// so is a value computed with one; and a value that holds an unknown bit
+/// gives it a four-state type, which keeps the `x`, as Icarus Verilog 13.0
+/// and Verilator 5.054 keep it in an untyped parameter. A default, an
+/// override, a `defparam` and a specparam read the same way. The typing layer
+/// reads these initializers in
+/// `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value`.
+#[test]
+fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
+    for (expression, select, expected) in [
+        ("A + B", "[9]", "0"),
+        ("A", "[9]", "0"),
+        ("{A, B}", "[16]", "0"),
+        ("{A + 8'd0, B}", "[16]", "0"),
+        ("{2{A + 8'd0}}", "[16]", "0"),
+        ("{(A / ZERO) & ZERO, B}", "[16]", "0"),
+        ("$signed(A + 8'd0)", "[9]", "x"),
+        ("$unsigned(A + 8'd0)", "[9]", "x"),
+        ("A ? B : A", "[9]", "0"),
+        ("Y ? A : (A / 8'd0)", "[9]", "0"),
+        ("A == B", "[2]", "0"),
+        ("$bits(X)", "[40]", "0"),
+        ("8'h5A", "[9]", "x"),
+        ("A + 8'd0", "[9]", "x"),
+        ("A / 8'd0", "[9]", "x"),
+        ("A / ZERO", "[9]", "x"),
+        ("$clog2(X)", "[40]", "x"),
+        ("Y ? A : C", "[9]", "x"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit Y = 1'b1;
+                localparam P = {expression};
+                localparam Q = P{select};
+              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "localparam P = {expression}; P{select}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for `P{select}` of `{expression}`")
+        };
+        assert_eq!(
+            value,
+            Vec4::parse(expected).unwrap(),
+            "localparam P = {expression}; P{select}"
+        );
+    }
+    // The unknown bits stay in the parameter, in its width and with its
+    // signedness.
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+           localparam logic [7:0] X = 8'hx0;
+           localparam Q = A / ZERO, N = $clog2(X), K = $clog2(8), S = A + B;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let unknown = |width: u32, signed: bool| Const::Int {
+        value: Vec4::filled(width, Bit::X),
+        signed,
+    };
+    for (name, value) in [
+        ("Q", unknown(8, false)),
+        ("N", unknown(32, true)),
+        ("K", Const::int(3, 32, true)),
+        ("S", Const::int(0xFF, 8, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(value), "{name}");
+    }
+    // An override and a `defparam` give the parameter its type too.
+    let found = systemverilog(
+        "module leaf; parameter P = 1; localparam R = P[9]; endmodule
+         module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           leaf #(.P(A + B)) u0();
+           leaf #(.P(A + 8'd0)) u1();
+           leaf u2();
+           defparam u2.P = A + B;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, expected) in [("u0", "0"), ("u1", "x"), ("u2", "0")] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{instance}.R")))
+            .kind
+        {
+            ObjKind::Param {
+                value: Some(Const::Int { value, .. }),
+                ..
+            } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{instance}"),
+            other => panic!("`top.{instance}.R` is {other:?}"),
+        }
+    }
+    // A specparam of no written type reads the same.
+    let found = systemverilog(
+        "module top(input a, output wire y, y2);
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           localparam logic [7:0] X = 8'hx0;
+           specparam SP = A + B, ST = SP[9];
+           specparam SN = $clog2(X), SM = SN[40];
+           wire w;
+           assign #ST w = a;
+           assign y = w;
+           buf #(SM) g (y2, a);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("ST", "0"), ("SM", "x")] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{name}")))
+            .kind
+        {
+            ObjKind::Specparam {
+                value: Some(Const::Int { value, .. }),
+            } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{name}"),
+            other => panic!("`top.{name}` is {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_top_modules_are_the_modules_nothing_instantiates() {
+    let text = concat!(
+        "module top; leaf u1(); mid u2(); endmodule\n",
+        "module mid; leaf u3(); endmodule\n",
+        "module leaf; wire w; endmodule\n",
+    );
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let found = elaborate(vec![SourceFile::with_source(parse(text), unit)], None);
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    fn paths(design: &iapyx::design::Design, top: iapyx::design::InstanceId) -> Vec<String> {
+        let mut found = vec![design.instance_path(top)];
+        for child in design.children(top).iter().copied() {
+            found.extend(paths(design, child));
+        }
+        found
+    }
+    assert_eq!(design.roots(), [instance(&found, "top")]);
+    assert_eq!(
+        paths(design, design.roots()[0]),
+        ["top", "top.u1", "top.u2", "top.u2.u3"]
+    );
+
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let named = elaborate(
+        vec![SourceFile::with_source(parse(text), unit)],
+        Some("mid"),
+    );
+    assert!(!named.has_errors(), "{}", named.render());
+    assert_eq!(named.design.roots(), [instance(&named, "mid")]);
+    assert_eq!(names(&named, "mid"), Vec::<String>::new());
+    assert_eq!(names(&named, "mid.u3"), ["w"]);
+
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let missing = elaborate(
+        vec![SourceFile::with_source(parse(text), unit)],
+        Some("none"),
+    );
+    assert!(missing.design.roots().is_empty());
+    assert!(missing.design.instances().is_empty());
+    assert_eq!(
+        problems(&missing, Severity::Error),
+        ["<design>: no module named `none` to elaborate".to_owned()]
+    );
+    assert_eq!(
+        lines(&missing),
+        ["<design>: error: no module named `none` to elaborate".to_owned()]
+    );
+}
+
+#[test]
+fn a_self_instantiation_does_not_remove_a_module_from_the_tops_which_keep_their_source_order() {
+    fn tops(found: &Elaborated) -> Vec<String> {
+        found
+            .design
+            .roots()
+            .iter()
+            .map(|root| found.design.instance_path(*root))
+            .collect()
+    }
+    fn children(found: &Elaborated, path: &str) -> Vec<String> {
+        found
+            .design
+            .children(instance(found, path))
+            .iter()
+            .map(|child| found.design.instance_path(*child))
+            .collect()
+    }
+
+    let found = plain(concat!(
+        "module z; leaf u(); endmodule\n",
+        "module s; leaf v(); s u(); endmodule\n",
+        "module a; wire w; endmodule\n",
+        "module leaf; wire w; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:23: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["z", "s", "a"]);
+    assert_eq!(children(&found, "s"), ["s.v"]);
+
+    let found = plain(concat!(
+        "module top; s u(); endmodule\n",
+        "module s; wire w; s u(); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:21: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["top"]);
+    assert_eq!(children(&found, "top"), ["top.u"]);
+    assert_eq!(names(&found, "top.u"), ["w"]);
+}
+
+#[test]
+fn an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported() {
+    let looping = plain(concat!(
+        "module a; wire w; top u(w); endmodule\n",
+        "module top; wire w; a u(w); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&looping, Severity::Error),
+        [
+            "<design>: every module is instantiated, so the design has no top-level module"
+                .to_owned()
+        ]
+    );
+    let unit = SourceUnit::file("top.v", Arc::from("module a; wire w; a u(); endmodule\n"));
+    let self_reference = elaborate(
+        vec![SourceFile::with_source(
+            parse("module a; wire w; a u(); endmodule\n"),
+            unit,
+        )],
+        Some("a"),
+    );
+    assert_eq!(
+        problems(&self_reference, Severity::Error),
+        ["top.v:1:21: the module `a` instantiates itself".to_owned()]
+    );
+    assert_eq!(self_reference.design.roots().len(), 1);
+    assert!(self_reference
+        .design
+        .children(self_reference.design.roots()[0])
+        .is_empty());
+
+    let found = plain(concat!(
+        "module top; x u(); endmodule\n",
+        "module m; wire w; endmodule\n",
+        "module m; wire w; endmodule\n",
+        "module top; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(has(&errors, "top.v:1:13: the design defines no module `x`"));
+    assert!(has(&errors, "top.v:3:1: the module `m` is defined twice"));
+    assert!(has(&errors, "top.v:4:1: the module `top` is defined twice"));
+    assert_eq!(
+        lines(&found)
+            .iter()
+            .filter(|line| line.contains("note: it was defined here"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        found
+            .design
+            .defs()
+            .iter()
+            .filter(|def| def.name == "m")
+            .count(),
+        1
+    );
+
+    let empty = plain("");
+    assert_eq!(
+        problems(&empty, Severity::Error),
+        ["<design>: the design declares no module".to_owned()]
+    );
+}
+
+#[test]
+fn a_parse_error_is_passed_on_with_its_position() {
+    let found = plain("module top(wire endmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:1:12: expected a port, found `wire`".to_owned()]
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == Code::Syntax));
+    assert_eq!(found.design.roots().len(), 1);
+}
+
+// ---- what elaboration does not read yet ------------------------------------
+
+#[test]
+fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [3:0] a; bit [7:0] b; byte c; shortint d; int e; longint f;\n",
+        "  integer g; time t; real r; shortreal s; realtime rt; string str;\n",
+        "  int unsigned ui; logic signed [7:0] sx;\n",
+        "  logic [3:0][7:0] pk [0:3][2:0];\n",
+        "  wire w; trireg (small) tr; wire #(1) late; supply0 gnd; wand wd;\n",
+        "  uwire uw;\n",
+        "  const int ci = 0; int q[$]; int da[]; int aa[int];\n",
+        "  struct packed {logic x;} st; enum {A, B} en; typedef int t;\n",
+        "endmodule\n",
+    ));
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    assert_eq!(ty("top.a").to_string(), "logic [3:0]");
+    assert_eq!(
+        (ty("top.b").element, ty("top.b").width()),
+        (Element::Bit, Some(8))
+    );
+    for (path, element) in [
+        ("top.c", Element::Byte),
+        ("top.d", Element::ShortInt),
+        ("top.e", Element::Int),
+        ("top.f", Element::LongInt),
+        ("top.g", Element::Integer),
+        ("top.t", Element::Time),
+        ("top.r", Element::Real),
+        ("top.s", Element::ShortReal),
+        ("top.rt", Element::RealTime),
+        ("top.str", Element::String),
+    ] {
+        assert_eq!(ty(path).element, element, "{path}");
+        assert_eq!(ty(path).signed, element.is_signed_by_default(), "{path}");
+    }
+    assert!(!ty("top.ui").signed);
+    assert!(ty("top.sx").signed);
+    assert_eq!(ty("top.pk").width(), Some(32));
+    assert_eq!(ty("top.pk").elements(), Some(12));
+    let tr = design.object(object(&found, "top.tr"));
+    assert_eq!(tr.kind, ObjKind::Net(NetType::Trireg));
+    let props = tr.net.as_ref().expect("trireg has charge");
+    assert_eq!(props.charge, Some(iapyx::design::Charge::Small));
+    let late = design.object(object(&found, "top.late"));
+    let props = late.net.as_ref().expect("a net delay");
+    assert_eq!(
+        props.delay.as_ref().map(|delay| delay.values.len()),
+        Some(1)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.gnd")).kind,
+        ObjKind::Net(NetType::Supply0)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.wd")).kind,
+        ObjKind::Net(NetType::Wand)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.uw")).kind,
+        ObjKind::Net(NetType::Uwire)
+    );
+    assert_eq!(design.object(object(&found, "top.w")).port, None);
+
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.sv:8:3: a const variable",
+        "top.sv:8:26: a queue",
+        "top.sv:8:37: a dynamic array",
+        "top.sv:8:47: an associative array",
+        "top.sv:9:3: a struct, an enum",
+        "top.sv:9:32: a struct, an enum",
+        "top.sv:9:48: a typedef",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    let mut sections: Vec<&str> = found.unsupported().map(Section::id).collect();
+    sections.sort();
+    sections.dedup();
+    assert_eq!(sections, ["aggregate_types", "dynamic_arrays"]);
+    assert_eq!(found.design.unread().len(), 7);
+    assert!(!found.design.is_complete());
+}
+
+/// An operator assignment and an increment or a decrement, as statements,
+/// stand for blocking assignments (IEEE 1800 §11.4.1): `a op= b` for
+/// `a = a op b`, and `++a`, `a++`, `--a` and `a--` for `a = a + 1` and
+/// `a = a - 1`. Each form of the left column lowers to the tree of the
+/// statement beside it, which is written out.
+#[test]
+fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for() {
+    let forms = [
+        ("x += y * 2;", "x = x + y * 2;"),
+        ("x -= y;", "x = x - y;"),
+        ("x *= y;", "x = x * y;"),
+        ("x /= y;", "x = x / y;"),
+        ("x %= 3;", "x = x % 3;"),
+        ("x &= y;", "x = x & y;"),
+        ("x |= y;", "x = x | y;"),
+        ("x ^= y;", "x = x ^ y;"),
+        ("x <<= 2;", "x = x << 2;"),
+        ("x >>= 2;", "x = x >> 2;"),
+        ("x <<= y;", "x = x << y;"),
+        ("x >>>= y;", "x = x >>> y;"),
+        ("x <<<= y;", "x = x <<< y;"),
+        ("++x;", "x = x + 1;"),
+        ("x++;", "x = x + 1;"),
+        ("--x;", "x = x - 1;"),
+        ("x--;", "x = x - 1;"),
+        ("v[3:0] += 1;", "v[3:0] = v[3:0] + 1;"),
+        ("v[i]++;", "v[i] = v[i] + 1;"),
+        ("--v[i + 1];", "v[i + 1] = v[i + 1] - 1;"),
+        ("{a, b} += 1;", "{a, b} = {a, b} + 1;"),
+    ];
+    let lowered = |statement: &str| {
+        let found = systemverilog(&format!(
+            "module top;\n  int x, y, i;\n  logic [7:0] v, a, b;\n  initial begin {statement} end\nendmodule\n"
+        ));
+        assert!(!found.has_errors(), "{statement}: {}", found.render());
+        assert!(found.design.is_complete(), "{statement}");
+        let (_, body) = procedural(&found, "top", 0);
+        found.design.stmt_text(body)
+    };
+    for (written, stands_for) in forms {
+        assert_eq!(lowered(written), lowered(stands_for), "{written}");
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x, y, i;\n",
+        "  initial begin\n",
+        "    x += y;\n",
+        "    x++;\n",
+        "    for (i = 0; i < 4; i++) x--;\n",
+        "    for (++i; i > 0; --i) x++;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let position = |id: ExprId| {
+        found
+            .design
+            .position(expr(&found, id).loc)
+            .map(|position| position.to_string())
+    };
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [sum, bump, r#loop, prefix, ..] = &stmts[..] else {
+        panic!("four statements, found {stmts:?}")
+    };
+
+    let StmtKind::Assign {
+        blocking,
+        lhs,
+        rhs,
+        control,
+    } = &stmt(&found, *sum).kind
+    else {
+        panic!("`x += y` is an assignment");
+    };
+    assert!(*blocking && control.is_none());
+    let Binary {
+        op: BinaryOp::Add,
+        lhs: current,
+        rhs: operand,
+    } = &expr(&found, *rhs).kind
+    else {
+        panic!("`x += y` adds");
+    };
+    assert_ne!(*lhs, *current, "the target and the operand are two nodes");
+    assert_eq!(refers(&found, *lhs), "x");
+    assert_eq!(refers(&found, *current), "x");
+    assert_eq!(refers(&found, *operand), "y");
+    assert_eq!(position(*rhs).as_deref(), Some("top.sv:4:7"));
+
+    let StmtKind::Assign {
+        blocking: true,
+        lhs,
+        rhs,
+        control: None,
+    } = &stmt(&found, *bump).kind
+    else {
+        panic!("`x++` is a blocking assignment");
+    };
+    assert_eq!(refers(&found, *lhs), "x");
+    let Binary {
+        op: BinaryOp::Add,
+        lhs: current,
+        rhs: one,
+    } = &expr(&found, *rhs).kind
+    else {
+        panic!("`x++` adds");
+    };
+    assert_ne!(*lhs, *current);
+    assert_eq!(refers(&found, *current), "x");
+    assert_eq!(integer(&found, *one), (32, "0".repeat(31) + "1", true));
+    assert_eq!(position(*one).as_deref(), Some("top.sv:5:6"));
+
+    let StmtKind::For {
+        init: Some(init),
+        step: Some(step),
+        body,
+        ..
+    } = &stmt(&found, *r#loop).kind
+    else {
+        panic!("a `for` statement");
+    };
+    assert_eq!(found.design.stmt_text(*init), "i = 0;");
+    assert_eq!(found.design.stmt_text(*step), "i = i + 1;");
+    assert_eq!(found.design.stmt_text(*body), "x = x - 1;");
+
+    let StmtKind::For {
+        init: Some(init),
+        step: Some(step),
+        body,
+        ..
+    } = &stmt(&found, *prefix).kind
+    else {
+        panic!("a `for` statement");
+    };
+    assert_eq!(found.design.stmt_text(*init), "i = i + 1;");
+    assert_eq!(found.design.stmt_text(*step), "i = i - 1;");
+    assert_eq!(found.design.stmt_text(*body), "x = x + 1;");
+
+    // Neither is of Verilog-2005, where the operator is an error.
+    let verilog = plain("module top;\n  integer x;\n  initial x += 1;\nendmodule\n");
+    let [diagnostic] = verilog.diagnostics.as_slice() else {
+        panic!("{}", verilog.render());
+    };
+    assert_eq!(diagnostic.code, Code::Syntax);
+    assert_eq!(diagnostic.message, "`+=` requires SystemVerilog");
+    assert_eq!(
+        verilog.design.sources().text(diagnostic.loc.unwrap()),
+        Some("+=")
+    );
+    assert!(verilog.has_errors());
+}
+
+#[test]
+fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
+    let found = systemverilog(concat!(
+        "package pk; endpackage\n",
+        "program pg; endprogram\n",
+        "interface itf; endinterface\n",
+        "class c; endclass\n",
+        "checker chk; endchecker\n",
+        "primitive udp1(out, a); output out; input a; table 0 : 0; endtable endprimitive\n",
+        "config cfg; design top; endconfig\n",
+        "module top;\n",
+        "  wire x, y;\n",
+        "  genvar gi;\n",
+        "  generate if (1) begin : g wire w; end endgenerate\n",
+        "  import pk::*;\n",
+        "  bind top other u();\n",
+        "  always_ff @(posedge x iff y) ;\n",
+        "  initial assert (x) else $error(\"e\");\n",
+        "  property pr; x |-> y; endproperty\n",
+        "  clocking cb @(posedge x); endclocking\n",
+        "  covergroup cg; endgroup\n",
+        "  import \"DPI-C\" function void f();\n",
+        "  constraint other::c { x > 0; }\n",
+        "  wire [3:0] r [0:$shortrealtobits(4)];\n",
+        "  specify specparam t = 1; endspecify\n",
+        "  parameter struct packed { logic a; } S = 1;\n",
+        "  function fnc; input a; fnc = a; endfunction\n",
+        "  task tsk; input a; $display(a); endtask\n",
+        "  initial begin\n",
+        "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
+        "    case (x) inside 1: ; endcase\n",
+        "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
+        "    wait_order(x, y); randcase 1: ; endcase\n",
+        "    x = u1.x; fnc(x); tsk(x);\n",
+        "    begin : blk integer i; end\n",
+        "  end\n",
+        "  initial unique if (x) ;\n",
+        "  initial #1ns x = 1;\n",
+        "endmodule\n",
+        "module other; parameter p = 1; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("is not elaborated yet")
+                || error.contains("nothing declares")),
+        "{errors:#?}"
+    );
+    let mut sections: Vec<&str> = found.unsupported().map(Section::id).collect();
+    sections.sort();
+    sections.dedup();
+    assert_eq!(
+        sections,
+        [
+            "assertions",
+            "bind",
+            "checkers",
+            "classes",
+            "clocking",
+            "config",
+            "constraints",
+            "coverage",
+            "dpi",
+            "interfaces",
+            "local_declarations",
+            "names",
+            "packages",
+            "parameters",
+            "programs",
+            "specify",
+            "sv_expressions",
+            "sv_statements",
+            "tasks_functions",
+            "typing",
+            "udps",
+        ]
+    );
+    assert!(!found.design.is_complete());
+    assert!(found.has_errors());
+    // Every diagnostic names a place in the file.
+    assert!(found.diagnostics.iter().all(|diagnostic| diagnostic
+        .loc
+        .and_then(|loc| found.design.position(loc))
+        .is_some_and(|position| position.file == "top.sv")));
+}
+
+#[test]
+fn a_text_macro_left_unexpanded_and_an_attribute_are_read() {
+    let found = plain(concat!(
+        "`define WIRE wire w;\n",
+        "module top;\n",
+        "  (* keep *) `WIRE\n",
+        "  (* full_case *) assign w = 1;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:14: a text macro left unexpanded (IEEE 1364-2005 §19.3.1) is not elaborated yet".to_owned()]
+    );
+    let preprocessed = preprocessed(
+        &[(
+            "top.v",
+            "`define WIRE wire w;\nmodule top;\n  (* keep *) `WIRE\n  assign w = 1;\nendmodule\n",
+        )],
+        &["top.v"],
+    );
+    assert!(!preprocessed.has_errors(), "{}", preprocessed.render());
+    assert!(preprocessed.design.is_complete());
+    assert_eq!(names(&preprocessed, "top"), ["w"]);
+}
+
+/// A specparam of a module body is read with its value: it takes the type
+/// of its expression, or of the range its declaration writes, and it may
+/// read the parameters of its scope and its other specparams (IEEE
+/// 1364-2005 §3.12; IEEE 1800 §6.20.5). A delay and a process expression
+/// read it by name, as they read a parameter.
+#[test]
+fn a_specparam_declaration_is_read_with_its_value() {
+    let found = systemverilog(concat!(
+        "module top(input a, output wire y);\n",
+        "  parameter W = 8;\n",
+        "  specparam delay = 50, rise = delay / 5;\n",
+        "  specparam [7:0] wide = 300;\n",
+        "  specparam scaled = W * 2;\n",
+        "  specparam real_time = 1.5;\n",
+        "  parameter p = 3;\n",
+        "  wire w;\n",
+        "  reg r;\n",
+        "  assign #delay w = a;\n",
+        "  and #(rise) g (y, a, a);\n",
+        "  initial #rise r = wide;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let specparam = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        kind => panic!("`{path}` is {kind:?}, not a specparam"),
+    };
+    assert_eq!(specparam("top.delay").0, Some(Const::int(50, 32, true)));
+    assert_eq!(design.r#type(specparam("top.delay").1).width(), Some(32));
+    assert_eq!(specparam("top.rise").0, Some(Const::int(10, 32, true)));
+    let (wide, ty) = specparam("top.wide");
+    assert_eq!(wide, Some(Const::int(44, 8, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [7:0]");
+    assert_eq!(specparam("top.scaled").0, Some(Const::int(16, 32, true)));
+    let (real, ty) = specparam("top.real_time");
+    assert_eq!(real, Some(Const::Real(1.5)));
+    assert_eq!(design.r#type(ty).element, Element::Real);
+    assert!(matches!(
+        &design.object(object(&found, "top.p")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
+    ));
+    // The delays of the continuous assignment, of the gate and of the
+    // process name the specparams, and so does the expression of the process.
+    let delays: Vec<iapyx::design::Delay> = design
+        .processes_of(instance(&found, "top"))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Continuous {
+                delay: Some(delay), ..
+            }
+            | ProcessKind::Gate {
+                delay: Some(delay), ..
+            } => Some(delay.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delays.len(), 2, "the continuous assignment and the gate");
+    for (delay, name) in delays.iter().zip(["delay", "rise"]) {
+        let [value] = delay.values.as_ref() else {
+            panic!("one value: {delay:?}");
+        };
+        assert_eq!(refers(&found, *value), name);
+    }
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Delay { delay, .. } = &stmt(&found, body).kind else {
+        panic!("the process opens with a delay control");
+    };
+    assert_eq!(refers(&found, delay.values[0]), "rise");
+    let mut read = Vec::new();
+    references(&found, body, &mut read);
+    assert!(
+        read.iter().any(|&read| design.object(read).name == "wide"),
+        "the assignment reads `wide`"
+    );
+    // Verilog-2005 declares specparams the same way (IEEE 1364-2005 §3.12).
+    let found = plain("module top; wire w; specparam d = 5; assign #d w = 1; endmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// A specparam gives a delay or a timing check its value. A parameter, a
+/// localparam, a range bound and a generate condition take their value from
+/// a constant expression, and reading a specparam there is an error at the
+/// read (IEEE 1800 §6.20.2, §6.20.5), as Verilator 5.054 reports it;
+/// Icarus Verilog 13.0 accepts each with a warning.
+#[test]
+fn a_specparam_read_in_a_constant_expression_is_rejected() {
+    let read = "`delay` is a specparam: its value is unavailable in this constant expression";
+    for (program, position) in [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  parameter p = delay + 2;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  localparam l = delay;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:18",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  wire [delay - 1:0] w;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:9",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  reg r [0:delay];\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:12",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  if (delay) begin : g wire w; end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:7",
+        ),
+        (
+            concat!(
+                "module leaf #(parameter n = 1); endmodule\n",
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  leaf #(delay) u();\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:10",
+        ),
+        (
+            concat!(
+                "module leaf #(parameter n = 1); endmodule\n",
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  leaf u();\n",
+                "  defparam u.n = delay;\n",
+                "endmodule\n",
+            ),
+            "top.sv:5:18",
+        ),
+        (
+            // The range of a specparam is a constant expression too.
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  specparam [delay - 1:0] wide = 1;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:14",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert!(found.has_errors(), "{program}\naccepted",);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{position}: {read}")],
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn a_nonconstant_cast_width_is_reported_before_the_operand() {
+    for declaration in ["integer W;", "wire [3:0] W;"] {
+        for width in ["@W", "(@W)"] {
+            let cast = format!("{width}'(NOPE)");
+            for (statement, error) in [
+                (
+                    format!("localparam X = {cast};"),
+                    "`W` does not name a parameter or a loop index variable in this scope",
+                ),
+                (
+                    format!("wire [{cast}:0] x;"),
+                    "`W` does not name a constant in this scope",
+                ),
+            ] {
+                let column = statement.find('@').unwrap() + 1;
+                let source = format!(
+                    "module top;\n{declaration}\n{}\nendmodule",
+                    statement.replace('@', "")
+                );
+                let found = systemverilog(&source);
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("top.sv:3:{column}: {error}")],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_specparam_cast_width_is_checked_at_the_name() {
+    for width in ["@W", "(@W)"] {
+        let cast = format!("{width}'(8'hAB)");
+        for (statement, error) in [
+            (
+                format!("specparam W=4; localparam X={cast};"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam W=4; wire [{cast}:0] w;"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam X={cast}; specparam W=4;"),
+                "`W` is used before its specparam declaration",
+            ),
+        ] {
+            let column = statement.find('@').unwrap() + 1;
+            let source = format!("module top;\n{}\nendmodule", statement.replace('@', ""));
+            let found = systemverilog(&source);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("top.sv:2:{column}: {error}")],
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn module_body_specparams_must_precede_their_uses() {
+    // Mark the use so the assertion also checks the diagnostic's column.
+    for statement in [
+        "specparam A = @D+1; specparam D=2;",
+        "specparam A = @D+1, D=2;",
+        "specparam A = @\\D +1; specparam D=2;",
+        "localparam A = @D; specparam D=2;",
+        "initial $display(@D); specparam D=2;",
+        "initial #@D $display(1); specparam D=2;",
+        "wire w; assign #@D w=1; specparam D=2;",
+        "wire #@D w; specparam D=2;",
+        "wire w; not #(@D) gate1(w, 1'b0); specparam D=2;",
+        "leaf #(@D) u(); specparam D=2;",
+        "leaf u(.@D); specparam D=2;",
+        "if (1) begin wire w; assign #@D w=1; end specparam D=2;",
+        "localparam N = $bits(1'b0 + @D); specparam [7:0] D=2;",
+        "wire [$bits(@D)-1:0] w; specparam [7:0] D=2;",
+        "wire [@D-1:0] w; specparam D=2;",
+        "function integer f(); return $bits(@D); endfunction specparam D=2; localparam N=f();",
+        "function integer f(input integer x); return x; endfunction localparam K=f(0); specparam A=f(@D); specparam D=2;",
+    ] {
+        let column = statement.find('@').unwrap() + 1;
+        let program = format!(
+            "module top;\n{}\nendmodule\nmodule leaf #(parameter K=1)(input wire D); endmodule",
+            statement.replace('@', "")
+        );
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:2:{column}: `D` is used before its specparam declaration")],
+            "{program}\n{}", found.render()
+        );
+    }
+}
+
+#[test]
+fn specparams_reserve_hierarchy_names_in_their_module_scope() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  if (1) begin leaf u(); end\n",
+        "  specparam genblk1 = 7, genblk01 = 2;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    instance(&found, "top.genblk001.u");
+
+    for (first, second, position) in [
+        ("specparam x = 2;", "leaf x();", 8),
+        ("leaf x();", "specparam x = 2;", 13),
+        ("specparam x = 2;", "if (1) begin : x end", 18),
+        ("if (1) begin : x end", "specparam x = 2;", 13),
+        ("specparam x = 2;", "initial begin : x end", 19),
+        ("initial begin : x end", "specparam x = 2;", 13),
+        ("specparam x = 2;", "genvar x;", 10),
+        ("genvar x;", "specparam x = 2;", 13),
+        ("specparam x = 2;", "wire x;", 8),
+        ("wire x;", "specparam x = 2;", 13),
+    ] {
+        let program =
+            format!("module leaf; endmodule\nmodule top;\n  {first}\n  {second}\nendmodule\n");
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:4:{position}: `x` is declared twice")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    let found = systemverilog("module top(x); input x; specparam x = 2; endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:35: `x` is declared twice in one scope"],
+    );
+}
+
+#[test]
+fn fixed_size_queries_use_specparam_types_without_reading_their_values() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 8);\n",
+        "  specparam [W-1:0] D = N;\n",
+        "  specparam E = 4'd3;\n",
+        "  function integer width_of_d(); return $bits(D); endfunction\n",
+        "  localparam N = $bits(D), M = width_of_d(), E_WIDTH = $bits(E);\n",
+        "  localparam COMPOUND = $bits((D[2:0] + 6'd1));\n",
+        "  wire [$bits(D)-1:0] w;\n",
+        "endmodule\n",
+        "module top; leaf u(); leaf #(12) v(); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    for (inst, width) in [("top.u", 8), ("top.v", 12)] {
+        for (name, expected) in [("N", width), ("M", width), ("COMPOUND", 6), ("E_WIDTH", 4)] {
+            let object = design.object(object(&found, &format!("{inst}.{name}")));
+            assert!(
+                matches!(
+                    &object.kind,
+                    ObjKind::Param { value: Some(value), .. } if value == &Const::int(expected, 32, true)
+                ),
+                "{inst}.{name}: {:?}",
+                object.kind
+            );
+        }
+        let wire = design.object(object(&found, &format!("{inst}.w")));
+        assert_eq!(design.r#type(wire.ty).width(), Some(width));
+    }
+    for statement in [
+        "localparam N = $clog2(D);",
+        "localparam N = $bits({D{1'b1}});",
+        "function integer f(input integer n); return n; endfunction localparam N = f(D);",
+        "function integer f(); return D; endfunction localparam N = f();",
+    ] {
+        let program = format!("module top; specparam [7:0] D = 3; {statement} endmodule");
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| { error.contains("`D` is a specparam: its value is unavailable") }),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// `$bits` of a net or a variable is the width of its declared type: a
+/// fixed-size bit-stream operand is typed and not evaluated, in a parameter
+/// initializer, a declaration range, a generate condition, an instance
+/// override and a defparam (IEEE 1800-2017 §11.2.1, §20.6.2).
+#[test]
+fn fixed_size_queries_use_the_declared_types_of_nets_and_variables() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  wire [7:0] n;\n",
+        "  logic [4:0] v;\n",
+        "  localparam int N = $bits(n);\n",
+        "  localparam int V = $bits(v);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let param = |found: &Elaborated, name: &str, expected: u64| {
+        let object = found.design.object(object(found, name));
+        assert!(
+            matches!(
+                &object.kind,
+                ObjKind::Param { value: Some(value), .. }
+                    if value == &Const::int(expected, 32, true)
+            ),
+            "{name}: {:?}",
+            object.kind
+        );
+    };
+    param(&found, "top.N", 8);
+    param(&found, "top.V", 5);
+
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 1); endmodule\n",
+        "module mid #(parameter W = 8)(input logic [9:0] port);\n",
+        "  wire [7:0] n;\n",
+        "  logic [4:0] v;\n",
+        "  wire [W-1:0] wide;\n",
+        "  wire [3:0] a [0:2];\n",
+        "  int i;\n",
+        "  localparam int N = $bits(n), V = $bits(v);\n",
+        "  localparam SEL = $bits(n[3:1]), CAT = $bits({n, v}), ARR = $bits(a), ONE = $bits(a[1]);\n",
+        "  localparam WIDE = $bits(wide), PORT_BITS = $bits(port), INT = $bits(i), TWICE = $bits(n) * 2;\n",
+        "  localparam LATE = $bits(late_net);\n",
+        "  wire [$bits(n)-1:0] sized;\n",
+        "  wire [$bits(a)-1:0] arrayed;\n",
+        "  wire [5:0] late_net;\n",
+        "  if ($bits(v) == 5) begin : taken\n",
+        "    localparam N = $bits(n);\n",
+        "  end else begin : skipped\n",
+        "    localparam N = 0;\n",
+        "  end\n",
+        "  leaf #(.W($bits(v))) by_override();\n",
+        "  leaf by_defparam();\n",
+        "  defparam by_defparam.W = $bits(v);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  mid a();\n",
+        "  mid #(12) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for unit in ["a", "b"] {
+        assert!(
+            matches!(
+                found.design.find(&format!("top.{unit}.taken")),
+                Some(Found::Scope(_))
+            ),
+            "{unit}: {:?}",
+            found.design.find(&format!("top.{unit}.taken"))
+        );
+        assert!(
+            found.design.find(&format!("top.{unit}.skipped")).is_none(),
+            "{unit}: {:?}",
+            found.design.find(&format!("top.{unit}.skipped"))
+        );
+    }
+    let width = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+            .width()
+    };
+    for (unit, wide) in [("a", 8), ("b", 12)] {
+        for (name, bits) in [
+            ("N", 8),
+            ("V", 5),
+            ("SEL", 3),
+            ("CAT", 13),
+            ("ARR", 12),
+            ("ONE", 4),
+            ("WIDE", wide),
+            ("PORT_BITS", 10),
+            ("INT", 32),
+            ("TWICE", 16),
+            ("LATE", 6),
+            ("taken.N", 8),
+            ("by_override.W", 5),
+            ("by_defparam.W", 5),
+        ] {
+            param(&found, &format!("top.{unit}.{name}"), bits);
+        }
+        assert_eq!(width(&format!("top.{unit}.sized")), Some(8));
+        assert_eq!(width(&format!("top.{unit}.arrayed")), Some(12));
+    }
+
+    // The nearest declaration decides how a name is read.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  wire [7:0] n;\n",
+        "  if (1) begin : b\n",
+        "    wire [5:0] P;\n",
+        "    localparam n = 3;\n",
+        "    localparam BY_TYPE = $bits(P), BY_VALUE = $bits(n);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    param(&found, "top.b.BY_TYPE", 6);
+    param(&found, "top.b.BY_VALUE", 32);
+}
+
+#[test]
+fn signal_width_queries_use_the_module_time_unit_in_bounds() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  timeunit 1us/1ns;\n",
+        "  function int width(); return int'(8us); endfunction\n",
+        "  wire [width()-1:0] n;\n",
+        "  localparam W = $bits(n);\n",
+        "  wire [W-1:0] copy;\n",
+        "  wire [$bits(n)-1:0] direct;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(8, 32, true)));
+    for name in ["top.n", "top.copy", "top.direct"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+}
+
+#[test]
+fn signal_width_queries_resolve_bound_functions_in_their_declaring_scope() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 8;\n",
+        "  function int width(input int extra); return P + extra; endfunction\n",
+        "  if (1) begin : g\n",
+        "    localparam P = 4, EXTRA = 0;\n",
+        "    wire [width(EXTRA)-1:0] n;\n",
+        "    wire [$bits(n)-1:0] copy;\n",
+        "    if ($bits(n) == 8) begin : taken wire yes; end\n",
+        "    else begin : skipped wire no; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["top.g.n", "top.g.copy"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+    assert!(matches!(
+        found.design.find("top.g.taken"),
+        Some(Found::Scope(_))
+    ));
+    assert!(found.design.find("top.g.skipped").is_none());
+}
+
+/// A `$bits` operand that names nothing, or one of a type that is not a
+/// fixed-size bit-stream type, is reported at the operand, and a net or a
+/// variable read by its value in a constant expression still is (IEEE
+/// 1800-2017 §11.2.1, §20.6.2, §6.24.3).
+#[test]
+fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
+    for (program, error) in [
+        (
+            "module top; localparam int B = $bits(nope); endmodule\n",
+            "top.sv:1:38: `nope` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "module top; wire [$bits(nope)-1:0] w; endmodule\n",
+            "top.sv:1:25: `nope` does not name a constant in this scope",
+        ),
+        (
+            "module top; real r; localparam int B = $bits(r); endmodule\n",
+            "top.sv:1:46: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; real r; wire [$bits(r)-1:0] w; endmodule\n",
+            "top.sv:1:33: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; shortreal r; localparam int B = $bits(r); endmodule\n",
+            "top.sv:1:51: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; string s; localparam int B = $bits(s); endmodule\n",
+            "top.sv:1:48: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; logic [4:0] v; localparam int BAD = v; endmodule\n",
+            "top.sv:1:49: `v` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "module top; logic [4:0] v; wire [v:0] w; endmodule\n",
+            "top.sv:1:34: `v` does not name a constant in this scope",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [error],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    // A declaration whose bounds read the parameter its type sizes is a cycle.
+    for program in [
+        "module top; parameter W = $bits(n); wire [W-1:0] n; endmodule\n",
+        "module top; localparam N = $bits(sized); wire [N-1:0] sized; endmodule\n",
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("is used in its own definition")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn specparams_cannot_be_written_through_assignment_or_driver_targets() {
+    for statement in [
+        "initial D = 4;",
+        "initial D[0] <= 1;",
+        "initial {r, D[2:1]} = 3;",
+        "initial force D = 3;",
+        "assign D = 4;",
+        "buf g (r, D[0], 1'b1);",
+        "tran g (r, D[0]);",
+        "driver u (D[0]);",
+        "driver u (.D);",
+        "driver u (.*);",
+    ] {
+        let program = format!(
+            "module driver(output wire D); endmodule\nmodule top; specparam [7:0] D = 2; reg r; {statement} endmodule"
+        );
+        let found = systemverilog(&program);
+        let diagnostics = problems(&found, Severity::Error);
+        assert_eq!(diagnostics.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            diagnostics[0].contains("`D` is a specparam and cannot be written"),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    let found = systemverilog(concat!(
+        "module reader(input wire D); endmodule\n",
+        "module top; specparam [7:0] D = 2; wire w; reg [7:0] r;\n",
+        "  reader u (.D(D[0]));\n",
+        "  buf g (w, D[0]);\n",
+        "  initial #D r[D] = D;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn process_specparam_operands_can_determine_selects_and_replications() {
+    for expression in [
+        "w[D:0]",
+        "w[7:D]",
+        "w[0+:D]",
+        "w[7-:D]",
+        "{D{1'b1}}",
+        "w[D]",
+        "w[D+:1]",
+    ] {
+        let program = format!(
+            "module top; specparam [7:0] D = 2; wire [7:0] w; initial $display({expression}); endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}\n{}",
+            found.render()
+        );
+        let (_, body) = procedural(&found, "top", 0);
+        let mut read = Vec::new();
+        references(&found, body, &mut read);
+        assert!(
+            read.iter().any(|&id| found.design.object(id).name == "D"),
+            "{program}"
+        );
+    }
+}
+
+/// A select after a concatenation or after a replication in a process
+/// expression lowers to a select of it, as a select after a name does (IEEE
+/// 1800-2017 Annex A.8.1, A.8.4; §11.5.1): the operands are read as one
+/// unsigned vector (§11.4.12), in a continuous assignment and in a
+/// procedural one, as a bit select, a part select and an indexed part
+/// select, and under another concatenation. Before, the select was dropped
+/// and the operands alone were lowered. Icarus Verilog 13.0 reports a
+/// syntax error at each such select; Verilator 5.054 reads them.
+#[test]
+fn a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression() {
+    let found = systemverilog(concat!(
+        "module top(input [3:0] a, b, c, output logic [3:0] y, z, w);\n",
+        "  assign y = {a, b}[7:4];\n",
+        "  assign z = {a, b}[9+:4];\n",
+        "  assign w = {2{a}}[6:3];\n",
+        "  initial begin\n",
+        "    y = {a, b}[5];\n",
+        "    z = {a, b}[c +: 4];\n",
+        "    w = { {2{b}}[2:1], 2'b01 }[3:2];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (a, b, c) = (
+        object(&found, "top.a"),
+        object(&found, "top.b"),
+        object(&found, "top.c"),
+    );
+    let number = |found: &Elaborated, id: ExprId| match &expr(found, id).kind {
+        Const(Const::Int { value, .. }) => value.to_u128().expect("a known integer"),
+        kind => panic!("`{kind:?}` is not an integer constant"),
+    };
+    // A right-hand side selects from a concatenation of `parts`, or from a
+    // replication of one of them, and gives the select it lowers to.
+    let selected = |found: &Elaborated, rhs: ExprId, parts: &[iapyx::design::ObjectId]| {
+        let ExprKind::Select { base, select } = &expr(found, rhs).kind else {
+            panic!("`{}` selects nothing", found.design.expr_text(rhs));
+        };
+        match parts {
+            [one, two] => {
+                let Concat(operands) = &expr(found, *base).kind else {
+                    panic!("`{}` has no concatenation", found.design.expr_text(*base));
+                };
+                assert_eq!(refers(found, operands[0]), found.design.object(*one).name);
+                assert_eq!(refers(found, operands[1]), found.design.object(*two).name);
+            }
+            [one] => {
+                let Replicate { count, parts } = &expr(found, *base).kind else {
+                    panic!("`{}` has no replication", found.design.expr_text(*base));
+                };
+                assert_eq!(number(found, *count), 2);
+                let [part] = parts[..] else {
+                    panic!("one operand");
+                };
+                assert_eq!(refers(found, part), found.design.object(*one).name);
+            }
+            _ => unreachable!("an operand of a concatenation or of a replication"),
+        }
+        select.clone()
+    };
+    let assigns = assigns(&found, "top");
+    let [(lhs, y), (.., z), (.., w)] = assigns[..] else {
+        panic!("three continuous assignments, found {assigns:?}");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(found.design.expr_text(y), "{a, b}[7:4]");
+    match selected(&found, y, &[a, b]) {
+        Select::Part { left, right } => {
+            assert_eq!((number(&found, left), number(&found, right)), (7, 4));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(found.design.expr_text(z), "{a, b}[9 +: 4]");
+    match selected(&found, z, &[a, b]) {
+        Select::Up { base, width } => {
+            assert_eq!((number(&found, base), number(&found, width)), (9, 4));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(found.design.expr_text(w), "{2{a}}[6:3]");
+    match selected(&found, w, &[a]) {
+        Select::Part { left, right } => {
+            assert_eq!((number(&found, left), number(&found, right)), (6, 3));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let [y, z, w] = stmts[..] else {
+        panic!("three statements, found {stmts:?}");
+    };
+    let assigned = |found: &Elaborated, id: StmtId| match &stmt(found, id).kind {
+        StmtKind::Assign { lhs, rhs, .. } => (*lhs, *rhs),
+        kind => panic!("{kind:?}"),
+    };
+    let (lhs, rhs) = assigned(&found, y);
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(found.design.expr_text(rhs), "{a, b}[5]");
+    match selected(&found, rhs, &[a, b]) {
+        Select::Bit(index) => assert_eq!(number(&found, index), 5),
+        other => panic!("{other:?}"),
+    }
+    let (lhs, rhs) = assigned(&found, z);
+    assert_eq!(refers(&found, lhs), "z");
+    assert_eq!(found.design.expr_text(rhs), "{a, b}[c +: 4]");
+    match selected(&found, rhs, &[a, b]) {
+        Select::Up { base, width } => {
+            assert_eq!(refers(&found, base), found.design.object(c).name);
+            assert_eq!(number(&found, width), 4);
+        }
+        other => panic!("{other:?}"),
+    }
+    let (lhs, rhs) = assigned(&found, w);
+    assert_eq!(refers(&found, lhs), "w");
+    assert_eq!(found.design.stmt_text(w), "w = {{2{b}}[2:1], 2'd1}[3:2];");
+    let ExprKind::Select { base, .. } = &expr(&found, rhs).kind else {
+        panic!("`{}` selects nothing", found.design.expr_text(rhs));
+    };
+    let Concat(operands) = &expr(&found, *base).kind else {
+        panic!("`{}` is no concatenation", found.design.expr_text(*base));
+    };
+    let [inner, tail] = operands[..] else {
+        panic!("two operands, found {operands:?}");
+    };
+    let ExprKind::Select { base: repeated, .. } = &expr(&found, inner).kind else {
+        panic!("`{}` selects nothing", found.design.expr_text(inner));
+    };
+    let Replicate { count, parts } = &expr(&found, *repeated).kind else {
+        panic!("`{}` is no replication", found.design.expr_text(*repeated));
+    };
+    assert_eq!(number(&found, *count), 2);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(refers(&found, parts[0]), "b");
+    assert_eq!(number(&found, tail), 1);
+}
+
+/// Annex A.8.1 takes one select after a concatenation and after a multiple
+/// concatenation, and an lvalue takes none (IEEE 1800-2017 A.8.3; IEEE
+/// 1364-2005 A.4.2). A second select and a select after a concatenation or a
+/// replication that stands as an assignment target are syntax errors at the
+/// bracket, where Verilator 5.054 reports them too; before, each was
+/// dropped and the operands alone were read. Read as Verilog-2005, no
+/// select follows a concatenation (IEEE 1364-2005 A.8.1), and the first
+/// bracket is reported there; Verilator 5.054 reads it in that language
+/// too. Icarus Verilog 13.0 reports a syntax error at every select after a
+/// concatenation.
+#[test]
+fn a_second_select_and_a_select_of_an_lvalue_are_syntax_errors() {
+    const SECOND: &str = "a second select after a concatenation or a replication";
+    for (program, bracket) in [
+        (
+            "module top; localparam [7:0] B = 8'hA5; localparam X = {B, B}[9:2][3]; endmodule\n",
+            "[3];",
+        ),
+        (
+            "module top; localparam [7:0] B = 8'hA5; localparam X = {2{B}}[3:0][1]; endmodule\n",
+            "[1];",
+        ),
+        (
+            "module top; wire y = {1'b1, 1'b0}[1:0][0]; endmodule\n",
+            "[0];",
+        ),
+    ] {
+        let at = program.find(bracket).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:1:{column}: {SECOND}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::Syntax));
+    }
+    // The first select is lowered; the second is not read into the design.
+    let found = systemverilog("module top; wire y = {1'b1, 1'b0}[1:0][0]; endmodule\n");
+    let [(_, rhs)] = assigns(&found, "top")[..] else {
+        panic!("one continuous assignment, {}", found.render());
+    };
+    assert_eq!(found.design.expr_text(rhs), "{1'd1, 1'd0}[1:0]");
+
+    for (program, bracket, message) in [
+        (
+            "module top(input [3:0] c); logic [3:0] a, b; assign {a, b}[7:4] = c[7:4]; endmodule\n",
+            "[7:4] =",
+            "expected `=`, found `[`",
+        ),
+        (
+            "module top(input [3:0] c); logic [3:0] a, b; initial {a, b}[7:4] = c[7:4]; endmodule\n",
+            "[7:4] =",
+            "expected `;`, found `[`",
+        ),
+        (
+            "module top(input [3:0] c); logic [3:0] a; initial {2{a}}[3] <= c[3]; endmodule\n",
+            "[3] <=",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let at = program.find(bracket).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            matches!(errors.first(), Some(error) if error == &format!("top.sv:1:{column}: {message}")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+
+    let program =
+        "module top(input [3:0] a, b, output [3:0] y); assign y = {a, b}[7:4]; endmodule\n";
+    let at = program.find("[7:4]").unwrap();
+    let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let found = plain(program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:1:{column}: expected `;`, found `[`")],
+        "{}",
+        found.render()
+    );
+}
+
+/// `$bits` of a select after a concatenation or after a replication gives
+/// the width of the select when a specparam is among the operands (IEEE
+/// 1800-2017 Annex A.8.1, A.8.4; §20.6.2). With a specparam the typing
+/// answers the query, and it read the select as an operand before: it
+/// refused the query after a concatenation and reported a replication as
+/// having no concatenation. Verilator 5.054 gives 4, 8 and 1 for the three
+/// queries; Icarus Verilog 13.0 reports a syntax error at each.
+#[test]
+fn bits_of_a_select_after_a_concatenation_reads_its_width_with_a_specparam() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam [7:0] D = 3;\n",
+        "  localparam [7:0] B = 8'hA5;\n",
+        "  localparam N = $bits({D[0], B}[3:0]), M = $bits({2{D}}[9:2]), P = $bits({B[0], D}[7]);\n",
+        "  localparam N_PLAIN = $bits({B[0], B}[3:0]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("N", 4), ("N_PLAIN", 4), ("M", 8), ("P", 1)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(width, 32, true)),
+            "{name}:\n{}",
+            found.render()
+        );
+    }
+    for (select, message) in [
+        (
+            "[2:9]",
+            "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
+        ),
+        (
+            "[2+:0]",
+            "the width of an indexed part-select shall be positive",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n  specparam [7:0] D = 3;\n  localparam N = $bits({{D[0], D}}{select});\nendmodule\n"
+        );
+        let at = program.find(select).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "N"), None, "{program}");
+    }
+}
+
+/// A specparam is not a parameter: no override and no defparam gives it a
+/// value. Verilator 5.054 reports both and Icarus Verilog 13.0 accepts both.
+#[test]
+fn a_specparam_is_not_overridden_by_an_instance_or_a_defparam() {
+    for (program, position) in [
+        (
+            concat!(
+                "module leaf; specparam d = 5; endmodule\n",
+                "module top; leaf #(.d(1)) u(); endmodule\n",
+            ),
+            "top.sv:2:20",
+        ),
+        (
+            concat!(
+                "module leaf; specparam d = 5; endmodule\n",
+                "module top; leaf u(); defparam u.d = 1; endmodule\n",
+            ),
+            "top.sv:2:32",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{position}: no parameter named `d` in `leaf`")],
+            "{program}"
+        );
+    }
+}
+
+/// A specparam that reads itself has no value, and a name a scope
+/// declares twice is reported once, at its second declaration, as a
+/// parameter's is.
+#[test]
+fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam a = a;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:17: `a` is used in its own definition".to_owned()],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam d = 5;\n",
+        "  specparam d = 6;\n",
+        "  specparam p = 1;\n",
+        "  parameter p = 2;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:13: `d` is declared twice in one scope".to_owned(),
+            "top.sv:5:13: `p` is declared twice in one scope".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A specparam declaration elaboration does not read is reported where it
+/// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
+/// which both references accept and no path here reads. A specparam inside
+/// a generate block, and one in an interface or a program, are errors of
+/// the design, not unread constructs:
+/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`
+/// and `a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`.
+#[test]
+fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
+    let program = concat!(
+        "module top;\n",
+        "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
+        "  specparam PATHPULSE$out$in = (1);\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    );
+    let unread = |what: &str| {
+        format!(
+            "{what} ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )
+    };
+    let expected = [
+        format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
+        format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
+    ];
+    let found = systemverilog(program);
+    let errors = problems(&found, Severity::Error);
+    let mine: Vec<&String> = errors
+        .iter()
+        .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
+        .collect();
+    assert_eq!(
+        mine,
+        expected.iter().collect::<Vec<_>>(),
+        "{program}\n{}",
+        found.render()
+    );
+    assert_eq!(
+        found
+            .unsupported()
+            .filter(|section| *section == Section::Specify)
+            .count(),
+        expected.len(),
+        "{program}\n{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete(), "{program}");
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1800 §6.20.5 and its Table 6-11), and Annex A.1.6 and A.1.7 give
+/// no item of an interface or of a program a specparam declaration. So a
+/// specparam there is an error of the design, not a construct elaboration
+/// has yet to read: it is an error at each of its assignments, reported
+/// once with its definition, in an interface or a program no instance
+/// reaches too, directly in a generate region of either, and before the
+/// pulse limits of a `PATHPULSE$` specparam are missed. Icarus Verilog
+/// 13.0 refuses it in an interface and Verilator 5.054 refuses it in each
+/// (`elaboration_differential.rs`). The specparam of a module body in the
+/// same design is declared with its value and read by the delay, and an
+/// interface or a program that declares none reports nothing of the kind.
+#[test]
+fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specparam may not be declared in {}: a specparam is declared in the \
+                        body of a module or in a specify block (IEEE 1800 §6.20.5)";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood and the name that follows it: the start of each assignment the
+    // rule is reported at.
+    fn unmark(program: &str) -> (String, Vec<(String, String)>) {
+        let mut text = program.to_owned();
+        let mut marks = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find('@') {
+            let at = from + at;
+            let before = &text[..at];
+            let position = format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                at - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            );
+            let name: String = text[at + 1..]
+                .chars()
+                .take_while(|character| {
+                    character.is_alphanumeric() || *character == '_' || *character == '$'
+                })
+                .collect();
+            text.remove(at);
+            marks.push((position, name));
+            from = at;
+        }
+        (text, marks)
+    }
+    let rule = |kind: &str| RULE.replace("{}", kind);
+    // Each program with an `@` before each assignment of its specparams,
+    // and the kind of definition they are declared in.
+    for (marked, kind) in [
+        (
+            concat!(
+                "interface itf; specparam @d = 5; endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; specparam @d = 5; endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "extern program p();\n",
+                "program p(); specparam @d = 1; endprogram\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "module top; specparam legal = 1;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  program p; generate specparam @d = 1; endgenerate endprogram\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; specparam @d = 5, @e = 6; specparam @f = 7; endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; specparam @d = 5, @e = 6; specparam @f = 7; endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; generate specparam @d = 5; endgenerate endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; generate specparam @d = 5; endgenerate endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; specparam @PATHPULSE$ = (1, 2); endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; specparam @PATHPULSE$ = (1, 2); endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+    ] {
+        let (program, marks) = unmark(marked);
+        assert!(
+            !marks.is_empty(),
+            "each program marks its assignments: {program}"
+        );
+        let expected: Vec<String> = marks
+            .iter()
+            .map(|(at, _)| format!("top.sv:{at}: {}", rule(kind)))
+            .collect();
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.iter().all(|d| d.code != Code::Syntax),
+            "{program}\n{}",
+            found.render()
+        );
+        let errors = problems(&found, Severity::Error);
+        let mine: Vec<&String> = errors
+            .iter()
+            .filter(|error| error.contains("a specparam may not be declared"))
+            .collect();
+        assert_eq!(
+            mine,
+            expected.iter().collect::<Vec<_>>(),
+            "{program}\n{}",
+            found.render()
+        );
+        // Not a gap: one error of the design per assignment, and nothing
+        // of it is reported as a construct not elaborated yet.
+        let reported: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("a specparam may not be declared")
+            })
+            .collect();
+        assert_eq!(
+            reported.len(),
+            expected.len(),
+            "{program}\n{}",
+            found.render()
+        );
+        for (diagnostic, (_, name)) in reported.iter().zip(&marks) {
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            // The error stands at the assignment, from its name.
+            let text = found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("a location"))
+                .unwrap_or_default();
+            assert!(
+                text.starts_with(&format!("{name} =")),
+                "{program}: the error is at `{text}`, not at `{name}`"
+            );
+        }
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+                .all(|diagnostic| !diagnostic.message.contains("specparam")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{program}");
+    }
+    // The rule is about where the specparam is written, whichever instance
+    // reaches its definition: an interface and a program no instance
+    // reaches are refused as well.
+    let (program, marks) = unmark(concat!(
+        "interface itf; specparam @d = 5; endinterface\n",
+        "program pg; specparam @e = 6; endprogram\n",
+        "module top; wire w; endmodule\n",
+    ));
+    let found = systemverilog(&program);
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("a specparam may not be declared"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            format!("top.sv:{}: {}", marks[0].0, rule("an interface")),
+            format!("top.sv:{}: {}", marks[1].0, rule("a program")),
+        ],
+        "{program}\n{}",
+        found.render()
+    );
+    // A specparam inside a generate block of an interface or a program is
+    // the generate block's error, once, as it is in a module.
+    let (program, marks) = unmark(concat!(
+        "interface itf; if (1) begin : g specparam @d = 7; wire w; end endinterface\n",
+        "module top; itf i();\n",
+        "  program p; if (0) begin : g specparam @e = 7; end endprogram\n",
+        "endmodule\n",
+    ));
+    let found = systemverilog(&program);
+    let generate_errors: Vec<_> = marks
+        .iter()
+        .map(|(position, _)| {
+            format!(
+                "top.sv:{position}: a specparam may not be declared inside a generate block: a \
+                 specparam is declared in the body of a module or in a specify block \
+                 (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)"
+            )
+        })
+        .collect();
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("a specparam may not be declared"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        generate_errors,
+        "{program}\n{}",
+        found.render()
+    );
+    // The control: the specparam of a module body is declared with its
+    // value, and the delay of the assignment reads it. An interface and a
+    // program that declare none report nothing of the kind.
+    let found = systemverilog(concat!(
+        "interface itf; logic [7:0] bus; endinterface\n",
+        "program pg; initial $display(\"pg\"); endprogram\n",
+        "module top;\n",
+        "  specparam rise = 1;\n",
+        "  itf i();\n",
+        "  pg p();\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.ends_with("is not elaborated yet")),
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.rise")).kind {
+        ObjKind::Specparam { value } => {
+            assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`rise` is {kind:?}, not a specparam"),
+    }
+    let delays: Vec<iapyx::design::Delay> = found
+        .design
+        .processes_of(instance(&found, "top"))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous {
+                delay: Some(delay), ..
+            } => Some(delay.clone()),
+            _ => None,
+        })
+        .collect();
+    let [delay] = delays.as_slice() else {
+        panic!(
+            "one continuous assignment with a delay:\n{}",
+            found.render()
+        )
+    };
+    let [value] = delay.values.as_ref() else {
+        panic!("one delay value: {delay:?}")
+    };
+    assert_eq!(refers(&found, *value), "rise");
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
+/// block is one. A specparam inside a conditional, a case or a loop
+/// generate block, a loop nested in a conditional included, is an error at
+/// its declaration in both languages, as Icarus Verilog 13.0 and Verilator
+/// 5.054 refuse it, and so is one in a branch or a module no instance
+/// reaches. It is not a construct elaboration has yet to read: the
+/// specparam of the module body in the same design is declared with its
+/// value and read by the delay, a generate block that declares none reports
+/// nothing, and a specparam written directly in a generate region is a
+/// specparam of the module, as before.
+#[test]
+fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specparam may not be declared inside a generate block: a specparam is \
+                        declared in the body of a module or in a specify block \
+                        (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+    // A program without its `@`, and the `line:column` where the `@` stood.
+    fn unmark(program: &str) -> (String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        (program.replace('@', ""), format!("{line}:{column}"))
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+        ),
+        ("top.sv", systemverilog, ("", "")),
+    ] {
+        for block in [
+            "    if (1) begin : g specparam @d = 7; wire w; end\n",
+            "    case (1) 1: begin : c specparam @d = 7; wire w; end default: begin wire v; end endcase\n",
+            "    genvar i; for (i = 0; i < 2; i = i + 1) begin : l specparam @d = 7; wire w; end\n",
+            "    genvar i; if (1) begin : g for (i = 0; i < 1; i = i + 1) begin : l specparam @d = 7; wire w; end end\n",
+        ] {
+            let (program, at) = unmark(&format!(
+                concat!(
+                    "module top;\n",
+                    "  specparam rise = 1;\n",
+                    "{}{}    if (1) begin : h wire v; end\n{}",
+                    "  wire w;\n",
+                    "  assign #rise w = 1;\n",
+                    "endmodule\n",
+                ),
+                region.0,
+                block,
+                region.1,
+            ));
+            let found = read(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{at}: {RULE}")],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+            let diagnostic = &found.diagnostics[0];
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            assert!(found.unsupported().next().is_none(), "{program}\n{}", found.render());
+            assert!(found.has_errors(), "{program}");
+            // The control: the specparam of the module body is declared
+            // with its value, and the delay of the assignment reads it.
+            match &found.design.object(object(&found, "top.rise")).kind {
+                ObjKind::Specparam { value } => {
+                    assert_eq!(value, &Some(Const::int(1, 32, true)), "{program}")
+                }
+                kind => panic!("`rise` is {kind:?}, not a specparam"),
+            }
+            let delays: Vec<iapyx::design::Delay> = found
+                .design
+                .processes_of(instance(&found, "top"))
+                .filter_map(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous {
+                        delay: Some(delay),
+                        ..
+                    } => Some(delay.clone()),
+                    _ => None,
+                })
+                .collect();
+            let [delay] = delays.as_slice() else {
+                panic!("one continuous assignment with a delay:\n{}", found.render())
+            };
+            let [value] = delay.values.as_ref() else {
+                panic!("one delay value: {delay:?}")
+            };
+            assert_eq!(refers(&found, *value), "rise", "{program}");
+            // A generate block that declares no specparam is unchanged.
+            assert!(
+                matches!(found.design.find("top.h"), Some(Found::Scope(_))),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // The rule is about where the specparam is written, whichever branch an
+    // instance takes: an untaken branch, an arm no selector picks, a loop
+    // that runs no iteration and a module no instance reaches are refused
+    // as well.
+    for program in [
+        concat!(
+            "module top;\n",
+            "  if (1) begin : t wire w; end else begin : e specparam @d = 7; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  case (1) 1: begin : c wire w; end default: begin specparam @d = 7; end endcase\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  genvar i; for (i = 0; i < 0; i = i + 1) begin : l specparam @d = 7; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module leaf; if (1) begin : g specparam @d = 7; end endmodule\n",
+            "module top; if (0) begin : h leaf u(); end endmodule\n",
+        ),
+    ] {
+        let (program, at) = unmark(program);
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{at}: {RULE}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{program}");
+    }
+    // A specparam in a bare generate region belongs to the module, as a
+    // parameter of one does; Icarus Verilog 13.0 reads it and Verilator
+    // 5.054 reports a syntax error (`elaboration_differential.rs`).
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  generate specparam d = 5; endgenerate\n",
+        "  wire w;\n",
+        "  assign #d w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    match &found.design.object(object(&found, "top.d")).kind {
+        ObjKind::Specparam { value } => {
+            assert_eq!(value, &Some(Const::int(5, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`d` is {kind:?}, not a specparam"),
+    }
+}
+
+/// A constant function runs where a constant expression calls it, with the
+/// parameters of the instance: its arguments are read where the call is
+/// written, and the names of its body where the function was declared
+/// (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4).
+#[test]
+fn a_constant_function_runs_with_the_parameters_of_each_instance() {
+    let top = concat!(
+        "module leaf #(parameter W = 4, localparam N = width(W), localparam M = twice(N)) ();\n",
+        "  function integer width(input integer w);\n",
+        "    integer bits;\n",
+        "    begin\n",
+        "      bits = 0;\n",
+        "      while (w > 0) begin w = w / 2; bits = bits + 1; end\n",
+        "      width = bits;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2 + BIAS;\n",
+        "  endfunction\n",
+        "  localparam BIAS = 1;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 9;\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  parameter P = 1;\n",
+        "  function integer add(input integer a, input integer b);\n",
+        "    add = a + b + P;\n",
+        "  endfunction\n",
+        "  localparam K2 = 3;\n",
+        "  if (P) begin : blk\n",
+        "    localparam L = 4;\n",
+        "    localparam R = add(L, K2);\n",
+        "  end\n",
+        "  leaf a();\n",
+        "  leaf #(twice(K)) b();\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let integer = |n: u64| Some(Const::int(n, 32, true));
+    // The default: `width(4)` makes three bits, and `twice(3)` seven.
+    assert_eq!(value("top.a.N"), integer(3));
+    assert_eq!(value("top.a.M"), integer(7));
+    // The override is `top`'s `twice`, read with `K`: eighteen, of which
+    // `width` makes five bits; `twice(5)` is `leaf`'s, with `leaf`'s `BIAS`.
+    assert_eq!(value("top.b.W"), integer(18));
+    assert_eq!(value("top.b.N"), integer(5));
+    assert_eq!(value("top.b.M"), integer(11));
+    // Inside a generate block the arguments read the block's own `L`, and
+    // the body's free names the module's `P`.
+    assert_eq!(value("top.blk.R"), integer(8));
+}
+
+/// A constant function is called wherever a constant is needed: by a
+/// `defparam`, inside a generate block, on an array and a real argument, and
+/// recursively.
+#[test]
+fn a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter P = 1, localparam Q = P * 2) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 1;\n",
+        "  parameter logic [7:0] A [3:0] = '{1, 2, 3, 4};\n",
+        "  localparam S = total(A);\n",
+        "  localparam real R = half(3.0);\n",
+        "  localparam F = fact(5);\n",
+        "  function integer total(input logic [7:0] v [3:0]);\n",
+        "    integer i, t;\n",
+        "    begin t = 0; for (i = 0; i < 4; i = i + 1) t = t + v[i]; total = t; end\n",
+        "  endfunction\n",
+        "  function real half(input real x);\n",
+        "    half = x / 2.0;\n",
+        "  endfunction\n",
+        "  function integer fact(input integer n);\n",
+        "    if (n <= 1) fact = 1; else fact = n * fact(n - 1);\n",
+        "  endfunction\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  if (P) begin : blk\n",
+        "    localparam K = 3;\n",
+        "    localparam B = twice(K);\n",
+        "  end\n",
+        "  leaf u();\n",
+        "  defparam u.P = twice(5);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let value = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    assert_eq!(value("top.S"), Some(Const::int(10, 32, true)));
+    assert_eq!(value("top.R"), Some(Const::Real(1.5)));
+    assert_eq!(value("top.F"), Some(Const::int(120, 32, true)));
+    assert_eq!(value("top.blk.B"), Some(Const::int(6, 32, true)));
+    assert_eq!(value("top.u.P"), Some(Const::int(10, 32, true)));
+    assert_eq!(value("top.u.Q"), Some(Const::int(20, 32, true)));
+}
+
+#[test]
+fn a_constant_function_cannot_be_declared_inside_a_generate_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  function integer identity(input integer v); identity = v; endfunction\n",
+        "  if (1) begin : blk\n",
+        "    function integer inner(input integer v); inner = v; endfunction\n",
+        "    localparam A = inner(1);\n",
+        "    localparam B = identity(inner(2));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for location in ["top.sv:5:20", "top.sv:6:29"] {
+        assert!(
+            has(
+                &errors,
+                &format!(
+                    "{location}: a constant function may not be declared inside a generate block"
+                )
+            ),
+            "{}",
+            found.render()
+        );
+    }
+    assert!(!found.design.is_complete());
+}
+
+#[test]
+fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam P = 2;\n",
+        "  function integer id(input integer v); id = v; endfunction\n",
+        "  function integer hidden(input integer v); hidden = v; endfunction\n",
+        "  localparam good = hidden(id(1));\n",
+        "  if (1) begin : blk\n",
+        "    wire [7:0] P;\n",
+        "    localparam hidden = 4;\n",
+        "    localparam A = id(P);\n",
+        "    localparam B = hidden(1);\n",
+        "    localparam C = id(hidden(1));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for message in [
+        "top.sv:9:23: `P` is a variable",
+        "top.sv:10:20: `hidden` names a declaration that is not a function",
+        "top.sv:11:23: `hidden` is a value of type",
+    ] {
+        assert!(has(&errors, message), "{}", found.render());
+    }
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    for name in ["top.blk.A", "top.blk.B", "top.blk.C"] {
+        assert!(matches!(
+            &found.design.object(object(&found, name)).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+/// A named generate block declares its name in the scope it is written in,
+/// so a constant call of that name there does not reach a function of an
+/// enclosing scope (IEEE 1800 §27.4, §27.5, §23.9, §23.8.1). Icarus Verilog
+/// 13.0 reads the function for the loop spelling; Verilator 5.054 rejects the
+/// call as elaboration does, which is the disagreement the "Where the
+/// references disagree" table of `docs/elaboration-coverage.md` records for a
+/// named loop generate block beside the call. For the `if`, `case` and
+/// `else if` spellings, both references reject the call too.
+#[test]
+fn named_generate_blocks_shadow_constant_functions_in_their_enclosing_scope() {
+    for block in [
+        "if (1) begin : width wire q; end",
+        "case (1) 1: begin : width wire q; end endcase",
+        "for (genvar i = 0; i < 1; i++) begin : width wire q; end",
+        "if (0) begin : other end else if (1) begin : width wire q; end",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function int width(input int x); return x; endfunction
+  localparam Good = width(9);
+  if (1) begin : outer
+    localparam W = width(7);
+    {block}
+  end
+endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:5:20: `width` names a declaration that is not a function"],
+            "{block}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.outer.W")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+    // A block one level deeper belongs to that child, so width() remains
+    // visible: §27.5 directly nests a conditional construct in a conditional
+    // one only, so the `if (1)` holding the loop is a scope of its own. Both
+    // references accept the call.
+    let found = systemverilog(
+        "module top;
+  function int width(input int x); return x; endfunction
+  if (1) begin : outer
+    if (1) for (genvar i = 0; i < 1; i++) begin : width wire q; end
+    localparam W = width(7);
+  end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(matches!(
+        &found.design.object(object(&found, "top.outer.W")).kind,
+        ObjKind::Param { value: Some(value), .. } if *value == Const::int(7, 32, true)
+    ));
+}
+
+#[test]
+fn an_explicit_input_starts_a_new_constant_function_port_type() {
+    for (ports, width) in [
+        ("input integer a, input b, c", 1),
+        ("input integer a, b, c", 5),
+        ("input integer a, input logic b, c", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic integer f({ports}); return b | c; endfunction
+  localparam N = f(0, 4, 4);
+  wire [N:0] w;
+endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        assert!(found.design.is_complete(), "{ports}: {}", found.render());
+        let wire = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(wire.ty).width(), Some(width), "{ports}");
+    }
+}
+
+#[test]
+fn named_procedural_blocks_shadow_functions_in_the_scope_that_declares_them() {
+    for (process, hides) in [
+        ("initial begin : width end", true),
+        ("always @(*) begin : width end", true),
+        ("initial fork : width join", true),
+        ("initial begin if (1) begin : width end end", true),
+        ("initial begin : outer_proc begin : width end end", false),
+        ("initial begin integer i; begin : width end end", false),
+        ("initial for (int i=0; i<1; i++) begin : width end", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function int width(input int x); return x; endfunction
+  localparam Good = width(1);
+  if (1) begin : g
+    {process}
+    localparam N = width(3);
+  end
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            has(
+                &errors,
+                "top.sv:6:20: `width` names a declaration that is not a function"
+            ),
+            hides,
+            "{process}: {}",
+            found.render()
+        );
+        let expected = (!hides).then(|| Const::int(3, 32, true));
+        assert!(
+            matches!(
+                &found.design.object(object(&found, "top.g.N")).kind,
+                ObjKind::Param { value, .. } if *value == expected
+            ),
+            "{process}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn invalid_constant_function_bodies_are_rejected_on_untaken_paths() {
+    for (statement, column, message) in [
+        ("f <= 1;", 17, "a nonblocking assignment"),
+        ("fork f = 1; join", 17, "a parallel block"),
+        ("f = v;", 21, "`v` is a variable"),
+        ("f = top.Q;", 21, "shall not read a hierarchical name"),
+        ("v = x;", 17, "shall only assign its own variables"),
+        ("top.v = x;", 17, "shall not assign a hierarchical name"),
+        ("f = $size(v, v);", 30, "`v` is a variable"),
+        ("f = x ? x : v;", 29, "`v` is a variable"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  integer v;
+  localparam Q = 2;
+  function automatic int f(input int x);
+    if (x == 0) {statement} else f = x;
+  endfunction
+  localparam N = f(4);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:5:{column}: ")),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(
+            errors[0].contains(message),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn names_and_call_signatures_are_checked_in_untaken_branches() {
+    for (expr, column, message) in [
+        ("missing", 21, "`missing` is not a name"),
+        ("missing(x)", 21, "`missing` is not a function"),
+        ("Q(x)", 21, "`Q` names a declaration that is not a function"),
+        ("id(x, x)", 21, "`id` takes at most 1 argument"),
+        ("id(.typo(x))", 24, "`id` has no argument named `typo`"),
+        ("id(.v())", 21, "the argument `v` of `id` has no default"),
+        ("$bits(missing)", 27, "`missing` is not a name"),
+        ("$bits(id(x, x))", 27, "`id` takes at most 1 argument"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  localparam Q = 3;
+  function automatic int id(input int v); return v; endfunction
+  function automatic int f(input int x);
+    if (x == 0) f = {expr}; else f = x;
+  endfunction
+  localparam N = f(4), GOOD = id(2);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{expr}: {}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:5:{column}: {message}")),
+            "{expr}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn disable_exits_the_named_block_of_a_constant_function() {
+    let found = systemverilog(
+        "module top;
+  function automatic int f(input int x);
+    begin : work
+      f = x;
+      repeat (1) begin : inner
+        if (x == 0) disable work;
+        if (x == 1) disable work.inner;
+        f += 1;
+      end
+      f += 1;
+    end
+    f += 10;
+  endfunction
+  localparam A = f(4), B = f(0), C = f(1);
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("top.A", 16), ("top.B", 10), ("top.C", 12)] {
+        assert!(matches!(&found.design.object(object(&found, name)).kind,
+            ObjKind::Param { value: Some(value), .. } if *value == Const::int(expected, 32, true)));
+    }
+}
+
+#[test]
+fn disabling_a_function_is_rejected_even_on_an_untaken_path() {
+    for argument in [0, 4] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    begin : work
+      if (x == 0) disable f;
+      f = x + 1;
+    end
+  endfunction
+  localparam N = f({argument});
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            ["top.sv:4:19: `disable` in a constant function must target an enclosing named block"],
+            "{}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
+    let found = systemverilog(
+        "module top;
+  integer v;
+  function automatic int f(input int x = N);
+    if (x == 0) begin : unused
+      int v = 3;
+      for (int i = 0; i < x; i++) v += i;
+      return v + N;
+    end
+    if (x == 1) return f(.x(N));
+    if (x == 2) return f();
+    return x + $bits(v);
+  endfunction
+  localparam N = f(4);
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert!(matches!(&found.design.object(object(&found, "top.N")).kind,
+        ObjKind::Param { value: Some(value), .. } if *value == Const::int(36, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+  integer v;
+  function automatic int f(input int x);
+    if (x == 0) begin int v; return v; end
+    if (x == 1) return v;
+    return x;
+  endfunction
+  localparam N = f(4);
+endmodule",
+    );
+    assert!(
+        has(
+            &problems(&found, Severity::Error),
+            "top.sv:5:24: `v` is a variable"
+        ),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn timing_controls_in_untaken_function_statements_are_reported_at_the_control() {
+    for (statement, column, what) in [
+        ("#1 f = 4;", 17, "timing control"),
+        ("@(x) f = 4;", 17, "timing control"),
+        ("##1 f = 4;", 17, "timing control"),
+        ("f = #1 4;", 21, "timing control"),
+        ("wait (x) f = 4;", 17, "wait"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    if (x == 0) {statement} else f = x;
+  endfunction
+  localparam W = f(7);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            [format!(
+                "top.sv:3:{column}: a {what} in a constant function"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.W")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn constant_calls_require_input_ports_including_in_nested_calls() {
+    for direction in ["output", "inout", "ref", "input"] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(int a, {direction} int x, y);
+    return a + x + y;
+  endfunction
+  function automatic int wrap(); return f(1, 2, 3); endfunction
+  localparam Direct = f(1, 2, 3), Nested = wrap();
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        if direction == "input" {
+            assert!(errors.is_empty(), "{}", found.render());
+        } else {
+            let expected = format!(
+                "top.sv:2:35: constant function `f` requires input ports (`x` is `{direction}`)"
+            );
+            assert!(has(&errors, &expected), "{}", found.render());
+        }
+        for name in ["top.Direct", "top.Nested"] {
+            let expected = (direction == "input").then(|| Const::int(6, 32, true));
+            assert!(
+                matches!(
+                    &found.design.object(object(&found, name)).kind,
+                    ObjKind::Param { value, .. } if *value == expected
+                ),
+                "{direction} {name}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_overrides_agree_on_functions_used_in_the_final_hierarchy() {
+    for instance in [
+        "leaf #(.ENABLE(0)) inst();",
+        "leaf inst(); defparam inst.ENABLE = 0;",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf #(parameter ENABLE = 1);
+  function int unused(input int x); #1 unused = x; endfunction
+  if (ENABLE) begin : blk localparam W = unused(1); end
+endmodule
+module top; {instance} endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:2:3: a function declaration ({}) is not elaborated yet",
+                Section::TasksFunctions.citation()
+            )],
+            "{instance}: {}",
+            found.render()
+        );
+        assert!(found.design.find("top.inst.blk").is_none());
+    }
+}
+
+#[test]
+fn effective_defparams_keep_the_functions_used_to_resolve_them() {
+    let found = systemverilog(
+        "module leaf #(parameter W = width(), parameter [W-1:0] P = 0);
+  function int width(); return 4; endfunction
+endmodule
+module top #(parameter ORIGINAL = seed());
+  function int seed(); return 2; endfunction
+  function int idx(); return 1; endfunction
+  function int scale(input int n); return 3*n; endfunction
+  function int superseded(); return 4; endfunction
+  leaf inst[1:0]();
+  defparam inst[1].W = 8, inst[0].W = 8;
+  defparam inst[1].P = superseded();
+  defparam inst[idx()].P = scale(ORIGINAL);
+  defparam ORIGINAL = 0;
+endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:8:3: a function declaration ({}) is not elaborated yet",
+            Section::TasksFunctions.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert!(matches!(
+        &found.design.object(object(&found, "top.inst[1].P")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(6, 8, false)
+    ));
+}
+
+#[test]
+fn declaration_bounds_use_constant_functions_in_the_owning_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 0);\n",
+        "  function integer width(input integer v); width = v + W; endfunction\n",
+        "  if (W) begin : blk\n",
+        "    localparam K = 3;\n",
+        "    wire [width(K)-1:0] bus;\n",
+        "    wire arrayed [0:width(K)-1];\n",
+        "  end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf inactive();\n",
+        "  leaf #(1) a();\n",
+        "  leaf #(3) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let ty = |path| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.a.blk.bus").width(), Some(4));
+    assert_eq!(ty("top.b.blk.bus").width(), Some(6));
+    assert_eq!(ty("top.a.blk.arrayed").unpacked, [Dim::new(0, 3)]);
+    assert_eq!(ty("top.b.blk.arrayed").unpacked, [Dim::new(0, 5)]);
+}
+
+#[test]
+fn constant_function_arguments_see_complete_types_in_the_declaration_scope() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 8)(input logic [W-1:0] port_a, port_b,\n",
+        "  input logic scalar_port, input logic [3:0] port_array [0:1], port_tail);\n",
+        "  function integer id(input integer v); id = v; endfunction\n",
+        "  logic [W-1:0] bus;\n",
+        "  logic [7:0] first, var_array [0:1];\n",
+        "  wire [W-1:0] net_array [2], next_net;\n",
+        "  wire scalar;\n",
+        "  if (1) begin : gen\n",
+        "    localparam DEPTH = 2;\n",
+        "    logic [W-1:0] nested [0:DEPTH-1];\n",
+        "    if (1) begin : inner\n",
+        "      localparam W = 3, DEPTH = 4;\n",
+        "      localparam BUS = id($bits(bus)), NESTED = id($bits(nested));\n",
+        "      localparam VAR_ARRAY = id($bits(var_array)), NET_ARRAY = id($bits(net_array));\n",
+        "      localparam FIRST = id($bits(first)), NEXT_NET = id($bits(next_net));\n",
+        "      localparam SCALAR = id($bits(scalar));\n",
+        "      localparam PORT_A = id($bits(port_a)), PORT_B = id($bits(port_b));\n",
+        "      localparam SCALAR_PORT = id($bits(scalar_port));\n",
+        "      localparam PORT_ARRAY = id($bits(port_array)), PORT_TAIL = id($bits(port_tail));\n",
+        "      wire [id($bits(bus))-1:0] sized;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a();\n",
+        "  leaf #(5) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (instance, width) in [("a", 8), ("b", 5)] {
+        let scope = format!("top.{instance}.gen.inner");
+        for (name, bits) in [
+            ("BUS", width),
+            ("NESTED", 2 * width),
+            ("VAR_ARRAY", 16),
+            ("NET_ARRAY", 2 * width),
+            ("FIRST", 8),
+            ("NEXT_NET", width),
+            ("SCALAR", 1),
+            ("PORT_A", width),
+            ("PORT_B", width),
+            ("SCALAR_PORT", 1),
+            ("PORT_ARRAY", 8),
+            ("PORT_TAIL", 4),
+        ] {
+            let param = object(&found, &format!("{scope}.{name}"));
+            assert!(
+                matches!(
+                    &found.design.object(param).kind,
+                    ObjKind::Param { value: Some(value), .. } if value == &Const::int(bits, 32, true)
+                ),
+                "{scope}.{name}: {}",
+                found.render()
+            );
+        }
+        let sized = object(&found, &format!("{scope}.sized"));
+        assert_eq!(
+            found.design.r#type(found.design.object(sized).ty).width(),
+            Some(width)
+        );
+    }
+}
+
+#[test]
+fn constant_functions_use_the_effective_time_scale_of_their_module() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns/1ps;\n",
+        "module fine;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  localparam T = ticks(0);\n",
+        "endmodule\n",
+        "`timescale 1us/1ns\n",
+        "module coarse;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  if (1) begin : blk\n",
+        "    localparam T = ticks(0);\n",
+        "  end\n",
+        "endmodule\n",
+        "module precise;\n",
+        "  timeunit 10ns/1ns;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  localparam T = ticks(0);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (name, ticks) in [("fine.T", 1000), ("coarse.blk.T", 1), ("precise.T", 100)] {
+        assert!(
+            matches!(
+                &found.design.object(object(&found, name)).kind,
+                ObjKind::Param { value: Some(value), .. } if value == &Const::int(ticks, 32, true)
+            ),
+            "{name}: {}",
+            found.render()
+        );
+    }
+}
+
+/// What a constant call, the function or its body gets wrong is reported
+/// where it stands, and the design is not complete (IEEE 1364-2005
+/// §10.3.5; IEEE 1800 §13.4).
+#[test]
+fn an_invalid_constant_function_call_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam a = timed(3);\n",
+        "  localparam b = missing(1);\n",
+        "  localparam c = timed(1, 2);\n",
+        "  localparam d = timed;\n",
+        "  localparam e = hier(1);\n",
+        "  localparam f = u.timed(1);\n",
+        "  localparam g = reads(1);\n",
+        "  reg [7:0] r;\n",
+        "  function [7:0] reads;\n",
+        "    input [7:0] x;\n",
+        "    begin reads = r + x; end\n",
+        "  endfunction\n",
+        "  function [7:0] timed;\n",
+        "    input [7:0] x;\n",
+        "    begin #1 timed = x; end\n",
+        "  endfunction\n",
+        "  function [7:0] hier;\n",
+        "    input [7:0] x;\n",
+        "    begin hier = top.r; end\n",
+        "  endfunction\n",
+        "  leaf u();\n",
+        "endmodule\n",
+        "module leaf; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(
+            &errors,
+            "top.sv:3:18: `missing` does not name a function declared in this scope"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(&errors, "top.sv:4:18: `timed` takes at most 1 argument"),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:5:18: `timed` names a function: call it with parentheses"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:16:11: a timing control in a constant function"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:20:18: a constant function shall not read a hierarchical name"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:7:18: a call through a hierarchical name (`u`) in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:12:19: `r` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"
+        ),
+        "{}",
+        found.render()
+    );
+    assert_eq!(errors.len(), 7, "{}", found.render());
+    assert!(!found.design.is_complete());
+    for parameter in ["a", "b", "c", "d", "e", "f", "g"] {
+        assert!(
+            matches!(
+                &found
+                    .design
+                    .object(object(&found, &format!("top.{parameter}")))
+                    .kind,
+                ObjKind::Param { value: None, .. }
+            ),
+            "`{parameter}` takes no value from a call that failed"
+        );
+    }
+}
+
+/// A function no constant expression called is reported as unread, and one
+/// a constant expression called is not: its body was read as it ran.
+#[test]
+fn a_function_is_read_where_a_constant_expression_calls_it() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam a = used(from_argument(1));\n",
+        "  function int used(input int v);\n",
+        "    return inc(inc(v));\n",
+        "  endfunction\n",
+        "  function int inc(input int v);\n",
+        "    return v + 1;\n",
+        "  endfunction\n",
+        "  function int from_argument(input int v);\n",
+        "    return v + 1;\n",
+        "  endfunction\n",
+        "  function int unused(input int v);\n",
+        "    return v - 1;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:12:3: a function declaration ({}) is not elaborated yet",
+            Section::TasksFunctions.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::TasksFunctions]
+    );
+    assert!(matches!(
+        &found.design.object(object(&found, "top.a")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(4, 32, true)
+    ));
+}
+
+#[test]
+fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
+    let read = |language: Language, text: &str| {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        )
+    };
+    let module = concat!(
+        "{} module leaf(input a, output y);\n",
+        "  assign y = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(a, y);\n",
+        "endmodule\n",
+    );
+    let primitive = concat!(
+        "{} primitive leaf(output y, input a);\n",
+        "  table\n",
+        "    0 : 0 ;\n",
+        "    1 : 1 ;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(y, a);\n",
+        "endmodule\n",
+    );
+    let interface = concat!(
+        "{} interface leaf(input logic a);\n",
+        "  logic y;\n",
+        "  assign y = ~a;\n",
+        "endinterface\n",
+        "module top;\n",
+        "  logic a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let program = concat!(
+        "{} program leaf(input a);\n",
+        "  initial $display(\"%m\");\n",
+        "endprogram\n",
+        "module top;\n",
+        "  wire a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let both = [Language::Verilog2005, Language::SystemVerilog];
+    let reports = |found: &Elaborated| {
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.section,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (text, kind, languages) in [
+        (module, DefKind::Module, &both[..]),
+        (primitive, DefKind::Udp, &both[..]),
+        (interface, DefKind::Interface, &both[1..]),
+        (program, DefKind::Program, &both[1..]),
+    ] {
+        for &language in languages {
+            let attributed = read(language, &text.replace("{}", "(* keep *) "));
+            let design = &attributed.design;
+            let definition = design.def(design.instance(instance(&attributed, "top.u")).def);
+            assert_eq!(
+                (definition.name.as_str(), definition.kind),
+                ("leaf", kind),
+                "{kind:?} in {language:?}:\n{}",
+                attributed.render()
+            );
+            let bare = read(language, &text.replace("{}", ""));
+            assert_eq!(
+                reports(&attributed),
+                reports(&bare),
+                "{kind:?} in {language:?}"
+            );
+        }
+    }
+    for language in both {
+        let found = read(
+            language,
+            &module.replace("{}", "(* keep *) (* full_case *) "),
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(names(&found, "top.u"), ["a", "y"]);
+    }
+}
+
+/// A reader of text, in either language.
+type Reader = fn(&str) -> Elaborated;
+
+/// The text of each statement of an instance's first process: those of its
+/// block, or the statement that is the process on its own.
+fn statements(found: &Elaborated, path: &str) -> Vec<String> {
+    let (_, body) = procedural(found, path, 0);
+    let stmts: Vec<StmtId> = match &stmt(found, body).kind {
+        StmtKind::Block { stmts, .. } => stmts.to_vec(),
+        _ => vec![body],
+    };
+    stmts.iter().map(|id| found.design.stmt_text(*id)).collect()
+}
+
+#[test]
+fn an_attribute_instance_after_an_operator_is_dropped_and_its_operand_kept() {
+    // `b + (* k *) c`, `! (* k *) b` and `b ? (* k *) c : d`: the three
+    // positions `expression` admits an attribute instance in. Both
+    // references read all three. The design is the one the same text
+    // without the instances elaborates to.
+    let attributed = concat!(
+        "module top;\n",
+        "  reg b, c, d;\n",
+        "  reg [3:0] r;\n",
+        "  initial begin\n",
+        "    r = b + (* k *) c;\n",
+        "    r = ! (* k *) b;\n",
+        "    r = b ? (* k *) c : d;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let bare = attributed.replace("(* k *) ", "");
+    for read in [plain, systemverilog] {
+        let found = read(attributed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("an initial block");
+        };
+        let sides: Vec<(ExprId, ExprId)> = stmts
+            .iter()
+            .filter_map(|id| match &stmt(&found, *id).kind {
+                StmtKind::Assign { lhs, rhs, .. } => Some((*lhs, *rhs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sides.len(), 3);
+        let Binary { op, lhs, rhs } = &expr(&found, sides[0].1).kind else {
+            panic!("a sum");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!([refers(&found, *lhs), refers(&found, *rhs)], ["b", "c"]);
+        let Unary { op, operand } = &expr(&found, sides[1].1).kind else {
+            panic!("a negation");
+        };
+        assert_eq!(*op, UnaryOp::LogicalNot);
+        assert_eq!(refers(&found, *operand), "b");
+        let Conditional {
+            cond,
+            then,
+            otherwise,
+        } = &expr(&found, sides[2].1).kind
+        else {
+            panic!("a conditional");
+        };
+        assert_eq!(
+            [
+                refers(&found, *cond),
+                refers(&found, *then),
+                refers(&found, *otherwise)
+            ],
+            ["b", "c", "d"]
+        );
+        assert_eq!(
+            statements(&found, "top"),
+            ["r = b + c;", "r = !b;", "r = b ? c : d;"]
+        );
+        assert_eq!(statements(&found, "top"), statements(&read(&bare), "top"));
+    }
+}
+
+#[test]
+fn an_attribute_instance_after_an_operator_is_dropped_in_a_constant_expression() {
+    // The same three positions in a parameter's value: both references
+    // evaluate them to 3, 1 and 3.
+    let attributed = concat!(
+        "module top;\n",
+        "  localparam [3:0] A = 1 + (* k *) 2;\n",
+        "  localparam [3:0] B = !(* k *) 1'b0;\n",
+        "  localparam [3:0] C = 1'b1 ? (* k *) 4'd3 : 4'd5;\n",
+        "endmodule\n",
+    );
+    let bare = attributed.replace("(* k *) ", "");
+    let values = |found: &Elaborated| -> Vec<u128> {
+        ["A", "B", "C"]
+            .map(|name| {
+                match &found
+                    .design
+                    .object(object(found, &format!("top.{name}")))
+                    .kind
+                {
+                    ObjKind::Param {
+                        value: Some(Const::Int { value, .. }),
+                        ..
+                    } => value.to_u128().unwrap(),
+                    kind => panic!("{kind:?}"),
+                }
+            })
+            .into()
+    };
+    for read in [plain, systemverilog] {
+        let found = read(attributed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(values(&found), [3, 1, 3]);
+        assert_eq!(values(&found), values(&read(&bare)));
+    }
+}
+
+#[test]
+fn an_attribute_instance_before_the_arguments_of_a_call_is_dropped() {
+    // `f (* k *) (b)`: the instance stands between the name and the
+    // argument list. A function call is reported as not elaborated yet
+    // under its own section, and the instance adds nothing to that report.
+    let call = |attribute: &str| {
+        format!(
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = f {attribute}(b);\n  function [3:0] f(input a); f = a; endfunction\nendmodule\n"
+        )
+    };
+    let report = |found: &Elaborated| {
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.section,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for read in [plain, systemverilog] {
+        let attributed = read(&call("(* k *) "));
+        let bare = read(&call(""));
+        assert_eq!(report(&attributed), report(&bare));
+        assert!(
+            attributed
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.section == Some(Section::TasksFunctions)),
+            "{}",
+            attributed.render()
+        );
+    }
+}
+
+#[test]
+fn an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_operand() {
+    // `concatenation` takes an `expression`, which admits an attribute
+    // instance only after an operator. Icarus Verilog 13.0 rejects each
+    // form and Verilator 5.054 accepts them. The instance is reported once
+    // where it stands, and every operand survives it.
+    const MESSAGE: &str = "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional";
+    for (form, kept) in [
+        (
+            "module top;\n  reg b, c;\n  reg [3:0] r;\n  initial r = {(* k *) b, c};\nendmodule\n",
+            "r = {b, c};",
+        ),
+        (
+            "module top;\n  reg b, c;\n  reg [3:0] r;\n  initial r = {(* k *) -b, c};\nendmodule\n",
+            "r = {-b, c};",
+        ),
+        (
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = {2{(* k *) b}};\nendmodule\n",
+            "r = {2{b}};",
+        ),
+        (
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = (* k *) b;\nendmodule\n",
+            "r = b;",
+        ),
+    ] {
+        let at = form.find("(* k *)").unwrap();
+        let line = form[..at].matches('\n').count() + 1;
+        let column = form[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+        for (read, file) in readers {
+            let found = read(form);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{line}:{column}: {MESSAGE}")],
+                "{file}:\n{}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{file}");
+            assert_eq!(statements(&found, "top"), [kept], "{file}");
+        }
+    }
+}
+
+#[test]
+fn an_attribute_instance_keeps_a_macromodule_a_macromodule() {
+    let text = concat!(
+        "{} {keyword} leaf;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "endmodule\n",
+    );
+    let read = |language: Language, text: &str| {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        )
+    };
+    let assert_leaf = |found: &Elaborated, kind: DefKind, context: &str| {
+        let design = &found.design;
+        let definition = design.def(design.instance(instance(found, "top.u")).def);
+        assert_eq!(
+            (definition.name.as_str(), definition.kind),
+            ("leaf", kind),
+            "{context}:\n{}",
+            found.render()
+        );
+    };
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (keyword, kind) in [
+            ("module", DefKind::Module),
+            ("macromodule", DefKind::Macromodule),
+        ] {
+            let context = format!("{keyword} in {language:?}");
+            let text = text.replace("{keyword}", keyword);
+            let attributed = read(language, &text.replace("{}", "(* keep *) "));
+            let bare = read(language, &text.replace("{}", ""));
+            assert_leaf(&attributed, kind, &context);
+            assert_leaf(&bare, kind, &context);
+            assert_eq!(lines(&attributed), lines(&bare), "{context}");
+        }
+    }
+}
+
+#[test]
+fn an_attributed_configuration_is_still_reported_where_it_stands() {
+    let text = "(* keep *) config cfg;\n  design work.top;\nendconfig\nmodule top; endmodule\n";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        let found = elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        );
+        assert_eq!(
+            lines(&found),
+            ["top.v:1:1: error: a configuration (IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5) is not elaborated yet".to_owned()],
+            "{language:?}"
+        );
+        assert_eq!(found.design.roots(), [instance(&found, "top")]);
+    }
+}
+
+// ---- a declaration that lists several ports ---------------------------------
+
+#[test]
+fn a_port_that_inherits_a_direction_inherits_the_whole_declaration() {
+    // The two languages give the second name of `input a, b` a different
+    // node; both read as ports of the same declaration.
+    let verilog = plain("module m(input a, b, output reg [3:0] c, d, output e);\nendmodule\n");
+    let sv = systemverilog(
+        "module m(input a, b, output logic [3:0] c, d, output var e);
+endmodule
+",
+    );
+    for (found, last) in [(&verilog, false), (&sv, true)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        let design = &found.design;
+        let shape = |path: &str| {
+            let port = design.object(object(found, path));
+            (
+                matches!(port.kind, ObjKind::Var),
+                design.r#type(port.ty).width(),
+                port.port,
+            )
+        };
+        for path in ["m.a", "m.b"] {
+            assert_eq!(
+                shape(path),
+                (false, Some(1), Some(Direction::Input)),
+                "{path}"
+            );
+        }
+        for path in ["m.c", "m.d"] {
+            assert_eq!(
+                shape(path),
+                (true, Some(4), Some(Direction::Output)),
+                "{path}"
+            );
+        }
+        assert_eq!(shape("m.e"), (last, Some(1), Some(Direction::Output)));
+    }
+}
+
+#[test]
+fn empty_non_ansi_header_slots_preserve_the_elaborated_wiring() {
+    let source = concat!(
+        "module leaf(,p,,q,); input p,q; endmodule\n",
+        "module top; wire a,b; leaf u(,a); leaf v(,b,,a,); endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (path, p, q) in [("top.u", "a", None), ("top.v", "b", Some("a"))] {
+            let child = found.design.instance(instance(&found, path));
+            let ports = &found.design.def(child.def).ports;
+            let expected = [("", None), ("p", Some(p)), ("", None), ("q", q), ("", None)];
+            assert_eq!(child.connections.len(), expected.len());
+            for (connection, (formal, actual)) in child.connections.iter().zip(expected) {
+                assert_eq!(ports[connection.port.unwrap() as usize].name, formal);
+                assert_eq!(
+                    connection.expr.map(|id| refers(&found, id)).as_deref(),
+                    actual
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_connections_and_multiplication_keep_their_port_slots() {
+    let found = systemverilog(concat!(
+        "module child(input a, b, c); endmodule\n",
+        "module top; wire x, y, z, a, b, c;\n",
+        "  child ordered(x, , z); child named(.a(x*y), .b(), .*); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let connections = |path| &found.design.instance(instance(&found, path)).connections;
+    let ordered = connections("top.ordered");
+    assert_eq!(ordered.len(), 3);
+    assert_eq!(refers(&found, ordered[0].expr.unwrap()), "x");
+    assert_eq!(ordered[1].expr, None);
+    assert_eq!(refers(&found, ordered[2].expr.unwrap()), "z");
+    let named = connections("top.named");
+    let Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        rhs,
+    } = expr(&found, named[0].expr.unwrap()).kind
+    else {
+        panic!("the named input must receive the product");
+    };
+    assert_eq!(
+        (refers(&found, lhs), refers(&found, rhs)),
+        ("x".into(), "y".into())
+    );
+    assert_eq!(named[1].expr, None);
+    assert_eq!(refers(&found, named[2].expr.unwrap()), "c");
+    let excess = plain("module s(input a); endmodule module m; s u(,); endmodule");
+    assert!(has(&problems(&excess, Severity::Error), "more connections"));
+}
+
+#[test]
+fn literal_values_and_sizing_survive_a_diagnostic_round_trip() {
+    let literals = [
+        "'1",
+        "1'b1",
+        "'0",
+        "'x",
+        "'z",
+        "8'O10",
+        "8'B10",
+        "129'd340282366920938463463374607431768211456",
+        "8'shff",
+        "64'sh8000000000000000",
+        "32'hffffffff",
+        "64'hffffffffffffffff",
+    ];
+    let read = |tokens: &[&str]| {
+        systemverilog(&format!(
+            "module m; wire [128:0] y; {} endmodule",
+            tokens
+                .iter()
+                .map(|text| format!("assign y = {text}; "))
+                .collect::<String>()
+        ))
+    };
+    let found = read(&literals);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let values: Vec<_> = assigns(&found, "m")
+        .into_iter()
+        .map(|(_, rhs)| rhs)
+        .collect();
+    assert_eq!(
+        expr(&found, values[0]).kind,
+        Const(Const::Fill(iapyx_value::Bit::One))
+    );
+    assert_eq!(integer(&found, values[1]), (1, "1".to_owned(), false));
+    assert_eq!(integer(&found, values[5]), (8, bits(8, 8), false));
+    assert_eq!(integer(&found, values[6]), (8, bits(8, 2), false));
+    assert_eq!(
+        integer(&found, values[7]),
+        (129, format!("1{}", "0".repeat(128)), false)
+    );
+    let texts: Vec<_> = values
+        .iter()
+        .map(|id| found.design.expr_text(*id))
+        .collect();
+    assert_eq!(
+        [&texts[0], &texts[2], &texts[3], &texts[4]],
+        ["'1", "'0", "'x", "'z"]
+    );
+    let again = read(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    for (before, (_, after)) in values.into_iter().zip(assigns(&again, "m")) {
+        assert_eq!(expr(&found, before).kind, expr(&again, after).kind);
+    }
+}
+
+#[test]
+fn literal_bounds_keep_their_value_and_dimension_order() {
+    use iapyx::design::Dim;
+    let found = systemverilog(concat!(
+        "module m; logic [4'd7:0] bus; int arr[4]; ",
+        "logic [4'shf:-4'd2] neg; logic ['1:0] fill; ",
+        "logic [64'sh7fff_ffff_ffff_ffff:64'sh8000_0000_0000_0000] full; endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("m.bus").width(), Some(8));
+    assert_eq!(ty("m.bus").packed, [Dim::new(7, 0)]);
+    assert_eq!(ty("m.arr").unpacked, [Dim::new(0, 3)]);
+    assert_eq!(ty("m.neg").packed, [Dim::new(-1, 14)]);
+    assert_eq!(ty("m.fill").packed, [Dim::new(1, 0)]);
+    assert_eq!(ty("m.full").packed[0].size(), 1u128 << 64);
+    assert_eq!(ty("m.full").width(), None);
+}
+
+#[test]
+fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
+    let found = plain(concat!(
+        "module m; reg a, b, clk, x, y; reg [7:0] bus, idx;\n",
+        "always @(a * b) y <= repeat (3) @(posedge clk) x;\n",
+        "wire w = bus[idx[0+:2]:0]; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let StmtKind::Event {
+        control,
+        body: Some(assign),
+    } = &stmt(&found, body).kind
+    else {
+        panic!("event control")
+    };
+    assert!(!control.implicit);
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(found.design.expr_text(control.items[0].expr), "a * b");
+    let StmtKind::Assign {
+        control: Some(iapyx::design::TimingControl::Event(event)),
+        ..
+    } = &stmt(&found, *assign).kind
+    else {
+        panic!("intra-assignment event")
+    };
+    let count = event.repeat.unwrap();
+    assert_eq!(integer(&found, count), (32, bits(32, 3), true));
+    assert_eq!(event.items.len(), 1);
+    assert_eq!(event.items[0].edge, Some(Edge::Posedge));
+    assert_eq!(refers(&found, event.items[0].expr), "clk");
+    assert!(stmt(&found, *assign).exprs().contains(&count));
+    assert_eq!(
+        found.design.stmt_text(*assign),
+        "y <= repeat (3) @(posedge clk) x;"
+    );
+    let rhs = assigns(&found, "m")[0].1;
+    let ExprKind::Select {
+        select: Select::Part { left, .. },
+        ..
+    } = expr(&found, rhs).kind
+    else {
+        panic!("outer part select")
+    };
+    assert!(matches!(
+        expr(&found, left).kind,
+        ExprKind::Select {
+            select: Select::Up { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn declaration_initialization_is_distinct_from_an_initial_block() {
+    let found = systemverilog("module m; int n = 7; initial n = 7; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (init_kind, init) = procedural(&found, "m", 0);
+    let (user_kind, user) = procedural(&found, "m", 1);
+    assert_eq!(init_kind, Construct::VariableInit);
+    assert_eq!(user_kind, Construct::Initial);
+    assert_eq!(found.design.stmt_text(init), "n = 7;");
+    assert_eq!(found.design.stmt_text(user), "n = 7;");
+}
+
+#[test]
+fn combined_time_declarations_and_resetall_restore_the_right_defaults() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns/1ps;\n",
+        "module unit_scope; endmodule\n",
+        "`timescale 1ms/1us\n",
+        "`default_nettype none\n",
+        "module local_scope; timeunit 10ns/1ps; endmodule\n",
+        "`resetall\n",
+        "module restored; assign w = 1; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let scale = |path| {
+        found
+            .design
+            .instance(instance(&found, path))
+            .time_scale
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(scale("unit_scope"), "1ns/1ps");
+    assert_eq!(scale("local_scope"), "10ns/1ps");
+    assert_eq!(scale("restored"), "1ns/1ps");
+    assert_eq!(
+        found.design.object(object(&found, "restored.w")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
+#[test]
+fn port_kind_uses_direction_and_explicit_kind() {
+    let found = systemverilog(concat!(
+        "`default_nettype tri\n",
+        "module m(input logic a, inout logic b, output logic c, input var logic d, ",
+        "output [3:0] e, output wire logic f, bit g, h); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, kind, dir) in [
+        ("m.a", ObjKind::Net(NetType::Tri), Direction::Input),
+        ("m.b", ObjKind::Net(NetType::Tri), Direction::Inout),
+        ("m.c", ObjKind::Var, Direction::Output),
+        ("m.d", ObjKind::Var, Direction::Input),
+        ("m.e", ObjKind::Net(NetType::Tri), Direction::Output),
+        ("m.f", ObjKind::Net(NetType::Wire), Direction::Output),
+        ("m.g", ObjKind::Var, Direction::Output),
+        ("m.h", ObjKind::Var, Direction::Output),
+    ] {
+        let port = found.design.object(object(&found, name));
+        assert_eq!((&port.kind, port.port), (&kind, Some(dir)), "{name}");
+    }
+    let found = systemverilog("module r(input logic first, ref logic a); s u(a); endmodule module s(ref logic b); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let declaration = object(&found, "r.a");
+    let port = found.design.object(declaration);
+    assert_eq!(port.port, Some(Direction::Ref));
+    assert_eq!(port.kind, ObjKind::Var);
+    assert_eq!(
+        found.design.variable_storage(object(&found, "r.u.b")),
+        Some(declaration)
+    );
+}
+
+#[test]
+fn an_ansi_output_initializer_lowers_to_a_variable_initialization() {
+    let found = plain("module m(output reg q = 1); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (kind, body) = procedural(&found, "m", 0);
+    assert_eq!(kind, Construct::VariableInit);
+    assert_eq!(found.design.stmt_text(body), "q = 1;");
+}
+
+#[test]
+fn a_single_pull_strength_is_kept() {
+    let found = plain("module m(inout a, inout b); pullup (strong1) u(a); pullup v(b); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let drives: Vec<_> = design
+        .processes_of(instance(&found, "m"))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Gate { drive, .. } => Some(drive.map(|d| (d.strength0, d.strength1))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drives,
+        [
+            Some((
+                iapyx::design::Strength::HighZ,
+                iapyx::design::Strength::Strong
+            )),
+            None
+        ]
+    );
+}
+
+#[test]
+fn a_non_ansi_port_alias_is_reported_and_the_design_is_incomplete() {
+    let found = plain("module c(.MY(a)); input a; endmodule");
+    assert!(!found.design.is_complete());
+    assert!(found.render().contains("MY"), "{}", found.render());
+}
+
+#[test]
+fn expression_text_reparses_to_the_same_expression() {
+    let found = plain("module m; real r; initial begin r = 1.0 / 2; r = -(-2); end endmodule");
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains("1.0 / 2"), "{text}");
+    assert!(!text.contains("--"), "{text}");
+    let again = plain(&format!("module m; real r; initial {text} endmodule"));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+}
+
+#[test]
+fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
+    let found = preprocessed(
+        &[(
+            "top.v",
+            "`timescale 1ns/1ps // timescale\nmodule top; endmodule\n",
+        )],
+        &["top.v"],
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn a_wide_plain_decimal_keeps_its_magnitude() {
+    let found = plain("module m; wire [63:0] y = 4294967296; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let value = found
+        .design
+        .processes_of(instance(&found, "m"))
+        .find_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
+            _ => None,
+        })
+        .expect("a continuous assignment");
+    assert_eq!(value, (34, bits(34, 1 << 32), true));
+}
+
+#[test]
+fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
+    let found = plain(concat!(
+        "module child(input logic a = 1'b1, output wire q); assign q = a; endmodule\n",
+        "module top; wire connected, openport;\n",
+        "  child u(1'b0, connected), v(, openport);\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert!(
+        found.render().contains("default value"),
+        "{}",
+        found.render()
+    );
+    for path in ["top.u", "top.v"] {
+        let drives_a =
+            found
+                .design
+                .processes_of(instance(&found, path))
+                .any(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous { assigns, .. } => assigns.iter().any(|assign| {
+                        found.design.expr_text(assign.lhs) == "a"
+                            && found.design.expr_text(assign.rhs) == "1'd1"
+                    }),
+                    _ => false,
+                });
+        assert!(!drives_a, "{path} drives its input with the default");
+    }
+}
+
+#[test]
+fn unsized_decimals_keep_a_clear_sign_bit_on_both_sides_of_the_boundary() {
+    let found =
+        plain("module m; wire [63:0] a = 2147483647, b = 2147483648, c = 4294967295; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let values: Vec<_> = found
+        .design
+        .processes_of(instance(&found, "m"))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (32, bits(32, (1 << 31) - 1), true),
+            (33, bits(33, 1 << 31), true),
+            (33, bits(33, (1 << 32) - 1), true),
+        ]
+    );
+}
+
+#[test]
+fn a_select_in_a_non_ansi_port_header_is_reported() {
+    for select in ["bus[1]", "bus[0]"] {
+        let found = plain(&format!(
+            "module child({select}); input [1:0] bus; endmodule\nmodule top; child u(1'b1); endmodule"
+        ));
+        assert!(!found.design.is_complete(), "{select}");
+        assert!(found.render().contains("select"), "{}", found.render());
+    }
+}
+
+#[test]
+fn an_escaped_reference_keeps_the_space_that_ends_it() {
+    let found = plain(
+        "module m; reg [1:0] \\a.b ; initial begin $display(\"%b\", \\a.b [1]); \\a.b [0] = 1; end endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains("\\a.b [1]"), "{text}");
+    let again = plain(&format!(
+        "module m; reg [1:0] \\a.b ; initial {text} endmodule"
+    ));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+}
+
+#[test]
+fn scope_arguments_to_system_tasks_are_reported_as_unread_names() {
+    let found = plain(concat!(
+        "module child; reg s; endmodule\n",
+        "module top; reg s;\n",
+        "  initial begin\n",
+        "    $dumpvars(0, top);\n",
+        "    $dumpvars(1, u);\n",
+        "    $dumpvars(0, u.s);\n",
+        "    $dumpvars(0, s);\n",
+        "  end\n",
+        "  child u();\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    for (diagnostic, (name, position)) in found.diagnostics.iter().zip([
+        ("top", "top.v:4:18"),
+        ("u", "top.v:5:18"),
+        ("u.s", "top.v:6:18"),
+    ]) {
+        assert_eq!(diagnostic.code, Code::Unsupported);
+        assert_eq!(diagnostic.section, Some(Section::Names));
+        let loc = diagnostic.loc.unwrap();
+        assert!(found.design.unread().contains(&loc));
+        assert_eq!(found.design.sources().text(loc), Some(name));
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+    }
+    let (_, block) = procedural(&found, "top", 0);
+    let calls = stmt(&found, block).children();
+    assert_eq!(found.design.stmt_text(calls[3]), "$dumpvars(0, s);");
+
+    let unknown = plain("module top; initial $dumpvars(0, missing); endmodule");
+    assert_eq!(unknown.diagnostics.len(), 1, "{}", unknown.render());
+    assert_eq!(unknown.diagnostics[0].code, Code::Undeclared);
+}
+
+#[test]
+fn disable_of_an_escaped_block_name_round_trips() {
+    let source = r"reg \x.y ; initial begin : \b.k \x.y = 1; disable \b.k ; end";
+    let found = plain(&format!("module m; {source} endmodule"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains(r"disable \b.k ;"), "{text}");
+
+    let again = plain(&format!(r"module m; reg \x.y ; initial {text} endmodule"));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    let (_, body) = procedural(&again, "m", 0);
+    let statements = stmt(&again, body).children();
+    assert_eq!(
+        stmt(&again, statements[1]).kind,
+        StmtKind::Disable {
+            name: r"\b.k".to_owned(),
+            target: Some(body),
+        }
+    );
+}
+
+#[test]
+fn vectored_and_scalared_net_modifiers_are_reported() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored [3:0] v1;\n",
+        "  wire scalared [3:0] v2;\n",
+        "  wire [3:0] plain_net;\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for (diagnostic, (keyword, position)) in found
+        .diagnostics
+        .iter()
+        .zip([("vectored", "top.v:2:8"), ("scalared", "top.v:3:8")])
+    {
+        assert_eq!(diagnostic.code, Code::Unsupported);
+        assert_eq!(diagnostic.section, Some(Section::Nets));
+        assert!(diagnostic.message.contains(keyword));
+        let loc = diagnostic.loc.unwrap();
+        assert!(found.design.unread().contains(&loc));
+        assert_eq!(found.design.sources().text(loc), Some(keyword));
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+    }
+    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
+}
+
+#[test]
+fn escaped_string_bytes_reach_integer_and_real_parameters() {
+    let found = systemverilog(
+        r#"module top;
+  localparam [15:0] P = "\377";
+  localparam real R = "\x80A";
+  localparam string S = "\377";
+  localparam [15:0] Q = S;
+  localparam string B = 8'hff;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("top.P", Const::int(255, 16, false)),
+        ("top.R", Const::Real(f64::from(0x8041))),
+        ("top.S", Const::Str(vec![255])),
+        ("top.Q", Const::int(255, 16, false)),
+        ("top.B", Const::Str(vec![255])),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{name}");
+    }
+}
+
+/// A string wider than the integer parameter it is given to keeps its low
+/// bytes: the bytes the width cannot hold are dropped at the left, a width
+/// that is not a multiple of eight keeps the low bits of the byte it cuts,
+/// and the parameter reads the bits with its own signing (IEEE 1364-2005
+/// §2.6.1; IEEE 1800-2017 §5.9). The bits are what Icarus Verilog 13.0
+/// and Verilator 5.050 print with `%h` for the same string literal in a
+/// parameter of the same width.
+#[test]
+fn a_string_keeps_its_low_bytes_in_an_integer_parameter() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "abcd";
+  localparam [7:0] B = S;
+  localparam [15:0] W = S;
+  localparam [11:0] N = "ab";
+  localparam [31:0] L = S;
+  localparam [63:0] X = S;
+  localparam byte Y = S;
+  localparam [0:0] Z = "ab";
+  localparam [23:0] T = S;
+  localparam [127:0] H = "abcdefghijklmnop";
+  localparam [129:0] V = "abcdefghijklmnopq";
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected, signed) in [
+        ("top.B", Vec4::from_u64(8, 0x64), false),
+        ("top.W", Vec4::from_u64(16, 0x6364), false),
+        ("top.N", Vec4::from_u64(12, 0x162), false),
+        ("top.L", Vec4::from_u128(32, 0x61626364), false),
+        ("top.X", Vec4::from_u128(64, 0x61626364), false),
+        ("top.Y", Vec4::from_u64(8, 0x64), true),
+        ("top.Z", Vec4::from_u64(1, 0), false),
+        ("top.T", Vec4::from_u64(24, 0x626364), false),
+        (
+            "top.H",
+            Vec4::from_u128(128, 0x6162636465666768696a6b6c6d6e6f70),
+            false,
+        ),
+        (
+            "top.V",
+            Vec4::from_value(130, &[0x6a6b6c6d6e6f7071, 0x6263646566676869, 0x1]),
+            false,
+        ),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(
+            value.as_ref(),
+            Some(&Const::Int {
+                value: expected,
+                signed
+            }),
+            "{name}"
+        );
+    }
+}
+
+/// A string literal given whole to `$bits` or `$clog2` is the unsigned
+/// constant it stands for, eight bits a character (IEEE 1364-2005 §2.6.1,
+/// §17.11; IEEE 1800-2017 §5.9, §20.6.2): `$bits` gives its width and
+/// `$clog2` the logarithm of its value.
+#[test]
+fn a_string_literal_given_to_bits_or_clog2_is_read_as_an_unsigned_constant() {
+    // The value of a parameter of `top`: `None` when elaboration left it
+    // unread.
+    let parameter = |found: &Elaborated, name: &str| {
+        let ObjKind::Param { value, .. } = &found
+            .design
+            .object(object(found, &format!("top.{name}")))
+            .kind
+        else {
+            panic!("top.{name} is not a parameter");
+        };
+        value.clone()
+    };
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits(\"A\"), C = $clog2(\"A\");\n",
+        "  localparam WIDE = $bits(\"AB\"), LOG = $clog2(\"AB\");\n",
+        "  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15)\n",
+        "    begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("W", 8), ("C", 7), ("WIDE", 16), ("LOG", 15)] {
+        assert_eq!(
+            parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+
+    let found = plain("module top; localparam C = $clog2(\"AB\"); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter(&found, "C"), Some(Const::int(15, 32, true)));
+}
+
+/// A lone token that is not a string literal, such as `null`, given to a
+/// constant system function is reported, not left unread without a word.
+#[test]
+fn a_lone_keyword_token_given_to_bits_is_reported() {
+    let found = systemverilog("module top; localparam N = $bits(null); endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:1:28: a lone token in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 \
+          clause 11) is not elaborated yet"
+        ]
+    );
+}
+
+/// The value of a parameter of `top`: `None` when elaboration left it
+/// unread.
+fn top_parameter(found: &Elaborated, name: &str) -> Option<Const> {
+    let ObjKind::Param { value, .. } = &found
+        .design
+        .object(object(found, &format!("top.{name}")))
+        .kind
+    else {
+        panic!("top.{name} is not a parameter");
+    };
+    value.clone()
+}
+
+#[test]
+fn bit_vector_queries_preserve_their_result_width_and_inspect_all_bits() {
+    let found = systemverilog(
+        r#"module leaf; endmodule
+module top;
+  localparam [129:0] V = {1'b1, 125'b0, 4'bxz01};
+  localparam N = $countones(V), CHAR = $countones(("A")), BYTE = $countones("A");
+  localparam ONE = $onehot(V), ONE_X = $onehot(4'b0xz1);
+  localparam NONE = $onehot(4'b0xxz), ZERO_OK = $onehot0(4'b0xxz);
+  localparam MANY = $onehot0(V), XZ = $isunknown(V), KNOWN = $isunknown(-1);
+  if ($onehot(N)) begin : selected leaf child(); end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["N", "CHAR", "BYTE"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(2, 32, true)),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("ONE", 0),
+        ("ONE_X", 1),
+        ("NONE", 0),
+        ("ZERO_OK", 1),
+        ("MANY", 0),
+        ("XZ", 1),
+        ("KNOWN", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 1, false)),
+            "{name}"
+        );
+    }
+    instance(&found, "top.selected.child");
+}
+
+#[test]
+fn bit_vector_queries_require_systemverilog() {
+    for (name, expected, width, signed) in [
+        ("$countones", 2, 32, true),
+        ("$onehot", 0, 1, false),
+        ("$onehot0", 0, 1, false),
+        ("$isunknown", 0, 1, false),
+    ] {
+        let text = format!("module top; localparam Q = {name}(3); endmodule");
+        let verilog = plain(&text);
+        let [diagnostic] = verilog.diagnostics.as_slice() else {
+            panic!("{name}: {}", verilog.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter);
+        assert!(diagnostic.message.contains("requires SystemVerilog"));
+        assert_eq!(
+            verilog.design.sources().text(diagnostic.loc.unwrap()),
+            Some(name)
+        );
+
+        let sv = systemverilog(&text);
+        assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+        assert_eq!(
+            top_parameter(&sv, "Q"),
+            Some(Const::int(expected, width, signed)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bit_vector_queries_report_invalid_calls_at_the_source() {
+    for (call, at, reason) in [
+        ("$countones(0.5)", "0.5", "requires a bit-stream expression"),
+        ("$countones(int)", "int", "requires a bit-stream expression"),
+        ("$isunknown()", "$isunknown()", "takes one argument"),
+        ("$onehot(1, 2)", "$onehot(1, 2)", "takes one argument"),
+        ("$onehot0(,1)", "$onehot0(,1)", "takes one argument"),
+        ("$onehot0(1,)", "$onehot0(1,)", "takes one argument"),
+        (
+            "$countones.foo(3)",
+            "$countones.foo",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countones[0](3)",
+            "$countones[0]",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countones(3) with (item == 1)",
+            "with (item == 1)",
+            "does not accept a `with` clause",
+        ),
+    ] {
+        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render());
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(at)
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam int A[2] = '{1, 2};
+  localparam N = $countones(A);
+endmodule"#,
+    );
+    let unsupported: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(unsupported, ["A"]);
+}
+
+/// `$countbits` counts the bits of a value that have one of the values its
+/// control bits name, `'0`, `'1`, `'x` and `'z`; a control bit written
+/// wider is read by its least significant bit (IEEE 1800-2017 §20.9).
+#[test]
+fn countbits_counts_the_bits_its_control_bits_name() {
+    let found = systemverilog(
+        r#"module leaf #(parameter [129:0] V = 0);
+  localparam ONE = 1;
+  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z);
+  localparam KNOWN = $countbits(V, '0, '1), ALL = $countbits(V, '0, '1, 'x, 'z), TWICE = $countbits(V, '1, '1, '1);
+  localparam SIZED = $countbits(V, 1'b1), WIDE = $countbits(V, 32'd1), BY_NAME = $countbits(V, ONE);
+  localparam MIXED = $countbits(V, ONE - 1, 'x), UPPER = $countbits(V, 4'bxxx1), TEXT = $countbits("A", '1);
+endmodule
+module top;
+  leaf #({1'b1, 125'b0, 4'b1001}) ones();
+  leaf #({129'b0, 1'bx}) unknown();
+  leaf #({129'b0, 1'bz}) high_impedance();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let parameter = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        _ => panic!("{path} is not a parameter"),
+    };
+    for (instance, expected) in [
+        // Three ones, 127 zeros and no unknown bit.
+        ("ones", [3, 127, 0, 0, 130, 130, 3, 3, 3, 3, 127, 3, 2]),
+        // One `x`, 129 zeros and no one.
+        ("unknown", [0, 129, 1, 0, 129, 130, 0, 0, 0, 0, 130, 0, 2]),
+        // One `z`, 129 zeros and no one.
+        (
+            "high_impedance",
+            [0, 129, 0, 1, 129, 130, 0, 0, 0, 0, 129, 0, 2],
+        ),
+    ] {
+        for (name, value) in [
+            "N", "O", "X", "Z", "KNOWN", "ALL", "TWICE", "SIZED", "WIDE", "BY_NAME", "MIXED",
+            "UPPER", "TEXT",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                parameter(&format!("top.{instance}.{name}")),
+                Some(Const::int(value, 32, true)),
+                "top.{instance}.{name}"
+            );
+        }
+    }
+}
+
+/// The result of `$countbits` is an `int`: 32 bits, signed (IEEE 1800-2017
+/// §20.9), read where a constant is: a range bound, a generate condition
+/// and an instance's local parameter under an override and a defparam.
+#[test]
+fn countbits_is_an_int_read_in_a_range_a_condition_and_an_override() {
+    let found = systemverilog(
+        r#"module leaf #(parameter [7:0] V = 0);
+  localparam N = $countbits(V, '1, 'x);
+  if ($countbits(V, 'z)) begin : unknown initial $display("%m"); end
+endmodule
+module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam N = $countbits(U, '1), WIDE = $countbits({U, U}, '0, 'x);
+  wire [$countbits(U, '1)-1:0] w;
+  wire [$countbits(U, '1, 'x)-1:0] x;
+  if ($countbits(U, 'x, 'z) == 2) begin : two_unknown leaf u(); end
+  leaf a();
+  leaf #({7'b0, 1'bz}) z();
+  defparam a.V = {8{1'b1}};
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [("N", 3), ("WIDE", 8)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 32, true)),
+            "top.{name}"
+        );
+    }
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.w").packed, [Dim::new(2, 0)]);
+    assert_eq!(ty("top.x").packed, [Dim::new(3, 0)]);
+    instance(&found, "top.two_unknown.u");
+    let leaf = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        _ => panic!("{path} is not a parameter"),
+    };
+    assert_eq!(leaf("top.a.N"), Some(Const::int(8, 32, true)), "eight ones");
+    assert!(found.design.find("top.a.unknown").is_none());
+    assert_eq!(
+        leaf("top.z.N"),
+        Some(Const::int(0, 32, true)),
+        "a `z` is neither a one nor an `x`"
+    );
+    assert!(found.design.find("top.a.unknown").is_none());
+    assert!(matches!(
+        found.design.find("top.z.unknown"),
+        Some(Found::Scope(_))
+    ));
+}
+
+/// `$countbits` is a system function of IEEE 1800 (§20.9), and its
+/// arguments that are not a bit-stream value or a control bit are an error
+/// of the design at the argument.
+#[test]
+fn countbits_requires_systemverilog() {
+    let text = "module top; localparam Q = $countbits(3, 1'b1); endmodule";
+    let verilog = plain(text);
+    let [diagnostic] = verilog.diagnostics.as_slice() else {
+        panic!("{}", verilog.render());
+    };
+    assert_eq!(diagnostic.code, Code::Parameter);
+    assert!(diagnostic.message.contains("requires SystemVerilog"));
+    assert_eq!(
+        verilog.design.sources().text(diagnostic.loc.unwrap()),
+        Some("$countbits")
+    );
+
+    let sv = systemverilog(text);
+    assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+    assert_eq!(top_parameter(&sv, "Q"), Some(Const::int(2, 32, true)));
+}
+
+#[test]
+fn countbits_reports_invalid_calls_at_the_source() {
+    for (call, at, reason) in [
+        (
+            "$countbits(3)",
+            "$countbits(3)",
+            "takes a value and one or more control bits",
+        ),
+        (
+            "$countbits()",
+            "$countbits()",
+            "takes a value and one or more control bits",
+        ),
+        (
+            "$countbits(3, '1,)",
+            "$countbits(3, '1,)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(, '1)",
+            "$countbits(, '1)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(3, , '1)",
+            "$countbits(3, , '1)",
+            "takes no empty argument",
+        ),
+        (
+            "$countbits(0.5, '1)",
+            "0.5",
+            "requires a bit-stream expression",
+        ),
+        (
+            "$countbits(int, '1)",
+            "int",
+            "requires a bit-stream expression",
+        ),
+        (
+            "$countbits(null, '1)",
+            "null",
+            "requires a bit-stream expression",
+        ),
+        ("$countbits(3, 0.5)", "0.5", "requires a control bit"),
+        ("$countbits(3, int)", "int", "requires a control bit"),
+        ("$countbits(3, null)", "null", "requires a control bit"),
+        (
+            "$countbits.member(3, '1)",
+            "$countbits.member",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countbits[0](3, '1)",
+            "$countbits[0]",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countbits(3, '1) with (item == 1)",
+            "with (item == 1)",
+            "does not accept a `with` clause",
+        ),
+    ] {
+        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render());
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(at),
+            "{call}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam int A[2] = '{1, 2};
+  localparam N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
+endmodule"#,
+    );
+    let unsupported: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            assert_eq!(
+                diagnostic.section,
+                Some(Section::Typing),
+                "{}",
+                found.render()
+            );
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(unsupported, ["A", ".mode('1)"]);
+}
+
+/// A constant function reads `$countbits` with the arguments of the call
+/// (IEEE 1800-2017 §13.4, §20.9), and reports a call of it without a
+/// control bit where the call stands.
+#[test]
+fn countbits_runs_inside_a_constant_function() {
+    let found = systemverilog(
+        r#"module top;
+  localparam [7:0] V = 8'b1111_1000;
+  function automatic int matching(input [7:0] v, input bit level);
+    return $countbits(v, level, 'x);
+  endfunction
+  localparam ONES = matching(V, 1'b1), ZEROS = matching(V, 1'b0);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "ONES"), Some(Const::int(5, 32, true)));
+    assert_eq!(
+        top_parameter(&found, "ZEROS"),
+        Some(Const::int(3, 32, true))
+    );
+
+    let found = systemverilog(
+        r#"module top;
+  function automatic int bad(input [7:0] v);
+    return $countbits(v);
+  endfunction
+  localparam B = bad(8'd5);
+endmodule"#,
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert!(
+        diagnostic
+            .message
+            .contains("`$countbits` takes a value and one or more control bits"),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("$countbits(v)")
+    );
+}
+
+/// A string literal control of `$countbits` reads by its low bit, with or
+/// without parentheses, directly and in a constant function, and the name
+/// is case-sensitive (IEEE 1800-2017 §5.6.3, §5.9, §20.9).
+#[test]
+fn countbits_reads_a_string_control_both_ways_and_matches_its_name_as_written() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int bare(input [3:0] v);
+    return $countbits(v, "A");
+  endfunction
+  function automatic int wrapped(input [3:0] v);
+    return $countbits(v, ("A"));
+  endfunction
+  localparam A = $countbits(4'b1011, "A"), B = $countbits(4'b1011, ("A"));
+  localparam C = bare(4'b1011), D = wrapped(4'b1011);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["A", "B", "C", "D"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(3, 32, true)),
+            "top.{name}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  function automatic int upper(input [7:0] v);
+    return $COUNTBITS(v, '1);
+  endfunction
+  localparam U = upper(8'h42);
+endmodule"#,
+    );
+    assert!(!found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// An unpacked operand of a bit-vector query is a form elaboration has yet
+/// to read, reported as such at the operand for each of the five queries
+/// alike, directly and in a constant function, and not as an error of the
+/// design.
+#[test]
+fn bit_vector_queries_report_an_unpacked_operand_as_unread_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(A, '1)", "countbits"),
+        ("$countones(A)", "countones"),
+        ("$onehot(A)", "onehot"),
+        ("$onehot0(A)", "onehot0"),
+        ("$isunknown(A)", "isunknown"),
+    ] {
+        for source in [
+            format!(
+                "module top;\n  localparam int A[2] = '{{1, 2}};\n  localparam N = {call};\nendmodule"
+            ),
+            format!(
+                "module top;\n  localparam int A[2] = '{{1, 2}};\n  function automatic int f(input int x);\n    return {call};\n  endfunction\n  localparam N = f(0);\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Unsupported,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                Some(Section::Typing),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!(
+                    "`${name}` of an unpacked value (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+                ),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("A"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// An unpacked array containing reals or strings cannot be a fixed-size
+/// bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9). Both evaluators report
+/// the error at the operand, including for arrays nested in other arrays.
+#[test]
+fn bit_vector_queries_report_invalid_array_operands_at_the_operand_both_ways() {
+    for declaration in [
+        "localparam real A[2] = '{1.5, 3.0};",
+        r#"localparam string A[2] = '{"a", "bc"};"#,
+        "localparam real A[2][2] = '{'{1.5, 3.0}, '{4.0, 5.0}};",
+        r#"localparam string A[2][2] = '{'{"a", "b"}, '{"c", "d"}};"#,
+    ] {
+        for (call, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
+        ] {
+            for source in [
+                format!("module top;\n  {declaration}\n  localparam N = {call};\nendmodule"),
+                format!(
+                    "module top;\n  {declaration}\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+                ),
+            ] {
+                let found = systemverilog(&source);
+                let [diagnostic] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(
+                    diagnostic.code,
+                    Code::Parameter,
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(diagnostic.section, None, "{source}: {}", found.render());
+                assert_eq!(
+                    diagnostic.message,
+                    format!("`${name}` requires a bit-stream expression"),
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    found.design.sources().text(diagnostic.loc.unwrap()),
+                    Some("A"),
+                    "{source}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
+/// A real operand of a bit-vector query is an error of the design at the
+/// operand: the operand shall be of a bit-stream type, and `real` is not
+/// one (IEEE 1800-2017 §20.9, §6.24.3). Elaboration and the evaluator of a
+/// constant function report each query the same. Icarus Verilog 13.0 refuses
+/// the call, and Verilator 5.054 converts the real and warns.
+#[test]
+fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(1.5, '1)", "countbits"),
+        ("$countones(1.5)", "countones"),
+        ("$onehot(1.5)", "onehot"),
+        ("$onehot0(1.5)", "onehot0"),
+        ("$isunknown(1.5)", "isunknown"),
+    ] {
+        for source in [
+            format!("module top;\n  localparam N = {call};\nendmodule"),
+            format!(
+                "module top;\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Parameter,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                None,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!("`${name}` requires a bit-stream expression"),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("1.5"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
+/// constant system function is matched as written, in every family, inside a
+/// constant function and directly in a constant expression, and a name in
+/// another case or with extra dollar signs is rejected at the call, where
+/// the statement runs, where it does not, and where only the return type of
+/// the call is read.
+#[test]
+fn constant_system_functions_match_the_name_as_written() {
+    for (call, written, meant) in [
+        ("$COUNTONES(v)", "$COUNTONES", "$countones"),
+        ("$BITS(v)", "$BITS", "$bits"),
+        ("$CLOG2(8)", "$CLOG2", "$clog2"),
+        ("$SIZE(v)", "$SIZE", "$size"),
+        ("$RTOI(1.2)", "$RTOI", "$rtoi"),
+        ("$SIGNED(v)", "$SIGNED", "$signed"),
+        ("$LN(1)", "$LN", "$ln"),
+        ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$bits(1)", "$$bits", "$bits"),
+        ("$$signed(8)", "$$signed", "$signed"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [7:0] V = 8'h42;\n  function automatic int f(input [7:0] v);\n    return {call};\n  endfunction\n  localparam P = f(V);\nendmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render())
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(
+            diagnostic.message,
+            format!("`{written}` is not a system function; did you mean `{meant}`?"),
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(call),
+            "{call}"
+        );
+
+        // The same words where the statement is not run, and where only the
+        // return type is read: a call checks every statement of each body it
+        // references for its names, including inside a type query.
+        let expected = format!("`{written}` is not a system function; did you mean `{meant}`?");
+        for body in [call.to_owned(), format!("$bits({call})")] {
+            for (statement, expression) in [
+                (format!("if (0) return {body}; return 0;"), "f(V)"),
+                (format!("return {body};"), "1 ? 42 : f(V)"),
+                (format!("return {body};"), "0 ? f(V) : 42"),
+                (format!("if (0) return {body}; return 0;"), "1 ? 42 : f(V)"),
+            ] {
+                let found = systemverilog(&format!(
+                    "module top;
+                       localparam [7:0] V = 8'h42;
+                       function automatic int f(input [7:0] v); {statement} endfunction
+                       localparam P = {expression};
+                     endmodule"
+                ));
+                assert!(
+                    problems(&found, Severity::Error)
+                        .iter()
+                        .any(|error| error.contains(&expected)),
+                    "{statement}, {expression}: {}",
+                    found.render()
+                );
+            }
+        }
+
+        // Directly in a constant expression the operand is the module's `V`.
+        let direct = call.replace("(v)", "(V)");
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [7:0] V = 8'h42;\n  localparam P = {direct};\nendmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{direct}: {}", found.render())
+        };
+        assert_eq!(diagnostic.severity, Severity::Error, "{direct}");
+        assert!(
+            diagnostic.message.contains(&format!("`{written}`")),
+            "{direct}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(direct.as_str()),
+            "{direct}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam [7:0] V = 8'h42;
+  function automatic int q_countones(input [7:0] v);
+    return $countones(v);
+  endfunction
+  function automatic int q_bits(input [7:0] v);
+    return $bits(v);
+  endfunction
+  function automatic int q_clog2();
+    return $clog2(8);
+  endfunction
+  function automatic int q_size(input [7:0] v);
+    return $size(v);
+  endfunction
+  function automatic int q_rtoi();
+    return $rtoi(1.2);
+  endfunction
+  function automatic int q_signed(input [7:0] v);
+    return $signed(v);
+  endfunction
+  function automatic int q_ln();
+    return $ln(1);
+  endfunction
+  localparam A = q_countones(V), B = q_bits(V), C = q_clog2(), D = q_size(V), E = q_rtoi(), F = q_signed(V), G = q_ln();
+  localparam H = $countones(V), I = $bits(V), J = $clog2(8);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [
+        ("A", 2),
+        ("B", 8),
+        ("C", 3),
+        ("D", 8),
+        ("E", 1),
+        ("F", 66),
+        ("G", 0),
+        ("H", 2),
+        ("I", 8),
+        ("J", 3),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 32, true)),
+            "top.{name}"
+        );
+    }
+}
+
+/// A parameter of the string type given to a bit-vector query is an error of
+/// the design at the operand: the operand shall be a fixed-size bit-stream
+/// type, which `string` is not (IEEE 1800-2017 §20.9, §11.4.14). Elaboration
+/// and the evaluator of a constant function report each query the same, and
+/// neither reports it as a construct not read yet. A string literal is the
+/// unsigned constant it stands for (IEEE 1800-2017 §5.9) and is still read.
+#[test]
+fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(S, '1)", "countbits"),
+        ("$countones(S)", "countones"),
+        ("$onehot(S)", "onehot"),
+        ("$onehot0(S)", "onehot0"),
+        ("$isunknown(S)", "isunknown"),
+    ] {
+        let expected = format!(
+            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+        );
+        for source in [
+            format!("module top;\n  localparam string S = \"ab\";\n  localparam N = {call};\nendmodule"),
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{call}: {}", found.render());
+            assert_eq!(diagnostic.section, None, "{call}: {}", found.render());
+            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("S"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+
+    for source in [
+        "module top;\n  localparam N = $countones(\"ab\");\nendmodule",
+        "module top;\n  function automatic int f();\n    return $countones(\"ab\");\n  endfunction\n  localparam N = f();\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(top_parameter(&found, "N"), Some(Const::int(6, 32, true)));
+    }
+}
+
+/// A bit-vector query of a parameter of the string type in a process
+/// expression reports its operand, as the constant evaluators do, instead of
+/// elaborating silently: in a continuous assignment and in the initializer
+/// of a declaration, for a name in parentheses and for a variable of the
+/// string type too. An integral operand, a string literal and a character of
+/// a string are still read (IEEE 1800-2017 §20.9, §5.9, §6.16).
+#[test]
+fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_process_expression() {
+    for (call, name) in [
+        ("$countbits(S, '1)", "countbits"),
+        ("$countones(S)", "countones"),
+        ("$onehot(S)", "onehot"),
+        ("$onehot0(S)", "onehot0"),
+        ("$isunknown(S)", "isunknown"),
+    ] {
+        let expected = format!(
+            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+        );
+        for source in [
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = {call};\nendmodule"
+            ),
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  int y = {call};\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Parameter,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                None,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("S"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+    for source in [
+        "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = $countones((S));\nendmodule",
+        "module top;\n  string S = \"ab\";\n  logic y;\n  assign y = $countones(S);\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
+        assert_eq!(
+            diagnostic.message,
+            "`$countones` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string",
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("S"),
+            "{}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n  localparam [7:0] P = 8'hA5;\n",
+        "  parameter T = \"ab\";\n",
+        "  logic y, z, w, v, u;\n",
+        "  assign y = $countones(P), z = $countones(\"ab\"), w = $countbits(P, '1),\n",
+        "         v = $isunknown(S[0]), u = $countones(T);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// The callee of a doubled-dollar call is a name with a further dollar
+/// sign, not the built-in: a process expression reads only the first sigil
+/// as the system prefix, so the string operand is not diagnosed as a
+/// bit-vector query operand, while the ordinary spelling still is.
+#[test]
+fn a_doubled_dollar_system_name_is_not_a_bit_vector_query_in_a_process_expression() {
+    for name in ["countbits", "countones", "onehot", "onehot0", "isunknown"] {
+        let args = if name == "countbits" { "S, '1" } else { "S" };
+        for (before, after) in [
+            (
+                "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = ",
+                ";\nendmodule",
+            ),
+            (
+                "module top;\n  localparam string S = \"ab\";\n  int y = ",
+                ";\nendmodule",
+            ),
+        ] {
+            let doubled = format!("{before}$${name}({args}){after}");
+            let found = systemverilog(&doubled);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("bit-stream operand")),
+                "$${name}: {}",
+                found.render()
+            );
+            // The control: the single-dollar spelling is still reported.
+            let single = format!("{before}${name}({args}){after}");
+            let found = systemverilog(&single);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("bit-stream operand")),
+                "${name}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// A parameter of the string type as an operand of a concatenation is a
+/// form both references read as its characters. The elaborator's own
+/// evaluator has yet to read it: a parameter initializer that writes it is
+/// reported as not elaborated yet at the operand, and not as an error of
+/// the design. In a constant function it is read as a string (IEEE 1800-2017
+/// §6.16): a function that returns it from one declared `int` is an error
+/// at the expression, and one that stores it in a string reads its
+/// characters.
+#[test]
+fn a_string_operand_of_a_concatenation_is_unread_in_an_initializer_and_read_in_a_constant_function()
+{
+    for source in [
+        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S};\nendmodule",
+        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S, 8'h41};\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            diagnostic.message,
+            "a string operand in a concatenation (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("S"),
+            "{}",
+            found.render()
+        );
+    }
+
+    // A string literal is the unsigned constant it stands for, and is read.
+    let found = systemverilog("module top; localparam [15:0] T = {\"ab\"}; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "T"),
+        Some(Const::int(0x6162, 16, false))
+    );
+
+    // In a constant function the concatenation is a string, which a
+    // function declared `int` cannot return.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {S};\n  endfunction\n  localparam N = f();\nendmodule",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
+    assert_eq!(
+        diagnostic.message,
+        "`{S}` is a value of type `string`, and the target has type `int`",
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("{S}"),
+        "{}",
+        found.render()
+    );
+
+    // Stored in a string, it reads as its characters.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    string t;\n    t = {S, \"c\"};\n    return t.len() * 10 + t.getc(2);\n  endfunction\n  localparam N = f();\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "N"),
+        Some(Const::int(3 * 10 + 99, 32, true))
+    );
+}
+
+/// A string literal of zero characters given to `$bits` or `$clog2` is the
+/// one NUL character, eight bits of zero (IEEE 1364-2005 §2.6.1; IEEE
+/// 1800-2017 §5.9): `$bits` gives 8 and `$clog2` 0, as both references
+/// give them, so a generate condition does not read 0. Where the literal
+/// is a string, it stays a string of zero bytes.
+#[test]
+fn an_empty_string_literal_given_to_bits_or_clog2_is_one_nul_character() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits(\"\"), C = $clog2(\"\");\n",
+        "  if (W == 8 && C == 0) begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "W"),
+        Some(Const::int(8, 32, true)),
+        "top.W"
+    );
+    assert_eq!(
+        top_parameter(&found, "C"),
+        Some(Const::int(0, 32, true)),
+        "top.C"
+    );
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+
+    let found = systemverilog("module top; localparam string S = \"\"; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "S"), Some(Const::Str(Vec::new())));
+}
+
+/// A string literal in parentheses is read by `$bits` and `$clog2` as the
+/// literal alone is: the unsigned constant it stands for, eight bits a
+/// character (IEEE 1364-2005 §2.6.1, §17.11; IEEE 1800-2017 §5.9, §20.6.2).
+#[test]
+fn a_string_literal_in_parentheses_given_to_bits_or_clog2_is_read_as_an_unsigned_constant() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits((\"A\")), C = $clog2((\"A\"));\n",
+        "  localparam WIDE = $bits(((\"AB\"))), LOG = $clog2(((\"AB\")));\n",
+        "  localparam EMPTY = $bits((\"\")), EMPTY_LOG = $clog2((\"\"));\n",
+        "  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15 && EMPTY == 8 && EMPTY_LOG == 0)\n",
+        "    begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("W", 8),
+        ("C", 7),
+        ("WIDE", 16),
+        ("LOG", 15),
+        ("EMPTY", 8),
+        ("EMPTY_LOG", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+}
+
+/// A parameter of the string type given to `$bits` or `$clog2` is not a
+/// string literal and is reported, as before: Icarus Verilog 13.0 reads 8
+/// bits for an empty one where Verilator reads 0, and reads `$clog2` of a
+/// `string` where Verilator refuses it, so elaboration stands with
+/// neither.
+#[test]
+fn a_string_parameter_given_to_bits_or_clog2_is_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter string S = \"AB\", T = \"\";\n",
+        "  localparam W = $bits(S), C = $clog2(S), EMPTY = $bits(T);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:24: `$bits` of an expression whose type is not known yet (IEEE 1364-2005 \
+             §5.4; IEEE 1800 clause 11) is not elaborated yet",
+            "top.sv:3:39: `$clog2` of a nonnumeric value (IEEE 1364-2005 §5.4; IEEE 1800 clause \
+             11) is not elaborated yet",
+            "top.sv:3:57: `$bits` of an expression whose type is not known yet (IEEE 1364-2005 \
+             §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ]
+    );
+}
+
+#[test]
+fn signing_alone_declares_one_bit_array_elements() {
+    use iapyx::design::{Dim, Type};
+
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter signed A[2] = '{2, 3};\n",
+        "  parameter unsigned B[2] = '{2, 3};\n",
+        "  if ($bits(A[0]) == 1 && A[1] < 0 && $bits(B[0]) == 1 && B[1] > 0)\n",
+        "    begin : matched leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, signed) in [("top.A", true), ("top.B", false)] {
+        let ty = found.design.object(object(&found, name)).ty;
+        assert_eq!(
+            found.design.r#type(ty),
+            &Type {
+                element: Element::Logic,
+                packed: Vec::new(),
+                unpacked: vec![Dim::new(0, 1)],
+                signed,
+            },
+            "{name}"
+        );
+    }
+    instance(&found, "top.matched.u");
+}
+
+#[test]
+fn a_type_parameter_in_a_generate_condition_reports_the_reference() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter type T = int;\n",
+        "  if (T) begin : yes end else begin : no leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:7: a type parameter cannot be used as a condition"]
+    );
+}
+
+#[test]
+fn assigning_an_array_with_too_few_dimensions_reports_the_initializer() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam int B[2][3] = A;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:28: incompatible unpacked array dimensions: expected an array, found an integer"]
+    );
+}
+
+/// A cast to a type parameter in the range of a declaration reads the type
+/// (IEEE 1800 §6.24.1): `T'(19)` is 4 bits wide for `T = bit [3:0]`, so the
+/// range `[T'(19):0]` is `[3:0]`.
+#[test]
+fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
+    use iapyx::design::Dim;
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter type T = bit [3:0];\n",
+        "  wire [T'(19):0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let w = design.object(object(&found, "top.w")).ty;
+    assert_eq!(
+        design.r#type(w).packed,
+        vec![Dim::new(3, 0)],
+        "$bits(w) is 4"
+    );
+}
+
+/// A size cast `N'(x)` gives the low `N` bits of `x` with the signedness
+/// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter,
+/// in a declaration range, in a generate condition, as an override and in
+/// a defparam. A real is rounded to the nearest integer, away from zero at
+/// a half (IEEE 1364-2005 §4.8.2), and that integer is signed, as the
+/// typing layer reads the same cast in
+/// `tests/typing_sv.rs::casts_convert_to_the_cast_type`; a string literal
+/// is the unsigned constant it stands for (IEEE 1364-2005 §2.6.1). The
+/// values are those Icarus Verilog 13.0 and Verilator 5.054 give, except for
+/// a real operand, which Icarus Verilog rejects.
+#[test]
+fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam W = 4;\n",
+        "  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);\n",
+        "  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A));\n",
+        "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
+        "  localparam TEXT = 16'(\"AB\"), TEXT_LOW = 8'(\"ABC\"), CONCAT = 4'({A[7:4], S[7:4]});\n",
+        "  localparam REAL = 8'(1.5), REAL_NEGATIVE = 8'(-1.9), HALF = 4'(0.5), NEGATIVE_HALF = 4'(-0.5);\n",
+        "  localparam real REAL_PARAMETER = -0.5;\n",
+        "  localparam FROM_REAL = 4'(REAL_PARAMETER), REAL_LESS = 4'(REAL_PARAMETER) < 0, REAL_HALF = 4'(REAL_PARAMETER) / 2;\n",
+        "  wire [4'(A)-1:0] w;\n",
+        "  inner #(4'(A)) u();\n",
+        "  inner #(.V(16'(\"AB\"))) named();\n",
+        "  inner d();\n",
+        "  defparam d.V = 8'(\"ABC\");\n",
+        "  if (4'(S) == -5 && 12'(A) == 171 && $bits(4'(A)) == 4) begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("NARROW", Const::int(0xB, 4, false)),
+        ("SIGNED_NARROW", Const::int(0xB, 4, true)),
+        ("WIDE", Const::int(0xAB, 12, false)),
+        ("SIGNED_WIDE", Const::int(0xFFB, 12, true)),
+        ("BY_NAME", Const::int(0xB, 4, false)),
+        ("PARENTHESIZED", Const::int(0xAB, 12, false)),
+        ("NESTED", Const::int(0xB, 4, false)),
+        ("MINUS", Const::int(0xD, 4, true)),
+        ("FILLED", Const::int(0xFF, 8, false)),
+        ("ZERO", Const::int(0, 4, false)),
+        ("TEXT", Const::int(0x4142, 16, false)),
+        ("TEXT_LOW", Const::int(0x43, 8, false)),
+        ("CONCAT", Const::int(0xF, 4, false)),
+        ("REAL", Const::int(2, 8, true)),
+        ("REAL_NEGATIVE", Const::int(0xFE, 8, true)),
+        ("HALF", Const::int(1, 4, true)),
+        ("NEGATIVE_HALF", Const::int(0xF, 4, true)),
+        ("FROM_REAL", Const::int(0xF, 4, true)),
+        ("REAL_LESS", Const::int(1, 1, false)),
+        ("REAL_HALF", Const::int(0, 32, true)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        top_parameter(&found, "UNKNOWN"),
+        Some(Const::Int {
+            value: Vec4::parse("xxx1").unwrap(),
+            signed: false,
+        })
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(10, 0)],
+        "`[4'(A)-1:0]` is `[10:0]`"
+    );
+    for (name, expected) in [
+        ("u.V", Const::int(0xB, 4, false)),
+        ("named.V", Const::int(0x4142, 16, false)),
+        ("d.V", Const::int(0x43, 8, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+/// The operand of a size cast is read as the right side of an assignment
+/// to the size is (IEEE 1364-2005 §5.5.2): a context-determined operation
+/// computes in at least that many bits, so widening keeps a carry, and a
+/// shift keeps the width of its left operand. The result takes the low
+/// bits, with the signedness of the whole operand. The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn a_size_cast_reads_its_operand_as_an_assignment_to_its_size() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);\n",
+        "  localparam CHOICE = 8'(1 ? 4'd15 + 1 : 4'd1);\n",
+        "  localparam TRUNCATED = 4'(4'd15 + 4'd1), KEPT = 4'(A + 0), SHIFT = 2'(A >> 4);\n",
+        "  localparam ARITHMETIC = 12'(S >>> 1), LOGICAL = 12'(S >> 1);\n",
+        "  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), WIDE_SUM = 12'(S - 4'sd8);\n",
+        "  localparam SIGNED_DIFFERENCE = 12'(4'sd8 - 4'sd5);\n",
+        "  localparam [15:0] OUTER = 4'(4'd15 + 4'd1);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SUM", Const::int(253, 8, false)),
+        ("CARRY", Const::int(16, 8, false)),
+        ("PRODUCT", Const::int(225, 8, false)),
+        ("CHOICE", Const::int(16, 8, false)),
+        ("TRUNCATED", Const::int(0, 4, false)),
+        ("KEPT", Const::int(0xB, 4, false)),
+        ("SHIFT", Const::int(2, 2, false)),
+        ("ARITHMETIC", Const::int(0xFFD, 12, true)),
+        ("LOGICAL", Const::int(0x7FD, 12, true)),
+        // `4'sd8` is -8 in four bits.
+        ("SIGNED_SUM", Const::int(0xD, 4, true)),
+        ("WIDE_SUM", Const::int(3, 12, true)),
+        ("SIGNED_DIFFERENCE", Const::int(0xFF3, 12, true)),
+        // The range around the cast does not reach into it.
+        ("OUTER", Const::int(0, 16, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+}
+
+/// The size of a size cast shall be a positive constant integer, and its
+/// operand an integral value (IEEE 1800 §6.24.1): Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse a size of zero, a negative one, an unknown one
+/// and a real, and an operand of another kind. Each is an error where it is
+/// written, and the operand of an invalid size is not read. A cast that is
+/// of neither kind, `const'(x)`, stays unread, and the apostrophe of a cast
+/// is of no Verilog-2005.
+#[test]
+fn size_casts_report_invalid_sizes_and_operands_at_the_source() {
+    const SIZE: &str =
+        "the size of a size cast shall be a positive constant integer (IEEE 1800 §6.24.1)";
+    const OPERAND: &str =
+        "the operand of a size cast shall be an integral value (IEEE 1800 §6.24.1)";
+    let source = |declarations: &str, initializer: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {initializer};\nendmodule\n")
+    };
+    let cast = "localparam [7:0] A = 8'hAB;";
+    for (declarations, initializer, column, message) in [
+        (cast, "0'(A)", 18, SIZE.to_owned()),
+        (cast, "(-4)'(A)", 18, SIZE.to_owned()),
+        (cast, "4'bx'(A)", 18, SIZE.to_owned()),
+        (cast, "(2.5)'(A)", 18, SIZE.to_owned()),
+        (
+            "localparam [7:0] A = 8'hAB; localparam real W = 4.0;",
+            "W'(A)",
+            18,
+            SIZE.to_owned(),
+        ),
+        (
+            "localparam [7:0] A = 8'hAB; localparam string S = \"AB\";",
+            "S'(A)",
+            18,
+            SIZE.to_owned(),
+        ),
+        (
+            "localparam string S = \"AB\";",
+            "8'(S)",
+            21,
+            format!("{OPERAND}, and this is a string"),
+        ),
+        (
+            "localparam int M[2] = '{1, 2};",
+            "16'(M)",
+            22,
+            format!("{OPERAND}, and this is an unpacked array"),
+        ),
+        (
+            "localparam type T = int;",
+            "4'(T)",
+            21,
+            format!("{OPERAND}, and this is a type"),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, initializer));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{initializer}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{initializer}");
+    }
+
+    // An invalid size is the one error: the operand is not read.
+    let found = systemverilog(&source(cast, "0'(NOPE)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:3:18: {SIZE}")]
+    );
+
+    let found = systemverilog(&source(cast, "(1 << 30)'(A)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: a size cast wider than 2^22 \
+          bits (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+
+    let found = systemverilog(&source(cast, "const'(A)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: this cast (IEEE 1364-2005 §5.4; \
+          IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+
+    let text = source(cast, "4'(A)");
+    let at = text.find("4'(").unwrap() + 1;
+    let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let verilog = plain(&text);
+    assert!(
+        problems(&verilog, Severity::Error)
+            .contains(&format!("top.v:3:{column}: expected `;`, found `'`")),
+        "{}",
+        verilog.render()
+    );
+}
+
+/// `$signed(x)` and `$unsigned(x)` give the bits of `x` at the width of
+/// `x`, read with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
+/// §11.7), in either language, in a parameter, in a declaration range, as
+/// an override and in a generate condition. In a sum or a comparison, an
+/// operand that is not signed makes the whole expression unsigned. The
+/// values are those Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn sign_functions_keep_the_bits_and_set_the_signedness() {
+    let text = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam SIGNED_A = $signed(A), UNSIGNED_S = $unsigned(S);\n",
+        "  localparam SIGNED_CAST = $signed(4'(A)), UNSIGNED_CAST = $unsigned(4'(S));\n",
+        "  localparam SIGNED_TEXT = $signed(\"AB\"), UNSIGNED_TEXT = $unsigned((\"A\"));\n",
+        "  localparam SIGNED_PAIR = $signed({A, A}), SIGNED_SELECT = $signed(A[3:0]);\n",
+        "  localparam [8:0] SUM = $signed(A) + $unsigned(S), CASTS = 4'(A) + 4'(S);\n",
+        "  localparam DIFFERENCE = $signed(S) - $unsigned(A);\n",
+        "  localparam SHIFTED = $signed(A) >>> 2, NEGATED = -$unsigned(S);\n",
+        "  localparam QUOTIENT = $unsigned(S) / 2, SIGNED_QUOTIENT = $signed(S) / 2;\n",
+        "  localparam COMPARE = $signed(S) < A, SIGNED_COMPARE = $signed(S) < $signed(A);\n",
+        "  wire [$unsigned(4'sd3)-1:0] w;\n",
+        "  inner #($signed(A)) u();\n",
+        "  if ($unsigned(S) == 251 && $signed(A) < 0 && $bits($unsigned(S)) == 8)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SIGNED_A", Const::int(0xAB, 8, true)),
+        ("UNSIGNED_S", Const::int(0xFB, 8, false)),
+        ("SIGNED_CAST", Const::int(0xB, 4, true)),
+        ("UNSIGNED_CAST", Const::int(0xB, 4, false)),
+        ("SIGNED_TEXT", Const::int(0x4142, 16, true)),
+        ("UNSIGNED_TEXT", Const::int(0x41, 8, false)),
+        ("SIGNED_PAIR", Const::int(0xABAB, 16, true)),
+        ("SIGNED_SELECT", Const::int(0xB, 4, true)),
+        ("SUM", Const::int(422, 9, false)),
+        ("CASTS", Const::int(22, 9, false)),
+        ("DIFFERENCE", Const::int(80, 8, false)),
+        ("SHIFTED", Const::int(0xEA, 8, true)),
+        ("NEGATED", Const::int(5, 8, false)),
+        // The unsized `2` makes each quotient 32 bits wide.
+        ("QUOTIENT", Const::int(125, 32, false)),
+        ("SIGNED_QUOTIENT", Const::int(0xFFFF_FFFE, 32, true)),
+        ("COMPARE", Const::int(0, 1, false)),
+        // -5 is not less than -85.
+        ("SIGNED_COMPARE", Const::int(0, 1, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(2, 0)]
+    );
+    assert_eq!(
+        top_parameter(&found, "u.V"),
+        Some(Const::int(0xAB, 8, true))
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam P = $signed(A), Q = $unsigned(S), R = $signed(A) >>> 2;\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    for (name, expected) in [
+        ("P", Const::int(0xAB, 8, true)),
+        ("Q", Const::int(0xFB, 8, false)),
+        ("R", Const::int(0xEA, 8, true)),
+    ] {
+        assert_eq!(top_parameter(&verilog, name), Some(expected), "{name}");
+    }
+}
+
+/// `$signed` and `$unsigned` take one integral argument, by a bare system
+/// identifier and with no `with` clause (IEEE 1364-2005 §5.5.2; IEEE
+/// 1800-2017 §11.7). Icarus Verilog 13.0 and Verilator 5.054 refuse a
+/// real, an unpacked array, a type and another number of arguments; each
+/// is an error at the argument or at the call.
+#[test]
+fn sign_functions_report_invalid_calls_at_the_source() {
+    let source = |declarations: &str, call: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
+    };
+    let constant = "localparam [7:0] A = 8'hAB;";
+    const INTEGRAL: &str = "`$signed` requires an integral argument";
+    for (declarations, call, column, message) in [
+        (
+            constant,
+            "$signed(1.5)",
+            26,
+            format!("{INTEGRAL}, and this is a real"),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$unsigned(R)",
+            28,
+            "`$unsigned` requires an integral argument, and this is a real".to_owned(),
+        ),
+        (
+            "localparam string S = \"A\";",
+            "$signed(S)",
+            26,
+            format!("{INTEGRAL}, and this is a string"),
+        ),
+        (
+            "localparam type T = int;",
+            "$unsigned(T)",
+            28,
+            "`$unsigned` requires an integral argument, and this is a type".to_owned(),
+        ),
+        (
+            "localparam int M[2] = '{1, 2};",
+            "$signed(M)",
+            26,
+            format!("{INTEGRAL}, and this is an unpacked array"),
+        ),
+        (constant, "$signed(int)", 26, INTEGRAL.to_owned()),
+        (
+            constant,
+            "$signed(A, A)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$unsigned()",
+            18,
+            "`$unsigned` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(A,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(,A)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(.x(A))",
+            26,
+            "`$signed` takes no named argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed.foo(A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            constant,
+            "$signed[0](A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(A) with (item == 1)",
+            29,
+            "`$signed` does not accept a `with` clause".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, call));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{call}");
+    }
+
+    let found = systemverilog(&source(constant, "$signed(null)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: a lone token in a constant \
+          expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+}
+
+/// A cast in a parameter override is read onto the parameter as the
+/// hierarchy pass evaluates it, and no expression is lowered for the
+/// override (IEEE 1800 §6.24.1), as for a data type or a constant function
+/// call: `#(.V(int'(8'hAB)))` gives 171, `#(.V(T'(19)))` 3 for `T = bit
+/// [3:0]`, and `#(4'(A))` the four bits of `A`. The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  parameter type T = bit [3:0];\n",
+        "  inner #(.V(int'(8'hAB))) a();\n",
+        "  inner #(.V(T'(19))) b();\n",
+        "  inner #(.V(4'(A) + 1)) c();\n",
+        "  inner #(4'(A)) d();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("a.V", Const::int(0xAB, 32, true)),
+        ("b.V", Const::int(3, 4, false)),
+        ("c.V", Const::int(12, 32, false)),
+        ("d.V", Const::int(0xB, 4, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+        let instance = &found
+            .design
+            .instance(instance(&found, &format!("top.{}", &name[..1])));
+        let [written] = instance.params.as_slice() else {
+            panic!("top.{name}: {}", found.render());
+        };
+        assert!(written.value.is_none(), "top.{name} lowers no expression");
+    }
+}
+
+/// An integral value becomes a real by its bits, an `x` or a `z` bit of it
+/// reading 0 and the others kept, wherever a constant expression makes it
+/// one: in a real operator, in a real conditional, and as the argument of
+/// a system function. Icarus Verilog 13.0 and Verilator 5.054 read it so.
+#[test]
+fn an_integral_value_becomes_a_real_by_its_known_bits() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam [7:0] U = 8'hx1, V = 8'hx;\n",
+        "  localparam real A = 8'hx1 + 0.5, B = 1.5 * U, C = U / 2.0, D = V - 0.25;\n",
+        "  localparam real E = 1 ? U : 2.0, F = 0 ? 2.0 : U, G = 8'h1x < 2.0;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A", 1.5),
+        ("B", 1.5),
+        ("C", 0.5),
+        ("D", -0.25),
+        ("E", 1.0),
+        ("F", 1.0),
+        ("G", 0.0),
+    ] {
+        let value = real_parameter(&found, name);
+        assert_eq!(value, expected, "top.{name}");
+    }
+}
+
+/// The real a parameter holds, for a test of the functions that give one.
+fn real_parameter(found: &Elaborated, name: &str) -> f64 {
+    match top_parameter(found, name) {
+        Some(Const::Real(value)) => value,
+        other => panic!("top.{name} is {other:?}, not a real"),
+    }
+}
+
+/// The real a parameter holds at a path of the design.
+fn real_at(found: &Elaborated, path: &str) -> f64 {
+    let Some(Found::Object(id)) = found.design.find(path) else {
+        panic!("{path} is not in the design");
+    };
+    match &found.design.object(id).kind {
+        ObjKind::Param { value, .. } => match value.as_ref() {
+            Some(Const::Real(value)) => *value,
+            other => panic!("{path} is {other:?}, not a real"),
+        },
+        _ => panic!("{path} is not a parameter"),
+    }
+}
+
+/// A real parameter reads an integral value with `x` or `z` bits by its
+/// known bits, each unknown bit 0 and the others kept, wherever its value
+/// is given: in a parameter initializer, from a literal, a name or a select
+/// of one, in an element of an array of reals, in an instance override, in
+/// a defparam value and in a generate block. A cast to `real` reads its
+/// operand the same way, and a string literal as the unsigned constant it
+/// stands for (IEEE 1364-2005 §2.6.1, §5.4.1; IEEE 1800 §6.24.1). Icarus
+/// Verilog 13.0 and Verilator 5.054 read each so.
+#[test]
+fn a_real_parameter_reads_an_integral_value_by_its_known_bits() {
+    let found = systemverilog(
+        r#"module inner #(parameter real R = 1.5) (input logic [7:0] a);
+  localparam real L = R;
+  initial $display("%m R=%0d L=%0d", R, L);
+endmodule
+module top;
+  localparam [15:0] P = 16'hAB;
+  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = P[11:4], E = 8'hA5, F = 8'shFE, G = "AB";
+  localparam real U [0:2] = '{8'hx1, 2.5, 8'hzz};
+  localparam real M = U[0], N = U[1], O = U[2];
+  localparam I = real'(8'hx1), J = real'(8'shFE), K = real'("AB"), Q = real'(3.5);
+  inner u0();
+  inner u1();
+  inner #(.R(8'hx7)) u2();
+  defparam u0.R = 8'hx3;
+  if (A == 0.0 && C == 9.0 && D == 10.0 && M == 1.0) begin : taken
+    localparam real T = 8'hx5;
+    initial $display("%m T=%0d", T);
+  end else begin : skipped
+    initial $display("%m");
+  end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A", 0.0),
+        ("B", 0.0),
+        ("C", 9.0),
+        ("D", 10.0),
+        ("E", 165.0),
+        ("F", -2.0),
+        ("G", 16706.0),
+        ("M", 1.0),
+        ("N", 2.5),
+        ("O", 0.0),
+        ("I", 1.0),
+        ("J", -2.0),
+        ("K", 16706.0),
+        ("Q", 3.5),
+        ("u0.R", 3.0),
+        ("u0.L", 3.0),
+        ("u1.R", 1.5),
+        ("u2.R", 7.0),
+        ("u2.L", 7.0),
+        ("taken.T", 5.0),
+    ] {
+        let value = real_at(&found, &format!("top.{name}"));
+        assert_eq!(value, expected, "top.{name}");
+    }
+    assert!(
+        found.design.find("top.skipped").is_none(),
+        "the condition is true: {}",
+        found.render()
+    );
+    // The same initializer in Verilog-2005.
+    let found = plain(concat!(
+        "module top;\n",
+        "  parameter real R = 8'hx1;\n",
+        "  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = R;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("A", 0.0), ("B", 0.0), ("C", 9.0), ("D", 1.0)] {
+        assert_eq!(
+            real_at(&found, &format!("top.{name}")),
+            expected,
+            "top.{name}"
+        );
+    }
+}
+
+/// A string's entire unsigned magnitude is rounded to a real once, as
+/// Icarus Verilog 13.0 reads it, in a parameter initializer and a cast.
+#[test]
+fn a_wide_string_is_rounded_once_when_read_as_a_real() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "L8g5ubbb";
+  localparam real R = S;
+  localparam T = real'(S);
+  localparam real L = "L8g5ubbb";
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let expected = f64::from_bits(0x43d3_0e19_cd5d_5899);
+    for name in ["R", "T", "L"] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
+/// A cast to `real` of an operand that is no number is an error at the
+/// operand, as Verilator 5.054 refuses it.
+#[test]
+fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real A [0:1] = '{1.5, 2.5};\n",
+        "  localparam R = real'(A);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:24: the operand of a cast to `real` shall be an integral \
+          value, a real or a string (IEEE 1800 §6.24.1), and this is an unpacked array"
+        ]
+    );
+}
+
+/// The mathematical functions give a real of their arguments (IEEE
+/// 1364-2005 §17.11; IEEE 1800-2017 §20.8), in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, in either language. An integral argument becomes a real
+/// by its value, an `x` or a `z` bit of it reading 0, and a string literal
+/// is the unsigned constant it stands for (§2.6.1). The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn mathematical_functions_give_a_real_of_their_arguments() {
+    let text = concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  parameter N = 10;\n",
+        "  localparam real LN = $ln(N), LOG = $log10(1000.0), EXP = $exp(1.0), SQRT = $sqrt(144.0);\n",
+        "  localparam real POW = $pow(2, 10), FLOOR = $floor(2.7), CEIL = $ceil(2.3), HYPOT = $hypot(3, 4);\n",
+        "  localparam real SIN = $sin(2), COS = $cos(2), TAN = $tan(0.5), ATAN2 = $atan2(1, 1);\n",
+        "  localparam real ASIN = $asin(0.5), ACOS = $acos(0.5), ATAN = $atan(2);\n",
+        "  localparam real SINH = $sinh(1), COSH = $cosh(1), TANH = $tanh(1);\n",
+        "  localparam real ASINH = $asinh(1), ACOSH = $acosh(2), ATANH = $atanh(0.5);\n",
+        "  localparam real SIGNED = $ln(-8'sd1), UNKNOWN = $ln(8'hx1), TEXT = $ln(\"A\"), NESTED = $sqrt($pow(3, 2));\n",
+        "  localparam int BITS = $clog2($rtoi($pow(2, 10)));\n",
+        "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
+        "  inner #($rtoi($pow(2, 4))) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $rtoi($sqrt(256.0));\n",
+        "  if ($ceil(2.3) == 3.0 && $floor(2.7) == 2.0) begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("LN", 10f64.ln()),
+        ("LOG", 3.0),
+        ("EXP", std::f64::consts::E),
+        ("SQRT", 12.0),
+        ("POW", 1024.0),
+        ("FLOOR", 2.0),
+        ("CEIL", 3.0),
+        ("HYPOT", 5.0),
+        ("SIN", 2f64.sin()),
+        ("COS", 2f64.cos()),
+        ("TAN", 0.5f64.tan()),
+        ("ATAN2", std::f64::consts::FRAC_PI_4),
+        ("ASIN", 0.5f64.asin()),
+        ("ACOS", 0.5f64.acos()),
+        ("ATAN", 2f64.atan()),
+        ("SINH", 1f64.sinh()),
+        ("COSH", 1f64.cosh()),
+        ("TANH", 1f64.tanh()),
+        ("ASINH", 1f64.asinh()),
+        ("ACOSH", 2f64.acosh()),
+        ("ATANH", 0.5f64.atanh()),
+        // The logarithm of -1 is not a number; of `8'hx1`, which reads 1,
+        // it is 0.
+        ("SIGNED", f64::NAN),
+        ("UNKNOWN", 0.0),
+        ("TEXT", 65f64.ln()),
+        ("NESTED", 3.0),
+    ] {
+        let value = real_parameter(&found, name);
+        let same = if expected.is_nan() {
+            value.is_nan()
+        } else {
+            (value - expected).abs() <= 1e-9 * expected.abs().max(1.0)
+        };
+        assert!(same, "top.{name} is {value}, not {expected}");
+    }
+    assert_eq!(
+        top_parameter(&found, "BITS"),
+        Some(Const::int(10, 32, true))
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(7, 0)]
+    );
+    for name in ["u.V", "d.V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(16, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same functions, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam real P = $pow(2, 3) + $floor(1.5) + $ceil(1.5) + $sqrt(9) + $exp(0);\n",
+        "  localparam real Q = $ln(10) + $log10(10) + $hypot(3, 4) + $sin(0) + $cos(0) + $tan(0);\n",
+        "  localparam real R = $asin(0) + $acos(1) + $atan(0) + $atan2(0, 1);\n",
+        "  localparam real S = $sinh(0) + $cosh(0) + $tanh(0) + $asinh(0) + $acosh(1) + $atanh(0);\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    for (name, expected) in [("P", 15.0), ("Q", 7.0 + 10f64.ln()), ("R", 0.0), ("S", 1.0)] {
+        let value = real_parameter(&verilog, name);
+        assert!(
+            (value - expected).abs() <= 1e-9,
+            "{name} is {value}, not {expected}"
+        );
+    }
+}
+
+/// `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
+/// integer and a real, and between a real and the bits of it (IEEE
+/// 1364-2005 §17.4; IEEE 1800-2017 §20.4), in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, in either language. An `x` or a `z` bit of an integral
+/// argument reads 0 where it becomes a real, as the references read it.
+/// `$itor` of a real rounds it to the nearest integer first, and `$rtoi`
+/// of a real truncates it toward zero and keeps the low 32 bits, as Icarus
+/// Verilog 13.0 reads them. The other values are those Icarus Verilog 13.0
+/// and Verilator 5.054 give.
+#[test]
+fn conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression() {
+    let text = concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hFF;\n",
+        "  localparam signed [7:0] S = -8'sd1;\n",
+        "  localparam real R = -2.5;\n",
+        "  localparam real I = $itor(3), IS = $itor(S), IA = $itor(A), IX = $itor(8'hx1), IR = $itor(R), IT = $itor(\"A\");\n",
+        "  localparam integer T = $rtoi(2.7), TN = $rtoi(-2.7), TR = $rtoi(R), TX = $rtoi($ln(-1));\n",
+        "  localparam integer TW = $rtoi(1.5e18), TI = $rtoi(64'd8589934593), TT = $rtoi(\"A\");\n",
+        "  localparam integer TK = $rtoi(8'hx1), TA = $rtoi(A), TS = $rtoi(S), TB = $rtoi(\"\\377\");\n",
+        "  localparam [63:0] B = $realtobits(1.5), BN = $realtobits(R), BI = $realtobits(A), BX = $realtobits(8'hx);\n",
+        "  localparam [31:0] BL = $realtobits(1.5);\n",
+        "  localparam real D = $bitstoreal(64'hC000400000000000), DB = $bitstoreal(B), DA = $bitstoreal(A);\n",
+        "  localparam real DX = $bitstoreal(64'hxxxx000000000000), INF = $bitstoreal(64'h7FF0000000000000);\n",
+        "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
+        "  inner #($rtoi($pow(2, 4))) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $rtoi($sqrt(256.0));\n",
+        "  if ($itor(3) == 3.0 && $rtoi(2.7) == 2 && $bitstoreal($realtobits(R)) == R)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("I", 3.0),
+        ("IS", -1.0),
+        ("IA", 255.0),
+        // The unknown bit reads 0 and the known one is kept.
+        ("IX", 1.0),
+        ("IR", -3.0),
+        ("IT", 65.0),
+        ("D", -2.03125),
+        ("DB", 1.5),
+        ("DA", f64::from_bits(255)),
+        ("DX", f64::NAN),
+        ("INF", f64::INFINITY),
+    ] {
+        let value = real_parameter(&found, name);
+        let same = if expected.is_nan() {
+            value.is_nan()
+        } else {
+            value == expected
+        };
+        assert!(same, "top.{name} is {value}, not {expected}");
+    }
+    for (name, expected) in [
+        ("T", Const::int(2, 32, true)),
+        ("TN", Const::int(-2i64 as u64, 32, true)),
+        ("TR", Const::int(-2i64 as u64, 32, true)),
+        // 1.5e18 keeps its low 32 bits, and the wide literal its low ones.
+        ("TW", Const::int(0x7b16_0000, 32, true)),
+        ("TI", Const::int(1, 32, true)),
+        ("TT", Const::int(65, 32, true)),
+        ("TK", Const::int(1, 32, true)),
+        ("TA", Const::int(255, 32, true)),
+        ("TS", Const::int(u32::MAX as u64, 32, true)),
+        ("TB", Const::int(255, 32, true)),
+        ("B", Const::int(0x3FF8_0000_0000_0000, 64, false)),
+        ("BN", Const::int(0xC004_0000_0000_0000, 64, false)),
+        ("BI", Const::int(0x406F_E000_0000_0000, 64, false)),
+        ("BX", Const::int(0, 64, false)),
+        ("BL", Const::int(0, 32, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        top_parameter(&found, "TX"),
+        Some(Const::Int {
+            value: Vec4::parse(&"x".repeat(32)).unwrap(),
+            signed: true,
+        })
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(7, 0)]
+    );
+    for name in ["u.V", "d.V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(16, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same functions, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam real I = $itor(5), D = $bitstoreal(64'h4014000000000000);\n",
+        "  localparam integer T = $rtoi(-7.5);\n",
+        "  localparam [63:0] B = $realtobits(5.0);\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    assert_eq!(real_parameter(&verilog, "I"), 5.0);
+    assert_eq!(real_parameter(&verilog, "D"), 5.0);
+    assert_eq!(
+        top_parameter(&verilog, "T"),
+        Some(Const::int(-7i64 as u64, 32, true))
+    );
+    assert_eq!(
+        top_parameter(&verilog, "B"),
+        Some(Const::int(0x4014_0000_0000_0000, 64, false))
+    );
+}
+
+/// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
+/// and `$unpacked_dimensions` give a dimension of the declared type of
+/// their argument (IEEE 1800-2017 §20.7): the unpacked dimensions first
+/// and the packed ones after, an integer type's implicit bit range
+/// included, and dimension 1 the outermost. A name is read by its declared
+/// type, a data type or a type parameter by its own, and another integral
+/// expression by its width. They are read in a parameter initializer, a
+/// declaration range, a generate condition, an instance override and a
+/// defparam value, and `$bits` reads a data type too. The values are those
+/// Verilator 5.054 gives.
+#[test]
+fn array_queries_give_the_dimensions_of_a_constant() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 1); endmodule\n",
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  parameter type T = logic [3:0];\n",
+        "  localparam [7:0] D = 8'h12;\n",
+        "  localparam [0:7] U = 8'h12;\n",
+        "  localparam signed [3:-4] S = 9'h1AB;\n",
+        "  localparam int N = 5;\n",
+        "  localparam integer G = 5;\n",
+        "  localparam bit B = 1;\n",
+        "  localparam int A[0:3] = '{1, 2, 3, 4};\n",
+        "  localparam int AA[1:2][3:4] = '{'{1, 2}, '{3, 4}};\n",
+        "  localparam SZ = $size(D), LF = $left(D), RT = $right(D), HI = $high(D), LO = $low(D), INC = $increment(D);\n",
+        "  localparam DIM = $dimensions(D), UD = $unpacked_dimensions(D);\n",
+        "  localparam SZU = $size(U), LFU = $left(U), RTU = $right(U), HIU = $high(U), LOU = $low(U), INCU = $increment(U);\n",
+        "  localparam SZS = $size(S), LFS = $left(S), RTS = $right(S), HIS = $high(S), LOS = $low(S);\n",
+        "  localparam SZN = $size(N), LFN = $left(N), DIMN = $dimensions(N), SZG = $size(G), LFG = $left(G);\n",
+        "  localparam SZW = $size(W), LFW = $left(W);\n",
+        "  localparam SZB = $size(B), LFB = $left(B);\n",
+        "  localparam SZA = $size(A), LFA = $left(A), RTA = $right(A), HIA = $high(A), LOA = $low(A), INCA = $increment(A);\n",
+        "  localparam DIMA = $dimensions(A), UDA = $unpacked_dimensions(A), SZA2 = $size(A, 2), LFA2 = $left(A, 2);\n",
+        "  localparam SZAA = $size(AA), LFAA = $left(AA), SZAA2 = $size(AA, 2), LFAA2 = $left(AA, 2), RTAA2 = $right(AA, 2);\n",
+        "  localparam SZAA3 = $size(AA, 3), DIMAA = $dimensions(AA), UDAA = $unpacked_dimensions(AA);\n",
+        "  localparam SZT = $size(T), LFT = $left(T), RTT = $right(T), DIMT = $dimensions(T), UDT = $unpacked_dimensions(T);\n",
+        "  localparam SZI = $size(int), LFI = $left(int), DIMI = $dimensions(int), SZL = $size(logic [5:0]), LFL = $left(logic [5:0]);\n",
+        "  localparam SZE = $size(A[0]), LFE = $left(A[0]), SZA1 = $size(AA[1]), LFA1 = $left(AA[1]);\n",
+        "  localparam SZA13 = $size(AA[1][3]), LFA13 = $left(AA[1][3]);\n",
+        "  localparam SZR1 = $size(AA[1]), LFR1 = $left(AA[1]), SZP = $size(D[3:0]), LFP = $left(D[3:0]), SZB1 = $size(D[2]);\n",
+        "  localparam string TXT = \"ab\";\n",
+        "  localparam real RL = 2.5;\n",
+        "  localparam SZLT = $size(8'h12), LFLT = $left(8'h12), SZ3 = $size(3), LF3 = $left(3), SZST = $size(\"AB\");\n",
+        "  localparam SZSTR = $size(TXT), LFSTR = $left(TXT), DIMSTR = $dimensions(TXT), SZR = $size(RL);\n",
+        "  localparam SZEX = $size(D + 1), SZEX8 = $size(D + 8'd1);\n",
+        "  localparam SZD1 = $size(D, 1), LFD1 = $left(D, 1), HID1 = $high(D, 1), INC1 = $increment(D, 1);\n",
+        "  localparam BITSI = $bits(int), BITSL = $bits(logic [5:0]);\n",
+        "  wire [$size(D) - 1:0] w;\n",
+        "  wire [$left(A):$right(A)] wu;\n",
+        "  wire [$size(AA, 3) - 1:0] w3;\n",
+        "  inner #($size(D) + $left(D)) u();\n",
+        "  inner d();\n",
+        "  defparam d.V = $size(A, 2);\n",
+        "  if ($size(D) == 8 && $left(D) == 7 && $unpacked_dimensions(D) == 0)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SZ", 8),
+        ("LF", 7),
+        ("RT", 0),
+        ("HI", 7),
+        ("LO", 0),
+        ("INC", 1),
+        ("DIM", 1),
+        ("UD", 0),
+        ("SZU", 8),
+        ("LFU", 0),
+        ("RTU", 7),
+        ("HIU", 7),
+        ("LOU", 0),
+        ("INCU", -1),
+        ("SZS", 8),
+        ("LFS", 3),
+        ("RTS", -4),
+        ("HIS", 3),
+        ("LOS", -4),
+        ("SZN", 32),
+        ("LFN", 31),
+        ("DIMN", 1),
+        ("SZG", 32),
+        ("LFG", 31),
+        ("SZW", 32),
+        ("LFW", 31),
+        // A type with no dimension is one element.
+        ("SZB", 1),
+        ("LFB", 0),
+        ("SZA", 4),
+        ("LFA", 0),
+        ("RTA", 3),
+        ("HIA", 3),
+        ("LOA", 0),
+        ("INCA", -1),
+        ("DIMA", 2),
+        ("UDA", 1),
+        ("SZA2", 32),
+        ("LFA2", 31),
+        ("SZAA", 2),
+        ("LFAA", 1),
+        ("SZAA2", 2),
+        ("LFAA2", 3),
+        ("RTAA2", 4),
+        ("SZAA3", 32),
+        ("DIMAA", 3),
+        ("UDAA", 2),
+        ("SZT", 4),
+        ("LFT", 3),
+        ("RTT", 0),
+        ("DIMT", 1),
+        ("UDT", 0),
+        ("SZI", 32),
+        ("LFI", 31),
+        ("DIMI", 1),
+        ("SZL", 6),
+        ("LFL", 5),
+        ("SZE", 32),
+        ("LFE", 31),
+        ("SZA1", 2),
+        ("LFA1", 3),
+        ("SZA13", 32),
+        ("LFA13", 31),
+        ("SZR1", 2),
+        ("LFR1", 3),
+        ("SZP", 4),
+        ("LFP", 3),
+        ("SZB1", 1),
+        ("SZLT", 8),
+        ("LFLT", 7),
+        ("SZ3", 32),
+        ("LF3", 31),
+        ("SZST", 16),
+        // A string reads as the unsigned constant of its bytes.
+        ("SZSTR", 16),
+        ("LFSTR", 15),
+        ("DIMSTR", 1),
+        ("SZR", 1),
+        // The unsized `1` makes `D + 1` 32 bits wide.
+        ("SZEX", 32),
+        ("SZEX8", 8),
+        ("SZD1", 8),
+        ("LFD1", 7),
+        ("HID1", 7),
+        ("INC1", 1),
+        ("BITSI", 32),
+        ("BITSL", 6),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected as u64, 32, true)),
+            "top.{name}"
+        );
+    }
+    for (name, packed) in [
+        ("top.w", Dim::new(7, 0)),
+        ("top.wu", Dim::new(0, 3)),
+        ("top.w3", Dim::new(31, 0)),
+    ] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![packed],
+            "{name}"
+        );
+    }
+    for (name, expected) in [("u.V", 15), ("d.V", 32)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+/// The constant system functions take the arguments the standard gives
+/// them. Icarus Verilog 13.0 and Verilator 5.054 refuse another number of
+/// arguments and an argument of another kind: each is an error at the call
+/// or at the argument. A dimension shall be a positive constant within the
+/// type's dimensions (IEEE 1800-2017 §20.7), which Icarus Verilog 13.0
+/// cannot answer and Verilator 5.054 answers as it does dimension 1; each
+/// is an error where it is written. The array query functions are of IEEE
+/// 1800 alone, and in Verilog-2005 they are an error.
+#[test]
+fn the_constant_system_functions_report_invalid_calls_at_the_source() {
+    let source = |declarations: &str, call: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
+    };
+    const NUMBER: &str = "needs an integral or a real argument";
+    const DIMENSION: &str = "the dimension shall be a positive constant";
+    let vector = "localparam [7:0] D = 8'h12;";
+    let typed = "localparam type T = int;";
+    let array = "localparam int M[2] = '{1, 2};";
+    for (declarations, call, column, message) in [
+        ("", "$ln()", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(1, 2)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(,)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$ln(1,)", 18, "`$ln` takes one argument".to_owned()),
+        ("", "$pow(2)", 18, "`$pow` takes two arguments".to_owned()),
+        (
+            "",
+            "$pow(2, 3, 4)",
+            18,
+            "`$pow` takes two arguments".to_owned(),
+        ),
+        (
+            "",
+            "$pow(.x(2), .y(3))",
+            23,
+            "`$pow` takes no named argument".to_owned(),
+        ),
+        (
+            typed,
+            "$ln(int)",
+            22,
+            format!("`$ln` {NUMBER}, and this is a type"),
+        ),
+        (
+            typed,
+            "$ln(T)",
+            22,
+            format!("`$ln` {NUMBER}, and this is a type"),
+        ),
+        (
+            array,
+            "$sqrt(M)",
+            24,
+            format!("`$sqrt` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$bitstoreal(R)",
+            30,
+            "`$bitstoreal` needs an integral argument, and this is a real".to_owned(),
+        ),
+        (
+            typed,
+            "$bitstoreal(T)",
+            30,
+            "`$bitstoreal` needs an integral argument, and this is a type".to_owned(),
+        ),
+        (
+            typed,
+            "$itor(int)",
+            24,
+            format!("`$itor` {NUMBER}, and this is a type"),
+        ),
+        (
+            array,
+            "$itor(M)",
+            24,
+            format!("`$itor` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            array,
+            "$rtoi(M)",
+            24,
+            format!("`$rtoi` {NUMBER}, and this is an unpacked array"),
+        ),
+        (
+            typed,
+            "$realtobits(T)",
+            30,
+            format!("`$realtobits` {NUMBER}, and this is a type"),
+        ),
+        (
+            vector,
+            "$size()",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(D, 1, 2)",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(D,)",
+            18,
+            "`$size` takes one or two arguments".to_owned(),
+        ),
+        (
+            vector,
+            "$size(.v(D))",
+            24,
+            "`$size` takes no named argument".to_owned(),
+        ),
+        (vector, "$size(D, 0)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, -1)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, 4'bx)", 27, DIMENSION.to_owned()),
+        (vector, "$size(D, 2.0)", 27, DIMENSION.to_owned()),
+        (
+            vector,
+            "$left(D, 2)",
+            24,
+            "`$left` asks for dimension 2 of a value with 1 dimension".to_owned(),
+        ),
+        (
+            "localparam int A[0:1] = '{1, 2};",
+            "$right(A, 4)",
+            25,
+            "`$right` asks for dimension 4 of a value with 2 dimensions".to_owned(),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$size(R, 1)",
+            24,
+            "`$size` asks for dimension 1 of a value with no dimension".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, call));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{call}");
+    }
+
+    // The array query functions are of IEEE 1800 alone.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam [7:0] D = 8'h12;\n",
+        "  localparam S = $size(D), L = $left(D);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        [
+            "top.v:3:18: `$size` requires SystemVerilog",
+            "top.v:3:32: `$left` requires SystemVerilog",
+        ],
+        "{}",
+        verilog.render()
+    );
+}
+
+/// A signed operand wider than 128 bits keeps its sign where a constant
+/// expression makes it a real: `-1` at 128 and at 129 bits reads `-1.0`,
+/// as Icarus Verilog 13.0 reads it.
+#[test]
+fn a_wide_signed_operand_keeps_its_sign_as_a_real() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam signed [127:0] N = -1;\n",
+        "  localparam signed [128:0] W = -1;\n",
+        "  localparam signed [128:0] M = -(129'sd1 << 100);\n",
+        "  localparam signed [128:0] P = 129'sd1 << 100;\n",
+        "  localparam real A = $floor(N), B = $itor(W), C = $floor(W), D = $itor(M), E = $itor(P);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let two_100 = 2f64.powi(100);
+    for (name, expected) in [
+        ("A", -1.0),
+        ("B", -1.0),
+        ("C", -1.0),
+        ("D", -two_100),
+        ("E", two_100),
+    ] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
+/// The array queries read a string parameter by its bytes in an
+/// initializer and in a declaration range alike, and an array of strings
+/// counts its own unpacked dimensions once.
+#[test]
+fn array_queries_of_a_string_parameter_agree_across_contexts() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam string T[0:1] = '{\"ab\", \"cd\"};\n",
+        "  localparam int N = $size(S), U = $unpacked_dimensions(T);\n",
+        "  wire [$size(S) - 1:0] w;\n",
+        "  wire [$unpacked_dimensions(T):0] v;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "U"), Some(Const::int(1, 32, true)));
+    let packed = |name: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty)
+            .packed
+            .clone()
+    };
+    assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
+    assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+/// The declared bounds of a name survive its parentheses, and an element
+/// select of an unpacked array drops only the dimensions it consumes.
+#[test]
+fn array_queries_keep_declared_bounds_through_grouping_and_selects() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [0:7] A = 8'h12;\n",
+        "  localparam logic [0:7] U[0:1] = '{8'h12, 8'h34};\n",
+        "  localparam LA = $left(A), LP = $left((A)), LU = $left(U[0]), RU = $right(U[1]);\n",
+        "  localparam IP = $increment((A)), DU = $dimensions(U[0]), UU = $unpacked_dimensions(U[0]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("LA", 0),
+        ("LP", 0),
+        ("LU", 0),
+        ("RU", 7),
+        ("IP", -1),
+        ("DU", 1),
+        ("UU", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected as u64, 32, true)),
+            "top.{name}"
+        );
+    }
+}
+
+/// A system function call with a dimension number for a count, a `with`
+/// clause, a longer callee, a select on the callee or a trailing comma is
+/// rejected at the call.
+#[test]
+fn malformed_constant_system_function_calls_are_rejected() {
+    for (call, reason) in [
+        ("$dimensions(D, 1)", "takes one argument"),
+        ("$unpacked_dimensions(D, 1)", "takes one argument"),
+        ("$sqrt(4) with (1)", "does not accept a `with` clause"),
+        (
+            "$sqrt.extra(4)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$rtoi[0](3.9)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int,)", "$bits"),
+        ("$bits(int, 8'hff)", "takes one argument"),
+        ("$bits(8'hff, int)", "takes one argument"),
+        (
+            "$bits.extra(int)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$bits[0](int)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int) with (0)", "does not accept a `with` clause"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam [7:0] D = 8'h12; localparam Q = {call}; endmodule"
+        ));
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(reason)),
+            "{call}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A select of an array of strings reads the width of the string it
+/// selects, in a declaration range and in an initializer alike.
+#[test]
+fn array_query_of_a_selected_string_reads_that_string() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string T[0:1] = '{\"a\", \"abcd\"};\n",
+        "  localparam int N0 = $size(T[0]), N1 = $size(T[1]);\n",
+        "  wire [$size(T[1]) - 1:0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N0"), Some(Const::int(8, 32, true)));
+    assert_eq!(top_parameter(&found, "N1"), Some(Const::int(32, 32, true)));
+    let packed = found
+        .design
+        .r#type(found.design.object(object(&found, "top.w")).ty)
+        .packed
+        .clone();
+    assert_eq!(packed, vec![Dim::new(31, 0)]);
+}
+
+/// An array query gives an `int` whatever the declared bounds, also in an
+/// inferred parameter.
+#[test]
+fn array_query_of_large_bounds_keeps_the_int_type() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [64'd4294967303:64'd4294967296] A = 8'h12;\n",
+        "  localparam L = $left(A), R = $right(A);\n",
+        "  localparam int BL = $bits(L), BR = $bits(R);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "L"), Some(Const::int(7, 32, true)));
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(0, 32, true)));
+    assert_eq!(top_parameter(&found, "BL"), Some(Const::int(32, 32, true)));
+    assert_eq!(top_parameter(&found, "BR"), Some(Const::int(32, 32, true)));
+}
+
+/// An untyped parameter keeps the state of its value's type, so a select
+/// past its end reads `0` for a two-state value in a parameter and in a
+/// declaration range alike (IEEE 1800-2017 §6.20.2, §11.5.1).
+#[test]
+fn an_inferred_parameter_has_one_state_in_a_parameter_and_a_declaration_range() {
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           localparam P = A + B;
+           localparam Q = (P[9] === 1'b0) ? 7 : 3;
+           wire [((P[9] === 1'b0) ? 7 : 3):0] direct;
+           wire [Q:0] indirect;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["direct", "indirect"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(
+                    found
+                        .design
+                        .object(object(&found, &format!("top.{name}")))
+                        .ty
+                )
+                .packed,
+            vec![Dim::new(7, 0)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() {
+    for (body, message) in [
+        ("return $clog2(8, 2);", "clog2"),
+        ("return 1.5 & 1;", "integral"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(); {body} endfunction
+               localparam Q = 1 ? 42 : f();
+             endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{body}: {}",
+            found.render()
+        );
+    }
+    // A valid body, recursive and with locals, still elaborates.
+    let found = systemverilog(
+        "module top;
+           function automatic int f(input int n);
+             int k = n + 1;
+             if (n == 0) return $clog2(8);
+             return k + f(n - 1);
+           endfunction
+           localparam Q = 1 ? 42 : f(3);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(42, 32, true)));
+
+    // A loop or block local can be the entire expression in a step,
+    // selector, or condition.
+    for (body, expected) in [
+        (
+            "int acc = 0; for (int i = 0; i < 3; i++) acc += i; return acc;",
+            3,
+        ),
+        (
+            "for (int i = 0; i < 1;) case (i)
+               0: return 7; default: return 8;
+             endcase
+             return 9;",
+            7,
+        ),
+        ("begin int j = 1; while (j) return 5; end return 0;", 5),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(); {body} endfunction
+               localparam Q = 1 ? 42 : f();
+               localparam R = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(top_parameter(&found, "Q"), Some(Const::int(42, 32, true)));
+        assert_eq!(
+            top_parameter(&found, "R"),
+            Some(Const::int(expected, 32, true))
+        );
+    }
+}
+
+#[test]
+fn rtoi_preserves_wide_integer_bits_inside_and_outside_constant_functions() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic integer truncate(input logic [63:0] v);
+        return $rtoi(v);
+      endfunction
+      localparam logic [63:0] W = 64'h0020_0000_0000_0001;
+      localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
+      wire [DIRECT:0] a;
+      wire [INDIRECT:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["DIRECT", "INDIRECT"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(1, 0)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn wide_integer_real_conversion_rounds_the_whole_magnitude_once() {
+    let found = systemverilog(
+        r#"module top;
+      localparam logic [127:0] U = 128'h0020000000000001_0000000000000001;
+      localparam logic signed [127:0] S = U;
+      localparam logic [128:0] W = U;
+      localparam logic signed [128:0] N = -129'sh0020000000000001_0000000000000001;
+      localparam real RU = $itor(U), RS = $itor(S), RW = $itor(W), RN = $itor(N);
+      localparam logic [63:0] BU = $realtobits(U), BS = $realtobits(S);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let expected = f64::from_bits(0x4740_0000_0000_0001);
+    for name in ["RU", "RS", "RW"] {
+        assert_eq!(real_parameter(&found, name), expected, "{name}");
+    }
+    assert_eq!(real_parameter(&found, "RN"), -expected);
+    for name in ["BU", "BS"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected.to_bits(), 64, false)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn array_queries_read_fixed_function_return_shapes_without_running_them() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic logic [31:0] tally(input integer n);
+        if (n == 0) return 0;
+        return 1 + tally(n - 1);
+      endfunction
+      localparam int S = $size(tally(70)), L = $left(tally(70)), D = $dimensions(tally(70));
+      localparam int R = $right(tally(70)), H = $high(tally(70)), LO = $low(tally(70));
+      localparam int I = $increment(tally(70)), U = $unpacked_dimensions(tally(70));
+      wire [$size(tally(70))-1:0] w;
+      localparam string T[0:1] = '{"a", "abcd"};
+      localparam int SELECTED = $size(T[tally(1)]);
+      localparam int CHOSEN = $size(tally(1) ? T[1] : T[0]);
+      localparam string A[1:2][1:2] = '{'{"a", "b"}, '{"c", "abcd"}};
+      localparam int NESTED = $size(A[tally(2)][tally(2)]);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("S", 32),
+        ("L", 31),
+        ("D", 1),
+        ("R", 0),
+        ("H", 31),
+        ("LO", 0),
+        ("I", 1),
+        ("U", 0),
+        ("SELECTED", 32),
+        ("CHOSEN", 32),
+        ("NESTED", 32),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(31, 0)]
+    );
+    let invalid = systemverilog(
+        r#"module top;
+      function automatic int f(input int n); return n; endfunction
+      localparam Q = $size(f(1, 2));
+    endmodule"#,
+    );
+    assert!(
+        problems(&invalid, Severity::Error)
+            .iter()
+            .any(|error| error.contains("takes at most 1 argument")),
+        "{}",
+        invalid.render()
+    );
+}
+
+/// A call and a cast to a type read the declared dimensions of that type,
+/// not those of the flattened value (IEEE 1800-2017 §20.7), and a lookup of
+/// them does not run the function.
+#[test]
+fn array_queries_keep_the_declared_bounds_of_returns_and_casts() {
+    let found = systemverilog(
+        r#"module top;
+      parameter type pair_t = logic [3:2][2:5];
+      function automatic logic [2:9] asc(input int n); return n; endfunction
+      function automatic logic [3:2][2:5] two(input int n); return '0; endfunction
+      function automatic int left_of(input int n); return $left(asc(n)); endfunction
+      localparam int OUTER = $left(asc(1)), INNER = left_of(1);
+      localparam int CD = $dimensions(two(1)), CS = $size(two(1)), CL = $left(two(1), 2);
+      localparam int KD = $dimensions(pair_t'(0)), KS = $size(pair_t'(0));
+      wire [OUTER:INNER] w;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("OUTER", 2),
+        ("INNER", 2),
+        ("CD", 2),
+        ("CS", 2),
+        ("CL", 2),
+        ("KD", 2),
+        ("KS", 2),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+}
+
+/// A dimension that is statically invalid is diagnosed in an untaken
+/// branch as in a taken one (IEEE 1800-2017 §20.7).
+#[test]
+fn array_query_dimension_is_checked_in_an_untaken_branch() {
+    for text in [
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 0);",
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 2);",
+    ] {
+        let found = systemverilog(&format!("module top;\n{text}\nendmodule\n"));
+        assert!(
+            !problems(&found, Severity::Error).is_empty(),
+            "{text}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top;\n\
+         localparam [7:0] A = '1;\n\
+         localparam int X = 1 ? 4 : $size(A, 1);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn array_queries_of_empty_strings_use_the_packed_string_width() {
+    let found = systemverilog(
+        r#"module top;
+      localparam string S = "";
+      localparam int N = $size(S), L = $size(""), G = $size(("")), B = $bits("");
+      localparam string T[0:1] = '{"a", ""};
+      localparam int E = $size(T[1]);
+      wire [$size(S)-1:0] a;
+      wire [$size("")-1:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["N", "L", "G", "B", "E"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(8, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(7, 0)],
+            "{name}"
+        );
+    }
+}
+
+/// A relational comparison of two strings is a form both references read,
+/// and read differently: Icarus Verilog 13.0 compares the characters as
+/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives. The
+/// elaborator's own evaluator has yet to read it: a parameter initializer
+/// that writes it is reported as not elaborated yet, and not as an error of
+/// the design. In a constant function, which the typing evaluator runs, it
+/// is read as §6.16 gives it.
+#[test]
+fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_function() {
+    for (source, text, message) in [
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam T = S < \"b\";\nendmodule",
+            "S < \"b\"",
+            "an incomplete binary expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam string U = \"ho\";\n  localparam T = S < U;\nendmodule",
+            "S < U",
+            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(text),
+            "{}",
+            found.render()
+        );
+    }
+
+    // In a constant function the comparison is read in the order of the
+    // strings: a prefix is less.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(1, 32, true)));
+    assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
+    assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
+}

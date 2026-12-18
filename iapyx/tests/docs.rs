@@ -1,10 +1,11 @@
 //! Checks that keep the documentation skeleton true to the repository it
 //! describes. `README.md` links the three documents under `docs/`, each
 //! document is the single home of the facts it states, and those facts match
-//! the repository: the crate table against `Cargo.toml`, the register against
-//! the specifications, the results table against its own field list. Each
-//! check reads the committed files, so a change that breaks a rule fails
-//! `cargo test` instead of waiting for a reader to notice.
+//! the repository: the crate table against `Cargo.toml`, the licence list
+//! against `deny.toml`, the register against the specifications, the results
+//! table against its own field list. Each check reads the committed files, so
+//! a change that breaks a rule fails `cargo test` instead of waiting for a
+//! reader to notice.
 
 mod common;
 
@@ -21,6 +22,8 @@ const ARCHITECTURE: &str = "docs/architecture.md";
 const BENCHMARKS: &str = "docs/benchmarks.md";
 const SOURCES: &str = "docs/sources.md";
 const BENCHMARKS_TABLE: &str = "tools/bench/benchmarks.toml";
+const DENY: &str = "deny.toml";
+const LICENCE_LIST_END: &str = "; the list deny.toml enforces)";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
 const LINKED_DOCS: [&str; 6] = [
     README,
@@ -575,6 +578,93 @@ fn licence_boundary_problems(md: &str) -> Vec<String> {
     }
 }
 
+/// Read the licence identifiers from `licenses.allow` in file order.
+fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
+    let config = toml_edit::Document::parse(deny).map_err(|err| format!("{DENY}: {err}"))?;
+    let allow = config
+        .get("licenses")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|licenses| licenses.get("allow"))
+        .and_then(toml_edit::Item::as_array)
+        .ok_or_else(|| format!("{DENY}: the [licenses] table has no allow array"))?;
+    allow
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value.as_str().map(String::from).ok_or_else(|| {
+                format!(
+                    "{DENY}: licenses.allow entry {} must be a string",
+                    index + 1
+                )
+            })
+        })
+        .collect()
+}
+
+/// The parenthesised licence list that the dependency rule of `md` calls the
+/// list `deny.toml` enforces; `None` when no list ends that way.
+fn documented_licences(md: &str) -> Option<Vec<String>> {
+    let text = prose(md).split_whitespace().collect::<Vec<_>>().join(" ");
+    let (before, _) = text.split_once(LICENCE_LIST_END)?;
+    let list = &before[before.rfind('(')? + 1..];
+    Some(
+        list.split(',')
+            .map(str::trim)
+            .filter(|licence| !licence.is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// The licences one of the two lists names and the other does not, and, when
+/// both name the same licences, the first entry at which they disagree.
+fn licence_list_problems(deny: &str, contributing: &str) -> Vec<String> {
+    let allowed = match allowed_licences(deny) {
+        Ok(allowed) => allowed,
+        Err(problem) => return vec![problem],
+    };
+    let Some(documented) = documented_licences(contributing) else {
+        return vec![format!(
+            "{CONTRIBUTING}: no parenthesised list ends with \"{LICENCE_LIST_END}\""
+        )];
+    };
+    let mut problems = Vec::new();
+    for licence in allowed
+        .iter()
+        .filter(|licence| !documented.contains(licence))
+    {
+        problems.push(format!(
+            "`{licence}` is allowed by {DENY} but missing from the licence list of {CONTRIBUTING}"
+        ));
+    }
+    for licence in documented
+        .iter()
+        .filter(|licence| !allowed.contains(licence))
+    {
+        problems.push(format!(
+            "`{licence}` is in the licence list of {CONTRIBUTING} but {DENY} does not allow it"
+        ));
+    }
+    if !problems.is_empty() {
+        return problems;
+    }
+    let Some(index) = (0..allowed.len().max(documented.len()))
+        .find(|&index| allowed.get(index) != documented.get(index))
+    else {
+        return problems;
+    };
+    let (in_deny, in_contributing) = (
+        allowed.get(index).map_or(NONE, String::as_str),
+        documented.get(index).map_or(NONE, String::as_str),
+    );
+    problems.push(format!(
+        "{DENY} and {CONTRIBUTING} name the same licences in a different order: entry {} is \
+         `{in_deny}` in {DENY} and `{in_contributing}` in {CONTRIBUTING}",
+        index + 1
+    ));
+    problems
+}
+
 #[test]
 fn the_skeleton_documents_exist_and_the_readme_links_to_them() {
     let linked = link_targets(&read(README));
@@ -618,6 +708,12 @@ fn contributing_keeps_the_rule_and_links_the_register() {
         !lists_licences,
         "{CONTRIBUTING} lists sources itself; {SOURCES} is the single register"
     );
+}
+
+#[test]
+fn the_allow_list_of_deny_toml_is_the_licence_list_of_contributing() {
+    let problems = licence_list_problems(&read(DENY), &read(CONTRIBUTING));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]
@@ -679,6 +775,104 @@ fn a_benchmark_without_a_section_or_enough_designs_is_reported() {
             "result row [\"other: b\", \"y\"]: benchmark `other` is not in tools/bench/benchmarks.toml",
             "solo has no `## Benchmark: solo` section in docs/benchmarks.md",
             "solo has records for 1 design(s); a benchmark is published for at least 2",
+        ]
+    );
+}
+
+#[test]
+fn a_licence_list_out_of_step_with_the_allow_list_is_reported() {
+    let deny = "[licenses]\nallow = [\n    \"MIT\",\n    \"Apache-2.0\",\n    \"ISC\",\n]\n";
+    let documented = |licences: &str| {
+        format!(
+            "- A new dependency must be permissively licensed ({licences}; the list \
+             `deny.toml` enforces) and come from crates.io.\n"
+        )
+    };
+    assert_eq!(
+        licence_list_problems(deny, &documented("MIT, Apache-2.0")),
+        ["`ISC` is allowed by deny.toml but missing from the licence list of CONTRIBUTING.md"]
+    );
+    assert_eq!(
+        licence_list_problems(deny, &documented("MIT, Apache-2.0, ISC, Zlib")),
+        ["`Zlib` is in the licence list of CONTRIBUTING.md but deny.toml does not allow it"]
+    );
+    assert_eq!(
+        licence_list_problems(deny, &documented("Apache-2.0, MIT, ISC")),
+        [
+            "deny.toml and CONTRIBUTING.md name the same licences in a different order: \
+             entry 1 is `MIT` in deny.toml and `Apache-2.0` in CONTRIBUTING.md"
+        ]
+    );
+    assert_eq!(
+        licence_list_problems(
+            "[bans]\nallow = [\n    \"some-crate\",\n]\n",
+            &documented("MIT")
+        ),
+        ["deny.toml: the [licenses] table has no allow array"]
+    );
+    assert_eq!(
+        licence_list_problems(deny, "- A new dependency comes from crates.io.\n"),
+        ["CONTRIBUTING.md: no parenthesised list ends with \
+             \"; the list deny.toml enforces)\""]
+    );
+}
+
+#[test]
+fn a_single_quoted_licence_missing_from_contributing_is_reported() {
+    let deny = "[licenses]\nallow = [\"MIT\", 'BSL-1.0']\n";
+    let md = "- A new dependency must be permissively licensed (MIT; the list \
+              `deny.toml` enforces).";
+    assert_eq!(
+        licence_list_problems(deny, md),
+        ["`BSL-1.0` is allowed by deny.toml but missing from the licence list of CONTRIBUTING.md"]
+    );
+}
+
+#[test]
+fn licence_list_extraction_accepts_whitespace_and_table_comments() {
+    for deny in [
+        "[licenses]\n  allow = [\"MIT\"]\n",
+        "[licenses] # dependency licences\nallow = [\"MIT\"]\n",
+    ] {
+        assert_eq!(allowed_licences(deny), Ok(vec!["MIT".to_owned()]), "{deny}");
+    }
+}
+
+#[test]
+fn comments_and_other_tables_are_not_read_as_allowed_licences() {
+    let deny = "\
+[sources]
+allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]
+
+[licenses]
+# `Unicode-3.0` was admitted in #1.
+allow = [
+    \"MIT\",
+    # \"Example-Only\",
+    \"Apache-2.0\", # the exception is an entry of its own
+]
+";
+    assert_eq!(allowed_licences(deny).unwrap(), ["MIT", "Apache-2.0"]);
+    assert_eq!(
+        allowed_licences("[bans]\nallow = [\"some-crate\"]\n").unwrap_err(),
+        "deny.toml: the [licenses] table has no allow array"
+    );
+}
+
+#[test]
+fn a_licence_list_wrapped_across_lines_is_read_as_one_list() {
+    let md = "\
+- A new dependency must be permissively licensed (MIT, Apache-2.0,
+  Apache-2.0 WITH LLVM-exception, BSD-2-Clause; the list `deny.toml`
+  enforces) and come from crates.io.
+";
+    assert_eq!(
+        documented_licences(md).unwrap(),
+        [
+            "MIT",
+            "Apache-2.0",
+            "Apache-2.0 WITH LLVM-exception",
+            "BSD-2-Clause",
         ]
     );
 }

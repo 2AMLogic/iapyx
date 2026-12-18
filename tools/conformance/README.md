@@ -11,7 +11,8 @@ so a feature lands against a known pass rate per clause.
 | Path | What it is |
 |---|---|
 | [`conformance`](conformance) | The one script: fetch, select, run, summarise |
-| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../pinned.py`](../pinned.py) | The pin-file line reader, and the pinned-archive download, digest check and safe unpack, that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path; every tool that needs another one takes it from here, and [`tools/tests`](../tests) tests it |
 | [`suite.toml`](suite.toml) | The one file the suite's revision lives in: `revision`, `url`, `sha256` and `licence` |
 | [`baselines/`](baselines) | A summary per reference simulator, produced by the commands below |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -202,6 +203,27 @@ change from report to report, is kept in
 [`docs/status.md`](../../docs/status.md) by
 [`tools/status`](../status/README.md).
 
+### Elaboration's tests
+
+The tests typed `elaboration` that carry the tags of IEEE 1800 §6.20.2 to
+§6.20.6 and of §13.4.3 are the elaboration conformance of `iapyx`, recorded
+in [`docs/elaboration-conformance.md`](../../docs/elaboration-conformance.md).
+Elaboration is a library entry point, so its test runs it in-process and takes
+the selection from this runner; the references it runs itself, each stopped
+before simulation: Icarus Verilog with `iverilog` alone, Verilator with
+`--lint-only`.
+
+```sh
+tools/conformance/conformance list --type elaboration \
+    --tag 6.20.2 --tag 6.20.3 --tag 6.20.4 --tag 6.20.5 --tag 6.20.6 --tag 13.4.3
+cargo test -p iapyx --test elaboration_conformance -- --nocapture
+```
+
+The elaboration test fetches the pinned suite on a cold cache. The
+`pinned-oracles` CI job fetches the suite first and runs the second command
+with `IAPYX_REQUIRE_ORACLES`, which makes an unavailable suite or reference
+a test failure.
+
 ## Moving the pin
 
 1. Pick the commit and download its archive:
@@ -226,9 +248,12 @@ the path from fetch to classification fails there. The conformance test is
 the step `Run the syntax parser's conformance test against the pinned suite`:
 `cargo test -p iapyx-syntax --test conformance -- --nocapture` with
 `IAPYX_REQUIRE_ORACLES=1`, so a missing `iverilog` or an unfetched suite
-fails the test instead of skipping it. `WorkflowTest` in
+fails the test instead of skipping it, and an `iverilog` that reports
+another version than the pinned one fails it too. `WorkflowTest` in
 [`tests/test_baselines.py`](tests/test_baselines.py) fails when that step
-leaves the workflow or loses the variable.
+leaves the workflow or loses the variable, and holds the step `Run
+elaboration's conformance test against the pinned suite`, which runs the
+elaboration test above, the same way.
 
 ## Licence boundary
 

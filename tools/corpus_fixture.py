@@ -1,17 +1,19 @@
 """Corpus fixtures for the tools' tests: a design's archive, its manifest
 entry, a manifest over the entries and the fake simulators a test installs.
 
-tools/bench/tests/support.py and tools/corpus/tests/support.py each load this
-module by path, so a change to the manifest schema is made here once. Nothing
+tools/testsupport.py's `load_fixture()` loads this module by path for the bench
+and corpus tests, so a change to the manifest schema is made here once. Nothing
 here needs the network or a real simulator: a design's archive is a tar.gz
 built on the spot and reached through file://, and the fake simulators are
 shell scripts a test supplies, standing where `tools/oracle/oracle path` would
-put the pinned binaries. Standard library only.
+put the pinned binaries, or the recording simulators below. Standard library
+only.
 """
 
-import hashlib
-import io
-import tarfile
+import json
+import sys
+
+from testsupport import tar_gz
 
 REFERENCES = ("icarus", "verilator")
 
@@ -31,15 +33,8 @@ samples = "one run"
 
 def archive(directory, files, root="repo-abc123"):
     """A .tar.gz of one top-level directory holding `files`."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "design.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        for name, text in files.items():
-            data = text.encode()
-            info = tarfile.TarInfo(f"{root}/{name}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+    members = {f"{root}/{name}": text for name, text in files.items()}
+    return tar_gz(directory / "design.tar.gz", members)
 
 
 def design(name="tiny", **overrides):
@@ -106,3 +101,36 @@ def fake_simulators(directory, **scripts):
         script.write_text(body, encoding="utf-8")
         script.chmod(0o755)
     return directory
+
+
+RECORDING = """\
+import json, os, shutil, sys
+from pathlib import Path
+
+with open(os.environ["FAKE_SIM_ARGS"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv) + "\\n")
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if name == "verilator" and "--Mdir" in args:
+    top = args[args.index("--top-module") + 1]
+    mdir = Path(args[args.index("--Mdir") + 1])
+    mdir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(sys.argv[0], mdir / f"V{top}")
+elif name != "iverilog":
+    print("- $finish called at 10")
+"""
+
+
+def recording_simulators(directory):
+    """The three simulators as one recorder in `directory`: every call appends
+    its argument vector as a JSON line to the file `FAKE_SIM_ARGS` names. Called
+    as verilator it copies itself to where the model is built, so the model's
+    calls are recorded too; called as anything but iverilog it ends like a
+    testbench that finishes. Returns the directory."""
+    script = "#!" + sys.executable + "\n" + RECORDING
+    return fake_simulators(directory, iverilog=script, vvp=script, verilator=script)
+
+
+def recorded(calls):
+    """The argument vectors the recording simulators were called with, in order."""
+    return [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
