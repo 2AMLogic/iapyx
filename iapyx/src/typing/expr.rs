@@ -290,6 +290,10 @@ impl Evaluator<'_> {
                 is_type: true,
                 state: OperandState::Typed,
             },
+            Some(ExprKind::Type(reference)) => self.error(
+                reference.syntax().text_range(),
+                "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==` or `!=`",
+            ),
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -301,7 +305,6 @@ impl Evaluator<'_> {
                 match other {
                     ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
-                    ExprKind::Type(_) => "`type ( expression )` as an expression",
                     ExprKind::New(_) => "`new`",
                     ExprKind::Tagged(_) => "a tagged union expression",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",

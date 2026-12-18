@@ -9,13 +9,17 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::typing::constructs::flag;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
     Range, RealType, StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator, SELF};
+use crate::typing::evaluator::{
+    checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
+};
 use crate::typing::expr::Index;
+use crate::typing::operators::operator_name;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -336,6 +340,72 @@ impl Evaluator<'_> {
             Some(dims) => self.resign(ty, None, &dims, path.syntax().text_range()),
             None => DataType::Error,
         }
+    }
+
+    /// The comparison of two type references, `type(a) == type(b)` and
+    /// `type(a) != type(b)` (IEEE 1800-2017 §6.23), at the binary operator
+    /// `kind` over the operands `lhs` and `rhs` of `node`: one `bit`, `1`
+    /// when the two types match as a type key of an assignment pattern
+    /// matches a slot (§6.22.1) and `0` otherwise, the other way round for
+    /// `!=`. Each operand gives the type of its expression; no value is
+    /// read. `None` when neither operand is a type reference, through its
+    /// grouping parentheses. A type reference beside another operator is an
+    /// error at the type references, and one beside an operand that is not
+    /// a type reference an error at that operand.
+    pub(super) fn type_comparison(
+        &mut self,
+        node: &SyntaxNode,
+        kind: SyntaxKind,
+        lhs: &SyntaxElement,
+        rhs: &SyntaxElement,
+        want: bool,
+    ) -> Option<Evaluated> {
+        let (first, second) = (type_reference_in(lhs), type_reference_in(rhs));
+        if first.is_none() && second.is_none() {
+            return None;
+        }
+        // A type reference is an operand of `==` and `!=` alone.
+        if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+            let range = first
+                .iter()
+                .chain(second.iter())
+                .map(|reference| reference.text_range())
+                .reduce(|range, next| range.cover(next))
+                .expect("a type reference was found above");
+            return Some(self.error(
+                range,
+                format!(
+                    "a type reference is compared with another by `==` or `!=`, not with `{}`",
+                    operator_name(kind)
+                ),
+            ));
+        }
+        // There the other operand is a type reference too.
+        let (first, second) = match (first, second) {
+            (Some(first), Some(second)) => (first, second),
+            (first, _) => {
+                let range = if first.is_some() {
+                    rhs.text_range()
+                } else {
+                    lhs.text_range()
+                };
+                return Some(self.error(
+                    range,
+                    format!(
+                        "`{}` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+                        node.text_at(range)
+                    ),
+                ));
+            }
+        };
+        let first = self.type_reference(&first);
+        let second = self.type_reference(&second);
+        if first == DataType::Error || second == DataType::Error {
+            return Some(Self::poison());
+        }
+        let same = first.matches_type(&second);
+        let bit = want.then(|| Bit::from_bool(if kind == SyntaxKind::EQ2 { same } else { !same }));
+        Some(flag(bit, true))
     }
 
     fn type_token(&mut self, token: &iapyx_syntax::SyntaxToken, parts: &mut TypeParts) -> TypeStep {
@@ -1257,4 +1327,25 @@ pub(super) fn bind_typedef(
         }
     }
     insert(name, Binding::Type(ty));
+}
+
+/// The type reference `type ( expression )` that stands as the operand
+/// `element` of a binary operator, through its grouping parentheses, when
+/// it is one (IEEE 1800-2017 §6.23).
+fn type_reference_in(element: &SyntaxElement) -> Option<SyntaxNode> {
+    let SyntaxElement::Node(node) = element else {
+        return None;
+    };
+    let mut inner = match Evaluator::unwrap(node) {
+        Unwrapped::Node(inner) => inner,
+        _ => return None,
+    };
+    while inner.kind() == SyntaxKind::PAREN_EXPR {
+        let parenthesis = ast::ParenExpr::cast(inner)?.inner()?;
+        inner = match Evaluator::unwrap(&parenthesis) {
+            Unwrapped::Node(inner) => inner,
+            _ => return None,
+        };
+    }
+    (inner.kind() == SyntaxKind::TYPE_EXPR).then_some(inner)
 }

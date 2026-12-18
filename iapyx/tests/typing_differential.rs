@@ -1734,6 +1734,118 @@ fn type_reference_declarations_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The declarations the comparison of two type references stands on (IEEE
+/// 1800-2017 §6.23): one `bit`, `1` when the two types match as a type key
+/// of an assignment pattern matches (§6.22.1). Icarus Verilog 13.0 does not
+/// parse it, so Verilator 5.054 alone is compared.
+const TYPE_COMPARISONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "bit signed [2:6] sample; logic signed [7:0] offset; int i; int unsigned iu; \
+        integer n; time tm; bit [31:0] b32; logic [7:0] l8; logic [3:0][7:0] pk; \
+        real r; string s; \
+        typedef struct { int a; byte b; } tc_t; typedef struct { int a; byte b; } tc2_t; typedef tc_t tc3_t; \
+        tc_t x; tc2_t y; tc3_t z; \
+        typedef enum { tc0, tc1 } tce_t; typedef enum { tc2, tc3 } tcf_t; tce_t e; tcf_t f; \
+        typedef logic [7:0] tcb_t; tcb_t v; \
+        int a[2]; int a02[0:1]; int a20[1:0]; int a3[3]; byte b2[2]; int d[]; int e2[]; int q[$]; \
+        int as[string]; int ax[*];",
+    functions: "function automatic int tc_fn(); int k; logic [7:0] m; int r = 0; \
+        if (type(k) == type(int)) r += 1; \
+        if (type(m) != type(int)) r += 10; \
+        if (type(i) == type(integer)) r += 100; \
+        return r; endfunction",
+};
+
+#[test]
+fn type_reference_comparisons_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse a comparison of type references",
+    ) {
+        return;
+    }
+    let cases: Vec<_> = [
+        "type(i) == type(int)",
+        "type(i) == type(bit signed [31:0])",
+        "type(i) == type(logic signed [31:0])",
+        "type(i) != type(logic signed [31:0])",
+        "type(i) == type(n)",
+        "type(iu) == type(bit [31:0])",
+        "type(iu) == type(i)",
+        "type(b32) == type(iu)",
+        "type(tm) == type(bit unsigned [63:0])",
+        "type(n) == type(logic [31:0])",
+        "type(sample) == type(offset)",
+        "type(sample) == type(bit signed [2:6])",
+        "type(sample) == type(bit signed [6:2])",
+        "type(offset) == type(logic signed [7:0])",
+        "type(l8) == type(logic [7:0])",
+        "type(l8) == type(bit unsigned [7:0])",
+        "type(pk) == type(logic [3:0][7:0])",
+        "type(pk) == type(logic [31:0])",
+        "type(i[3:0]) == type(bit [3:0])",
+        "type(i[3:0]) == type(logic [3:0])",
+        "type(i + iu) == type(bit unsigned [31:0])",
+        "type(i + iu) == type(int unsigned)",
+        "type(i == 0) == type(bit)",
+        "type(i == 0) == type(logic)",
+        "type(r) == type(realtime)",
+        "type(s) == type(string)",
+        "type(x) == type(z)",
+        "type(x) == type(tc_t)",
+        "type(x) == type(y)",
+        "type(e) == type(tce_t)",
+        "type(e) == type(f)",
+        "type(v) == type(logic [7:0])",
+        "type(v) == type(tcb_t)",
+        "type(a) == type(a02)",
+        "type(a) == type(a20)",
+        "type(a) == type(a3)",
+        "type(a) == type(b2)",
+        "type(d) == type(e2)",
+        "type(a) == type(d)",
+        "type(q) == type(e2)",
+        "type(as) == type(as)",
+        "type(ax) == type(as)",
+        "type(logic signed [6:2]) == type(logic signed [6:2])",
+        "type(logic signed [6:2]) == type(logic [5:0])",
+        "(type(i) == type(n)) ? 5 : 6",
+        "(type(i) == type(int)) ? 5 : 6",
+        "(type(i) == type(n)) + 3",
+        "$bits(type(i) == type(int))",
+        "type(type(i) == type(int)) == type(bit)",
+        "type(type(i) == type(int)) == type(logic)",
+        "tc_fn()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, &text)| Case {
+        id,
+        text: text.to_owned(),
+    })
+    .collect();
+    let dir = Scratch::new("iapyx-typing-differential", "type-comparisons");
+    let source = module(&TYPE_COMPARISONS, &cases);
+    let output = run_verilator(&dir, "type_comparisons", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &TYPE_COMPARISONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of type references, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 #[test]
 fn size_casts_in_constant_functions_match_verilator() {
     if !have_reference(
