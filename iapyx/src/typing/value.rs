@@ -219,11 +219,12 @@ impl Value {
 
     /// The value assigned to a variable of type `target` (IEEE 1364-2005
     /// §5.4.1, §5.4.2; IEEE 1800-2017 §6.3.2, §6.12, §11.8.2): an integral
-    /// value is extended by its own signedness and truncated, a real rounds
-    /// half away from zero, an `x` or a `z` becomes `0` in a two-state type,
-    /// a string is its bytes, and an aggregate takes its parts one by one.
-    /// A value that cannot take the type is returned as it is, for the
-    /// caller to report.
+    /// value is extended by its own signedness and truncated, a real is
+    /// rounded half away from zero and written in two's complement in the
+    /// target's width, at every width ([`Vec4::from_real`]), an `x` or a
+    /// `z` becomes `0` in a two-state type, a string is its bytes, and an
+    /// aggregate takes its parts one by one. A value that cannot take the
+    /// type is returned as it is, for the caller to report.
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
             DataType::Vector(vector) => {
@@ -285,7 +286,7 @@ impl Value {
     fn convert_integral(&self, width: u32, sign: Sign, two_state: bool) -> Value {
         match self {
             Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
-            Value::Real(real) => Value::Int(round_to_bits(*real, width, two_state), sign),
+            Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
             Value::Str(bytes) => Value::Int(
                 Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
                 sign,
@@ -486,34 +487,6 @@ fn collapse_unknown(bits: &Vec4) -> Vec4 {
         }
     }
     converted
-}
-
-/// A real as the bits of an integral type: rounded half away from zero
-/// (IEEE 1364-2005 §5.4.1), then truncated to `width`. NaN is all `x`, or
-/// all `0` in a two-state type; a value too large for the type wraps, as a
-/// real assigned to an integer does.
-fn round_to_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
-    if real.is_nan() {
-        return if two_state {
-            Vec4::zero(width)
-        } else {
-            Vec4::unknown(width)
-        };
-    }
-    let rounded = if real < 0.0 {
-        (real - 0.5).ceil()
-    } else {
-        (real + 0.5).floor()
-    };
-    if rounded.abs() >= 340282366920938463463374607431768211456.0 {
-        return if real < 0.0 {
-            Vec4::ones(width)
-        } else {
-            Vec4::zero(width)
-        };
-    }
-    let integer = rounded as i128;
-    Vec4::from_u128(width, integer as u128)
 }
 
 /// The bytes of an integral value, most significant first, without the

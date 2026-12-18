@@ -114,6 +114,26 @@ impl Context {
     }
 }
 
+/// How the state of an expression's type reads where the expression stands
+/// as an operand of another expression (IEEE 1800-2017 §6.11.2, §11.3.4,
+/// §11.4.12). It decides whether an operator gives its result a two-state
+/// type and whether a concatenation of such operands reads `0` or `x`
+/// where a select leaves its vector (§11.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandState {
+    /// The element of the type: two-state for `bit`, `byte`, `shortint`,
+    /// `int` and `longint`, four-state for the other integral types, and
+    /// none for a real or a string.
+    Typed,
+    /// A number literal, which is of a four-state type whatever its digits
+    /// (§5.7): two-state inside an operator when its value holds no unknown
+    /// bit, and four-state standing as an operand of a concatenation.
+    Literal,
+    /// The state carried forward from operands by an operator or a signing
+    /// cast.
+    Computed(bool),
+}
+
 /// What an expression is: its self-determined type, and its value when it
 /// is constant and a value was asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +143,9 @@ pub(crate) struct Evaluated {
     /// Whether the expression is a type used where the standard takes one,
     /// as the argument of `$bits`.
     pub is_type: bool,
+    /// How the state of the type reads where the expression stands as an
+    /// operand.
+    pub state: OperandState,
 }
 
 impl Evaluated {
@@ -131,7 +154,34 @@ impl Evaluated {
             ty,
             value,
             is_type: false,
+            state: OperandState::Typed,
         }
+    }
+
+    /// Records the state carried forward from the operands.
+    pub(crate) fn computed(mut self, two_state: bool) -> Self {
+        self.state = OperandState::Computed(two_state);
+        self
+    }
+
+    /// Whether the expression gives a two-state type to the result of the
+    /// operator it stands in: by its state and its type, and by its value,
+    /// since an unknown bit produced under an operator stays seen under the
+    /// ones above it even when one of them masks it.
+    pub(crate) fn operand_two_state(&self) -> bool {
+        let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
+        match self.state {
+            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Literal => known,
+            OperandState::Computed(two_state) => two_state && known,
+        }
+    }
+
+    /// [`Self::operand_two_state`] where the expression stands as an operand
+    /// of a concatenation or of a replication: a number literal is there of
+    /// a four-state type whatever its digits (§5.7, §11.4.12).
+    pub(crate) fn concatenated_two_state(&self) -> bool {
+        self.state != OperandState::Literal && self.operand_two_state()
     }
 
     /// Check assignment compatibility before conversion erases the source

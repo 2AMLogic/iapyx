@@ -21,7 +21,7 @@
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
-use iapyx_value::{vec4::lanes_for, width, width::expression_sign, Bit, Sign, Vec4};
+use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
@@ -55,6 +55,17 @@ impl Constant {
     }
 }
 
+/// A call of a constant function, as the scope that runs it answers: the
+/// value, and whether the function's return type is two-state when the call
+/// read it. A call that reported something, or whose type the scope does not
+/// read, gives `None`, and the call counts as four-state where it stands as
+/// an operand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Called {
+    pub value: Value,
+    pub two_state: Option<bool>,
+}
+
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
     /// The constant a name denotes. A name that names nothing is reported
@@ -84,18 +95,21 @@ pub trait Constants {
     /// A call of the function `name` in a constant expression, run on
     /// arguments read in this scope (IEEE 1364-2005 §10.3.5; IEEE 1800
     /// §13.4). `node` is the call. A scope that runs no constant functions
-    /// reports the call and gives [`Value::Error`].
+    /// reports the call and gives an error value of no read type.
     fn constant_function(
         &mut self,
         node: &SyntaxNode,
         _call: &iapyx_syntax::ast::Call,
         name: &str,
-    ) -> Value {
+    ) -> Called {
         self.unsupported(
             node,
             &format!("a call to the function `{name}` in a constant expression"),
         );
-        Value::Error
+        Called {
+            value: Value::Error,
+            two_state: None,
+        }
     }
 
     /// Reports an error at `node`.
@@ -407,31 +421,33 @@ fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
             ),
             Err(value) => (value, false),
         },
-        _ => (unread_leaf(cx, node), false),
+        _ => unread_leaf(cx, node),
     }
 }
 
-/// A leaf the type of which is not read, so it counts as four-state: a
-/// call, a cast, a construct of a later stage or an error.
-fn unread_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// A leaf the evaluator reads by its value: a call and a cast come with the
+/// state of the type they give, and a construct of a later stage or an error
+/// counts as four-state.
+fn unread_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     match node.kind() {
         CALL => call(cx, node),
-        INSIDE_EXPR => unsupported(cx, node, "an `inside` expression"),
-        MATCHES_EXPR => unsupported(cx, node, "a `matches` expression"),
-        ASSIGN_PATTERN => unsupported(cx, node, "an assignment pattern"),
-        STREAM_CONCAT => unsupported(cx, node, "a streaming concatenation"),
+        INSIDE_EXPR => (unsupported(cx, node, "an `inside` expression"), false),
+        MATCHES_EXPR => (unsupported(cx, node, "a `matches` expression"), false),
+        ASSIGN_PATTERN => (unsupported(cx, node, "an assignment pattern"), false),
+        STREAM_CONCAT => (unsupported(cx, node, "a streaming concatenation"), false),
         CAST_EXPR => cast(cx, node),
-        TYPE_EXPR => unsupported(cx, node, "a `type(...)` expression"),
-        NEW_EXPR => unsupported(cx, node, "`new`"),
-        TAGGED_EXPR => unsupported(cx, node, "a tagged union expression"),
-        POSTFIX_EXPR => unsupported(cx, node, "an increment or a decrement"),
+        TYPE_EXPR => (unsupported(cx, node, "a `type(...)` expression"), false),
+        NEW_EXPR => (unsupported(cx, node, "`new`"), false),
+        TAGGED_EXPR => (unsupported(cx, node, "a tagged union expression"), false),
+        POSTFIX_EXPR => (unsupported(cx, node, "an increment or a decrement"), false),
         DIST_EXPR | SEQUENCE_EXPR | PROPERTY_EXPR | PROPERTY_IF | PROPERTY_CASE | CYCLE_DELAY
-        | FIRST_MATCH_EXPR | COND_PREDICATE => {
-            unsupported(cx, node, "an assertion or a constraint expression")
-        }
-        MACRO_ITEM => unsupported(cx, node, "a text macro"),
-        ERROR => Value::Error,
-        _ => unsupported(cx, node, "this expression"),
+        | FIRST_MATCH_EXPR | COND_PREDICATE => (
+            unsupported(cx, node, "an assertion or a constraint expression"),
+            false,
+        ),
+        MACRO_ITEM => (unsupported(cx, node, "a text macro"), false),
+        ERROR => (Value::Error, false),
+        _ => (unsupported(cx, node, "this expression"), false),
     }
 }
 
@@ -1371,14 +1387,14 @@ fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prep
 /// An operand of a concatenation or of a replication: its value, and
 /// whether a two-state type gives it (IEEE 1800-2017 §6.11.2). The type is
 /// that of the operand's expression: a name or a select of a constant has
-/// the declared type, and an operator, a conditional, a nested
-/// concatenation or a replication has a two-state type when each of its
-/// operands has one. An unknown bit produced during evaluation makes the
-/// operand four-state even if a later operation masks it. A number literal
-/// standing as the operand, including as the typical expression in
-/// min:typ:max, is four-state whatever its digits (§5.7). The type of
-/// any other operand, a call or a cast, is not read, and it counts as
-/// four-state.
+/// the declared type; an operator, a conditional, a nested concatenation or
+/// a replication has a two-state type when each of its operands has one; a
+/// cast has the type it casts to and a call the type of its result, where
+/// the evaluator reads it. An unknown bit produced during evaluation makes
+/// the operand four-state even if a later operation masks it. A number
+/// literal standing as the operand, including as the typical expression in
+/// min:typ:max, is four-state whatever its digits (§5.7). An operand whose
+/// type is not read, a call the scope reports, counts as four-state.
 fn read_operand(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     eval_typed(prepare_expr(cx, node, true))
 }
@@ -1583,7 +1599,13 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
     }
 }
 
-fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// A cast (IEEE 1800-2017 §6.24.1), with the state of the type it casts to:
+/// two-state for `bit`, `byte`, `shortint`, `int` and `longint` and for a
+/// type parameter of a two-state type, four-state for the other integer
+/// types. A cast to `signed` or `unsigned` keeps the state its operand
+/// would give a concatenation, so a bare number literal is four-state
+/// whatever its digits (§5.7).
+fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let cast = iapyx_syntax::ast::CastExpr::from_syntax(node.clone());
     let mut elements = cast
         .syntax()
@@ -1604,7 +1626,7 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         SyntaxElement::Node(paren) if paren.kind() == PAREN_EXPR => paren.children().next(),
         _ => None,
     }) else {
-        return Value::Error;
+        return (Value::Error, false);
     };
     let type_name = type_text.trim();
     // A type parameter's name casts to its type (IEEE 1800 §6.24.1).
@@ -1635,35 +1657,42 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let size = match size {
         Some(size) => match cast_width(cx, &size) {
             Some(width) => Some(width),
-            None => return Value::Error,
+            None => return (Value::Error, false),
         },
         None => None,
     };
-    let (operand, _) = prepare(cx, &inner);
+    let (operand, operand_two_state) = prepare_expr(cx, &inner, true);
     if let Some(ty) = named {
         // Convert a literal to the named type just as in a parameter assignment.
         let value = operand.evaluate(width);
         let resolved = param::ResolvedType::cast_type(cx, node, &ty);
-        return param::convert(cx, value, &resolved, node);
+        let value = param::convert(cx, value, &resolved, node);
+        return (value.clone(), resolved.two_state() && known(&value));
     }
     if let Some(width) = size {
-        return size_cast(cx, &inner, operand, width);
+        return (size_cast(cx, &inner, operand, width), false);
     }
-    let value = operand.literal_as_string().evaluate(width);
+    let mut operand_two_state = operand_two_state && matches!(type_name, "signed" | "unsigned");
+    let value = operand
+        .literal_as_string()
+        .evaluate_with_state(width, &mut operand_two_state);
     match (type_name, value, integer) {
-        (_, Value::Error, _) => Value::Error,
-        ("signed", Value::Int(bits, _), _) => Value::Int(bits, Sign::Signed),
-        ("unsigned", Value::Int(bits, _), _) => Value::Int(bits, Sign::Unsigned),
+        (_, Value::Error, _) => (Value::Error, false),
+        ("signed", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Signed), operand_two_state),
+        ("unsigned", Value::Int(bits, _), _) => {
+            (Value::Int(bits, Sign::Unsigned), operand_two_state)
+        }
         // An integer type keyword coerces a number: resized, and rounded
         // when it is real (IEEE 1364-2005 §4.8.2, §5.4.1).
         (_, value @ (Value::Int(_, _) | Value::Real(_)), Some(integer)) => {
-            param::convert(cx, value, &integer, node)
+            let value = param::convert(cx, value, &integer, node);
+            (value.clone(), integer.two_state() && known(&value))
         }
         ("real", value, _) if !matches!(value, Value::Str(_)) => {
-            value.to_f64().map_or(Value::Error, Value::Real)
+            (value.to_f64().map_or(Value::Error, Value::Real), false)
         }
-        ("string", value, _) => param::to_string(cx, value, node, "a string cast"),
-        _ => unsupported(cx, node, "this cast"),
+        ("string", value, _) => (param::to_string(cx, value, node, "a string cast"), false),
+        _ => (unsupported(cx, node, "this cast"), false),
     }
 }
 
@@ -1727,10 +1756,9 @@ fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Prepared, wid
             packed_string(&bytes).resized(width, Sign::Unsigned),
             Sign::Unsigned,
         ),
-        Prepared::Value(Value::Real(real)) => Value::Int(
-            real_bits(real, width, false),
-            Sign::Signed,
-        ),
+        Prepared::Value(Value::Real(real)) => {
+            Value::Int(Vec4::from_real(width, real, false), Sign::Signed)
+        }
         Prepared::Value(value @ (Value::Str(_) | Value::Type(_) | Value::Array { .. })) => invalid(
             cx,
             inner,
@@ -1754,64 +1782,6 @@ fn kind(value: &Value) -> &'static str {
         Value::Type(_) => "a type",
         Value::Array { .. } => "an unpacked array",
         Value::Int(..) | Value::Error => "an integer",
-    }
-}
-
-/// A real rounded to an integer, to the nearest, away from zero at a half
-/// (IEEE 1364-2005 §4.8.2).
-pub fn round_real(real: f64) -> i128 {
-    if real >= 0.0 {
-        (real + 0.5).floor() as i128
-    } else {
-        (real - 0.5).ceil() as i128
-    }
-}
-
-/// The bits of a real converted to an integral value `width` bits wide:
-/// rounded to the nearest integer, away from zero at a half (IEEE
-/// 1364-2005 §4.8.2), then written in two's complement, which extends a
-/// negative value with ones and keeps the low `width` bits (§5.4.1). The
-/// integer is taken from the real's significand, so it is exact at every
-/// width and is never cut off at 128 bits; the reference simulators
-/// convert a real without that limit too. A NaN or an infinity is no
-/// integer: every bit is `x`, or `0` in a two-state type (IEEE 1800
-/// §6.11.2).
-pub fn real_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
-    if !real.is_finite() {
-        return if two_state {
-            Vec4::zero(width)
-        } else {
-            Vec4::unknown(width)
-        };
-    }
-    let magnitude = real.round().abs();
-    // A real of a magnitude below 2^53 is the rounded integer itself; a
-    // larger one is an integer already, its significand times a power of
-    // two.
-    let (significand, shift) = if magnitude < 9_007_199_254_740_992.0 {
-        (magnitude as u64, 0)
-    } else {
-        let bits = magnitude.to_bits();
-        (
-            (1u64 << 52) | bits & ((1u64 << 52) - 1),
-            ((bits >> 52) & 0x7ff) - 1075,
-        )
-    };
-    let mut limbs = vec![0u64; lanes_for(width)];
-    let (whole, part) = (shift / 64, shift % 64);
-    if let Some(limb) = limbs.get_mut(whole as usize) {
-        *limb = significand << part;
-    }
-    if part != 0 {
-        if let Some(limb) = limbs.get_mut(whole as usize + 1) {
-            *limb = significand >> (64 - part);
-        }
-    }
-    let bits = Vec4::from_value(width, &limbs);
-    if real < 0.0 {
-        bits.neg(width, Sign::Unsigned)
-    } else {
-        bits
     }
 }
 
@@ -2011,11 +1981,27 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
 /// `x` and with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
 /// §11.7). A string literal is the unsigned constant it stands for (IEEE
 /// 1364-2005 §2.6.1).
+///
+/// The result has the type of `x` with that signedness (IEEE 1800-2017
+/// §11.7), so it is two-state when `x` has a two-state type and holds no `x`
+/// or `z`.
 fn sign_function(
     cx: &mut impl Constants,
     callee: &iapyx_syntax::ast::PathExpr,
     call: &iapyx_syntax::ast::Call,
     name: &str,
+) -> (Value, bool) {
+    let mut two_state = false;
+    let value = sign_value(cx, callee, call, name, &mut two_state);
+    (value.clone(), two_state && known(&value))
+}
+
+fn sign_value(
+    cx: &mut impl Constants,
+    callee: &iapyx_syntax::ast::PathExpr,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+    two_state: &mut bool,
 ) -> Value {
     // A system function is called by a bare identifier and takes no `with`
     // clause.
@@ -2071,7 +2057,11 @@ fn sign_function(
     };
     let literal = string_literal(&expression);
     let (at, value) = match expression.node() {
-        Some(node) => (node.clone(), eval(cx, node)),
+        Some(node) => {
+            let (value, state) = eval_typed(prepare_expr(cx, node, true));
+            *two_state = state;
+            (node.clone(), value)
+        }
         None => match &literal {
             Some(token) => (
                 call.syntax().clone(),
@@ -2097,37 +2087,66 @@ fn sign_function(
     }
 }
 
-fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// A call, with the state of the type its result has where the evaluator
+/// reads it: a system function has the type the typing layer gives it, and
+/// a call of a constant function the state of the function's return type
+/// when the scope read it. A result that holds an unknown bit counts as
+/// four-state, as any operand does.
+fn call(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
     let Some(callee) = call.callee() else {
-        return Value::Error;
+        return (Value::Error, false);
     };
     let Some(name) = callee.name() else {
-        return Value::Error;
+        return (Value::Error, false);
     };
     if !callee.is_system() {
         if callee.segments().count() != 1 {
-            return unsupported(
-                cx,
-                node,
-                &format!("a call through a hierarchical name (`{name}`) in a constant expression"),
+            return (
+                unsupported(
+                    cx,
+                    node,
+                    &format!(
+                        "a call through a hierarchical name (`{name}`) in a constant expression"
+                    ),
+                ),
+                false,
             );
         }
-        return cx.constant_function(node, &call, name);
+        let Called { value, two_state } = cx.constant_function(node, &call, name);
+        return (value.clone(), two_state.unwrap_or(false) && known(&value));
     }
+    if matches!(name, "$signed" | "$unsigned") {
+        return sign_function(cx, &callee, &call, name);
+    }
+    let value = system_call(cx, node, &call, &callee, name);
+    let two_state = name
+        .strip_prefix('$')
+        .and_then(crate::typing::system::constant_result_type)
+        .is_some_and(|ty| ty.is_two_state());
+    (value.clone(), two_state && known(&value))
+}
+
+/// A call of a system function in a constant expression: `$bits`, `$clog2`
+/// (IEEE 1800-2017 §20.6, §20.8) and the bit-vector queries (§20.9). Any
+/// other is reported where it stands.
+fn system_call(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
+    callee: &iapyx_syntax::ast::PathExpr,
+    name: &str,
+) -> Value {
     let query = name.strip_prefix('$').and_then(BitQuery::from_name);
     if query.is_some() || name == "$countbits" {
-        if let Err(diagnostic) = BitQuery::validate_call(&callee, Some(&call), name) {
+        if let Err(diagnostic) = BitQuery::validate_call(callee, Some(call), name) {
             cx.report_range(diagnostic.range, diagnostic.message);
             return Value::Error;
         }
         return match query {
-            Some(query) => bit_query(cx, &call, name, query),
-            None => count_bits(cx, &call),
+            Some(query) => bit_query(cx, call, name, query),
+            None => count_bits(cx, call),
         };
-    }
-    if matches!(name, "$signed" | "$unsigned") {
-        return sign_function(cx, &callee, &call, name);
     }
     let arguments: Vec<_> = call
         .args()
@@ -2182,12 +2201,22 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
                 Some(logarithm) => Value::integer(logarithm),
                 None => Value::Int(Vec4::unknown(32), Sign::Signed),
             },
-            Value::Real(real) => Value::integer(
-                round_real(real)
-                    .saturating_sub(1)
-                    .checked_ilog2()
-                    .map_or(0, |bits| i128::from(bits) + 1),
-            ),
+            // A real is rounded to an integer first, and the bits of that
+            // integer are counted at any magnitude, not through a 128-bit
+            // integer: a finite real rounds to less than 2^1024. A real
+            // above -0.5 rounds to a nonnegative integer.
+            Value::Real(real) if real.is_finite() && real > -0.5 => {
+                match clog2_of(&Vec4::from_real(1024, real, false)) {
+                    Some(logarithm) => Value::integer(logarithm),
+                    None => Value::Int(Vec4::unknown(32), Sign::Signed),
+                }
+            }
+            // The standard sets no value for a negative argument (IEEE
+            // 1364-2005 §17.11): 0. A NaN or an infinity names no integer
+            // to count: `x`, as Icarus Verilog 13.0 prints it; Verilator
+            // 5.054 prints 0.
+            Value::Real(real) if real.is_finite() => Value::integer(0),
+            Value::Real(_) => Value::Int(Vec4::unknown(32), Sign::Signed),
             _ => unsupported(cx, argument, "`$clog2` of a nonnumeric value"),
         },
         _ if name == "$bits" => match value {

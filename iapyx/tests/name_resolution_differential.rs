@@ -2490,6 +2490,188 @@ fn nested_class_disagreements_with_verilator_follow_the_standard() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A program with a class method or a class property, and the verdict of
+/// each reference against name resolution's: a fragment of the diagnostic of
+/// each, or nothing when it elaborates the program.
+struct StaticMember<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a str,
+    iverilog: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// A constant class property can carry the `static` qualifier after `const`
+/// (A.1.9, §8.9). After `var`, `function` or `task`, `static` gives the
+/// lifetime (§6.21, A.2.1.1, A.1.4).
+/// Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a
+/// class with that lifetime, `function static` or `task static`, and each
+/// accepts a static method, a static task and an `automatic` lifetime. A
+/// nested class reading a member of its outer class by name (§8.23) has
+/// Verilator for its one reference, since Icarus Verilog 13.0 reads no
+/// nested class: Verilator refuses a non-static method called by name, as
+/// the resolver does, and it accepts a property declared `var static` read
+/// by name, where the resolver follows A.2.1.1 and reports the name.
+#[test]
+fn static_members_match_the_references_or_the_standard() {
+    let references = references();
+    let work = scratch_directory("static-members");
+    let mut failures = Vec::new();
+    let nested = |member: &str, body: &str| {
+        format!(
+            concat!(
+                "class C; {member} class D; function int f(); {body} endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            member = member,
+            body = body,
+        )
+    };
+    let lifetime = "`g` is a method of the class `C`, which cannot have a static lifetime";
+    let method = "`g` is a method of the class `C`, which a nested class reads through an object";
+    let property =
+        "`q` is a property of the class `C`, which a nested class reads through an object";
+    let programs = [
+        StaticMember {
+            name: "static_method",
+            program: concat!(
+                "class C; static function int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "static_task",
+            program: concat!(
+                "class C; static task g(); $display(\"g\"); endtask endclass\n",
+                "module top; initial begin C c = new; c.g(); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "automatic_method",
+            program: concat!(
+                "class C; function automatic int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "method_with_a_static_lifetime",
+            program: concat!(
+                "class C; function static int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('function static')",
+            iverilog: "Lifetime of method",
+            ours: &[lifetime],
+        },
+        StaticMember {
+            name: "task_with_a_static_lifetime",
+            program: concat!(
+                "class C; task static g(); $display(\"g\"); endtask endclass\n",
+                "module top; initial begin C c = new; c.g(); end endmodule\n",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('task static')",
+            iverilog: "Lifetime of method",
+            ours: &[lifetime],
+        },
+        StaticMember {
+            name: "static_method_of_the_outer_class_called_by_name",
+            program: &nested(
+                "static function int g(); return 1; endfunction",
+                "return g();",
+            ),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        StaticMember {
+            name: "method_of_the_outer_class_called_by_name",
+            program: &nested("function int g(); return 1; endfunction", "return g();"),
+            verilator: "Cannot call non-static member function 'g' without object",
+            iverilog: "Invalid class item",
+            ours: &[method],
+        },
+        StaticMember {
+            name: "static_constant_of_the_outer_class_read_by_name",
+            program: &nested("const static int q = 1;", "return q;"),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        StaticMember {
+            name: "property_declared_var_static_of_the_outer_class_read_by_name",
+            program: &nested("var static int q = 1;", "return q;"),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[property],
+        },
+        StaticMember {
+            name: "method_with_a_static_lifetime_of_the_outer_class_called_by_name",
+            program: &nested(
+                "function static int g(); return 1; endfunction",
+                "return g();",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('function static')",
+            iverilog: "Invalid class item",
+            ours: &[lifetime, method],
+        },
+    ];
+    for (index, probe) in programs.iter().enumerate() {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, probe.program).expect("the source");
+        let ours = ours(probe.program);
+        eprintln!("case {index} ({}): {ours:?}", probe.name);
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({}): iapyx: {error}", probe.name));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, &work, index),
+                _ => verilator(&source),
+            };
+            let expected = match *simulator {
+                "iverilog" => probe.iverilog,
+                _ => probe.verilator,
+            };
+            let as_expected = match (&reference, expected.is_empty()) {
+                (Ok(()), true) => true,
+                (Err(error), false) => error.contains(expected),
+                _ => false,
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    probe.name
+                ));
+            }
+        }
+        let Ok(diagnostics) = &ours else {
+            continue;
+        };
+        let as_expected = diagnostics.len() == probe.ours.len()
+            && probe
+                .ours
+                .iter()
+                .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({}): iapyx {diagnostics:?}",
+                probe.name
+            ));
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a generic interface
 /// port, the resolver follows the standard. §25.3.3: "An implicit port
 /// cannot be used to reference a generic interface. A named port shall be

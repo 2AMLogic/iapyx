@@ -13,7 +13,8 @@
 mod common;
 
 use common::{
-    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, scope_of_sv, typed_sv, typed_sv_diags,
+    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of_sv, typed_sv,
+    typed_sv_diags,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -64,13 +65,15 @@ fn integer_atom_types_have_their_widths_and_signs() {
     assert_eq!(ty("u").to_string(), "int unsigned");
     assert_eq!(ty("pair").to_string(), "int [1:0]");
     assert_eq!(typed_sv(&scope, "k + v"), DataType::logic());
+    // The result of an operator over two-state operands is two-state, and
+    // over a two-state and a four-state operand four-state.
     assert_eq!(
         typed_sv(&scope, "b + s"),
-        DataType::vector(16, Sign::Signed)
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(15, 0)])
     );
     assert_eq!(
         typed_sv(&scope, "u + i"),
-        DataType::vector(32, Sign::Unsigned)
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(31, 0)])
     );
 }
 
@@ -664,6 +667,227 @@ fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
     assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
     assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
+}
+
+/// A size cast of a real rounds the real to the nearest integer, away from
+/// zero at a half, and writes that integer in two's complement in the
+/// cast's width (IEEE 1364-2005 §4.8.2, §5.4.1; IEEE 1800-2017 §6.24.1),
+/// so a negative real is extended with ones above bit 127 as below it.
+/// The bits are what Verilator 5.054 prints with `%h` for the same casts
+/// and what Icarus Verilog 13.0 prints for the same reals given to a
+/// parameter of 200 bits; Icarus Verilog 13.0 refuses a size cast whose
+/// operand is a real, `Cast base expression must be a vector type.`
+#[test]
+fn a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits() {
+    let scope = scope_of_sv("localparam real R = -2.5; localparam real H = -0.5;");
+    // The signedness of a size cast of a real is issue #359's question; the
+    // bits do not depend on it.
+    assert_eq!(typed_sv(&scope, "200'(R)").bit_width(), Some(200));
+    let hex_of = |text: &str| hex(&eval_sv(&scope, text));
+    // All ones above the low bits of -3, of -2 and of -1.
+    let extended = |low: &str| format!("200'h{}{low}", "f".repeat(50 - low.len()));
+    assert_eq!(hex_of("200'(-2.5)"), extended("fd"));
+    assert_eq!(hex_of("200'(R)"), extended("fd"));
+    assert_eq!(hex_of("200'(-1.5)"), extended("fe"));
+    assert_eq!(hex_of("200'(-0.5)"), extended("ff"));
+    assert_eq!(hex_of("200'(H)"), extended("ff"));
+    assert_eq!(hex_of("200'(2.5)"), format!("200'h{}3", "0".repeat(49)));
+    assert_eq!(eval_sv(&scope, "$signed(200'(R)) == -3"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$signed(200'(H)) == -1"), bit_value(true));
+    // A width up to 128 bits holds the same integer.
+    assert_eq!(hex_of("128'(-2.5)"), format!("128'h{}fd", "f".repeat(30)));
+    assert_eq!(
+        eval_sv(&scope, "65'(-2.5)").to_string(),
+        format!("65'b{}01", "1".repeat(63))
+    );
+    assert_eq!(hex_of("8'(-2.5)"), "8'hfd");
+}
+
+/// A real whose integer does not fit in 128 bits keeps every bit of it in
+/// a wider cast, and a narrower cast keeps the low bits: the integer is
+/// taken from the real's significand, so it is exact at every width. The
+/// bits are what Icarus Verilog 13.0 and Verilator 5.054 print with `%h`
+/// for the same reals, as a size cast in Verilator 5.054 and given to a
+/// parameter of the same width in both.
+#[test]
+fn a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits() {
+    let scope =
+        scope_of_sv("localparam real BIG = 2.0**128; localparam real ODD = 4503599627370497.0;");
+    let hex_of = |text: &str| hex(&eval_sv(&scope, text));
+    let power = format!("200'h{}1{}", "0".repeat(17), "0".repeat(32));
+    let negative = format!("200'h{}{}", "f".repeat(18), "0".repeat(32));
+    assert_eq!(hex_of("200'(2.0**128)"), power);
+    assert_eq!(hex_of("200'(BIG)"), power);
+    assert_eq!(hex_of("200'(-(2.0**128))"), negative);
+    assert_eq!(hex_of("200'(-BIG)"), negative);
+    assert_eq!(
+        hex_of("200'(1e40)"),
+        format!("200'h{}1d6329f1c35ca5{}", "0".repeat(16), "0".repeat(20))
+    );
+    assert_eq!(
+        hex_of("200'(-1e40)"),
+        "200'hffffffffffffffffe29cd60e3ca35b00000000000000000000"
+    );
+    assert_eq!(
+        hex_of("200'(ODD)"),
+        format!("200'h{}1{}1", "0".repeat(36), "0".repeat(12))
+    );
+    // A cast narrower than the integer keeps its low bits.
+    assert_eq!(hex_of("64'(BIG)"), "64'h0000000000000000");
+    assert_eq!(hex_of("64'(-BIG)"), "64'h0000000000000000");
+    assert_eq!(
+        eval_sv(&scope, "129'(BIG)").to_string(),
+        format!("129'b1{}", "0".repeat(128))
+    );
+}
+
+/// A real that is a NaN or an infinity names no integer to round to: a
+/// four-state cast is all `x`, as Icarus Verilog 13.0 prints the same real
+/// given to a parameter of 200 bits, and a two-state cast all `0` (IEEE
+/// 1800-2017 §6.11.2: a two-state type holds no `x`). Verilator 5.054
+/// prints `0` for the four-state cast too, and Icarus Verilog 13.0 refuses
+/// the size cast.
+#[test]
+fn a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast() {
+    let scope = scope_of_sv(
+        "typedef bit [199:0] word_t; localparam real INF = 1.0/0.0; localparam real NAN = 0.0/0.0;",
+    );
+    let unknown = format!("200'b{}", "x".repeat(200));
+    for text in [
+        "200'(1.0/0.0)",
+        "200'(-1.0/0.0)",
+        "200'(0.0/0.0)",
+        "200'(INF)",
+        "200'(NAN)",
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_string(), unknown, "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "9'(INF)").to_string(), "9'bxxxxxxxxx");
+    assert_eq!(
+        eval_sv(&scope, "word_t'(INF)").to_string(),
+        format!("200'b{}", "0".repeat(200))
+    );
+    assert_eq!(eval_sv(&scope, "longint'(INF)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "int'(NAN)").to_i128(), Some(0));
+}
+
+/// In a width up to 128 bits the conversion reads as both references print
+/// it, where the 128-bit conversion it replaces did not: a real of 2^128
+/// or more keeps its low bits instead of reading as all zeros or all
+/// ones, an odd integer from 2^52 to 2^53 is itself instead of the next
+/// even integer, and a negative infinity is no integer, `x` in a
+/// four-state type and `0` in a two-state one, instead of all ones. The
+/// initializer cases are what both references print for the same
+/// declarations; for a size cast and a two-state type, Verilator 5.054.
+#[test]
+fn a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it() {
+    let scope = scope_of_sv("localparam real ODD = 4503599627370497.0;");
+    for (text, target, printed) in [
+        (
+            "2.0**128 + 2.0**80",
+            "logic [100:0] x",
+            "101'h00000100000000000000000000",
+        ),
+        (
+            "-(2.0**128 + 2.0**80)",
+            "logic [100:0] x",
+            "101'h1fffff00000000000000000000",
+        ),
+        (
+            "2.0**128 + 2.0**100",
+            "logic [127:0] x",
+            "128'h00000010000000000000000000000000",
+        ),
+        (
+            "-(2.0**128 + 2.0**100)",
+            "logic [127:0] x",
+            "128'hfffffff0000000000000000000000000",
+        ),
+    ] {
+        assert_eq!(hex(&eval_in_sv(&scope, text, target)), printed, "{text}");
+    }
+    assert_eq!(
+        hex(&eval_sv(&scope, "101'(2.0**128 + 2.0**80)")),
+        "101'h00000100000000000000000000"
+    );
+    assert_eq!(
+        eval_sv(&scope, "longint'(ODD)").to_i128(),
+        Some(4_503_599_627_370_497)
+    );
+    assert_eq!(
+        eval_sv(&scope, "longint'(9007199254740991.0)").to_i128(),
+        Some(9_007_199_254_740_991)
+    );
+    assert_eq!(eval_sv(&scope, "int'(-1.0/0.0)").to_i128(), Some(0));
+    assert_eq!(
+        eval_sv(&scope, "101'(-1.0/0.0)").to_string(),
+        format!("101'b{}", "x".repeat(101))
+    );
+}
+
+/// A real that initializes an integral value takes the conversion of an
+/// assignment, the one a cast to the target's width makes (IEEE 1364-2005
+/// §5.4.1; IEEE 1800-2017 §10.8): rounded half away from zero and written
+/// in two's complement in the target's width, beyond 128 bits too. The
+/// bits are what Icarus Verilog 13.0 and Verilator 5.054 print with `%h`
+/// for the same declarations, except `G`, where Verilator 5.054 prints
+/// zeros, and `H`, where Icarus Verilog 13.0 prints `x`.
+#[test]
+fn a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it() {
+    let scope = scope_of_sv(
+        "localparam real R = -2.5; localparam [199:0] A = -2.5; localparam [199:0] B = R; \
+         localparam signed [199:0] C = -2.5; localparam [199:0] D = 2.0**128; \
+         localparam [199:0] E = -(2.0**128); localparam [199:0] F = 1e40; \
+         localparam [199:0] G = 1.0/0.0; localparam bit [199:0] H = 1.0/0.0; \
+         localparam longint unsigned I = 2.0**128; \
+         function automatic logic [199:0] from_real(input real v); return v; endfunction",
+    );
+    let bits = |text: &str| eval_sv(&scope, text).to_string();
+    for (name, cast) in [
+        ("A", "200'(-2.5)"),
+        ("B", "200'(R)"),
+        ("C", "200'(-2.5)"),
+        ("D", "200'(2.0**128)"),
+        ("E", "200'(-(2.0**128))"),
+        ("F", "200'(1e40)"),
+        ("G", "200'(1.0/0.0)"),
+        ("from_real(R)", "200'(R)"),
+        ("from_real(1e40)", "200'(1e40)"),
+    ] {
+        assert_eq!(bits(name), bits(cast), "{name}");
+    }
+    // The bits themselves, as both references print them with `%h`.
+    assert_eq!(eval_sv(&scope, "$signed(A) == -3"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "C == -3"), bit_value(true));
+    for (name, printed) in [
+        (
+            "D",
+            "200'h00000000000000000100000000000000000000000000000000",
+        ),
+        (
+            "E",
+            "200'hffffffffffffffffff00000000000000000000000000000000",
+        ),
+        (
+            "F",
+            "200'h00000000000000001d6329f1c35ca500000000000000000000",
+        ),
+    ] {
+        assert_eq!(hex(&eval_sv(&scope, name)), printed, "{name}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "H").to_string(),
+        format!("200'b{}", "0".repeat(200))
+    );
+    assert_eq!(eval_sv(&scope, "I").to_u128(), Some(0));
+    assert_eq!(
+        eval_in_sv(&scope, "-2.5", "logic [199:0] v").to_string(),
+        bits("200'(-2.5)")
+    );
+    assert_eq!(
+        eval_in_sv(&scope, "1e40", "bit [199:0] v").to_string(),
+        bits("200'(1e40)")
+    );
 }
 
 fn real_value(real: f64) -> iapyx::typing::Value {
@@ -1350,6 +1574,290 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     assert_eq!(typed_sv(&scope, "{1{A[0]}}[0]"), DataType::bit());
 }
 
+/// An operand of a concatenation that an operator, a conditional or a cast
+/// computes gives the vector the state type of its expression, as the
+/// constant evaluator of elaboration reads it (IEEE 1800-2017 §11.4.12,
+/// §11.5.1, §6.11.2), so the two layers read one select the same way. An
+/// operator, a conditional (its predicate too) or a replication gives a
+/// two-state type to the vector when each of its operands does and its
+/// value holds no unknown bit. A data type cast uses the state of its type,
+/// a signing cast keeps the operand's concatenation state, and a call
+/// uses the state of its return type. A bare number literal in a
+/// concatenation is four-state whatever its digits (§5.7). Inside an
+/// operator it is two-state when its value holds no unknown bit. The first
+/// eight rows are those of the issue, for `localparam bit [7:0] A = 8'h5A,
+/// B = 8'hA5`, and
+/// `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it`
+/// reads them in a parameter.
+#[test]
+fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, ZERO = 0; localparam logic [7:0] C = 8'h5A; \
+         localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1; \
+         function automatic bit [7:0] mask(); mask = 8'h5A; endfunction \
+         function automatic logic [7:0] wide(); wide = 8'h5A; endfunction",
+    );
+    let eight = [Range::new(7, 0)];
+    for (expression, expected) in [
+        ("{A + 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A & 8'hFF, B}[9+:8]", "8'b00101101"),
+        ("{A == B, B}[9+:8]", "8'b00000000"),
+        ("{A ? B : A, B}[9+:8]", "8'b01010010"),
+        ("{bit'(8'h5A), B}[9+:8]", "8'b00000000"),
+        ("{~A, B}[9+:8]", "8'b01010010"),
+        ("{A[7:0], B}[9+:8]", "8'b00101101"),
+        ("{ {A, B} }[9+:8]", "8'b00101101"),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            vector(ElementType::Bit, Sign::Unsigned, &eight),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // Every class of operator, and a replication of computed operands.
+    for (expression, expected) in [
+        ("{A * 8'd1, B}[9+:8]", "8'b00101101"),
+        ("{A - 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A % 8'd3, B}[9+:8]", "8'b00000000"),
+        ("{A | 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A ^ 8'd0, B}[9+:8]", "8'b00101101"),
+        ("{A ** 8'd1, B}[9+:8]", "8'b00101101"),
+        ("{A << 8'd1, B}[9+:8]", "8'b01011010"),
+        ("{A >> 8'd1, B}[9+:8]", "8'b00010110"),
+        ("{A != B, B}[9+:8]", "8'b00000000"),
+        ("{A < B, B}[8+:2]", "2'b01"),
+        ("{A >= B, B}[8+:2]", "2'b00"),
+        ("{(A == B) || (A != B), B}[8+:2]", "2'b01"),
+        ("{!A, B}[8+:2]", "2'b00"),
+        ("{|A, B}[8+:2]", "2'b01"),
+        ("{&A, B}[8+:2]", "2'b00"),
+        ("{^A, B}[8+:2]", "2'b00"),
+        ("{A ? A : B, B}[9+:8]", "8'b00101101"),
+        ("{A == B ? A : B, B}[9+:8]", "8'b01010010"),
+        ("{2{A + 8'd0}}[17:9]", "9'b000101101"),
+        ("{2{A == B}}[2:1]", "2'b00"),
+        ("{ {A + 8'd0, B} }[9+:8]", "8'b00101101"),
+        // Data type casts and calls use their result type. Signing casts
+        // keep the state their operand would give a concatenation.
+        ("{byte'(8'h5A), B}[9+:8]", "8'b00101101"),
+        ("{byte'(C), B}[9+:8]", "8'b00101101"),
+        ("{bit'(8'hx0), B}[9+:8]", "8'b00000000"),
+        ("{int'(C), B}[40+:8]", "8'b00000000"),
+        ("{unsigned'(A), B}[9+:8]", "8'b00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "8'b00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "8'b01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "8'b00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "8'b00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "8'b00101101"),
+        ("{$bits(A), B}[40+:8]", "8'b00000000"),
+        ("{$clog2(B), B}[40+:8]", "8'b00000000"),
+        ("{$countones(A), B}[40+:8]", "8'b00000000"),
+        ("{mask(), B}[9+:8]", "8'b00101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("{logic'(A), B}[9+:8]", "8'bxxxxxxxx"),
+        ("{integer'(A), B}[40+:8]", "8'bxxxxxxxx"),
+        ("{signed'(8'h5A), B}[9+:8]", "8'bx0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "8'bx0101101"),
+        ("{signed'(A + C), B}[9+:8]", "8'bx1011010"),
+        ("{$onehot(A), B}[8+:2]", "2'bx0"),
+        ("{wide(), B}[9+:8]", "8'bx0101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // A literal standing as an operand and a four-state operand with known
+    // bits stay four-state, in a select wholly, partly or not at all outside
+    // the vector.
+    for (expression, expected) in [
+        ("{8'h5A, 8'hA5}[9+:8]", "8'bx0101101"),
+        ("{A, C}[9+:8]", "8'bx0101101"),
+        ("{C, B}[9+:8]", "8'bx0101101"),
+        ("{A + C, B}[9+:8]", "8'bx1011010"),
+        ("{A + 8'hx0, B}[9+:8]", "8'bxxxxxxxx"),
+        ("{A & 8'hx0 & 8'd0, B}[9+:8]", "8'bx0000000"),
+        ("{A, C}[33+:8]", "8'bxxxxxxxx"),
+        ("{A, C}[15+:3]", "3'bxx0"),
+        ("{A, C}[-2+:4]", "4'b10xx"),
+        ("{A, C}[9:7]", "3'b100"),
+        ("{(8'h5A), B}[9+:8]", "8'bx0101101"),
+        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "8'bx0101101"),
+        ("{'1, A}[8+:2]", "2'bx1"),
+        ("{A & 'x, B}[9+:8]", "8'bx0x0xx0x"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("{A, B}[33+:8]", "8'b00000000"),
+        ("{A + 8'd0, B}[33+:8]", "8'b00000000"),
+        ("{A, B}[-2+:4]", "4'b0100"),
+        ("{A, B}[9:7]", "3'b101"),
+        ("{A, B}[9+:8]", "8'b00101101"),
+        ("{(A:A:A), B}[9+:8]", "8'b00101101"),
+        ("{A & '1, B}[9+:8]", "8'b00101101"),
+        // The branch a known condition does not select is typed and not
+        // run, so an unknown bit only that branch would produce is not
+        // seen. Elaboration prepares both arms and reads `x`
+        // (`a_select_after_a_concatenation_accounts_for_both_conditional_arms`).
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(ty.is_two_state(), "{expression}: {ty}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    // An unknown bit that evaluation produces makes the operand four-state,
+    // even when a later operator masks it. Typed without evaluation, these
+    // follow the types of their operands, `$clog2` included, and read
+    // two-state.
+    for expression in [
+        "{A / 8'd0, B}[9+:8]",
+        "{(A / 8'd0) & 8'd0, B}[9+:8]",
+        "{$clog2(X), B}[40+:8]",
+    ] {
+        assert!(typed_sv(&scope, expression).is_two_state(), "{expression}");
+    }
+    for (expression, expected) in [
+        ("{$clog2(X), B}[40+:8]", "8'bxxxxxxxx"),
+        ("{A / 8'd0, B}[9+:8]", "8'bxxxxxxxx"),
+        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "8'bx0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "8'bx0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "8'bxxxxxxxx"),
+        ("{(A / 8'd0) ? A : A, B}[9+:8]", "8'bx0101101"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// An operand of a process expression has no constant value, so it gives
+/// the vector the state its types give. The type of an operator's result
+/// follows the types of its operands alone (IEEE 1800-2017 §11.3.4): a
+/// number literal is of a four-state type, so `a + 8'd0` is of a four-state
+/// type where it is typed, and two-state operands give `a + b` a two-state
+/// type.
+#[test]
+fn computed_operands_without_a_value_take_their_state_from_their_types() {
+    let scope = scope_of_sv(
+        "bit [7:0] a, b; logic [7:0] c; \
+         wire [7:0] y = {a + 8'd0, b}[9+:8]; wire [7:0] z = {a + c, b}[9+:8];",
+    );
+    let eight = [Range::new(7, 0)];
+    let bit_vector = vector(ElementType::Bit, Sign::Unsigned, &eight);
+    for expression in [
+        "{a + 8'd0, b}[9+:8]",
+        "{a & 8'hFF, b}[9+:8]",
+        "{a ** 8'd1, b}[9+:8]",
+        "{a << 8'd1, b}[9+:8]",
+        "{a == b, b}[9+:8]",
+        "{a < b, b}[9+:8]",
+        "{a && b, b}[9+:8]",
+        "{a ? b : a, b}[9+:8]",
+        "{~a, b}[9+:8]",
+        "{&a, b}[9+:8]",
+        "{bit'(a), b}[9+:8]",
+        "{signed'(a + 8'd0), b}[9+:8]",
+        "{unsigned'(a << 8'd1), b}[9+:8]",
+    ] {
+        assert_eq!(typed_sv(&scope, expression), bit_vector, "{expression}");
+    }
+    for expression in [
+        "{a + c, b}[9+:8]",
+        "{c, b}[9+:8]",
+        "{8'h5A, b}[9+:8]",
+        "{a + 8'hx0, b}[9+:8]",
+        "{a & 8'hx0 & 8'd0, b}[9+:8]",
+        "{logic'(a), b}[9+:8]",
+        "{signed'(8'h5A), b}[9+:8]",
+    ] {
+        let ty = typed_sv(&scope, expression);
+        assert!(!ty.is_two_state(), "{expression}: {ty}");
+    }
+    assert_eq!(typed_sv(&scope, "y"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "z"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        typed_sv(&scope, "a + 8'd0"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "a + b"), bit_vector);
+    assert_eq!(
+        typed_sv(&scope, "signed'(a + 8'd0)"),
+        DataType::vector(8, Sign::Signed)
+    );
+    assert_eq!(typed_sv(&scope, "a == b"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "a ? b : a"), bit_vector);
+
+    let scope = scope_of_sv(
+        "bit [7:0] a, b; var type(a + b) sum; var type(a + 8'd0) shifted; var type(a == b) same;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("sum"), bit_vector);
+    assert_eq!(ty("shifted"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("same"), DataType::bit());
+}
+
+/// An untyped parameter has the type of its value (IEEE 1364-2005 §3.11),
+/// so one computed over two-state operands is of a two-state type. A value
+/// that holds an unknown bit gives it a four-state type: a two-state one
+/// would read the `x` of a division by zero as `0` (IEEE 1800-2017 §11.4.3,
+/// §6.11.2), where elaboration keeps the `x` in the parameter.
+#[test]
+fn an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, Z = 8'd0; localparam logic [7:0] C = 8'h5A; \
+         localparam P = A + B; localparam Q = A / Z; localparam S = A + C; localparam T = A == B; \
+         specparam SP = A + B, SQ = A / Z;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("P"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    assert_eq!(eval_sv(&scope, "P").to_string(), "8'b11111111");
+    assert_eq!(ty("Q"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "Q").to_string(), "8'bxxxxxxxx");
+    assert_eq!(ty("S"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("T"), DataType::bit());
+    assert_eq!(
+        ty("SP"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    assert_eq!(ty("SQ"), DataType::vector(8, Sign::Unsigned));
+}
+
 #[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(
@@ -1818,9 +2326,11 @@ fn enums_take_their_base_type_and_number_their_names() {
         typed_sv(&scope, "A + B"),
         DataType::vector(3, Sign::Unsigned)
     );
+    // `plain_t` has the two-state base `int`, so a sum of its members is
+    // two-state where `A + B` over `state_t` is not.
     assert_eq!(
         typed_sv(&scope, "X + Y"),
-        DataType::vector(32, Sign::Signed)
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(31, 0)])
     );
     assert_eq!(eval_sv(&scope, "A + B").to_u128(), Some(1));
     assert_eq!(eval_sv(&scope, "state_t'(7)").to_string(), "3'b111");
@@ -9324,6 +9834,125 @@ fn system_functions_read_the_whole_vector() {
         Some(201)
     );
     assert_eq!(eval_sv(&scope, "$countones(4'b1x01)").to_i128(), Some(2));
+}
+
+/// `$clog2` of a real gives an `int`: the real is rounded to the nearest
+/// integer, away from zero at a half (IEEE 1364-2005 §4.8.2), and the bits
+/// of that integer are counted at any magnitude (§17.11). The values are
+/// what Icarus Verilog 13.0 prints, measured with `tools/oracle` on
+/// 2026-12-18; Verilator 5.054 prints the same for a nonnegative operand
+/// below 2^32 and `0` for each of the larger ones here, which
+/// `docs/typing-coverage.md` records. A NaN or an infinity names no
+/// integer: every bit of the result is `x`. A negative real gives 0, a
+/// value the standard does not set and neither reference prints. A
+/// real variable has the type and no value, an integral operand is still
+/// read by its bits, and an operand of another type or a wrong number of
+/// arguments is still reported.
+#[test]
+fn clog2_reads_a_real_operand() {
+    let scope = scope_of_sv("localparam real R = 1e40; real v; realtime t; shortreal s;");
+    for call in ["$clog2(R)", "$clog2(v)", "$clog2(t)", "$clog2(s)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "$clog2(v)", &mut diagnostics), None);
+    let messages = diagnostics.messages();
+    let [message] = messages.as_slice() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert!(message.starts_with("`v` is a variable"), "{message}");
+    for (call, expected) in [
+        ("$clog2(R)", 133),
+        ("$clog2(1e40)", 133),
+        ("$clog2(2.0**127)", 127),
+        ("$clog2(2.0**65)", 65),
+        ("$clog2(1e308)", 1024),
+        ("$clog2(2.5)", 2),
+        ("$clog2(1.5)", 1),
+        ("$clog2(0.5)", 0),
+        ("$clog2(3.5)", 2),
+        ("$clog2(9.0)", 4),
+        ("$clog2(0.0)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{call}"
+        );
+    }
+    for call in ["$clog2(-0.5)", "$clog2(-2.5)", "$clog2(-1e40)"] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value.and_then(|value| value.to_i128()), Some(0), "{call}");
+    }
+    let unknown = Value::unknown(32, Sign::Signed);
+    for call in ["$clog2(1.0/0.0)", "$clog2(-1.0/0.0)", "$clog2(0.0/0.0)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value, Some(unknown.clone()), "{call}");
+    }
+    let scope = scope_of_sv(
+        "localparam logic [3:0] u = 4'b1x01; localparam int A[2] = '{1, 2}; string s; chandle h;",
+    );
+    assert_eq!(eval_sv(&scope, "$clog2(33)").to_i128(), Some(6));
+    assert_eq!(eval_sv(&scope, "$clog2(u)"), unknown);
+    for (call, reason) in [
+        ("$clog2(A)", "`$clog2` needs an integral argument"),
+        ("$clog2(s)", "`$clog2` needs an integral argument"),
+        ("$clog2(h)", "`$clog2` needs an integral argument"),
+        ("$clog2(1, 2)", "`$clog2` takes one argument"),
+        ("$clog2()", "`$clog2` takes one argument"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(reason)),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
 }
 
 /// A constant function returns from inside a loop, runs the `else` of an

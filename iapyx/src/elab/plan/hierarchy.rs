@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Constant, Constants};
+use super::eval::{self, Called, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -193,7 +193,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
             }
         };
     }
-    let mut instantiated: Vec<(String, String)> = Vec::new();
+    let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
         for item in &definition.items {
             let syntax = item.syntax();
@@ -204,7 +204,9 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
                 if let Some(target) =
                     instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
                 {
-                    instantiated.push((definition.name.clone(), target));
+                    if target != definition.name {
+                        instantiated.insert(target);
+                    }
                 }
             }
         }
@@ -214,10 +216,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         .iter()
         .enumerate()
         .filter(|(_, definition)| {
-            definition.kind == DefinitionKind::Module
-                && !instantiated.iter().any(|(parent, target)| {
-                    target == &definition.name && parent != &definition.name
-                })
+            definition.kind == DefinitionKind::Module && !instantiated.contains(&definition.name)
         })
         .map(|(index, _)| index)
         .collect()
@@ -426,8 +425,9 @@ impl Constants for Context<'_> {
         const_fn::specparam_bits(self, node)
     }
 
-    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
-        const_fn::call(self, node, call, name)
+    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
+        let (value, two_state) = const_fn::call(self, node, call, name);
+        Called { value, two_state }
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {
