@@ -9038,7 +9038,7 @@ fn string_methods_read_a_constant_string() {
          localparam string E = \"\"; localparam string P = \"Hello\"; localparam string Q = \"Hello, World\"; \
          localparam string N = \"  -12ab\"; \
          localparam string H = \"0x1A\"; localparam string O = \"17\"; localparam string B = \"101\"; \
-         localparam string R = \"-2.5e1\"; localparam string Z = \"zz\"; localparam string U = \"  1_000x\"; \
+         localparam string R = \"-2.5e1\"; localparam string Z = \"zz\"; localparam string U = \"1_000x\"; localparam string HX = \"1A\"; \
          localparam string UP = S.toupper(); localparam int L = S.len(); localparam byte C = S.getc(1); \
          localparam int W = S.len() + S.compare(P);",
     );
@@ -9070,15 +9070,14 @@ fn string_methods_read_a_constant_string() {
         ("S.icompare(T)", 0),
         ("S.icompare(Q)", 0),
         ("S.icompare(P)", 44),
-        ("S.compare(P, 4)", 0),
-        ("S.compare(T, 0)", 0),
-        ("S.compare(T, -1)", -32),
         ("W", 56),
-        ("N.atoi()", -12),
+        ("N.atoi()", 0),
         ("U.atoi()", 1000),
+        ("S.len", 12),
+        ("HX.atohex()", 26),
         ("Z.atoi()", 0),
         ("E.atoi()", 0),
-        ("H.atohex()", 26),
+        ("H.atohex()", 0),
         ("O.atooct()", 15),
         ("B.atobin()", 5),
         ("Z.atohex()", 0),
@@ -9115,6 +9114,10 @@ fn enum_methods_read_a_constant_enum_value() {
         "typedef enum { A, B, C, D } e_t; localparam e_t E = B; localparam e_t L = D; \
          typedef enum logic [2:0] { X = 1, Y = 4, Z = 5 } s_t; localparam s_t S = Y; localparam s_t N = s_t'(2); \
          localparam s_t XS = X; \
+         typedef enum { P0, P1, P2 } t3_t; localparam t3_t T3 = P0; \
+         typedef enum logic [1:0] { Q0 = 0, Q1 = 1, Q2 = 2 } q_t; localparam q_t QU = q_t'(3); \
+         typedef enum logic [1:0] { R0 = 2'bxx, R1 = 2'd1 } r_t; localparam r_t RX = R0; localparam r_t RY = R1; \
+         typedef enum bit [1:0] { B0 = 0, B1 = 1, B2 = 2 } b_t; localparam b_t BU = b_t'(3); \
          localparam e_t NX = E.next; localparam string NM = E.name; localparam int K = E.num;",
     );
     let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
@@ -9129,6 +9132,9 @@ fn enum_methods_read_a_constant_enum_value() {
         ("E.next(5)", 2),
         ("E.next(0)", 1),
         ("E.next(-1)", 0),
+        ("T3.next(-1)", 0),
+        ("T3.prev(-1)", 0),
+        ("T3.next(4)", 1),
         ("E.prev", 0),
         ("E.prev(2)", 3),
         ("L.next", 0),
@@ -9146,6 +9152,17 @@ fn enum_methods_read_a_constant_enum_value() {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
     assert_eq!(eval_sv(&scope, "S.next"), Value::int(5, 3, Sign::Unsigned));
+    // A value no name stands for gives the default value of the base type,
+    // and a name of four-state value has a successor (§6.19.5.3, §6.19.5.4).
+    for text in ["QU.next", "QU.prev"] {
+        let value = eval_sv(&scope, text);
+        assert!(value.is_unknown(), "{text}: {value:?}");
+    }
+    for text in ["BU.next", "BU.prev"] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(0), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "RX.next").to_i128(), Some(1));
+    assert!(eval_sv(&scope, "RY.prev").is_unknown());
     for (text, expected) in [
         ("E.name", "B"),
         ("E.name()", "B"),
@@ -9209,15 +9226,17 @@ fn method_errors_point_at_the_method_or_its_argument() {
          localparam real R = 1.5; localparam string T = \"ab\";",
     );
     for (text, expected, at) in [
-        (
-            "S.len",
-            "is a method of a string: call it with parentheses",
-            2..5,
-        ),
         ("S.len(1)", "takes no arguments, not 1", 0..8),
+        (
+            "S.getc",
+            "is a method of a string: call it with parentheses",
+            2..6,
+        ),
         ("S.substr(1)", "takes 2 arguments, not 1", 0..11),
-        ("S.compare()", "takes 1 or 2 arguments, not 0", 0..11),
-        ("S.compare(T, 1, 2)", "takes 1 or 2 arguments, not 3", 0..18),
+        ("S.compare()", "takes 1 argument, not 0", 0..11),
+        ("S.compare(T, 1)", "takes 1 argument, not 2", 0..15),
+        ("S.icompare(T, 1)", "takes 1 argument, not 2", 0..16),
+        ("S.compare(T, 1, 2)", "takes 1 argument, not 3", 0..18),
         (
             "S.compare(R)",
             "the argument of `compare` is a value of type `real`",
@@ -9232,11 +9251,6 @@ fn method_errors_point_at_the_method_or_its_argument() {
             "S.bogus",
             "a value of type `string` has no method `bogus`",
             2..7,
-        ),
-        (
-            "N.next",
-            "`2` is not a name of `enum logic [2:0] { X, Y }`, so `next` has no value",
-            2..6,
         ),
         (
             "N.bogus",

@@ -167,7 +167,7 @@ impl Method {
         match self {
             Method::String(StringMethod::Getc) => &[(Formal::Int, false)],
             Method::String(StringMethod::Compare | StringMethod::Icompare) => {
-                &[(Formal::String, false), (Formal::Int, true)]
+                &[(Formal::String, false)]
             }
             Method::String(StringMethod::Substr) => &[(Formal::Int, false); 2],
             Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
@@ -219,14 +219,16 @@ impl Evaluator<'_> {
         let args = call.map_or_else(Vec::new, Self::arguments);
         let range = call.map_or_else(|| name.text_range(), |call| call.syntax().text_range());
         let what = method.name();
-        if call.is_none() && matches!(method, Method::String(_)) {
+        let formals = method.formals();
+        let required = formals.iter().filter(|(_, optional)| !optional).count();
+        // The argument list of a call is optional in the grammar (Annex
+        // A.8.2): a method that needs no argument may be written without.
+        if call.is_none() && matches!(method, Method::String(_)) && required > 0 {
             return self.error(
                 name.text_range(),
                 format!("`{what}` is a method of a string: call it with parentheses"),
             );
         }
-        let formals = method.formals();
-        let required = formals.iter().filter(|(_, optional)| !optional).count();
         if !(required..=formals.len()).contains(&args.len()) {
             let takes = match (required, formals.len()) {
                 (_, 0) => "takes no arguments".to_owned(),
@@ -267,14 +269,7 @@ impl Evaluator<'_> {
                 let DataType::Enum(ty) = &receiver.ty else {
                     return Self::poison();
                 };
-                return self.enum_result(
-                    &receiver.ty,
-                    ty,
-                    enumeration_method,
-                    &value,
-                    &values,
-                    name,
-                );
+                return self.enum_result(&receiver.ty, ty, enumeration_method, &value, &values);
             }
         };
         Evaluated::new(ty, Some(result))
@@ -314,7 +309,7 @@ impl Evaluator<'_> {
     /// `first`, `last`, `num` and `name` do not depend on where `value`
     /// stands; `next` and `prev` count the given number of names forward
     /// and backward from the name `value` writes, around at the end. A
-    /// value the enum does not name has no name to count from.
+    /// value the enum does not name gives the default value of the base.
     fn enum_result(
         &mut self,
         receiver: &DataType,
@@ -322,7 +317,6 @@ impl Evaluator<'_> {
         method: EnumMethod,
         value: &Value,
         args: &[Option<Value>],
-        name: &SyntaxNode,
     ) -> Evaluated {
         let of_enum = |bits: Vec4| {
             Evaluated::new(receiver.clone(), Some(Value::Int(bits, enumeration.sign())))
@@ -355,45 +349,33 @@ impl Evaluator<'_> {
                 of_enum(enumeration.names[enumeration.names.len() - 1].value.clone())
             }
             EnumMethod::Next | EnumMethod::Prev => {
-                let Value::Int(bits, _) = value else {
-                    return Self::poison();
-                };
-                if !bits.is_two_state() {
-                    return of_enum(Vec4::unknown(enumeration.width()));
-                }
+                // A value the enum does not name has no name to count
+                // from: the result is the default initial value of the
+                // base type (§6.19.5.3, §6.19.5.4).
                 let Some(index) = index else {
-                    return self.error(
-                        name.text_range(),
-                        format!(
-                            "`{}` is not a name of `{receiver}`, so `{}` has no value to count from",
-                            integer_text(bits),
-                            Method::Enum(method).name()
-                        ),
-                    );
+                    let bits = if enumeration.base.is_two_state() {
+                        Vec4::from_u128(enumeration.width(), 0)
+                    } else {
+                        Vec4::unknown(enumeration.width())
+                    };
+                    return of_enum(bits);
                 };
-                let count = enumeration.names.len() as i128;
-                // One step when the call gives no number (§6.19.4).
+                let count = enumeration.names.len() as u64;
+                // One step when the call gives no number; the formal is an
+                // `int unsigned` (§6.19.5.3).
                 let steps = args
                     .first()
                     .and_then(Option::as_ref)
-                    .map_or(1, |value| value.to_i128().unwrap_or(0));
-                let offset = if method == EnumMethod::Prev {
-                    -steps
+                    .map_or(1, |value| u64::from(value.to_i128().unwrap_or(0) as u32));
+                let steps = steps % count;
+                let moved = if method == EnumMethod::Prev {
+                    (index as u64 + count - steps) % count
                 } else {
-                    steps
+                    (index as u64 + steps) % count
                 };
-                let moved = (index as i128 + offset).rem_euclid(count);
                 of_enum(enumeration.names[moved as usize].value.clone())
             }
         }
-    }
-}
-
-/// The text of an integral value, for a diagnostic.
-fn integer_text(bits: &Vec4) -> String {
-    match bits.to_u128() {
-        Some(number) => number.to_string(),
-        None => "x".to_owned(),
     }
 }
 
@@ -431,11 +413,7 @@ fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> 
                 .and_then(Option::as_ref)
                 .map(text_of)
                 .unwrap_or_default();
-            let len = args
-                .get(1)
-                .and_then(Option::as_ref)
-                .and_then(Value::to_i128);
-            let difference = compare(bytes, &other, len, method == StringMethod::Icompare);
+            let difference = compare(bytes, &other, method == StringMethod::Icompare);
             Value::int(i128::from(difference), 32, Sign::Signed)
         }
         StringMethod::Substr => Value::Str(substr(bytes, int_of(args), second_int(args))),
@@ -488,14 +466,9 @@ fn fold_case(bytes: &[u8], upper: bool) -> Vec<u8> {
 /// the first byte that differs, the difference of the two, the byte of the
 /// first less the byte of the second, a byte past the end of a string
 /// being 0; 0 when no byte differs. The standard fixes the sign alone; the
-/// size is this crate's, as the pinned Verilator's. Only the first `len`
-/// bytes are compared when `len` is not negative, and none past a `len` of
-/// 0.
-fn compare(first: &[u8], second: &[u8], len: Option<i128>, fold: bool) -> i32 {
-    let end = match len {
-        Some(len) if len >= 0 => len as usize,
-        _ => first.len().max(second.len()),
-    };
+/// size is this crate's, as the pinned Verilator's.
+fn compare(first: &[u8], second: &[u8], fold: bool) -> i32 {
+    let end = first.len().max(second.len());
     let at = |bytes: &[u8], index: usize| -> i32 {
         i32::from(bytes.get(index).copied().map_or(0, |byte| {
             if fold {
@@ -525,44 +498,23 @@ fn substr(bytes: &[u8], first: i128, last: i128) -> Vec<u8> {
     }
 }
 
-/// The integer a string writes in `base` (IEEE 1800-2017 §6.16.11): white
-/// space, a sign, digits with `_` among them, up to the first byte that is
-/// not one; a hexadecimal number may write `0x` before its digits. A
-/// string that writes no number gives 0. The value is that of a 32-bit
-/// `integer`, so a longer number keeps its low 32 bits.
+/// The integer a string writes in `base` (IEEE 1800-2017 §6.16.9): the
+/// leading digits of the base with `_` among them, up to the first byte
+/// that is neither; no white space, sign or prefix is skipped. A string
+/// that does not begin with a digit gives 0. The value is that of a
+/// 32-bit `integer`, so a longer number keeps its low 32 bits.
 fn atoi(bytes: &[u8], base: u32) -> i32 {
-    let mut index = 0;
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    let mut negative = false;
-    if let Some(sign) = bytes.get(index).filter(|byte| matches!(byte, b'+' | b'-')) {
-        negative = *sign == b'-';
-        index += 1;
-    }
-    if base == 16
-        && bytes.get(index) == Some(&b'0')
-        && matches!(bytes.get(index + 1), Some(b'x' | b'X'))
-    {
-        index += 2;
-    }
     let mut value = 0u32;
-    while let Some(byte) = bytes.get(index) {
+    for byte in bytes {
         if *byte == b'_' {
-            index += 1;
             continue;
         }
         let Some(digit) = digit_of(*byte, base) else {
             break;
         };
         value = value.wrapping_mul(base).wrapping_add(digit);
-        index += 1;
     }
-    if negative {
-        value.wrapping_neg() as i32
-    } else {
-        value as i32
-    }
+    value as i32
 }
 
 /// The value of a digit of `base`, or `None` for a byte that is not one.
