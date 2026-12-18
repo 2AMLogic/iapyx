@@ -17,10 +17,11 @@ clock, and what waveform dumping adds. The results and their method are in
 
 `run` reads the designs from corpus/manifest.toml through tools/corpus/corpus
 and runs each the way tools/corpus/cocotb_run.py does: built through the one
-cocotb build call both take from tools/cocotb_build.py, and tested by
-cocotb_tools.runner with the entry's recipe, never edited. Two subcommands
-run under the venv's Python, one simulator process each: `build` compiles the
-design once and `test` runs one sample with the profiler's variables set.
+cocotb build call both take from tools/cocotb_build.py, tested by
+cocotb_tools.runner with the entry's recipe, never edited, and its totals
+read from results.xml through that module too. Two subcommands run under the
+venv's Python, one simulator process each: `build` compiles the design once
+and `test` runs one sample with the profiler's variables set.
 """
 
 import argparse
@@ -31,7 +32,6 @@ import statistics
 import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -85,8 +85,8 @@ def corpus_module():
 
 
 def cocotb_build_module():
-    """tools/cocotb_build.py as a module: the cocotb build call that the
-    profiler and tools/corpus/cocotb_run.py share."""
+    """tools/cocotb_build.py as a module: the cocotb build call, and the reading
+    of results.xml, that the profiler and tools/corpus/cocotb_run.py share."""
     return load_module("cocotb_build", HERE.parent / "cocotb_build.py")
 
 
@@ -126,17 +126,6 @@ def classify(profile):
         "into_python": python["entries"],
         "clocks": profile["sim"]["rising_edges"] or None,
     }
-
-
-def counts(results):
-    try:
-        root = ElementTree.parse(results).getroot()
-    except (OSError, ElementTree.ParseError):
-        return {}
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    if suite is None:
-        return {}
-    return {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors")}
 
 
 def summary(entry):
@@ -233,7 +222,7 @@ def cmd_test(args):
         "process_start_ns": started,
         "process_end_ns": ended,
         "code": code,
-        **counts(results),
+        **cocotb_build_module().counts(results),
         "profile": read_json(profile_path) if profile_path.is_file() else None,
     }
     record["split"] = classify(record["profile"]) if record["profile"] else None

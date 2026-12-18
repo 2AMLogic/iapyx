@@ -60,7 +60,8 @@ pub fn require_pin_of(name: &str, program: &OsStr) {
     check_pin(name, program);
 }
 
-fn version_flag(name: &str) -> &'static str {
+/// The flag a reference prints its version with.
+pub fn version_flag(name: &str) -> &'static str {
     if name == "iverilog" {
         "-V"
     } else {
@@ -68,15 +69,22 @@ fn version_flag(name: &str) -> &'static str {
     }
 }
 
-/// Fail unless `program` reports the version `pins.toml` pins for `name`,
-/// whether or not `IAPYX_REQUIRE_ORACLES` is set.
-pub fn check_pin(name: &str, program: &OsStr) {
-    let flag = version_flag(name);
+/// The version a reference prints: the first word after the label of the
+/// banner its version flag prints, the token `tools/oracle/oracle` compares.
+pub fn reported_version(name: &str, stdout: &str) -> Option<String> {
     let label = if name == "iverilog" {
         "Icarus Verilog version "
     } else {
         "Verilator "
     };
+    let at = stdout.find(label)? + label.len();
+    stdout[at..].split_whitespace().next().map(str::to_owned)
+}
+
+/// Fail unless `program` reports the version `pins.toml` pins for `name`,
+/// whether or not `IAPYX_REQUIRE_ORACLES` is set.
+pub fn check_pin(name: &str, program: &OsStr) {
+    let flag = version_flag(name);
     let shown = program.to_string_lossy();
     let output = Command::new(program)
         .arg(flag)
@@ -89,10 +97,7 @@ pub fn check_pin(name: &str, program: &OsStr) {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(reported) = stdout
-        .find(label)
-        .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
-    else {
+    let Some(reported) = reported_version(name, &stdout) else {
         panic!("{shown} {flag} prints no version banner: {stdout:?}")
     };
     let pinned = pinned_version(name);
