@@ -12,6 +12,22 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #386**: fix(typing): read $clog2 of a real operand
+- **PR #379**: fix: read a computed or cast operand's state alike in both evaluators
+- **PR #381**: fix(names): tell the static qualifier from the static lifetime
+- **PR #383**: fix(typing): share the exact real-to-integer conversion
+- **PR #382**: test: share the Verilator build-and-run sequence between suites
+- **PR #378**: test: parse the reference version banner in tools/oracle/pin.rs
+- **PR #375**: refactor: read cocotb results.xml counts once for runner and profiler
+- **PR #369**: fix(elab): align operand diagnostics of both constant evaluators
+- **Issue #380** (closed): typing: $clog2 of a real is rejected as needing an integral argument
+- **Issue #350** (closed): The typing layer and elaboration disagree on the state type of a computed or cast operand of a concatenation
+- **Issue #371** (closed): names: tell the static class-item qualifier from the static lifetime in the nested-class handle check
+- **Issue #368** (closed): typing: a real converted to an integral value wider than 128 bits is zero extended, and one beyond 128 bits wraps
+- **Issue #377** (closed): Share the Verilator build-and-run sequence between value and typing tests
+- **Issue #373** (closed): Share the reference-version banner parser between tools/oracle/pin.rs and the elaboration conformance test
+- **Issue #372** (closed): Share one cocotb results.xml counts() between the corpus runner and the profiler
+- **Issue #363** (closed): The two constant evaluators still split on an unpacked array, a real and a concatenated string operand, and do not type a bit-vector query in a process expression
 - **PR #370**: fix(elab): sign extend a real converted to a value wider than 128 bits
 - **Issue #362** (closed): elab: a negative real converted to an integral value wider than 128 bits is zero extended, not sign extended
 - **PR #364**: feat(names): resolve external methods of nested classes in their declaring scope

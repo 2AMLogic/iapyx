@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T00:29:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T04:43:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -34,7 +34,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#347**: The shared constant evaluator accepts a mis-cased system function name except for $countbits
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -55,16 +55,17 @@ Issues currently being built (`loom:building`).
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
-- **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant
-- **#348**: A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function
+- **#385**: Share scratch-directory cleanup between value and typing differential tests
+- **#388**: Reuse bounded string-to-integer conversion in typing and elaboration
+- **#389**: Replace repeated instantiation scans in elaboration root selection
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#351**: fix(elab): read the state type of every concatenation operand
-- **#354**: fix(elab): report a string operand of bit-vector queries as an error
+- **#376**: feat(typing): read string and enum methods in constant expressions
+- **#390**: test: share the scratch-directory lifecycle between suites
 
 ## Approved (Awaiting Merge)
 
@@ -74,6 +75,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
 - **#232**: fix: read a string literal's escapes with one decoder in every stage — closes #226 *(held: champion critical-file hold)*
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249 *(held: champion critical-file hold)*
+- **#384**: feat(names): resolve the names inside a checker and its instances
 
 ## Proposed
 
@@ -84,11 +86,8 @@ Issues carrying `loom:curated`.
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
-- **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant *(curated)*
-- **#347**: The shared constant evaluator accepts a mis-cased system function name except for $countbits *(curated)*
-- **#348**: A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function *(curated)*
-- **#355**: typing: a size cast is typed unsigned, so a constant function reads a size cast of a signed operand as unsigned *(curated)*
-- **#356**: elab: the probe prints x for a value with some unknown bits where both references print X *(curated)*
+- **#359**: typing: a size cast of a real operand is typed unsigned, where Verilator reads it signed *(curated)* *(held)*
+- **#387**: typing/elab: a conditional's untaken arm and an untyped parameter still read a select two ways *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -110,12 +109,12 @@ Issues carrying `loom:curated`.
 | Operator merge-risk holds | 4 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 12 |
+| Held, no other bucket | 0 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 10 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 7 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
