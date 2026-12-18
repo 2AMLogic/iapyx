@@ -2430,7 +2430,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
 #[test]
 fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
     let references = references();
-    let work = scratch_directory("rtoi-wide");
+    let work = Scratch::new("iapyx-elab", "rtoi-wide");
     let cases: [(&str, &str, &str, &str); 2] = [
         (
             concat!(
@@ -2462,14 +2462,14 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
             [*ours_expected],
             "case {index}"
         );
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
             // What each reference prints, so that a moved pin which changes
             // either reading makes the record be written again.
             let ran = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index),
-                _ => run_verilator(&source, &work, index),
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
             };
             let printed = match ran {
                 Ok(output) => lines(&output).join("\n"),
@@ -2487,5 +2487,4 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
             );
         }
     }
-    fs::remove_dir_all(&work).ok();
 }
