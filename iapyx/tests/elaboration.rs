@@ -795,6 +795,62 @@ fn an_undefined_escape_is_reported_once_per_occurrence_in_an_expression() {
 }
 
 #[test]
+fn typed_constant_expressions_report_each_undefined_escape_and_keep_their_values() {
+    let source = r#"module top;
+  wire x;
+  function automatic integer identity(input integer a);
+    identity = a;
+  endfunction
+  localparam W = $bits({x, "\q"});
+  localparam P = identity("\q");
+endmodule"#;
+    let found = systemverilog(source);
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(9, 32, true)));
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(113, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:6:29: error: unknown escape sequence `\q`"#,
+            r#"top.sv:7:28: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
+fn a_width_query_and_a_declaration_report_shared_literal_escapes_once() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int width(input int n);
+    width = n + "\q";
+  endfunction
+  wire [width(0)+$bits("\q")-1:0] x;
+  wire [$bits({x, "\q\q"})-1:0] y;
+  localparam W = $bits(y);
+endmodule"#,
+    );
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(137, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:3:18: error: unknown escape sequence `\q`"#,
+            r#"top.sv:5:25: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:20: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:22: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
 fn a_string_parameter_keeps_each_byte_of_its_literal() {
     // `\377` and `\xff` are each the one byte 0xFF (IEEE 1364-2005 §2.6.1;
     // IEEE 1800-2017 §5.9.2), in a parameter's value as in a literal: the
