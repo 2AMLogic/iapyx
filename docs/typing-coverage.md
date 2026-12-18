@@ -53,7 +53,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
 | 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references` |
-| 1364-2005 | §17.11 | The mathematical functions and `$clog2` | done | | `math_function`, `clog2` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2` |
+| 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first | done | | `math_function`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
 | 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
 | 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
@@ -129,6 +129,36 @@ two assignment contexts alone.
 IEEE 1364-2005 §17.11 defines `$clog2` for a nonnegative argument. This
 crate reads the argument's bits as Verilog reads an unsigned value; such
 an expression is not compared with Icarus Verilog.
+
+### `$clog2` of a real
+
+A real operand is rounded to the nearest integer, away from zero at a
+half (IEEE 1364-2005 §4.8.2), before §17.11 is applied to it. Icarus
+Verilog 13.0 counts the bits of that integer at any magnitude, and prints
+`x` for a NaN or an infinity, which name no integer. Verilator 5.054
+agrees with it for an operand below 2^32, reads other values from 2^32
+on, `0` for most of them, and `0` for a NaN or an infinity. Measured on
+2026-12-18:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$clog2(0.5)`, `$clog2(1.5)`, `$clog2(2.5)`, `$clog2(3.5)` | 0, 1, 2, 2 | the same | the same |
+| `$clog2(2.0**31 + 2.0**30)` | 32 | 32 | 32 |
+| `$clog2(2.0**32)` | 32 | 0 | 32 |
+| `$clog2(2.0**32 + 2.0)` | 33 | 1 | 33 |
+| `$clog2(2.0**65)` | 65 | 0 | 65 |
+| `$clog2(2.0**127)` | 127 | 0 | 127 |
+| `$clog2(1e40)` | 133 | 0 | 133 |
+| `$clog2(1.0/0.0)`, `$clog2(0.0/0.0)` | x | 0 | x |
+
+This crate reads a real operand as Icarus Verilog 13.0 does. An operand
+that rounds to an integer below 2^32 is compared with both references and
+the others with Icarus Verilog alone, in
+`tests/typing_differential.rs::clog2_of_a_real_matches_the_references`.
+A negative real gives 0 here. Both references print 32 for `-2.5`, and
+for `-1e40` Icarus Verilog 13.0 prints 134 and Verilator 5.054 prints 0;
+the standard sets no value for a negative argument, so such a call is
+compared with neither.
 
 ### A literal wider than 32 bits
 
@@ -926,7 +956,9 @@ element of a multidimensional array that a variable index names, so a
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
   calls of `foreach_loops_of_several_dimensions_match_verilator` and the 12
   calls of `size_casts_in_constant_functions_match_verilator` made 28 more
-  with Verilator alone.
+  with Verilator alone. The 17 calls of
+  `clog2_of_a_real_matches_the_references` made 26 more: 9 with both
+  references and 8 with Icarus Verilog alone.
   `known_expressions_match_both_references` asserts the two totals above
   against this record, so an added case fails the test until the record is
   made again. The command is in

@@ -9326,6 +9326,125 @@ fn system_functions_read_the_whole_vector() {
     assert_eq!(eval_sv(&scope, "$countones(4'b1x01)").to_i128(), Some(2));
 }
 
+/// `$clog2` of a real gives an `int`: the real is rounded to the nearest
+/// integer, away from zero at a half (IEEE 1364-2005 §4.8.2), and the bits
+/// of that integer are counted at any magnitude (§17.11). The values are
+/// what Icarus Verilog 13.0 prints, measured with `tools/oracle` on
+/// 2026-12-18; Verilator 5.054 prints the same for a nonnegative operand
+/// below 2^32 and `0` for each of the larger ones here, which
+/// `docs/typing-coverage.md` records. A NaN or an infinity names no
+/// integer: every bit of the result is `x`. A negative real gives 0, a
+/// value the standard does not set and neither reference prints. A
+/// real variable has the type and no value, an integral operand is still
+/// read by its bits, and an operand of another type or a wrong number of
+/// arguments is still reported.
+#[test]
+fn clog2_reads_a_real_operand() {
+    let scope = scope_of_sv("localparam real R = 1e40; real v; realtime t; shortreal s;");
+    for call in ["$clog2(R)", "$clog2(v)", "$clog2(t)", "$clog2(s)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "$clog2(v)", &mut diagnostics), None);
+    let messages = diagnostics.messages();
+    let [message] = messages.as_slice() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert!(message.starts_with("`v` is a variable"), "{message}");
+    for (call, expected) in [
+        ("$clog2(R)", 133),
+        ("$clog2(1e40)", 133),
+        ("$clog2(2.0**127)", 127),
+        ("$clog2(2.0**65)", 65),
+        ("$clog2(1e308)", 1024),
+        ("$clog2(2.5)", 2),
+        ("$clog2(1.5)", 1),
+        ("$clog2(0.5)", 0),
+        ("$clog2(3.5)", 2),
+        ("$clog2(9.0)", 4),
+        ("$clog2(0.0)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{call}"
+        );
+    }
+    for call in ["$clog2(-0.5)", "$clog2(-2.5)", "$clog2(-1e40)"] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value.and_then(|value| value.to_i128()), Some(0), "{call}");
+    }
+    let unknown = Value::unknown(32, Sign::Signed);
+    for call in ["$clog2(1.0/0.0)", "$clog2(-1.0/0.0)", "$clog2(0.0/0.0)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value, Some(unknown.clone()), "{call}");
+    }
+    let scope = scope_of_sv(
+        "localparam logic [3:0] u = 4'b1x01; localparam int A[2] = '{1, 2}; string s; chandle h;",
+    );
+    assert_eq!(eval_sv(&scope, "$clog2(33)").to_i128(), Some(6));
+    assert_eq!(eval_sv(&scope, "$clog2(u)"), unknown);
+    for (call, reason) in [
+        ("$clog2(A)", "`$clog2` needs an integral argument"),
+        ("$clog2(s)", "`$clog2` needs an integral argument"),
+        ("$clog2(h)", "`$clog2` needs an integral argument"),
+        ("$clog2(1, 2)", "`$clog2` takes one argument"),
+        ("$clog2()", "`$clog2` takes one argument"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(reason)),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 /// A constant function returns from inside a loop, runs the `else` of an
 /// `if` whose condition is unknown, reads only the branch of `?:` that the
 /// condition selects, and reads its free names where it was declared.
