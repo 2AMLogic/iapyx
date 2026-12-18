@@ -206,6 +206,12 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
     let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
         for item in &definition.items {
+            // The instantiation of a `bind` directive goes into its target
+            // (IEEE 1800 §23.11), not into the definition the directive is
+            // written in, and elaboration does not read a bind yet.
+            if matches!(item, Item::Bind(_)) {
+                continue;
+            }
             let syntax = item.syntax();
             for inner in std::iter::once(syntax.clone())
                 .chain(syntax.descendants())

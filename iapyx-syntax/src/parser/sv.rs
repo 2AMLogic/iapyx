@@ -776,39 +776,31 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `bind scope [ : instance [range] ] target [ ( connections ) ] {, instance} ;`
-    /// (§23.11).
+    /// `bind bind_target_scope [ : bind_target_instance_list ]
+    /// bind_instantiation ;` or `bind bind_target_instance
+    /// bind_instantiation ;` (§23.11, Syntax 23-9). The first name is a
+    /// target scope or a target instance, a hierarchical identifier with
+    /// its constant bit select; which one it is, the standard says by what
+    /// the name resolves to, so the tree keeps every name and name
+    /// resolution reads them. The instantiation is laid out as any other
+    /// one, without its `;`.
     fn bind_decl(&mut self) {
         let mark = self.start(BIND_DECL);
         self.bump();
-        self.scoped_name();
+        self.event_path();
         if self.eat(COLON) {
-            self.bind_instantiation();
+            loop {
+                self.event_path();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
         }
-        self.scoped_name();
-        if self.at(HASH) {
-            self.param_value_assignment();
-        }
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // The instance is named for it by tools that allow a name.
-            self.name();
-        }
-        if self.at_paren_expr() {
-            self.port_connections(Self::expr);
-        }
-        while self.eat(COMMA) {
-            self.bind_instantiation();
-        }
+        let instantiation = self.start(INSTANTIATION);
+        self.instantiation_body();
+        self.complete(instantiation);
         self.expect(SEMI);
         self.complete(mark);
-    }
-
-    /// The hierarchical identifier of a bound instance, with its range.
-    fn bind_instantiation(&mut self) {
-        self.hier_name();
-        if self.at(LBRACKET) {
-            self.dimension();
-        }
     }
 
     // ---- ports ---------------------------------------------------------------

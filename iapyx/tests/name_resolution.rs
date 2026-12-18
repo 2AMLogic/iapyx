@@ -5195,19 +5195,12 @@ fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
 // ---- constructs name resolution does not read yet
 
 #[test]
-fn bind_config_and_covergroup_report_what_is_not_resolved_yet() {
-    let design = resolve(concat!(
-        "module top; endmodule bind top sub s(); ",
-        "covergroup cg; endgroup ",
-    ));
-    let rendered = rendered(&design);
-    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
-    assert!(rendered
-        .iter()
-        .any(|line| line.contains("a `bind` directive is not resolved")));
-    assert!(rendered
-        .iter()
-        .any(|line| line.contains("a covergroup is not resolved")));
+fn a_covergroup_reports_what_is_not_resolved_yet() {
+    let design = resolve("module top; endmodule covergroup cg; endgroup ");
+    one_error(
+        &design,
+        &["a covergroup is not resolved by name resolution yet"],
+    );
 }
 
 #[test]
@@ -8021,4 +8014,399 @@ fn an_incomplete_qualified_method_name_does_not_stop_name_resolution() {
     ] {
         let _ = resolve(program);
     }
+}
+
+// ---- bind directives (§23.11)
+
+/// The references of `name` written in `scope`.
+fn read_in_scope(design: &Design, scope: usize, name: &str) -> Vec<Option<Target>> {
+    design
+        .references()
+        .iter()
+        .filter(|reference| reference.scope == scope && reference.node.text() == name)
+        .map(|reference| reference.target)
+        .collect()
+}
+
+#[test]
+fn a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it() {
+    let design = resolve(concat!(
+        "program fpu_props(input a, b, c); endprogram\n",
+        "module cpu; logic a, b, c; endmodule\n",
+        "module top; cpu cpu1(); cpu cpu2(); endmodule\n",
+        "bind cpu fpu_props fpu_rules_1(a, b, c);\n",
+    ));
+    clean(&design);
+    let cpu = element(&design, "cpu");
+    let fpu_props = element(&design, "fpu_props");
+    let Some(Target::Symbol(named)) = read_in(&design, design.unit(), "cpu") else {
+        panic!("the target of the bind does not resolve");
+    };
+    assert_eq!(design.symbol(named).kind, SymbolKind::Element(cpu));
+    for (port, name) in ["a", "b", "c"].iter().zip(["a", "b", "c"]) {
+        let symbol = *design.symbols_of(body(&design, "cpu")).get(name).unwrap();
+        assert_eq!(
+            read_in_scope(&design, body(&design, "cpu"), port),
+            vec![Some(Target::Symbol(symbol))]
+        );
+    }
+    assert_eq!(
+        declared(&design, cpu, "fpu_rules_1"),
+        SymbolKind::Instance {
+            target: Some(fpu_props),
+            gate: false
+        }
+    );
+    for path in ["top.cpu1.fpu_rules_1", "top.cpu2.fpu_rules_1"] {
+        let instance = instance_at(&design, path);
+        assert_eq!(design.instance(instance).element, Some(fpu_props));
+    }
+}
+
+#[test]
+fn the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic a; logic q; cpu c(); endmodule\n",
+        "bind cpu sub s(q);\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+    );
+    // The same name in the scope of the directive and in the target binds
+    // to the declaration of the target.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic a; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    let cpu = *design.symbols_of(body(&design, "cpu")).get("a").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "cpu"), "a"),
+        vec![Some(Target::Symbol(cpu))]
+    );
+    // The instance is as at the very end of the target scope: a
+    // declaration written after the directive is visible to it.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; bind cpu sub s(a); logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "logic q;\n",
+        "module cpu; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(q);\n",
+    ));
+    one_error(
+        &design,
+        &["`q` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"],
+    );
+}
+
+#[test]
+fn a_bind_target_scope_is_a_module_or_an_interface() {
+    for (target, expected) in [
+        (
+            "program prog; logic a; endprogram\nbind prog sub s(a);",
+            "`prog` is a program: a bind target scope shall be a module or an interface (§23.11)",
+        ),
+        (
+            "package pk; logic a; endpackage\nbind pk sub s(a);",
+            "`pk` is a package, not a module or an interface: a bind target scope shall be one of them (§23.11)",
+        ),
+        (
+            "logic v;\nmodule top; endmodule\nbind v sub s(1);",
+            "`v` is a variable, not a module or an interface: a bind target scope shall be one of them (§23.11)",
+        ),
+        (
+            "bind nosuch sub s(a);",
+            "`nosuch` is not declared: a bind target scope shall be a module or an interface",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n{target}\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "interface sub(input x); logic y; endinterface\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; bus b(); endmodule\n",
+        "bind bus sub s(a);\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn an_interface_is_bound_an_interface_or_a_checker() {
+    for (instantiation, expected) in [
+        (
+            "module sub(input x); endmodule\n",
+            "`sub` is a module: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+        (
+            "program sub(input logic x); endprogram\n",
+            "`sub` is a program: a bind into an interface shall instantiate an interface or a checker (§23.11)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{instantiation}interface bus; logic a; endinterface\n\
+             module top; bus b(); endmodule\nbind bus sub s(a);\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "checker chk(input x); a1: assert #0 (x == 0); endchecker\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; bus b(); endmodule\n",
+        "bind bus chk k(a);\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_instantiation_clashes_with_a_name_of_its_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; logic s; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    one_error(
+        &design,
+        &["`s` clashes with a variable in the module name space of `cpu`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"],
+    );
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\nbind cpu sub s(a);\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:5:14: error: `s` clashes with an instance in the module name space of `cpu`"],
+    );
+    // A name of the scope the directive is written in is not in the module
+    // name space of the target.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic s; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_is_in_a_module_an_interface_or_the_compilation_unit() {
+    for (place, expected) in [
+        (
+            "program pg; bind cpu sub s(a); endprogram\n",
+            "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)",
+        ),
+        (
+            "package pk; bind cpu sub s(a); endpackage\n",
+            "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu c(); endmodule\n{place}"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; bind cpu sub s(a); endmodule\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+    let design = resolve(concat!(
+        "interface sub(input x); endinterface\n",
+        "interface bus; logic a; bind bus sub s(a); endinterface\n",
+        "module top; bus b(); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_that_names_target_instances_is_not_read_yet() {
+    let list = "a `bind` directive that names the instances of its target scope is not resolved by name resolution yet";
+    let instance =
+        "a `bind` directive that names a target instance is not resolved by name resolution yet";
+    for (top, directive, expected) in [
+        ("", "bind cpu: c sub s(a);\n", list),
+        ("", "bind top.c sub s(a);\n", instance),
+        ("", "bind $root.c sub s(a);\n", instance),
+        ("bind c sub s(a);", "", instance),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu c(); {top} endmodule\n{directive}"
+        ));
+        one_error(&design, &[expected]);
+    }
+    // A name that resolves to both an instance and a module names the
+    // instance.
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module other; endmodule\n",
+        "module cpu; endmodule\n",
+        "module top; other cpu(); bind cpu sub s(1); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["a `bind` directive that names a target instance is not resolved by name resolution yet"],
+    );
+}
+
+#[test]
+fn a_bind_does_not_bind_underneath_another_bind_instantiation() {
+    let design = resolve(concat!(
+        "module sub; endmodule\nmodule other; endmodule\nmodule cpu; endmodule\n",
+        "bind cpu sub s();\nbind sub other x();\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:5:1: error: a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)",
+        ],
+    );
+    // A directive written in a module that is bound is read where it binds.
+    let design = resolve(concat!(
+        "module sub; endmodule\nmodule other; endmodule\nmodule cpu; endmodule\n",
+        "bind cpu sub s();\nbind cpu other x();\n",
+        "module top; cpu c(); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_bind_reads_the_parameters_and_the_imports_of_its_target() {
+    let design = resolve(concat!(
+        "module sub #(parameter W = 1)(input x); endmodule\n",
+        "package p; logic V; endpackage\n",
+        "module cpu; parameter P = 4; import p::*; logic V; endmodule\n",
+        "module top; parameter P = 8; cpu #(.P(2)) c(); endmodule\n",
+        "bind cpu sub #(.W(P)) s(V);\n",
+    ));
+    clean(&design);
+    let cpu = body(&design, "cpu");
+    let parameter = *design.symbols_of(cpu).get("P").unwrap();
+    let logic = *design.symbols_of(cpu).get("V").unwrap();
+    assert_eq!(
+        read_in_scope(&design, cpu, "P"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    assert_eq!(
+        read_in_scope(&design, cpu, "V"),
+        vec![Some(Target::Symbol(logic))]
+    );
+    let sub = body(&design, "sub");
+    let width = *design.symbols_of(sub).get("W").unwrap();
+    assert_eq!(
+        read_in_scope(&design, cpu, "W"),
+        vec![Some(Target::Symbol(width))]
+    );
+}
+
+#[test]
+fn a_hierarchical_name_of_a_bind_is_read_from_the_target() {
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic z; cpu c(); endmodule\n",
+        "bind cpu sub s(top.z);\n",
+    ));
+    clean(&design);
+    assert!(matches!(
+        read_in(&design, body(&design, "cpu"), "top.z"),
+        Some(Target::Symbol(_))
+    ));
+    let design = resolve(concat!(
+        "module sub(input x); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(top.z);\n",
+    ));
+    assert!(
+        rendered(&design).iter().all(|line| line.contains("`z`")),
+        "{}",
+        design.render()
+    );
+}
+
+#[test]
+fn the_connections_of_a_bind_are_checked_as_any_instantiation() {
+    for (connections, expected) in [
+        (
+            ".y(a)",
+            "port `y` is not declared by `sub`",
+        ),
+        (
+            "a, .x(a)",
+            "positional and named port connections shall not be mixed in one instantiation of `sub`",
+        ),
+        (
+            "a, a",
+            "has no port",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule cpu; logic a; endmodule\n\
+             module top; cpu c(); endmodule\nbind cpu sub s({connections});\n"
+        ));
+        one_error(&design, &[expected]);
+    }
+    let design = resolve(concat!(
+        "module sub #(parameter W = 1)(); endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu c(); endmodule\nbind cpu sub #(.Z(1)) s();\n",
+    ));
+    one_error(&design, &["parameter `Z` is not declared by `sub`"]);
+}
+
+#[test]
+fn a_checker_is_bound_into_every_instance_of_its_target() {
+    let design = resolve(concat!(
+        "checker chk(input x); a1: assert #0 (x == 0); endchecker\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; cpu c1(), c2(); endmodule\n",
+        "bind cpu chk k(a);\n",
+    ));
+    clean(&design);
+    let chk = element(&design, "chk");
+    assert_eq!(
+        declared(&design, element(&design, "cpu"), "k"),
+        SymbolKind::CheckerInstance { target: chk }
+    );
+    assert!(design
+        .instances()
+        .iter()
+        .all(|instance| instance.name != "k"));
+    assert_eq!(read_in_scope(&design, body(&design, "cpu"), "a").len(), 1);
+}
+
+#[test]
+fn a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in() {
+    let design = resolve(concat!(
+        "module sub(input x); wire y = c.a; initial $display(top.q); endmodule\n",
+        "module cpu; logic a; endmodule\n",
+        "module top; logic q; cpu c(); endmodule\n",
+        "bind cpu sub s(a);\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "top.q"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "c.a"), Target::Symbol(_)));
 }
