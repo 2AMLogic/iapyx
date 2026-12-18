@@ -33,8 +33,9 @@ pub(crate) const COUNTBITS_ARGUMENTS: &str =
 /// What a bit-vector query reports of an operand of the string type: an
 /// error of the design at the operand, because the operand shall be a
 /// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
-/// §20.9, §11.4.14). Elaboration and the typing evaluator report the same
-/// words. `name` is the query's name without the `$`.
+/// §20.9, §11.4.14). Elaboration, the typing evaluator and the lowering of
+/// a process expression report the same words. `name` is the query's name
+/// without the `$`.
 pub(crate) fn string_operand(name: &str) -> String {
     format!(
         "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
@@ -786,6 +787,37 @@ impl Evaluator<'_> {
         }
     }
 
+    /// How a bit-vector query and `$countbits` read their value operand
+    /// (IEEE 1800-2017 §20.9): at the operand and in the words elaboration
+    /// reports. An unpacked operand is a form iapyx has yet to read. A
+    /// string operand and a real one are errors of the design, because the
+    /// operand shall be of a fixed-size bit-stream type and neither is one.
+    /// `false` after a diagnostic, and for an operand already reported.
+    fn bit_stream_operand(
+        &mut self,
+        name: &str,
+        operand: &ast::Arg,
+        evaluated: &Evaluated,
+    ) -> bool {
+        if evaluated.ty == DataType::Error {
+            return false;
+        }
+        let at = operand.syntax().text_range();
+        if evaluated.ty.is_aggregate() {
+            self.unsupported(at, format!("`${name}` of an unpacked value"));
+            return false;
+        }
+        if evaluated.ty == DataType::String {
+            self.error(at, string_operand(name));
+            return false;
+        }
+        if evaluated.ty.is_real() {
+            self.error(at, format!("`${name}` requires a bit-stream expression"));
+            return false;
+        }
+        true
+    }
+
     /// A bit-vector query takes a self-determined integral argument.
     fn bit_query(
         &mut self,
@@ -798,10 +830,8 @@ impl Evaluator<'_> {
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
-        // A string operand is an error of the design at the operand, as
-        // elaboration reports it, and not at the call.
-        if evaluated.ty == DataType::String {
-            return self.error(args[0].syntax().text_range(), string_operand(name));
+        if !self.bit_stream_operand(name, &args[0], &evaluated) {
+            return Evaluated::error();
         }
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
@@ -855,17 +885,8 @@ impl Evaluator<'_> {
             }
         }
         let evaluated = self.argument(value, SELF, want);
-        // An unpacked operand is a deferred language feature, not an invalid
-        // design: report it at the operand, as elaboration does.
-        if evaluated.ty.is_aggregate() {
-            return self.unsupported(
-                value.syntax().text_range(),
-                "`$countbits` of an unpacked value",
-            );
-        }
-        // A string operand is an error of the design, at the operand too.
-        if evaluated.ty == DataType::String {
-            return self.error(value.syntax().text_range(), string_operand("countbits"));
+        if !self.bit_stream_operand("countbits", value, &evaluated) {
+            return Evaluated::error();
         }
         let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
             return Evaluated::error();

@@ -12,9 +12,11 @@ use iapyx_value::Bit;
 
 use super::{Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit, UnaryOp,
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
+    Type, UnaryOp,
 };
 use crate::typing::literal::{digits, MAX_WIDTH};
+use crate::typing::system::{string_operand, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -342,9 +344,36 @@ impl Elaborator<'_> {
                 }
             }
         }
+        if let Callee::System(name) = &callee {
+            self.check_bit_query_operand(name, &args);
+        }
         ExprKind::Call {
             callee,
             args: args.into_boxed_slice(),
+        }
+    }
+
+    /// The value operand of a bit-vector query shall be of a fixed-size
+    /// bit-stream type, which `string` is not (IEEE 1800-2017 §20.9). A
+    /// process expression is not typed beyond that: a name of the string
+    /// type standing as the operand is reported as the constant evaluators
+    /// report it, at the operand, instead of elaborating silently.
+    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+        if BitQuery::from_name(name).is_none() && name != "countbits" {
+            return;
+        }
+        let Some(operand) = args.first() else {
+            return;
+        };
+        let expr = self.design().expr(*operand);
+        let ExprKind::Ref(object) = expr.kind else {
+            return;
+        };
+        let string =
+            *self.design().r#type(self.design().object(object).ty) == Type::of(Element::String);
+        if string {
+            let loc = expr.loc;
+            self.error(Code::Parameter, loc, string_operand(name));
         }
     }
 

@@ -1294,11 +1294,21 @@ fn operands(
         two_state &= operand_two_state;
         match value {
             Value::Int(bits, _) => parts.push(bits),
-            Value::Real(_) | Value::Str(_) => {
+            // Both references read a string operand as its characters (IEEE
+            // 1800-2017 §6.16, §11.4.12), a form elaboration has yet to read;
+            // the typing evaluator defers to the same words.
+            Value::Str(_) => {
                 return Err(unsupported(
                     cx,
                     &operand,
-                    &format!("a real or a string operand in {list}"),
+                    &format!("a string operand in {list}"),
+                ))
+            }
+            Value::Real(_) => {
+                return Err(unsupported(
+                    cx,
+                    &operand,
+                    &format!("a real operand in {list}"),
                 ))
             }
             Value::Error => return Err(Value::Error),
