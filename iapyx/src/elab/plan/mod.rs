@@ -8,7 +8,7 @@ pub mod value;
 mod hierarchy;
 mod timing;
 
-pub(super) use hierarchy::const_fn::{call_resolved, specparam_bits_resolved};
+pub(super) use hierarchy::const_fn::{call_resolved, operand_bits_resolved};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
