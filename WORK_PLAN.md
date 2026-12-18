@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T23:13:31Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T00:29:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -34,7 +34,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#347**: The shared constant evaluator accepts a mis-cased system function name except for $countbits
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -56,15 +56,15 @@ Issues currently being built (`loom:building`).
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
 - **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant
-- **#346**: A zero-count replication inside a concatenation with other operands is rejected
+- **#348**: A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#343**: feat(elab): evaluate $countbits in constant expressions
-- **#344**: feat(typing): read a replication in an assignment pattern
+- **#351**: fix(elab): read the state type of every concatenation operand
+- **#354**: fix(elab): report a string operand of bit-vector queries as an error
 
 ## Approved (Awaiting Merge)
 
@@ -85,7 +85,10 @@ Issues carrying `loom:curated`.
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
 - **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant *(curated)*
-- **#346**: A zero-count replication inside a concatenation with other operands is rejected *(curated)*
+- **#347**: The shared constant evaluator accepts a mis-cased system function name except for $countbits *(curated)*
+- **#348**: A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function *(curated)*
+- **#355**: typing: a size cast is typed unsigned, so a constant function reads a size cast of a signed operand as unsigned *(curated)*
+- **#356**: elab: the probe prints x for a value with some unknown bits where both references print X *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -107,12 +110,12 @@ Issues carrying `loom:curated`.
 | Operator merge-risk holds | 4 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 2 |
+| Held, no other bucket | 1 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 7 |
+| Curated | 10 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
