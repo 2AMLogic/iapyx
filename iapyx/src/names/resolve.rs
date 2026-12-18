@@ -10,21 +10,25 @@
 //! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
 //! a miss names it when nothing else is found.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl};
-use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
-use super::build::Builder;
+use super::build::{
+    self, BindForm, BindTarget, BoundInstances, Builder, InBind, PendingTarget, PendingType, Placed,
+};
+use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
 use super::symbol::{
-    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol, SymbolKind,
+    Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
+    SymbolKind, WildcardImport,
 };
 use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
-    Target, ROOT,
+    Target, TextRange, ROOT,
 };
 
 /// Why a name was not found.
@@ -39,7 +43,7 @@ pub(crate) enum Miss {
 }
 
 /// Where a name is used: its file and where it starts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Use {
     pub file: FileId,
     pub start: TextSize,
@@ -52,6 +56,22 @@ impl Use {
             start: node.text_range().start,
         }
     }
+
+    fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
+        Self::at(file, declaration) < self
+    }
+}
+
+/// Operations whose lexical bindings depend on earlier source locations.
+pub(super) enum OrderedUse {
+    Name(ScopeId, String),
+    Base(ElementId, ast::PathExpr),
+    Export {
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: SyntaxNode,
+    },
 }
 
 /// The methods every value of a built-in type has, the array methods of
@@ -113,27 +133,216 @@ const BUILTIN_METHODS: &[&str] = &[
     "icompare",
 ];
 
+/// Parentheses preserve the path supplied by an interface connection (§25.3).
+fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
+    let mut value = expr.clone();
+    while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
+        value = paren.inner().and_then(ast::expr_of)?;
+    }
+    match value {
+        ast::Expr::Node(ast::ExprKind::Path(path)) => Some(path.syntax().clone()),
+        _ => None,
+    }
+}
+
+/// Whether a select is a range: `a[i:j]`, `a[i+:j]` or `a[i-:j]`. It selects
+/// a slice of a dimension, which it keeps.
+fn is_range(select: &SyntaxNode) -> bool {
+    select
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
+}
+
 /// Where a hierarchical name has got to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Cursor {
     /// A declaration, including an instance with no node in the tree.
     Symbol(SymbolId),
+    /// A modport carries the interface instance whose view it selects.
+    Modport(SymbolId, Option<InstanceId>),
     /// A member of a value: a struct member, an enum name or a class member.
     Member(SymbolId),
     Scope(ScopeId, Option<InstanceId>),
     Instance(InstanceId),
     /// A port of an interface, with the interface and the modport it names.
     /// `site` is the instance of the declaring element the port is read in;
-    /// it gives a generic interface port its interface where `interface` is
-    /// `None` (§25.3.3).
+    /// `binding` holds the view when generic_port has already resolved it.
     Interface {
         port: SymbolId,
-        interface: Option<ElementId>,
-        modport: Option<String>,
         site: Option<InstanceId>,
+        binding: Option<InterfaceBinding>,
     },
     Package(ElementId),
     Builtin,
+    /// The `option` or the `type_option` structure of a covergroup, a
+    /// coverpoint or a cross; the flag is set for `type_option` (IEEE 1800
+    /// §19.7). Its members are those Tables 19-2 and 19-4 list at the level.
+    CoverageOption(bool, ScopeKind),
+}
+
+/// The use of a path determines whether its last name is called, may
+/// select a modport of a whole interface array (§25.3, §25.5), or is the
+/// actual of an interface port, which shall not resolve through an arrayed
+/// instance or a generate block (§25.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathUse {
+    Value,
+    Call,
+    /// The actual of an array of interface ports.
+    ArrayPort,
+    /// The actual of one interface port.
+    InterfaceActual,
+    /// The value of a parameter override of a use clause of a configuration,
+    /// which shall not resolve through an arrayed instance or a generate
+    /// block either (§33.4.3).
+    ConfigValue,
+}
+
+impl PathUse {
+    fn is_actual(self) -> bool {
+        matches!(self, Self::ArrayPort | Self::InterfaceActual)
+    }
+
+    /// Whether a path with this use records the arrayed instance or the
+    /// generate block it resolves through.
+    fn records_through(self) -> bool {
+        self.is_actual() || self == Self::ConfigValue
+    }
+}
+
+/// A missing index leaves a subarray. An excess index has no dimension to
+/// select. An index out of range selects no element.
+enum IndexProblem {
+    Missing(String),
+    Excess(super::TextRange, String),
+    Range(super::TextRange, String),
+    Outside(super::TextRange, String),
+}
+
+impl IndexProblem {
+    fn diagnostic(&self, segment: &Segment) -> (super::TextRange, String) {
+        match self {
+            Self::Missing(message) => (segment.node.text_range(), message.clone()),
+            Self::Excess(at, message) | Self::Range(at, message) | Self::Outside(at, message) => {
+                (*at, message.clone())
+            }
+        }
+    }
+}
+
+/// What an instance select selects an element of (IEEE 1800 §23.6): an
+/// instance array, whose legal index values are those of each dimension it
+/// declares, or a loop generate block, whose are the values its genvar
+/// assumed during elaboration (§27.4).
+enum Selected {
+    /// The lexical scope that declares the instance array and the instance
+    /// it is declared in, with the dimensions the declaration writes.
+    Array {
+        declared: (InstanceId, ScopeId),
+        dimensions: Vec<SyntaxNode>,
+    },
+    /// An array of interface ports and the instance the path reached, if it
+    /// reached one: the port is declared in the element of the instance it
+    /// is read in, with the dimensions the declaration writes.
+    Port {
+        port: SymbolId,
+        instance: Option<InstanceId>,
+    },
+    /// The loop generate construct, its enclosing lexical scope, and the
+    /// instance the path reached, if the path resolved to one.
+    Loop {
+        construct: super::TextRange,
+        enclosing: ScopeId,
+        instance: Option<InstanceId>,
+    },
+}
+
+/// The legal index values of one dimension of an instance array, or of the
+/// blocks of a loop generate block.
+#[derive(Debug, PartialEq, Eq)]
+enum Values {
+    /// Every index from the lowest to the highest; a lowest above the
+    /// highest is an array that declares no element.
+    Between(i128, i128),
+    /// The values the genvar assumed, in order; none when the loop ran no
+    /// iteration.
+    Assumed(Vec<i128>),
+}
+
+impl Values {
+    fn contains(&self, value: i128) -> bool {
+        match self {
+            Self::Between(low, high) => *low <= value && value <= *high,
+            Self::Assumed(values) => values.contains(&value),
+        }
+    }
+
+    /// `its elements are indexed from 0 to 1`, or `its blocks are indexed
+    /// 1, 3, 5`.
+    fn describe(&self) -> String {
+        fn span(low: i128, high: i128) -> String {
+            if low == high {
+                low.to_string()
+            } else {
+                format!("from {low} to {high}")
+            }
+        }
+        match self {
+            Self::Between(low, high) if low <= high => {
+                format!("its elements are indexed {}", span(*low, *high))
+            }
+            Self::Between(..) => "the array declares no element".to_owned(),
+            Self::Assumed(values) if values.is_empty() => "the loop ran no iteration".to_owned(),
+            Self::Assumed(values) => {
+                let contiguous = values
+                    .windows(2)
+                    .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
+                if contiguous {
+                    let last = values[values.len() - 1];
+                    format!("its blocks are indexed {}", span(values[0], last))
+                } else {
+                    let values: Vec<String> = values.iter().map(i128::to_string).collect();
+                    format!("its blocks are indexed {}", values.join(", "))
+                }
+            }
+        }
+    }
+}
+
+/// An iteration of a loop generate block that an index of a hierarchical
+/// name selected before a name the path reads on: what follows the block is
+/// declared in that iteration (IEEE 1800 §23.6, §27.4).
+#[derive(Clone)]
+struct Iteration {
+    /// The scope of the loop generate block.
+    scope: ScopeId,
+    /// The instance the path reached the block in.
+    instance: Option<InstanceId>,
+    /// The index that selected the iteration.
+    index: SyntaxNode,
+}
+
+/// Where a hierarchical name is written: its scope, and each instance of
+/// its element the name is read in.
+#[derive(Clone, Copy)]
+struct ReadIn<'a> {
+    scope: ScopeId,
+    sites: &'a [InstanceId],
+    /// Each iteration of a loop generate block an earlier index of the path
+    /// selected, in the order of the path: the declarations after it are
+    /// those of that iteration, not of the one the name is written in.
+    iterations: &'a [Iteration],
+}
+
+/// A diagnostic that some of the instances reading a hierarchical name
+/// produced: what they said; where the name is read again to name them; the
+/// instances, by their index among those that read the name; and those of
+/// the group that said it first, in which it is read again.
+struct Failure {
+    reported: Vec<super::Diagnostic>,
+    cursor: Cursor,
+    covered: Vec<usize>,
+    sites: Vec<InstanceId>,
 }
 
 /// Where the first name of a hierarchical name got to.
@@ -146,26 +355,33 @@ enum Head {
     /// upward search (§23.8) or through a generic interface port (§25.3.3):
     /// what each instance found, in the order of the instance tree.
     Each(Vec<(InstanceId, Option<Cursor>)>),
+    /// A lexical path read in several instances. Its target can vary with
+    /// a port binding or with the value of an index.
+    Downward(Vec<(InstanceId, Option<Cursor>)>),
+}
+
+/// One port binding on the recursion stack. A cycle marks a single actual
+/// so checking its instantiation produces one source-located diagnostic.
+pub(super) struct ActiveConnection {
+    key: (SymbolId, InstanceId),
+    circular: bool,
 }
 
 /// What an instantiation connects to an interface port in one instance of
-/// the element that declares it (IEEE 1800 §25.3).
+/// the element that declares it (IEEE 1800 §25.3). A connection is named or
+/// at the position of the port in the header (§23.3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Connection {
     /// An instance of an interface, a modport of one, or an interface port
     /// of the instantiating element; the modport when the connection names
     /// one.
-    Interface(ElementId, Option<String>),
-    /// No named connection gives the port an interface: it is omitted, left
-    /// open, or connected by position, which the resolver does not match to
-    /// a port. The port `port` of the instance `site` is the one no named
-    /// connection gives an interface: this port, or the generic interface
-    /// port of an enclosing instance that this port is connected on to.
-    Open {
-        port: SymbolId,
-        site: InstanceId,
-        positioned: bool,
-    },
+    Interface(InterfaceBinding),
+    /// Nothing is connected to the port: it is omitted, left open, or its
+    /// positional connection is blank (§23.3.2.1). The port `port` of the
+    /// instance `site` is the one nothing is connected to: this port, or
+    /// the generic interface port of an enclosing instance that this port
+    /// is connected on to.
+    Open { port: SymbolId, site: InstanceId },
     /// The expression does not resolve; its own reference says so.
     Unresolved,
     /// The expression is wrong for the port.
@@ -187,6 +403,7 @@ struct Problem {
 enum ProblemKind {
     /// It names what no interface port takes: what it names.
     NotAnInterface(String),
+    Circular,
     /// What `indexed` says of an array connected without one single index
     /// per dimension.
     Unindexed(String),
@@ -199,17 +416,238 @@ enum ProblemKind {
     /// The port names a modport the interface it is connected to does not
     /// declare.
     NoModport(ElementId),
+    /// The connection names a modport other than the one the port names; the
+    /// two shall be identical (§25.5): the interface, the modport the port
+    /// names and the modport the connection names.
+    OtherModport {
+        interface: ElementId,
+        declared: String,
+        named: String,
+    },
+    /// The expression is a hierarchical reference that resolves through
+    /// what the string names: an arrayed instance or a generate block,
+    /// which the actual of an interface port shall not (§25.3).
+    Through(String),
+    /// The expression has fewer or more dimensions than the array of
+    /// interface ports it is connected to; the number that remain after
+    /// its single indices.
+    Dimensions(usize),
+    /// A dimension of the expression has another size than the dimension
+    /// of the array of interface ports it corresponds to (§23.3.3.5): the
+    /// sizes of the port's dimensions and of the expression's.
+    Size {
+        port: Vec<i128>,
+        actual: Vec<i128>,
+    },
+}
+
+/// The interface view supplied by a connection. Its instance owns any ports
+/// reached by descending through this view (§25.3, §25.3.3).
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct InterfaceBinding {
+    interface: ElementId,
+    modport: Option<String>,
+    instance: Option<InstanceId>,
 }
 
 /// What the expression connected to an interface port denotes.
 struct Denoted {
-    interface: ElementId,
-    /// The modport the expression names, when it names one.
-    modport: Option<String>,
+    binding: InterfaceBinding,
     /// Whether it is an instance, a modport or an interface port.
     what: &'static str,
     /// Where it lets a hierarchical name go, for the index an array needs.
     cursor: Cursor,
+}
+
+/// A name between the first and the last of a hierarchical reference
+/// through which the reference reaches an interface: an arrayed instance
+/// or a generate block, which the actual of an interface port shall not
+/// resolve through (IEEE 1800 §25.3).
+#[derive(Debug, PartialEq, Eq)]
+struct Through {
+    /// `the arrayed instance `h`` or `the generate block `g``.
+    what: String,
+    /// The name as written, its indices included.
+    at: super::TextRange,
+}
+
+/// An interface array on the path of the actual of an interface port: how
+/// many unpacked dimensions it has, how many of them the single indices
+/// written after its name select, and its range selects, each of which
+/// keeps its dimension. An array port takes an actual with as many
+/// dimensions as it declares (§23.3.3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Array {
+    rank: usize,
+    selected: usize,
+    ranges: Vec<SyntaxNode>,
+}
+
+impl Array {
+    /// The dimensions that remain after the single indices.
+    fn remaining(&self) -> usize {
+        self.rank.saturating_sub(self.selected)
+    }
+}
+
+/// Where the actual of an interface port is read and connected: the instance
+/// the expression's path was read in, the instance whose port it connects,
+/// and the scope, in the instance above it, that the connection is written
+/// in.
+#[derive(Clone, Copy)]
+struct At {
+    read_in: Option<InstanceId>,
+    site: InstanceId,
+    scope: ScopeId,
+}
+
+/// The bounds of an unpacked dimension of a fixed-size array, `[size]` or
+/// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
+/// elaboration plan reads its constant expressions: `size` alone, or `left`
+/// and `right`. `None` for a dynamic, an associative or a queue dimension,
+/// and for a bound the scope gives no integer.
+fn dimension_bounds(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<(i128, Option<i128>)> {
+    if dimension
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), DOLLAR | STAR))
+    {
+        return None;
+    }
+    let mut bounds = ast::exprs(dimension);
+    let left = plan.constant(scope, &bounds.next()?)?;
+    let Some(right) = bounds.next() else {
+        return Some((left, None));
+    };
+    let range = bounds.next().is_none()
+        && dimension
+            .children_with_tokens()
+            .any(|child| child.kind() == COLON);
+    if !range {
+        return None;
+    }
+    let right = plan.constant(scope, &right)?;
+    Some((left, Some(right)))
+}
+
+/// The size of an unpacked dimension of a fixed-size array, `[size]` or
+/// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
+/// elaboration plan reads its constant expressions. `None` for a dynamic, an
+/// associative or a queue dimension, and for a bound the scope gives no
+/// integer.
+fn dimension_size(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<i128> {
+    match dimension_bounds(plan, scope, dimension)? {
+        (size, None) => Some(size),
+        (left, Some(right)) => left.checked_sub(right)?.abs().checked_add(1),
+    }
+}
+
+/// The lowest and the highest index of an unpacked dimension of a fixed-size
+/// array, `[size]` or `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope
+/// `scope` of the elaboration plan reads its constant expressions. `None`
+/// where [`dimension_bounds`] gives none.
+fn dimension_range(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<(i128, i128)> {
+    match dimension_bounds(plan, scope, dimension)? {
+        (size, None) => Some((0, size.checked_sub(1)?)),
+        (left, Some(right)) => Some((left.min(right), left.max(right))),
+    }
+}
+
+/// The size of a range select on the actual of an interface port,
+/// `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800 §11.5.1),
+/// as the scope `scope` of the elaboration plan reads its constant
+/// expressions.
+fn range_size(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    select: &SyntaxNode,
+) -> Option<i128> {
+    let mut bounds = ast::exprs(select);
+    let first = plan.constant(scope, &bounds.next()?)?;
+    let second = plan.constant(scope, &bounds.next()?)?;
+    if select
+        .children_with_tokens()
+        .any(|child| child.kind() == COLON)
+    {
+        Some(first.checked_sub(second)?.abs().checked_add(1)?)
+    } else {
+        Some(second)
+    }
+}
+
+/// `2 elements`, `2x3 elements`: the size of each dimension of an array.
+fn elements(sizes: &[i128]) -> String {
+    let sizes: Vec<_> = sizes.iter().map(i128::to_string).collect();
+    let sizes = sizes.join("x");
+    if sizes == "1" {
+        "1 element".to_owned()
+    } else {
+        format!("{sizes} elements")
+    }
+}
+
+/// Whether `other` is `scope` itself or one of the scopes of the plan that
+/// enclose it.
+fn within(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    other: crate::elab::plan::ScopeId,
+) -> bool {
+    std::iter::successors(Some(scope), |&id| plan.scopes[id].parent).any(|id| id == other)
+}
+
+/// The scopes of the elaboration plan that give a constant expression its
+/// value at a connection to an array of interface ports: where the port's
+/// dimensions are written, where the connection is, and where the dimensions
+/// of the actual are declared.
+struct Scopes {
+    port: Vec<crate::elab::plan::ScopeId>,
+    connection: Vec<crate::elab::plan::ScopeId>,
+    declared: Vec<crate::elab::plan::ScopeId>,
+}
+
+/// The generate scopes of the plan below the scopes `under`, reached through
+/// generate scopes only, whose construct stands at `construct`: the block a
+/// conditional took there, or the iterations of a loop. A loop that is the
+/// branch of a conditional has a scope for the branch and one per iteration,
+/// all from the construct's node (IEEE 1800 clause 27).
+fn nested_blocks(
+    plan: &crate::elab::plan::Plan,
+    under: &[crate::elab::plan::ScopeId],
+    construct: super::TextRange,
+) -> Vec<crate::elab::plan::ScopeId> {
+    let mut found = Vec::new();
+    let mut stack = under.to_vec();
+    while let Some(id) = stack.pop() {
+        for &child in &plan.scopes[id].children {
+            if !matches!(
+                plan.scopes[child].kind,
+                crate::elab::plan::ScopeKind::Generate { .. }
+            ) {
+                continue;
+            }
+            if plan.scopes[child]
+                .node
+                .as_ref()
+                .is_some_and(|node| node.text_range() == construct)
+            {
+                found.push(child);
+            }
+            stack.push(child);
+        }
+    }
+    found
 }
 
 /// What a path resolved to.
@@ -217,6 +655,13 @@ struct Resolved {
     target: Option<Target>,
     instance: Option<InstanceId>,
     sites: Vec<Site>,
+    /// For the actual of an interface port, the first name the path
+    /// resolves through that is an arrayed instance or a generate block
+    /// (§25.3).
+    through: Option<Through>,
+    /// The last interface array the path reaches: the dimensions of the
+    /// actual of an interface port (§25.3).
+    array: Option<Array>,
 }
 
 impl Resolved {
@@ -225,7 +670,17 @@ impl Resolved {
             target,
             instance,
             sites: Vec::new(),
+            through: None,
+            array: None,
         }
+    }
+
+    /// A lexical reference needs site records only when its targets differ.
+    fn compact_sites(mut self) -> Self {
+        if self.sites.iter().all(|site| site.target == self.target) {
+            self.sites.clear();
+        }
+        self
     }
 }
 
@@ -233,6 +688,9 @@ struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
     symbols: &'a [Symbol],
+    /// Whether lookup is reading the actual ports or parameters of a bind
+    /// instantiation from the target (IEEE 1800 §23.11).
+    hide_unit: bool,
 }
 
 impl Tables<'_> {
@@ -253,6 +711,16 @@ impl Tables<'_> {
     }
 }
 
+/// The class a symbol names, when it names a class.
+fn class_named(t: &Tables, symbol: Option<SymbolId>) -> Option<ElementId> {
+    symbol
+        .and_then(|symbol| match t.symbols[symbol].kind {
+            SymbolKind::Element(element) => Some(element),
+            _ => None,
+        })
+        .filter(|&element| t.elements[element].kind == ElementKind::Class)
+}
+
 /// Whether the declaration of `symbol`, in the names `scope` holds, is
 /// visible to a name used at `used`. A net or a variable is declared before
 /// it is used (IEEE 1800 §6.5). In the compilation unit, only a task or a
@@ -265,7 +733,10 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         return true;
     };
     let declaration = &t.symbols[symbol];
-    if declaration.scope != scope {
+    if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
+        return used.follows(*file, node);
+    }
+    if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
         return true;
     }
     let global = |element: ElementId| {
@@ -278,12 +749,62 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     let ordered = match &declaration.kind {
         SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => true,
         SymbolKind::Function | SymbolKind::Task => false,
-        SymbolKind::Element(element) => {
-            t.scopes[scope].kind == ScopeKind::Unit && !global(*element)
+        SymbolKind::Element(element) if t.scopes[scope].kind == ScopeKind::Unit => {
+            !global(*element)
         }
-        _ => t.scopes[scope].kind == ScopeKind::Unit,
+        // A class declared in a module or package hides a wildcard name like
+        // a typedef does (§26.3, §8.2).
+        SymbolKind::Element(element) if t.elements[*element].kind == ElementKind::Class => {
+            t.scopes[scope].wildcard_imports.iter().any(|import| {
+                wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()
+            })
+        }
+        _ if t.scopes[scope].kind == ScopeKind::Unit => true,
+        // §26.3 searches for a locally visible declaration at the reference.
+        // A later parameter or type cannot hide an available wildcard name.
+        // In the absence of a matching import, retain ordinary forward lookup.
+        SymbolKind::Param { .. }
+        | SymbolKind::TypeParam { .. }
+        | SymbolKind::Typedef { .. }
+        | SymbolKind::EnumLiteral
+        | SymbolKind::Event
+        | SymbolKind::Specparam
+        | SymbolKind::Nettype
+        | SymbolKind::Genvar => t.scopes[scope]
+            .wildcard_imports
+            .iter()
+            .any(|import| wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()),
+        _ => false,
     };
-    !ordered || (declaration.file, declaration.node.text_range().start) < (used.file, used.start)
+    !ordered
+}
+
+fn wildcard_candidate(
+    t: &Tables,
+    import: &WildcardImport,
+    name: &str,
+    used: Option<Use>,
+) -> Option<(ElementId, SymbolId)> {
+    if used.is_some_and(|used| !used.follows(import.file, &import.node)) {
+        return None;
+    }
+    let package = import.package?;
+    Some((package, exported(t, package, name)?))
+}
+
+/// The immediate packages through which this scope imported the same symbol.
+struct WildcardBinding {
+    scope: ScopeId,
+    packages: Vec<ElementId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveWildcard {
+    symbol: SymbolId,
+    package: ElementId,
+    reference: Use,
+    /// A named export can appear before the import that makes it visible.
+    visible_from: Use,
 }
 
 /// Finds the simple name `name` as seen from `start`: each scope up to
@@ -296,41 +817,59 @@ fn lookup(
     start: ScopeId,
     name: &str,
     used: Option<Use>,
-) -> Result<(ScopeId, SymbolId), Miss> {
+) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
     let mut scope = Some(start);
     let mut later = None;
     while let Some(id) = scope {
-        if let Some(&symbol) = t.scopes[id].symbols.get(name) {
-            if declared_before(t, id, symbol, used) {
-                return Ok((id, symbol));
+        let current = &t.scopes[id];
+        if t.hide_unit && current.kind == ScopeKind::Unit {
+            break;
+        }
+        let active = current
+            .active_wildcards
+            .get(name)
+            .filter(|active| used.is_none_or(|used| used >= active.visible_from));
+        if let Some(&symbol) = current.symbols.get(name) {
+            let explicit = current.explicit_import_sites.contains_key(name);
+            if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
+                return Ok((symbol, None));
             }
-            later = later.or(Some(symbol));
+            if !explicit {
+                later = later.or(Some(symbol));
+            }
         }
         if let Some(base) = t.scopes[id]
             .element
             .and_then(|element| t.elements[element].base)
         {
             if let Some(member) = t.class_member(base, name) {
-                return Ok((id, member));
+                return Ok((member, None));
             }
         }
+        if let Some(active) = active {
+            return Ok((active.symbol, None));
+        }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
-        for import in &t.scopes[id].wildcard_imports {
-            if let Some(package) = import.package {
-                if let Some(symbol) = exported(t, package, name) {
-                    if !found.iter().any(|&(_, other)| other == symbol) {
-                        found.push((package, symbol));
-                    }
+        for import in &current.wildcard_imports {
+            if let Some(candidate) = wildcard_candidate(t, import, name, used) {
+                if !found.contains(&candidate) {
+                    found.push(candidate);
                 }
             }
         }
-        if found.len() == 1 {
-            return Ok((id, found[0].1));
-        }
-        if found.len() > 1 {
-            return Err(Miss::Ambiguous(
-                found.iter().map(|&found| found.0).collect(),
-            ));
+        if let Some(&(_, symbol)) = found.first() {
+            let unambiguous = found.iter().all(|&(_, candidate)| candidate == symbol);
+            let packages = found.into_iter().map(|(package, _)| package).collect();
+            if unambiguous {
+                return Ok((
+                    symbol,
+                    Some(WildcardBinding {
+                        scope: id,
+                        packages,
+                    }),
+                ));
+            }
+            return Err(Miss::Ambiguous(packages));
         }
         scope = t.scopes[id].parent;
     }
@@ -343,6 +882,11 @@ fn lookup(
 /// The original declaration published by a package (§26.6).
 fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
     let package = &t.elements[package];
+    // A successfully re-exported name keeps its origin even if a later,
+    // conflicting local declaration is present during error recovery.
+    if let Some(&symbol) = package.reexports.get(name) {
+        return Some(symbol);
+    }
     t.scopes[package.scope]
         .symbols
         .get(name)
@@ -351,7 +895,19 @@ fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
             t.symbols[id].scope == package.scope
                 && !matches!(t.symbols[id].kind, SymbolKind::Imported { .. })
         })
-        .or_else(|| package.reexports.get(name).copied())
+}
+
+/// Why a name that a `bind` directive writes for its target and that
+/// nothing declares does not resolve (IEEE 1800 §23.11).
+const BIND_TARGET: &str = "a bind shall name a target scope, a module or an interface, or a target instance, an instance of a module or an interface visible from the directive (§23.11)";
+
+/// `a` or `an`, for a kind named without its article.
+fn article(kind: &str) -> String {
+    if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        format!("an {kind}")
+    } else {
+        format!("a {kind}")
+    }
 }
 
 fn join(names: &[&str]) -> String {
@@ -371,6 +927,125 @@ fn join(names: &[&str]) -> String {
     }
 }
 
+/// The library every cell of a compilation is in, as iapyx reads no
+/// library map file (IEEE 1800 §33.3.1).
+const WORK: &str = "work";
+
+/// One name of a cell reference of a configuration (A.1.5): an identifier,
+/// or the `*` the parser reads in its place.
+struct CellName {
+    /// The identifier, without its backslash.
+    text: String,
+    /// The `NAME` node; `None` for `*`.
+    node: Option<SyntaxNode>,
+    range: TextRange,
+}
+
+/// What a clause of a configuration selects (§33.4.1.3, §33.4.1.4): the cell
+/// an instance or a cell clause is about, and for an instance the scope it
+/// is declared in.
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    cell: Option<ElementId>,
+    parent: Option<ScopeId>,
+}
+
+/// Whether `node` is a literal, a signed number included: the sign is one
+/// operator on a number, so `- -1`, which applies two, is not (§33.4.3).
+fn is_literal(node: &SyntaxNode) -> bool {
+    match ast::expr_kind(node.clone()) {
+        Some(ast::ExprKind::Number(_)) => true,
+        Some(ast::ExprKind::Unary(unary)) => {
+            matches!(unary.op(), Some("-" | "+"))
+                && unary.operand().is_some_and(|operand| {
+                    matches!(ast::expr_kind(operand), Some(ast::ExprKind::Number(_)))
+                })
+        }
+        Some(_) => false,
+        None => ast::first_expr(node).is_some_and(|expr| expr.string().is_some()),
+    }
+}
+
+/// The names of a `CELL_REF` of a configuration, `library.cell` or
+/// `top.a1.u`, in order.
+fn cell_names(cell: &SyntaxNode) -> Vec<CellName> {
+    let mut names = Vec::new();
+    for element in cell.children_with_tokens() {
+        match element {
+            SyntaxElement::Node(node) if node.kind() == NAME => {
+                if let Some(text) = path::identifier(&node) {
+                    names.push(CellName {
+                        range: node.text_range(),
+                        node: Some(node),
+                        text,
+                    });
+                }
+            }
+            SyntaxElement::Token(token) if token.kind() == STAR => names.push(CellName {
+                text: "*".to_owned(),
+                node: None,
+                range: token.text_range(),
+            }),
+            _ => {}
+        }
+    }
+    names
+}
+
+impl CellName {
+    /// The names as written, joined by `.`.
+    fn path(names: &[Self]) -> String {
+        names
+            .iter()
+            .map(|name| name.text.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+}
+
+/// Where the keyword `kind` is written directly in `node`, or where `node`
+/// itself is when it has no such token.
+fn keyword(node: &SyntaxNode, kind: iapyx_syntax::SyntaxKind) -> TextRange {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == kind)
+        .map_or_else(|| node.text_range(), |token| token.text_range())
+}
+
+/// Whether a design statement may name the element as a top of the design:
+/// a module, an interface or a program (IEEE 1800 §23.3.1, §33.4.1.1).
+fn is_top(kind: ElementKind) -> bool {
+    matches!(
+        kind,
+        ElementKind::Module
+            | ElementKind::Macromodule
+            | ElementKind::Interface
+            | ElementKind::Program
+    )
+}
+
+/// Whether a cell clause selects the instances of the element: a module, a
+/// primitive, an interface or a program (IEEE 1800 §33.4, §33.4.1.4).
+fn is_selectable(kind: ElementKind) -> bool {
+    is_top(kind) || matches!(kind, ElementKind::Primitive)
+}
+
+/// Whether a use clause binds instances to the element: what a cell clause
+/// selects, or a configuration an instance is bound to (IEEE 1800 §33.4,
+/// §33.4.1.6, §33.4.2).
+fn is_bindable(kind: ElementKind) -> bool {
+    is_selectable(kind) || matches!(kind, ElementKind::Config)
+}
+
+/// `1 dimension`, `2 dimensions`.
+fn dimensions(count: usize) -> String {
+    if count == 1 {
+        "1 dimension".to_owned()
+    } else {
+        format!("{count} dimensions")
+    }
+}
+
 /// The package and the name an import or an export item writes.
 fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
     let mut paths = item.child_nodes(PATH_EXPR);
@@ -386,12 +1061,219 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
     (package, rest, wildcard)
 }
 
+struct MethodArgument {
+    name: String,
+    direction: &'static str,
+    default: Option<SyntaxNode>,
+}
+
+fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
+    let mut arguments = Vec::new();
+    let mut direction = "input";
+    for list in node
+        .children()
+        .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
+    {
+        for port in list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+            if let Some(explicit) = port.direction().and_then(Direction::parse) {
+                direction = if port.is_const() {
+                    "const ref"
+                } else {
+                    explicit.as_str()
+                };
+            }
+            if let Some(name) = port.name() {
+                arguments.push(MethodArgument {
+                    name: path::identifier_text(name).to_owned(),
+                    direction,
+                    default: port.default_value(),
+                });
+            }
+        }
+    }
+    arguments
+}
+
+/// IEEE 1800 §8.24 permits omitting a prototype default. A default repeated
+/// in the definition must be syntactically identical.
+fn method_argument_mismatch(
+    method: &str,
+    prototype: &SyntaxNode,
+    definition: &SyntaxNode,
+) -> Option<String> {
+    fn tokens(node: &SyntaxNode) -> impl Iterator<Item = (iapyx_syntax::SyntaxKind, &str)> {
+        node.descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .map(|token| {
+                let text = node.text_at(token.text_range());
+                match token.kind() {
+                    ESCAPED_IDENT => (IDENT, path::identifier_text(text)),
+                    kind => (kind, text),
+                }
+            })
+    }
+
+    let declared = method_arguments(prototype);
+    let given = method_arguments(definition);
+    if given.len() != declared.len() {
+        return Some(format!(
+            "declares {} arguments where the prototype of `{method}` declares {}",
+            given.len(),
+            declared.len()
+        ));
+    }
+    for (given, declared) in given.iter().zip(declared) {
+        let name = &given.name;
+        if *name != declared.name {
+            return Some(format!(
+                "declares the argument `{name}` where the prototype of `{method}` declares `{}`",
+                declared.name
+            ));
+        }
+        if given.direction != declared.direction {
+            return Some(format!(
+                "declares argument `{name}` with direction `{}` where the prototype declares `{}`",
+                given.direction, declared.direction
+            ));
+        }
+        if let Some(default) = &given.default {
+            if !declared
+                .default
+                .as_ref()
+                .is_some_and(|other| tokens(default).eq(tokens(other)))
+            {
+                return Some(format!("specifies a default for argument `{name}` without an identical default in the prototype"));
+            }
+        }
+    }
+    None
+}
+
+/// A method qualifier (§8.10) is a direct child of `CLASS_METHOD`. A
+/// lifetime after `function` or `task` is inside the method declaration.
+/// A constant property may put the qualifier after `const` (A.1.9, §8.9).
+/// Once `var` appears, a following `static` is the data lifetime (A.2.1.1).
+/// The argument of `binsof ( ... )`, when `node` is that call.
+fn binsof_argument(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let callee = node.child_node(PATH_EXPR)?;
+    callee
+        .first_token()
+        .filter(|token| token.kind() == KW_binsof)?;
+    node.child_node(ARG_LIST)
+}
+
+/// The only child of `node` that is not trivia, when it is a node and
+/// there is no other.
+fn only_child(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut children = node
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (children.next(), children.next()) {
+        (Some(SyntaxElement::Node(only)), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The one argument of an argument list `( ... )`, when the list holds
+/// nothing else between its parentheses: no second argument and no comma.
+fn only_argument(list: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut children = list
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (
+        children.next(),
+        children.next(),
+        children.next(),
+        children.next(),
+    ) {
+        (
+            Some(SyntaxElement::Token(open)),
+            Some(SyntaxElement::Node(argument)),
+            Some(SyntaxElement::Token(close)),
+            None,
+        ) if open.kind() == LPAREN && argument.kind() == ARG && close.kind() == RPAREN => {
+            Some(argument)
+        }
+        _ => None,
+    }
+}
+
+/// A call written `name with (...)`: the selection of a bin that is the
+/// name of the item the bin belongs to, with its filter (IEEE 1800
+/// §19.5.1.1, §19.6.1.2). Returns where the name is written, the name, and
+/// the expression of the filter.
+fn item_filter(node: &SyntaxNode) -> Option<(SyntaxNode, String, Option<SyntaxNode>)> {
+    let filter = node.child_node(WITH_CLAUSE)?;
+    let path = node.child_node(PATH_EXPR)?;
+    let name = path.child_node(PATH_NAME)?;
+    let token = name.first_token()?;
+    (matches!(token.kind(), IDENT | ESCAPED_IDENT) && path.children().count() == 1).then(|| {
+        (
+            path.clone(),
+            path::identifier_text(token.text()).to_owned(),
+            filter.child_node(EXPR),
+        )
+    })
+}
+
+/// The levels at which a coverage option may be given: Tables 19-2 and 19-4
+/// (IEEE 1800 §19.7, §19.10). None for a name that is no option.
+fn option_levels(option: &str, name: &str) -> &'static [ScopeKind] {
+    const EVERY: &[ScopeKind] = &[
+        ScopeKind::Covergroup,
+        ScopeKind::Coverpoint,
+        ScopeKind::Cross,
+    ];
+    match (option, name) {
+        ("option", "weight" | "goal" | "comment" | "at_least") => EVERY,
+        ("option", "auto_bin_max" | "detect_overlap") => {
+            &[ScopeKind::Covergroup, ScopeKind::Coverpoint]
+        }
+        ("option", "cross_num_print_missing") => &[ScopeKind::Covergroup, ScopeKind::Cross],
+        ("option", "name" | "per_instance" | "get_inst_coverage") => &[ScopeKind::Covergroup],
+        ("type_option", "weight" | "goal" | "comment") => EVERY,
+        ("type_option", "strobe" | "merge_instances" | "distribute_first") => {
+            &[ScopeKind::Covergroup]
+        }
+        _ => &[],
+    }
+}
+
+/// The members of `option` or `type_option`, for a message.
+fn option_members(option: &str) -> &'static str {
+    if option == "type_option" {
+        "weight, goal, comment, strobe, merge_instances and distribute_first"
+    } else {
+        "name, weight, goal, comment, at_least, auto_bin_max, cross_num_print_missing, detect_overlap, per_instance and get_inst_coverage"
+    }
+}
+
+fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
+    declaration
+        .children_with_tokens()
+        .find(|part| part.kind() == KW_var || part.kind().is_lifetime())
+        .is_some_and(|part| part.kind() == KW_static)
+}
+
+/// The range of the `static` lifetime a method declares after `function`
+/// or `task` (IEEE 1800 §6.21, A.1.4), when it declares one.
+fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
+    method
+        .children_with_tokens()
+        .filter(|part| !part.is_trivia())
+        .nth(1)?
+        .into_token()
+        .filter(|token| token.kind() == KW_static)
+        .map(|token| token.text_range())
+}
+
 impl Builder {
     fn tables(&self) -> Tables<'_> {
         Tables {
             scopes: &self.scopes,
             elements: &self.elements,
             symbols: &self.symbols,
+            hide_unit: self.in_bind == InBind::Target,
         }
     }
 
@@ -426,8 +1308,9 @@ impl Builder {
             }
             for &scope in &scopes {
                 self.resolve_imports(scope);
-                self.resolve_base(scope);
             }
+            let exports = self.collect_exports(element);
+            self.resolve_bases_and_wildcards(&scopes, exports);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -439,52 +1322,511 @@ impl Builder {
         }
         for &scope in &other {
             self.resolve_imports(scope);
-            self.resolve_base(scope);
         }
+        self.resolve_bases_and_wildcards(&other, Vec::new());
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
                 self.finalize_ports(element);
             }
         }
+        self.check_port_dimensions();
         self.resolve_type_members();
+        self.classify_binds();
         self.resolve_targets();
-        self.check_recursion();
+        self.check_method_lifetimes();
+        // The tree of the design stands before the instances the `bind`
+        // directives declare are placed in it: a directive may name, as
+        // the instance it binds into, any instance of the design (§23.11).
         self.build_instances();
+        self.check_nested_binds();
+        self.check_recursion();
         for scope in other {
             self.resolve_names(scope);
+        }
+        self.resolve_configs();
+        self.check_wildcard_conflicts();
+    }
+
+    /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
+    /// each a constant range or a constant expression (A.2.5), so that each
+    /// dimension of the port has a size to compare with the dimension of the
+    /// array connected to it (§23.3.3.5). Variable dimensions are reported
+    /// where they are written.
+    fn check_port_dimensions(&mut self) {
+        // Classifying a dimension resolves its name as the walk does; what
+        // that activates is the walk's to record, so it is put back.
+        let active: Vec<_> = self
+            .scopes
+            .iter()
+            .map(|scope| scope.active_wildcards.clone())
+            .collect();
+        self.check_port_dimensions_in();
+        for (scope, active) in self.scopes.iter_mut().zip(active) {
+            scope.active_wildcards = active;
+        }
+    }
+
+    fn check_port_dimensions_in(&mut self) {
+        for symbol in 0..self.symbols.len() {
+            let declaration = &self.symbols[symbol];
+            if !matches!(declaration.kind, SymbolKind::InterfacePort { .. }) {
+                continue;
+            }
+            let file = declaration.file;
+            let declaration_scope = declaration.scope;
+            let port = declaration.name.clone();
+            let owner = self
+                .element_of(declaration.scope)
+                .map_or(String::new(), |element| self.elements[element].name.clone());
+            for dimension in self.dimensions_of(symbol) {
+                let Some(dimension) = ast::UnpackedDimension::cast(dimension) else {
+                    continue;
+                };
+                let kind = if dimension.is_unbounded() {
+                    "an unsized"
+                } else if dimension.is_associative() {
+                    "an associative array"
+                } else if dimension.is_queue() {
+                    "a queue"
+                } else if self.names_type(declaration_scope, file, &dimension) {
+                    "an associative array"
+                } else {
+                    continue;
+                };
+                let node = dimension.syntax();
+                let text = node.text();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the interface port `{port}` of `{owner}` declares {kind} dimension `{text}`: each dimension of an array of interface ports shall have a size"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether the one expression of a dimension is the name of a type, the
+    /// index type of an associative array (§7.8): `[index_t]` after
+    /// `typedef int index_t;`, `[pk::index_t]` or a type parameter, while a
+    /// parameter in brackets is a size. The full path is resolved where it
+    /// is written, so an import or declaration that follows it is not seen.
+    fn names_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        dimension: &ast::UnpackedDimension,
+    ) -> bool {
+        let Some(size) = dimension.size() else {
+            return false;
+        };
+        let path = if size.kind() == PATH_EXPR {
+            Some(size)
+        } else {
+            let mut inner = size.children();
+            inner
+                .next()
+                .filter(|first| first.kind() == PATH_EXPR && inner.next().is_none())
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        let parsed = path::parse(&path);
+        let reported = self.diagnostics.len();
+        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
+        // The walk reports what does not resolve; only the kind is wanted.
+        self.diagnostics.truncate(reported);
+        resolved
+            .target
+            .is_some_and(|target| self.require_type(target).is_ok())
+    }
+
+    /// The declarations of methods outside their class, `function C::m` (IEEE
+    /// 1800 §8.24): the class declares the prototype, `extern function int
+    /// m(...)`, and the declaration outside gives the method its body, whose
+    /// names are read in the class, then in the scopes that enclose it. The
+    /// declaration shall follow the class and be in the scope of the class,
+    /// shall match the prototype, and shall be the only one for the method.
+    /// A method of a nested class is defined in the scope that declares the
+    /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
+    /// §8.24); `C::D::m` after both classes is outside that scope. Each name
+    /// before the last is a class declared in the class before it. The type
+    /// before the name of the method is read in the scope of the declaration,
+    /// and the arguments and the body in the class. Each rule the
+    /// declaration breaks is reported at the declaration.
+    pub(super) fn resolve_out_of_block(&mut self) {
+        for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
+            let Some(name) = node.child_node(NAME) else {
+                continue;
+            };
+            let Some(path) = name.child_node(PATH_EXPR) else {
+                continue;
+            };
+            let parsed = path::parse(&path);
+            if parsed.links.is_empty()
+                || !parsed.links.iter().all(|&link| link == path::Link::Scope)
+            {
+                continue;
+            }
+            // A qualifier can be missing on a recovery path; the syntax
+            // diagnostic stands for it.
+            let Some((last, [first, nested @ ..])) = parsed.segments.split_last() else {
+                continue;
+            };
+            let classes = &parsed.segments[..parsed.segments.len() - 1];
+            let written = parsed.text();
+            let at = path.text_range();
+            let outer = &first.text;
+            let method = &last.text;
+            let declared = self.scopes[scope].symbols.get(outer).copied();
+            let Some(outer_element) = class_named(&self.tables(), declared) else {
+                let elsewhere = self
+                    .elements
+                    .iter()
+                    .any(|element| element.kind == ElementKind::Class && &element.name == outer);
+                let rule = if elsewhere {
+                    "a declaration outside the class shall be in the scope of the class"
+                } else {
+                    "a declaration outside the class names the class that declares the method"
+                };
+                let what = if elsewhere {
+                    format!("is declared in another scope than the class `{outer}`")
+                } else {
+                    format!("names `{outer}`, which the scope does not declare as a class")
+                };
+                self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
+                continue;
+            };
+            let outer_file = self.elements[outer_element].file;
+            let outer_end = self.elements[outer_element].node.text_range().end;
+            if (outer_file, outer_end) > (file, node.text_range().start) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared before the class `{outer}`: a declaration outside the class shall follow the class declaration ({written})"
+                    ),
+                );
+                continue;
+            }
+            let mut element = outer_element;
+            let mut owner = None;
+            let mut class_symbol = declared;
+            let mut missing = None;
+            for class in nested {
+                let found = self.tables().class_member(element, &class.text);
+                match class_named(&self.tables(), found) {
+                    Some(nested) => {
+                        owner = Some(element);
+                        element = nested;
+                        class_symbol = found;
+                    }
+                    None => {
+                        missing = Some((class.text.clone(), self.elements[element].name.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((missing, owner)) = missing {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                    ),
+                );
+                continue;
+            }
+            // The class is defined in the scope that declares it (§8.24): for
+            // `C::D::m`, the scope of the class `C`, as `D::m` there.
+            if let Some(owner) = owner {
+                if self.elements[owner].scope != scope {
+                    let last_class = &classes[classes.len() - 1].text;
+                    self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            let class = classes
+                .iter()
+                .map(|class| class.text.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            let class_scope = self.elements[element].scope;
+            let prototype = self.scopes[class_scope].symbols.get(method).copied();
+            let (symbol, prototype_kind) = match prototype
+                .map(|symbol| (symbol, &self.symbols[symbol].kind))
+            {
+                Some((symbol, SymbolKind::Function)) => (symbol, ScopeKind::Function),
+                Some((symbol, SymbolKind::Task)) => (symbol, ScopeKind::Task),
+                _ => {
+                    self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{class}` declares no method `{method}` for the declaration outside the class to give a body ({written})"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let in_class = self.symbols[symbol].node.clone();
+            if !self.extern_methods.contains(&symbol) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the method `{method}` of `{class}` has its body in the class, and `{written}` declares it again ({written})"
+                    ),
+                );
+                continue;
+            }
+            if kind != prototype_kind {
+                let (prototype, written_as) = match kind {
+                    ScopeKind::Task => ("function", "a task"),
+                    _ => ("task", "a function"),
+                };
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the prototype of `{method}` in `{class}` is a {prototype} and `{written}` {written_as}; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            let Some(inner) = self.symbols[symbol].members else {
+                continue;
+            };
+            if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
+                let mut where_ = self.position(*first_file, first.text_range());
+                if *first_file != file {
+                    where_ = format!("{}:{where_}", self.files[*first_file].name);
+                }
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+                    ),
+                );
+                continue;
+            }
+            if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` {difference}; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            // The body is the body of the prototype: its locals belong to
+            // the scope of the method, whose parent is the class.
+            self.out_of_block_bodies
+                .insert(inner, (node.clone(), file, scope));
+            for item in node.child_nodes(BLOCK_ITEM) {
+                self.declare_item(inner, file, ast::Item::from_node(item));
+            }
+            self.walk_statements(inner, file, &node);
+            // The name of the class is a reference to the class the method
+            // is declared in.
+            self.references.push(Reference {
+                node: path.clone(),
+                scope,
+                file,
+                target: class_symbol.map(Target::Symbol),
+                instance: None,
+                sites: Vec::new(),
+            });
         }
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
     /// that a declaration which follows the use is not found.
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
-        let (source, symbol) = lookup(&self.tables(), scope, name, used)?;
-        if self.scopes[source].kind == ScopeKind::Package
-            && !self.scopes[source].symbols.contains_key(name)
-        {
-            let packages: Vec<_> = self.scopes[source]
-                .wildcard_imports
-                .iter()
-                .filter_map(|i| i.package)
-                .filter(|&p| exported(&self.tables(), p, name) == Some(symbol))
-                .collect();
-            for package in packages {
-                self.scopes[source]
+        let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
+        if let Some(binding) = wildcard {
+            self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
+        }
+        Ok(symbol)
+    }
+
+    fn record_wildcard(
+        &mut self,
+        name: &str,
+        positions: Option<(Use, Use)>,
+        symbol: SymbolId,
+        binding: WildcardBinding,
+    ) {
+        if let Some((reference, visible_from)) = positions {
+            self.scopes[binding.scope].active_wildcards.insert(
+                name.to_owned(),
+                ActiveWildcard {
+                    symbol,
+                    package: binding.packages[0],
+                    reference,
+                    visible_from,
+                },
+            );
+        }
+        if self.scopes[binding.scope].kind == ScopeKind::Package {
+            for package in binding.packages {
+                self.scopes[binding.scope]
                     .imported
                     .entry(package)
                     .or_default()
                     .insert(name.to_owned(), symbol);
             }
         }
-        Ok(symbol)
+    }
+
+    /// The first reference makes a wildcard candidate locally visible
+    /// (§26.3). Collect lexical uses in source order because type and name
+    /// resolution visit different kinds of references in separate passes,
+    /// and a nested scope can use a name before a later use in its parent.
+    fn resolve_bases_and_wildcards(&mut self, scopes: &[ScopeId], exports: Vec<(Use, OrderedUse)>) {
+        let has_wildcards = !self.scopes[self.unit].wildcard_imports.is_empty()
+            || scopes
+                .iter()
+                .any(|&scope| !self.scopes[scope].wildcard_imports.is_empty());
+        let mut simple_types = BTreeMap::new();
+        self.wildcard_uses = Some(exports);
+        for &scope in scopes {
+            if let Some((element, path)) = self.base_path(scope) {
+                let used = Use::at(self.elements[element].file, path.syntax());
+                self.wildcard_uses
+                    .as_mut()
+                    .unwrap()
+                    .push((used, OrderedUse::Base(element, path)));
+            }
+            if !has_wildcards {
+                continue;
+            }
+            self.resolve_names(scope);
+            for (index, pending) in self.types[scope].iter().enumerate() {
+                let Some(&symbol) = pending.symbols.first() else {
+                    continue;
+                };
+                let file = self.symbols[symbol].file;
+                let (name, simple) = if pending.node.kind() == PATH_EXPR {
+                    let parsed = path::parse(&pending.node);
+                    (
+                        Self::lexical_path_use(self.unit, scope, file, &parsed),
+                        parsed.segments.len() == 1,
+                    )
+                } else {
+                    (
+                        path::identifier(&pending.node).map(|name| {
+                            (Use::at(file, &pending.node), OrderedUse::Name(scope, name))
+                        }),
+                        true,
+                    )
+                };
+                // The walk can collect this same type as a path expression.
+                // Both entries must use type lookup rather than value lookup.
+                if let Some((used, _)) = &name {
+                    if simple {
+                        simple_types.insert((scope, *used), index);
+                    }
+                }
+                self.wildcard_uses.as_mut().unwrap().extend(name);
+            }
+        }
+        let mut ordered = self.wildcard_uses.take().unwrap();
+        // At an extends clause, earlier references have selected any wildcard
+        // base. Subsequent uses in the class can now find its inherited members.
+        ordered.sort_by_key(|(used, _)| *used);
+        for (used, action) in ordered {
+            match action {
+                OrderedUse::Name(scope, name) => {
+                    let found = match simple_types.get(&(scope, used)) {
+                        Some(&index) => self.lookup_simple_type(
+                            scope,
+                            &self.types[scope][index],
+                            &name,
+                            Some(used),
+                        ),
+                        None => lookup(&self.tables(), scope, &name, Some(used)),
+                    };
+                    if let Ok((symbol, Some(binding))) = found {
+                        self.record_wildcard(&name, Some((used, used)), symbol, binding);
+                    }
+                }
+                OrderedUse::Base(element, path) => self.resolve_base(element, &path),
+                OrderedUse::Export {
+                    element,
+                    package,
+                    member,
+                    item,
+                } => {
+                    self.resolve_named_export(element, package, member, &item, used);
+                }
+            }
+        }
+    }
+
+    /// A locally visible wildcard name conflicts with a subsequent local
+    /// declaration or an explicit import of a different symbol (§26.3).
+    fn check_wildcard_conflicts(&mut self) {
+        let mut conflicts = Vec::new();
+        for scope in &self.scopes {
+            for (name, active) in &scope.active_wildcards {
+                let Some(&symbol) = scope.symbols.get(name) else {
+                    continue;
+                };
+                let definition = &self.symbols[symbol];
+                let explicit = scope.explicit_import_sites.get(name);
+                let (file, node) = match explicit {
+                    Some((file, node)) if symbol != active.symbol => (*file, node),
+                    Some(_) => continue,
+                    None => (definition.file, &definition.node),
+                };
+                if active.visible_from.follows(file, node) {
+                    continue;
+                }
+                let package = &self.elements[active.package].name;
+                let range = node.text_range();
+                let used = active.reference;
+                let reference =
+                    self.position(used.file, super::TextRange::new(used.start, used.start));
+                let reference = if used.file == file {
+                    reference
+                } else {
+                    format!("{}:{reference}", self.files[used.file].name)
+                };
+                let message = if explicit.is_some() {
+                    format!(
+                        "explicit import of `{name}` conflicts with the wildcard import from package `{package}` made locally visible by the reference at {reference}"
+                    )
+                } else {
+                    format!(
+                        "`{name}` is declared after a reference made it locally visible from package `{package}` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at {reference})"
+                    )
+                };
+                conflicts.push((file, range, message));
+            }
+        }
+        for (file, range, message) in conflicts {
+            self.error(file, range, message);
+        }
     }
 
     /// Where the name `node` is used, for the order of declarations; `None`
     /// in the port list of a module header, whose names bind to the
-    /// declarations of the body wherever those are written (§23.2.2.1).
+    /// declarations of the body wherever those are written (§23.2.2.1),
+    /// and in a `bind` directive, whose names are read at the end of its
+    /// target scope and whose target instance may be declared after it
+    /// (§23.11).
     fn used(&self, file: FileId, node: &SyntaxNode) -> Option<Use> {
-        (!self.binding_ports).then(|| Use::at(file, node))
+        (!self.binding_ports && self.in_bind == InBind::None).then(|| Use::at(file, node))
     }
 
     /// The diagnostic of a name used before its declaration: what is
@@ -512,13 +1854,24 @@ impl Builder {
     fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
         let range = node.text_range();
         match miss {
-            Miss::NotFound => self.error(
-                file,
-                range,
-                format!(
-                    "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
-                ),
-            ),
+            Miss::NotFound => {
+                let message = if self.in_bind == InBind::None {
+                    format!(
+                        "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
+                    )
+                } else if self.in_bind == InBind::Instance {
+                    format!("`{name}` is not declared: {BIND_TARGET}")
+                } else if self.scopes[self.unit].symbols.contains_key(name) {
+                    format!(
+                        "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"
+                    )
+                } else {
+                    format!(
+                        "`{name}` is not declared: a `bind` directive reads its names in its target scope, in that scope, its package imports and the instances that enclose it (§23.11)"
+                    )
+                };
+                self.error(file, range, message);
+            }
             Miss::DeclaredLater(symbol) => {
                 let message = self.used_before(symbol, file);
                 self.error(file, range, message);
@@ -572,6 +1925,10 @@ impl Builder {
                 );
             } else {
                 self.scopes[scope].symbols.insert(name.clone(), original);
+                self.scopes[scope]
+                    .explicit_import_sites
+                    .entry(name.clone())
+                    .or_insert((file, node));
                 if self.scopes[scope].kind == ScopeKind::Package {
                     self.scopes[scope]
                         .imported
@@ -630,15 +1987,14 @@ impl Builder {
         }
     }
 
-    fn resolve_exports(&mut self, element: ElementId) {
+    /// Collect named exports alongside other lexical uses. An export may
+    /// precede its import (§26.6), in which case it binds as the import enters
+    /// scope. A local declaration after both cannot supply that binding.
+    fn collect_exports(&mut self, element: ElementId) -> Vec<(Use, OrderedUse)> {
         let scope = self.elements[element].scope;
         let file = self.elements[element].file;
-        let mut reexports = BTreeMap::new();
-        let mut wildcard = Vec::new();
+        let mut uses = Vec::new();
         for declaration in self.scopes[scope].exports.clone() {
-            if declaration.child_node(IMPORT_ITEM).is_none() {
-                wildcard.push(None); // export *::*;
-            }
             for item in declaration.child_nodes(IMPORT_ITEM) {
                 let (Some(name), member, _) = import_parts(&item) else {
                     continue;
@@ -651,35 +2007,148 @@ impl Builder {
                     member.clone(),
                     item.clone(),
                 ));
-                if let Some(member) = member {
-                    // A named export is itself a use of a wildcard candidate.
-                    let binding = self.lookup(scope, &member, None).ok();
-                    let actual = self.scopes[scope]
-                        .imported
-                        .get(&package)
-                        .and_then(|imports| imports.get(&member))
-                        .copied();
-                    match actual {
-                        Some(id) if binding == Some(id) => {
-                            reexports.insert(member, id);
-                        }
-                        _ => self.error(
-                            file,
-                            item.text_range(),
-                            format!("cannot export `{name}::{member}`: it is not imported from that package"),
-                        ),
-                    }
+                let Some(member) = member else { continue };
+                let current = &self.scopes[scope];
+                let explicit = current
+                    .explicit_import_sites
+                    .get(&member)
+                    .filter(|_| {
+                        current
+                            .imported
+                            .get(&package)
+                            .is_some_and(|imports| imports.contains_key(&member))
+                    })
+                    .map(|(file, node)| (*file, node));
+                let import = current
+                    .wildcard_imports
+                    .iter()
+                    .filter(|import| import.package == Some(package))
+                    .map(|import| (import.file, &import.node))
+                    .chain(explicit)
+                    .map(|(file, node)| Use {
+                        file,
+                        start: node.text_range().end,
+                    })
+                    .min();
+                if let Some(import) = import {
+                    let used = Use::at(file, &item).max(import);
+                    uses.push((
+                        used,
+                        OrderedUse::Export {
+                            element,
+                            package,
+                            member,
+                            item,
+                        },
+                    ));
                 } else {
-                    wildcard.push(Some(package));
+                    self.error(file, item.text_range(), format!("cannot export `{name}::{member}`: it is not imported from that package"));
                 }
             }
         }
-        for (package, imports) in &self.scopes[scope].imported {
-            if wildcard.contains(&None) || wildcard.contains(&Some(*package)) {
-                reexports.extend(imports.clone());
+        uses
+    }
+
+    fn resolve_named_export(
+        &mut self,
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: &SyntaxNode,
+        used: Use,
+    ) {
+        let scope = self.elements[element].scope;
+        let tables = self.tables();
+        let binding = lookup(&tables, scope, &member, Some(used))
+            .ok()
+            .filter(|(symbol, _)| Some(*symbol) == exported(&tables, package, &member));
+        if let Some((symbol, wildcard)) = binding {
+            if let Some(binding) = wildcard {
+                let reference = Use::at(self.elements[element].file, item);
+                self.record_wildcard(&member, Some((reference, used)), symbol, binding);
+            }
+            self.elements[element].reexports.insert(member, symbol);
+        } else {
+            let name = &self.elements[package].name;
+            self.error(
+                self.elements[element].file,
+                item.text_range(),
+                format!("cannot export `{name}::{member}`: it is not imported from that package"),
+            );
+        }
+    }
+
+    /// A wildcard export publishes only names actually imported by the
+    /// finished package, including uses in its last method body (§26.6).
+    fn resolve_exports(&mut self, element: ElementId) {
+        let package = &mut self.elements[element];
+        let scope = &self.scopes[package.scope];
+        let all = scope
+            .exports
+            .iter()
+            .any(|decl| decl.child_node(IMPORT_ITEM).is_none());
+        for (source, imports) in &scope.imported {
+            if all
+                || package
+                    .exports
+                    .iter()
+                    .any(|export| export.package == *source && export.item.is_none())
+            {
+                for (name, &symbol) in imports {
+                    // A later, conflicting explicit import cannot replace the
+                    // wildcard binding that was already made locally visible.
+                    if scope
+                        .active_wildcards
+                        .get(name)
+                        .is_none_or(|active| active.symbol == symbol)
+                    {
+                        package.reexports.insert(name.clone(), symbol);
+                    }
+                }
             }
         }
-        self.elements[element].reexports = reexports;
+    }
+
+    /// Chooses the binding of a simple type name before activating any
+    /// wildcard import. Interface declarations have their own namespace.
+    fn lookup_simple_type(
+        &self,
+        scope: ScopeId,
+        pending: &PendingType,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let lexical = lookup(&self.tables(), scope, name, used);
+        let Some(interface) = self.definitions.get(name).copied().filter(|&symbol| {
+            matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
+                if self.elements[element].kind == ElementKind::Interface)
+        }) else {
+            return lexical;
+        };
+        let is_port = pending
+            .symbols
+            .iter()
+            .any(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. }));
+        let data_type =
+            lexical
+                .as_ref()
+                .is_ok_and(|&(symbol, _)| match self.symbols[symbol].kind {
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
+                    SymbolKind::Element(element) => {
+                        self.elements[element].kind == ElementKind::Class
+                    }
+                    _ => false,
+                });
+        if is_port
+            || (pending.interface_candidate
+                && !data_type
+                && !matches!(lexical, Err(Miss::Ambiguous(_))))
+            || matches!(lexical, Err(Miss::NotFound))
+        {
+            Ok((interface, None))
+        } else {
+            lexical
+        }
     }
 
     /// Decides what a declaration with a named type declares: an instance
@@ -701,7 +2170,7 @@ impl Builder {
             let parsed = path::parse(&pending.node);
             let binding = if parsed.segments.len() > 1 {
                 let Resolved { target, .. } =
-                    self.resolve_path(scope, file, &pending.node, &parsed, false);
+                    self.resolve_path(scope, file, &pending.node, &parsed, PathUse::Value, None);
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
@@ -730,35 +2199,14 @@ impl Builder {
                     }
                 }
             } else {
-                let interface = self.definitions.get(&name).copied().filter(|&symbol| {
-                    matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
-                        if self.elements[element].kind == ElementKind::Interface)
-                });
-                let lexical = self.lookup(scope, &name, self.used(file, &pending.node));
-                let data_type =
-                    lexical
-                        .as_ref()
-                        .is_ok_and(|&symbol| match self.symbols[symbol].kind {
-                            SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
-                            SymbolKind::Element(element) => {
-                                self.elements[element].kind == ElementKind::Class
-                            }
-                            _ => false,
-                        });
-                match interface {
-                    Some(symbol)
-                        if is_port
-                            || (pending.interface_candidate
-                                && !data_type
-                                && !matches!(lexical, Err(Miss::Ambiguous(_)))) =>
-                    {
-                        Ok(symbol)
-                    }
-                    // An interface is a type where a data type is written,
-                    // though the lexical scopes do not hold it.
-                    Some(symbol) if lexical == Err(Miss::NotFound) => Ok(symbol),
-                    _ => lexical,
-                }
+                let used = self.used(file, &pending.node);
+                self.lookup_simple_type(scope, &pending, &name, used)
+                    .map(|(symbol, wildcard)| {
+                        if let Some(wildcard) = wildcard {
+                            self.record_wildcard(&name, used.map(|at| (at, at)), symbol, wildcard);
+                        }
+                        symbol
+                    })
             };
             match binding {
                 Ok(symbol) => {
@@ -774,26 +2222,19 @@ impl Builder {
                                         if self.scopes[self.symbols[declared].scope].kind
                                             != ScopeKind::Struct =>
                                     {
-                                        let scope_of = self.symbols[declared].scope;
-                                        let header_port =
-                                            self.scopes[scope_of].element.is_some_and(|owner| {
-                                                self.elements[owner]
-                                                    .ports
-                                                    .get(&self.symbols[declared].name)
-                                                    == Some(&declared)
-                                            });
-                                        self.symbols[declared].kind = if header_port {
-                                            SymbolKind::InterfacePort {
-                                                interface: Some(element),
-                                                modport: None,
-                                                generic: false,
-                                            }
-                                        } else {
-                                            SymbolKind::Instance {
-                                                target: Some(element),
-                                                gate: false,
-                                            }
-                                        };
+                                        self.symbols[declared].kind =
+                                            if self.port_slots.contains_key(&declared) {
+                                                SymbolKind::InterfacePort {
+                                                    interface: Some(element),
+                                                    modport: None,
+                                                    generic: false,
+                                                }
+                                            } else {
+                                                SymbolKind::Instance {
+                                                    target: Some(element),
+                                                    gate: false,
+                                                }
+                                            };
                                     }
                                     SymbolKind::Port { .. } if pending.interface_candidate => {
                                         self.symbols[declared].kind = SymbolKind::InterfacePort {
@@ -830,6 +2271,14 @@ impl Builder {
                         SymbolKind::Element(element)
                             if self.elements[element].kind == ElementKind::Class =>
                         {
+                            for &declared in &pending.symbols {
+                                self.type_bindings.insert(declared, symbol);
+                            }
+                        }
+                        // A variable of a covergroup type is instantiated by
+                        // `new` and has the covergroup's coverage items
+                        // (§19.3).
+                        SymbolKind::Covergroup => {
                             for &declared in &pending.symbols {
                                 self.type_bindings.insert(declared, symbol);
                             }
@@ -888,8 +2337,22 @@ impl Builder {
         }
     }
 
+    fn backing_port(&self, formal: SymbolId) -> SymbolId {
+        self.port_slots
+            .get(&formal)
+            .map_or(formal, |slot| slot.backing)
+    }
+
+    fn is_interface_formal(&self, formal: SymbolId) -> bool {
+        matches!(
+            self.symbols[self.backing_port(formal)].kind,
+            SymbolKind::InterfacePort { .. }
+        )
+    }
+
     /// A named body type can make a non-ANSI header name an interface
-    /// port. Any candidate still classified as a variable is internal.
+    /// port. Any candidate still classified as a variable is internal, and
+    /// keeps a position in the header that no port occupies.
     fn finalize_ports(&mut self, element: ElementId) {
         let invalid: Vec<_> = self.elements[element]
             .ports
@@ -897,6 +2360,11 @@ impl Builder {
                 self.symbols[*symbol].kind == SymbolKind::Var
             })
             .collect();
+        for slot in &mut self.elements[element].port_order {
+            if slot.is_some_and(|symbol| self.symbols[symbol].kind == SymbolKind::Var) {
+                *slot = None;
+            }
+        }
         for (name, symbol) in invalid {
             let declaration = &self.symbols[symbol];
             self.error(
@@ -942,51 +2410,2018 @@ impl Builder {
         }
     }
 
-    /// The module, interface or program each instantiation instantiates.
+    /// The module, interface or program each instantiation instantiates, or
+    /// the checker a checker instantiation names (IEEE 1800 §17.3).
     fn resolve_targets(&mut self) {
         let targets = std::mem::take(&mut self.targets);
         for pending in targets {
-            let file = self.symbols[pending.symbol].file;
-            let Some(name) = path::identifier(&pending.node) else {
+            self.resolve_target(pending);
+        }
+    }
+
+    /// What one instantiation instantiates: the element, or the element of
+    /// the checker; `None` when that is reported where the name is written.
+    fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
+        let file = self.symbols[pending.symbol].file;
+        let name = path::identifier(&pending.node)?;
+        let node = pending.node.clone();
+        let mut element = None;
+        if let Some(&symbol) = self.definitions.get(&name) {
+            let SymbolKind::Element(named) = self.symbols[symbol].kind else {
+                unreachable!("a definition is a design element")
+            };
+            if self.elements[named].kind.is_instantiated()
+                || self.elements[named].kind == ElementKind::Primitive
+            {
+                if self.written_in_a_checker(pending.scope) {
+                    let what = self.elements[named].kind.with_article();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!(
+                            "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
+                        ),
+                    );
+                } else {
+                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                        target: Some(named),
+                        gate: false,
+                    };
+                    element = Some(named);
+                }
+                self.references.push(Reference {
+                    node: pending.node,
+                    scope: pending.scope,
+                    file,
+                    target: Some(Target::Symbol(symbol)),
+                    instance: None,
+                    sites: Vec::new(),
+                });
+            } else {
+                let what = self.elements[named].kind.with_article();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("`{name}` is {what} and cannot be instantiated"),
+                );
+            }
+        } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
+            // A checker is named where the instance is written, as any
+            // other name is (§17.3), and its instance is not in the
+            // static instance tree (§23.6).
+            let SymbolKind::Element(target) = self.symbols[declared].kind else {
+                unreachable!("checker_named returns a design element")
+            };
+            self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
+            element = Some(target);
+            self.references.push(Reference {
+                node: pending.node,
+                scope: pending.scope,
+                file,
+                target: Some(Target::Symbol(declared)),
+                instance: None,
+                sites: Vec::new(),
+            });
+        } else {
+            self.error(
+                file,
+                node.text_range(),
+                format!("unknown module type `{name}`"),
+            );
+        }
+        self.typed.push(node);
+        element
+    }
+
+    /// The design element, by its symbol, that a checker instantiation
+    /// names, when it names a checker: `[package_scope] checker_identifier`
+    /// (IEEE 1800 §17.3) is read where the instantiation is written, simply
+    /// or through a package or a class, and is not in the definitions
+    /// namespace a module name is.
+    fn checker_named(&self, scope: ScopeId, node: &SyntaxNode) -> Option<SymbolId> {
+        let parsed = path::parse(node);
+        if parsed.links.iter().any(|link| *link != Link::Scope)
+            || parsed
+                .segments
+                .iter()
+                .any(|segment| !segment.selects.is_empty())
+        {
+            return None;
+        }
+        let tables = self.tables();
+        let (first, rest) = parsed.segments.split_first()?;
+        let mut found = lookup(&tables, scope, &first.text, None).ok()?.0;
+        for segment in rest {
+            let SymbolKind::Element(owner) = self.symbols[found].kind else {
+                return None;
+            };
+            found = match self.elements[owner].kind {
+                ElementKind::Package => exported(&tables, owner, &segment.text)?,
+                ElementKind::Class => tables.class_member(owner, &segment.text)?,
+                _ => return None,
+            };
+        }
+        match self.symbols[found].kind {
+            SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Checker => {
+                Some(found)
+            }
+            _ => None,
+        }
+    }
+
+    /// The names a `bind` directive writes before its instantiation: the
+    /// target scope, a target instance, or the target scope and the
+    /// instances of it that follow the `:` (§23.11).
+    fn bind_names(node: &SyntaxNode) -> Vec<SyntaxNode> {
+        node.children()
+            .take_while(|child| child.kind() != INSTANTIATION)
+            .filter(|child| child.kind() == PATH_EXPR)
+            .collect()
+    }
+
+    /// Says of each `bind` directive what it names (IEEE 1800 §23.11). The
+    /// directive can be specified in a module, an interface or the
+    /// compilation-unit scope; elsewhere it is reported where it is
+    /// written. `bind scope instantiation ;` names a target scope, which
+    /// shall be a module or an interface, reported where it is named when
+    /// it is another design element; its instances go into every instance
+    /// of that element. A simple name that a scope enclosing the directive
+    /// declares as an instance is the second form, `bind instance
+    /// instantiation ;`, and names that instance: "if the second form of
+    /// bind syntax is used and the bind_target_instance identifier resolves
+    /// to both an instance name and a module name, binding shall only occur
+    /// to the specified instance". So is a hierarchical name, `$root`
+    /// included. `bind scope : instance, ... instantiation ;` names
+    /// instances of the target scope. What a target instance denotes is
+    /// read once the instance tree stands ([`Self::place_bound_instances`]).
+    fn classify_binds(&mut self) {
+        for bind in 0..self.binds.len() {
+            let scope = self.binds[bind].scope;
+            if !self.bind_allowed_in(scope) {
+                self.binds[bind].form = BindForm::Rejected;
+                continue;
+            }
+            let names = Self::bind_names(&self.binds[bind].node);
+            let Some(first) = names.first() else {
+                self.binds[bind].form = BindForm::Rejected;
                 continue;
             };
-            let node = pending.node.clone();
-            if let Some(&symbol) = self.definitions.get(&name) {
+            let parsed = path::parse(first);
+            let simple = parsed.segments.len() == 1
+                && parsed.segments[0].selects.is_empty()
+                && !parsed.segments[0].system;
+            let targets = |nodes: &[SyntaxNode]| {
+                nodes
+                    .iter()
+                    .map(|node| BindTarget {
+                        node: node.clone(),
+                        reference: None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if let Some((scope_name, listed)) =
+                names.split_first().filter(|(_, rest)| !rest.is_empty())
+            {
+                let scope = self.target_scope(scope, self.binds[bind].file, scope_name);
+                self.binds[bind].form = match scope {
+                    Some(element) => BindForm::Instances {
+                        scope: Some(element),
+                        targets: targets(listed),
+                    },
+                    None => BindForm::Rejected,
+                };
+                continue;
+            }
+            let name = parsed.text();
+            // A design element can only be a target scope.
+            let element = self.definitions.get(&name).copied().or_else(|| {
+                lookup(&self.tables(), scope, &name, None)
+                    .ok()
+                    .map(|(symbol, _)| symbol)
+                    .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+            });
+            if !simple || self.instance_in_scope(scope, &name) || element.is_none() {
+                self.binds[bind].form = BindForm::Instances {
+                    scope: None,
+                    targets: targets(&names),
+                };
+                continue;
+            }
+            self.binds[bind].form = match self.target_scope(scope, self.binds[bind].file, first) {
+                Some(element) => BindForm::Scope(element),
+                None => BindForm::Rejected,
+            };
+        }
+    }
+
+    /// The module or interface `node` names as the target scope of a
+    /// `bind` directive (IEEE 1800 §23.11): "a bind target scope shall be a
+    /// module or an interface". Another design element, another name and a
+    /// name nothing declares are reported where the scope is named.
+    fn target_scope(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<ElementId> {
+        let name = path::parse(node).text();
+        match self.definitions.get(&name).copied() {
+            Some(symbol) => {
                 let SymbolKind::Element(element) = self.symbols[symbol].kind else {
                     unreachable!("a definition is a design element")
                 };
-                if self.elements[element].kind.is_instantiated()
-                    || self.elements[element].kind == ElementKind::Primitive
-                {
-                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
-                        target: Some(element),
-                        gate: false,
-                    };
-                    self.references.push(Reference {
-                        node: pending.node,
-                        scope: pending.scope,
-                        file,
-                        target: Some(Target::Symbol(symbol)),
-                        instance: None,
-                        sites: Vec::new(),
-                    });
+                if matches!(
+                    self.elements[element].kind,
+                    ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
+                ) {
+                    Some(element)
                 } else {
                     let what = self.elements[element].kind.with_article();
                     self.error(
                         file,
                         node.text_range(),
-                        format!("`{name}` is {what} and cannot be instantiated"),
+                        format!(
+                            "`{name}` is {what}: a bind target scope shall be a module or an interface (§23.11)"
+                        ),
                     );
+                    None
                 }
-            } else {
+            }
+            None => {
+                let found = lookup(&self.tables(), scope, &name, None)
+                    .ok()
+                    .map(|(symbol, _)| symbol);
+                let message = match found.map(|symbol| &self.symbols[symbol].kind) {
+                    Some(SymbolKind::Element(element)) => {
+                        let what = self.elements[*element].kind.with_article();
+                        format!("`{name}` is {what}, not a module or an interface: a bind target scope shall be one of them (§23.11)")
+                    }
+                    Some(kind) => format!(
+                        "`{name}` is {}, not a module or an interface: a bind target scope shall be one of them (§23.11)",
+                        kind.as_str()
+                    ),
+                    None => format!(
+                        "`{name}` is not declared: a bind target scope shall be a module or an interface, and a bind target instance an instance visible from the directive (§23.11)"
+                    ),
+                };
+                self.error(file, node.text_range(), message);
+                None
+            }
+        }
+    }
+
+    /// Places the instances the `bind` directives declare (IEEE 1800
+    /// §23.11), once the instance tree of the design stands: what a target
+    /// instance names is read from the directive, which needs the instances
+    /// it may name. A directive that names a target scope binds into every
+    /// instance of that element, and one that names target instances into
+    /// those alone. A directive binds where an instance reads it: one
+    /// written in an element that only a directive instantiates is placed
+    /// once the instance it is written in exists, and one that no instance
+    /// reads, as in a generate block that is not elaborated, binds nothing.
+    pub(super) fn place_bound_instances(&mut self, bodies: &BTreeMap<ElementId, ActiveBody>) {
+        // Before reordering, each scope's sites grow by appending new IDs.
+        // A bound subtree can add readers even to a directive already read.
+        let mut seen = vec![(0, BTreeSet::new()); self.binds.len()];
+        loop {
+            let before = self.instances.len();
+            for (bind, (count, placed)) in seen.iter_mut().enumerate() {
+                let scope = self.binds[bind].scope;
+                let sites = self.reference_sites(scope, &None);
+                if *count == sites.len() {
+                    continue;
+                }
+                let readers = sites[*count..].to_vec();
+                *count = sites.len();
+                self.bind_sites = self.element_of(scope).map(|element| (element, readers));
+                let diagnostics = self.diagnostics.len();
+                let references = self.references.len();
+                let (_, bound) = self.instances_bound_into(bind);
+                self.bind_sites = None;
+                // Record lookup results once, with all readers and final IDs.
+                self.diagnostics.truncate(diagnostics);
+                self.references.truncate(references);
+                if let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) {
+                    for (element, mut parents) in bound {
+                        parents.retain(|parent| placed.insert(*parent));
+                        if parents.is_empty() {
+                            continue;
+                        }
+                        self.declare_bound_instances(
+                            bind,
+                            element,
+                            &parents,
+                            &instantiation,
+                            bodies,
+                        );
+                    }
+                }
+            }
+            if self.instances.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Records target references and diagnostics after placement and reordering.
+    pub(super) fn read_bound_instances(&mut self) {
+        for bind in 0..self.binds.len() {
+            if !self
+                .reference_sites(self.binds[bind].scope, &None)
+                .is_empty()
+            {
+                let (form, placed) = self.instances_bound_into(bind);
+                self.binds[bind].form = form;
+                self.binds[bind].placed = placed;
+            }
+        }
+    }
+
+    /// The instances the directive binds into, by the element they
+    /// instantiate (IEEE 1800 §23.11). One that names a target scope binds
+    /// into every instance of that element, unless the name is also an
+    /// instance the upward search finds from the directive, which then is
+    /// the instance bound: "if the second form of bind syntax is used and
+    /// the bind_target_instance identifier resolves to both an instance name
+    /// and a module name, binding shall only occur to the specified
+    /// instance". One that names target instances binds into those of them
+    /// it may bind into.
+    fn instances_bound_into(&mut self, bind: usize) -> (BindForm, Placed) {
+        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        match self.binds[bind].form.clone() {
+            form @ (BindForm::Unread | BindForm::Rejected) => (form, Vec::new()),
+            BindForm::Scope(element) => {
+                let Some(first) = Self::bind_names(&self.binds[bind].node).into_iter().next()
+                else {
+                    return (BindForm::Rejected, Vec::new());
+                };
+                let before = self.diagnostics.len();
+                let (found, reference) = self.instances_named(scope, file, &first);
+                if found.is_empty() {
+                    // The name is the module or the interface alone.
+                    self.diagnostics.truncate(before);
+                    let parents = self
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .filter(|(id, instance)| {
+                            instance.element == Some(element) && !self.under_bound(*id)
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
+                    return (BindForm::Scope(element), vec![(element, parents)]);
+                }
+                let form = BindForm::Instances {
+                    scope: None,
+                    targets: vec![BindTarget {
+                        node: first.clone(),
+                        reference,
+                    }],
+                };
+                let valid = self.instances_to_bind(&found, None, file, &first);
+                (form, self.by_element(valid))
+            }
+            BindForm::Instances {
+                scope: target,
+                ref targets,
+            } => {
+                let mut parents = BTreeSet::new();
+                let mut read = Vec::with_capacity(targets.len());
+                for named in targets {
+                    let (found, reference) = self.instances_named(scope, file, &named.node);
+                    read.push(BindTarget {
+                        node: named.node.clone(),
+                        reference,
+                    });
+                    let valid = self.instances_to_bind(&found, target, file, &named.node);
+                    parents.extend(valid);
+                }
+                let form = BindForm::Instances {
+                    scope: target,
+                    targets: read,
+                };
+                (form, self.by_element(parents))
+            }
+        }
+    }
+
+    /// Declares each instance of the instantiation of the directive in the
+    /// scope of the target element, as if present at the very end of it,
+    /// and places it under each instance of the element the directive binds
+    /// into (IEEE 1800 §23.11). A name of the module name space of the
+    /// target an instance clashes with is reported at the instance name,
+    /// and an interface is bound an interface or a checker only (Syntax
+    /// 23-9).
+    fn declare_bound_instances(
+        &mut self,
+        bind: usize,
+        element: ElementId,
+        parents: &[InstanceId],
+        instantiation: &SyntaxNode,
+        bodies: &BTreeMap<ElementId, ActiveBody>,
+    ) {
+        let file = self.binds[bind].file;
+        let body = self.elements[element].scope;
+        let type_node = instantiation.child_node(PATH_EXPR);
+        if self.elements[element].kind == ElementKind::Interface {
+            let named = type_node.as_ref().and_then(|node| {
+                let named = path::identifier(node)?;
+                let symbol = self.definitions.get(&named).copied()?;
+                Some((named, symbol, node.text_range()))
+            });
+            if let Some((named, symbol, range)) = named {
+                if let SymbolKind::Element(instantiated) = self.symbols[symbol].kind {
+                    if self.elements[instantiated].kind != ElementKind::Interface {
+                        let what = self.elements[instantiated].kind.with_article();
+                        self.error(
+                            file,
+                            range,
+                            format!(
+                                "`{named}` is {what}: a bind into an interface shall instantiate an interface or a checker (§23.11)"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        for instance in instantiation.child_nodes(INSTANCE) {
+            let parsed = ast::Instance::from_syntax(instance.clone());
+            let Some(name) = parsed.name() else {
+                continue;
+            };
+            let at = instance
+                .child_node(NAME)
+                .map_or_else(|| instance.text_range(), |node| node.text_range());
+            let name = path::identifier_text(name);
+            let first = self.scopes[body].symbols.get(name).copied();
+            let mut available = Vec::new();
+            let mut clash = None;
+            for &parent in parents {
+                let occupied = first.and_then(|first| match self.bound.get(&first) {
+                    Some(bound) => bound.at.get(&parent).copied(),
+                    None => Some(first),
+                });
+                if let Some(other) = occupied {
+                    clash = Some(other);
+                } else {
+                    available.push(parent);
+                }
+            }
+            if let Some(other) = clash {
+                let what = self.symbols[other].kind.as_str();
+                let target = &self.elements[element].name;
+                self.error(file, at, format!(
+                    "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
+                ));
+            }
+            if available.is_empty() {
+                continue;
+            }
+            let symbol = self.bound_declaration(bind, body, &parsed, name, first);
+            let bound = self
+                .bound
+                .get_mut(&first.unwrap_or(symbol))
+                .expect("registered bound name");
+            bound
+                .at
+                .extend(available.iter().map(|&parent| (parent, symbol)));
+            // A checker instance is not in the static instance tree (§23.6).
+            let SymbolKind::Instance {
+                target: Some(child),
+                gate: false,
+            } = self.symbols[symbol].kind
+            else {
+                continue;
+            };
+            let declaration = Declaration {
+                symbol: Some(symbol),
+                scope: body,
+                name: name.to_owned(),
+                array: self.symbols[symbol].array,
+            };
+            for parent in available {
+                let mut path = self.elements_above(parent);
+                self.instantiate(
+                    child,
+                    declaration.clone(),
+                    parent,
+                    &mut path,
+                    bodies.get(&child),
+                    bodies,
+                );
+            }
+        }
+    }
+
+    /// Each source declaration has its own type and connections. The first
+    /// declaration also holds the name's slot in the element's lexical scope.
+    fn bound_declaration(
+        &mut self,
+        bind: usize,
+        body: ScopeId,
+        parsed: &ast::Instance,
+        name: &str,
+        first: Option<SymbolId>,
+    ) -> SymbolId {
+        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        let node = parsed.syntax();
+        let key = (file, node.text_range());
+        if let Some(&id) = first.and_then(|id| self.bound.get(&id)?.declarations.get(&key)) {
+            return id;
+        }
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            name: name.to_owned(),
+            scope: body,
+            node: node.clone(),
+            file,
+            kind: SymbolKind::Instance {
+                target: None,
+                gate: false,
+            },
+            members: None,
+            array: parsed.array().is_some(),
+        });
+        let first = *self.scopes[body]
+            .symbols
+            .entry(name.to_owned())
+            .or_insert(id);
+        self.bound
+            .entry(first)
+            .or_default()
+            .declarations
+            .insert(key, id);
+        if let Some(node) = self.binds[bind]
+            .node
+            .child_node(INSTANTIATION)
+            .and_then(|inst| inst.child_node(PATH_EXPR))
+        {
+            self.resolve_target(PendingTarget {
+                scope,
+                symbol: id,
+                node,
+            });
+        }
+        id
+    }
+
+    /// Among the instances a directive names, those it can bind into
+    /// (IEEE 1800 §23.11), each reported at `node` when it cannot: "a bind
+    /// target instance shall be an instance of a module or an interface";
+    /// an instance in the list of a directive is an instance of the target
+    /// scope it names; and no instantiation is bound underneath the scope
+    /// of another bind instantiation.
+    fn instances_to_bind(
+        &mut self,
+        found: &[InstanceId],
+        scope: Option<ElementId>,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> BTreeSet<InstanceId> {
+        let text = path::parse(node).text();
+        let mut valid = BTreeSet::new();
+        for &instance in found {
+            let Some(element) = self.instances[instance].element else {
+                continue;
+            };
+            let kind = self.elements[element].kind;
+            if !matches!(
+                kind,
+                ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
+            ) {
+                let what = kind.with_article();
                 self.error(
                     file,
                     node.text_range(),
-                    format!("unknown module type `{name}`"),
+                    format!(
+                        "`{text}` is an instance of {what}: a bind target instance shall be an instance of a module or an interface (§23.11)"
+                    ),
+                );
+                continue;
+            }
+            if let Some(target) = scope.filter(|target| *target != element) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{text}` is an instance of `{}`, not of `{}`, the target scope: an instance in the list of a bind directive shall be an instance of the target scope (§23.11)",
+                        self.elements[element].name, self.elements[target].name
+                    ),
+                );
+                continue;
+            }
+            if self.under_bound(instance) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    "a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)"
+                        .to_owned(),
+                );
+                continue;
+            }
+            valid.insert(instance);
+        }
+        valid
+    }
+
+    /// The instances grouped by the element they instantiate.
+    fn by_element(&self, instances: BTreeSet<InstanceId>) -> Placed {
+        let mut grouped: BTreeMap<ElementId, Vec<InstanceId>> = BTreeMap::new();
+        for instance in instances {
+            if let Some(element) = self.instances[instance].element {
+                grouped.entry(element).or_default().push(instance);
+            }
+        }
+        grouped.into_iter().collect()
+    }
+
+    /// Whether `instance` is an instance a `bind` directive declares, or is
+    /// underneath one.
+    fn under_bound(&self, mut instance: InstanceId) -> bool {
+        while instance != ROOT {
+            let current = &self.instances[instance];
+            if self.scopes[current.scope]
+                .symbols
+                .get(&current.name)
+                .is_some_and(|id| current.symbol.is_some() && self.bound.contains_key(id))
+            {
+                return true;
+            }
+            instance = current.parent.unwrap_or(ROOT);
+        }
+        false
+    }
+
+    /// The elements of the instances above `instance`, the top-level one
+    /// first: the path a placement of an instance under it continues.
+    fn elements_above(&self, mut instance: InstanceId) -> Vec<ElementId> {
+        let mut path = Vec::new();
+        while let Some(parent) = self.instances[instance].parent {
+            path.extend(self.instances[parent].element);
+            instance = parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// The instances a `bind_target_instance` names (IEEE 1800 §23.11):
+    /// its hierarchical identifier is read where the directive is written,
+    /// in each instance of the element that holds it, as any hierarchical
+    /// name is (§23.6–§23.8), and names an instance. The reference of the
+    /// name is returned for the directive to record. A name that denotes
+    /// something else is reported where it is written, naming the instances
+    /// in which it does when the others name an instance.
+    fn instances_named(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> (Vec<InstanceId>, Option<Reference>) {
+        let parsed = path::parse(node);
+        let text = parsed.text();
+        // A name the parser could not read as a path is its own to report.
+        if parsed.links.len() + 1 != parsed.segments.len() {
+            return (Vec::new(), None);
+        }
+        let before = self.diagnostics.len();
+        for select in node.child_nodes(SELECT) {
+            self.walk(scope, file, &select);
+        }
+        if self.diagnostics.len() > before {
+            return (Vec::new(), None);
+        }
+        let in_bind = self.in_bind;
+        self.in_bind = InBind::Instance;
+        let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
+        self.in_bind = in_bind;
+        let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
+        let Resolved {
+            target,
+            instance,
+            sites,
+            ..
+        } = resolved;
+        let reading = self.site(scope).unwrap_or(ROOT);
+        let read: Vec<(InstanceId, Option<Target>)> = if sites.is_empty() {
+            vec![(reading, target)]
+        } else {
+            sites
+                .iter()
+                .map(|site| (site.instance, site.target))
+                .collect()
+        };
+        let total = read.len();
+        let mut found = Vec::new();
+        let mut other: Vec<(String, Vec<InstanceId>)> = Vec::new();
+        for (reading, target) in read {
+            let what = match target {
+                Some(Target::Instance(ROOT)) => "the root of the instance tree, `$root`".to_owned(),
+                Some(Target::Instance(named)) => {
+                    found.push(named);
+                    continue;
+                }
+                Some(Target::Symbol(symbol)) => match &self.symbols[symbol].kind {
+                    SymbolKind::Instance { gate: true, .. } => "a gate instance".to_owned(),
+                    SymbolKind::Instance { target: None, .. } => {
+                        "an instance of an unknown type".to_owned()
+                    }
+                    kind => kind.as_str().to_owned(),
+                },
+                Some(Target::Scope(scope)) => {
+                    let kind = &self.scopes[scope];
+                    match &kind.name {
+                        Some(name) => format!("{} `{name}`", kind.kind.as_str()),
+                        None => article(kind.kind.as_str()),
+                    }
+                }
+                Some(Target::Member(_)) => "a member of a value".to_owned(),
+                Some(Target::Builtin) => "a system name".to_owned(),
+                None => continue,
+            };
+            match other.iter_mut().find(|(found, _)| *found == what) {
+                Some((_, readings)) => readings.push(reading),
+                None => other.push((what, vec![reading])),
+            }
+        }
+        // One name that no instance declares is reported in the words of
+        // the directive, not as the first name of a hierarchical one.
+        let single = parsed.segments.len() == 1 && parsed.segments[0].selects.is_empty();
+        if single && target.is_none() && found.is_empty() && other.is_empty() {
+            reported.clear();
+            self.error(
+                file,
+                node.text_range(),
+                format!("`{text}` is not declared: {BIND_TARGET}"),
+            );
+        }
+        self.diagnostics.extend(reported);
+        for (what, mut readings) in other {
+            readings.sort_unstable();
+            let message = if readings.len() == total {
+                format!(
+                    "`{text}` is {what}, not an instance of a module or an interface: a bind target instance shall be one (§23.11)"
+                )
+            } else {
+                format!(
+                    "`{text}` is {what}, not an instance of a module or an interface {}: a bind target instance shall be one (§23.11)",
+                    self.among(&readings)
+                )
+            };
+            self.error(file, node.text_range(), message);
+        }
+        if let Some(select) = node.child_node(SELECT).filter(|_| !found.is_empty()) {
+            self.error(
+                file,
+                select.text_range(),
+                format!(
+                    "placement for an indexed bind target is not supported yet: `{text}` (§23.11)"
+                ),
+            );
+            return (Vec::new(), None);
+        }
+        (
+            found,
+            Some(Reference {
+                node: node.clone(),
+                scope,
+                file,
+                target,
+                instance,
+                sites,
+            }),
+        )
+    }
+
+    /// Whether `name` is an instance declared in `scope` or in one that
+    /// encloses it. The second form of `bind` names such an instance, and
+    /// a name that resolves to both an instance name and a module name
+    /// names the instance (§23.11). A top-level instance is named after
+    /// its own element, so binding to it is binding to every instance of
+    /// the element.
+    fn instance_in_scope(&self, scope: ScopeId, name: &str) -> bool {
+        let mut at = Some(scope);
+        while let Some(id) = at {
+            if self.scopes[id].symbols.get(name).is_some_and(|&symbol| {
+                matches!(self.symbols[symbol].kind, SymbolKind::Instance { .. })
+            }) {
+                return true;
+            }
+            at = self.scopes[id].parent;
+        }
+        false
+    }
+
+    /// The bind directive can be specified in a module, an interface or
+    /// the compilation-unit scope (IEEE 1800 §23.11), a generate block of
+    /// either included.
+    pub(super) fn bind_allowed_in(&self, scope: ScopeId) -> bool {
+        let mut at = Some(scope);
+        while let Some(id) = at {
+            match self.scopes[id].kind {
+                ScopeKind::Unit => return true,
+                ScopeKind::Module
+                | ScopeKind::Interface
+                | ScopeKind::GenerateBlock
+                | ScopeKind::GenerateLoop => {}
+                _ => return false,
+            }
+            at = self.scopes[id].parent;
+        }
+        true
+    }
+
+    /// It shall be an error for a bind statement to bind a bind
+    /// instantiation underneath the scope of another bind instantiation
+    /// (IEEE 1800 §23.11): the target scope of a directive shall not be an
+    /// element instantiated inside one a directive binds.
+    fn check_nested_binds(&mut self) {
+        let mut edges = vec![Vec::new(); self.elements.len()];
+        for symbol in self.symbols.iter() {
+            let SymbolKind::Instance {
+                target: Some(child),
+                gate: false,
+            } = symbol.kind
+            else {
+                continue;
+            };
+            if let Some(parent) = self.element_of(symbol.scope) {
+                edges[parent].push(child);
+            }
+        }
+        let mut under = BTreeSet::new();
+        for &start in self
+            .bound
+            .values()
+            .flat_map(|name| name.declarations.values())
+        {
+            let SymbolKind::Instance {
+                target: Some(start),
+                ..
+            } = self.symbols[start].kind
+            else {
+                continue;
+            };
+            let mut stack = vec![start];
+            while let Some(element) = stack.pop() {
+                if under.insert(element) {
+                    stack.extend(&edges[element]);
+                }
+            }
+        }
+        for bind in 0..self.binds.len() {
+            let BindForm::Scope(element) = self.binds[bind].form else {
+                continue;
+            };
+            if !under.contains(&element) {
+                continue;
+            }
+            let (file, node) = (self.binds[bind].file, self.binds[bind].node.clone());
+            self.error(
+                file,
+                node.text_range(),
+                "a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// The names inside each configuration of the files (IEEE 1800 §33.4),
+    /// read once the instance tree stands. A configuration names cells,
+    /// libraries and instances; binding an instance as its rules say is
+    /// elaboration's.
+    fn resolve_configs(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind == ElementKind::Config {
+                self.resolve_config(element);
+            }
+        }
+    }
+
+    /// The names of one configuration. iapyx reads no library map file, so
+    /// every cell of a compilation is in the library `work` (§33.3.1),
+    /// which is the library that contains the configuration: a cell named
+    /// without a library and one named with `work` are read among the cells
+    /// of the compilation, and another library is reported at its name.
+    fn resolve_config(&mut self, element: ElementId) {
+        let file = self.elements[element].file;
+        let scope = self.elements[element].scope;
+        let name = self.elements[element].name.clone();
+        let config = ast::ConfigDecl::from_syntax(self.elements[element].node.clone());
+        let start = |node: &SyntaxNode| {
+            node.first_token()
+                .map_or_else(|| node.text_range(), |token| token.text_range())
+        };
+        let clauses: Vec<SyntaxNode> = config.clauses().collect();
+        let designs: Vec<(usize, SyntaxNode)> = clauses
+            .iter()
+            .enumerate()
+            .filter(|(_, clause)| clause.kind() == CONFIG_DESIGN)
+            .map(|(index, clause)| (index, clause.clone()))
+            .collect();
+        let mut tops: Vec<ElementId> = Vec::new();
+        if designs.is_empty() {
+            let at = config
+                .syntax()
+                .child_node(NAME)
+                .map_or_else(|| start(config.syntax()), |name| name.text_range());
+            self.error(
+                file,
+                at,
+                format!(
+                    "configuration `{name}` has no design statement: there shall be one and only one (§33.4.1.1)"
+                ),
+            );
+        }
+        for (number, (order, design)) in designs.iter().enumerate() {
+            let at = start(design);
+            if number > 0 {
+                let first = start(&designs[0].1);
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "configuration `{name}` has a second design statement: there shall be one and only one, and the first is at {} (§33.4.1.1)",
+                        self.position(file, first)
+                    ),
+                );
+            } else if *order > 0 {
+                self.error(
+                    file,
+                    at,
+                    "the design statement shall appear before any config rule statement (§33.4.1.1)"
+                        .to_owned(),
                 );
             }
-            self.typed.push(node);
+            let mut cells = 0;
+            for cell in design.child_nodes(CELL_REF) {
+                let names = cell_names(&cell);
+                let Some(last) = names.last() else {
+                    continue;
+                };
+                cells += 1;
+                let Some(found) = self.config_cell(&names, file, scope, false) else {
+                    continue;
+                };
+                let kind = self.elements[found].kind;
+                if is_top(kind) {
+                    if number == 0 {
+                        tops.push(found);
+                    }
+                } else if kind == ElementKind::Config {
+                    self.error(
+                        file,
+                        last.range,
+                        format!(
+                            "`{}` is a configuration: the cells a design statement names cannot be configurations (§33.4.1.1)",
+                            last.text
+                        ),
+                    );
+                } else {
+                    self.error(
+                        file,
+                        last.range,
+                        format!(
+                            "`{}` is {}: the design statement names a top-level module, an interface or a program of the design (§33.4.1.1)",
+                            last.text,
+                            kind.with_article()
+                        ),
+                    );
+                }
+            }
+            if cells == 0 {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the design statement of configuration `{name}` names no cell (§33.4.1.1)"
+                    ),
+                );
+            }
         }
+        // The local parameters of the configuration (IEEE 1800 §33.4.3):
+        // what their types and their values name is read in it.
+        for param in config.localparams() {
+            self.config_localparam(file, &param);
+            self.walk(scope, file, param.syntax());
+        }
+        let mut default_liblist: Option<TextRange> = None;
+        // The instance paths a use clause binds to a configuration, and the
+        // cells whose instances one binds (§33.4.2).
+        let mut configured: Vec<(Vec<String>, ElementId)> = Vec::new();
+        let mut cells_configured: Vec<(ElementId, ElementId)> = Vec::new();
+        let mut paths: Vec<(Vec<CellName>, Vec<ElementId>, String)> = Vec::new();
+        for clause in &clauses {
+            match clause.first_token().map(|token| token.kind()) {
+                Some(KW_default) => {
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        if let Some(first) = default_liblist {
+                            self.error(
+                                file,
+                                start(clause),
+                                format!(
+                                    "a second default clause for a liblist in configuration `{name}`: there cannot be more than one default clause that specifies the expansion clause, and the first is at {} (§33.4.1.2)",
+                                    self.position(file, first)
+                                ),
+                            );
+                        } else {
+                            default_liblist = Some(start(clause));
+                        }
+                        self.config_liblist(&list, file);
+                    } else if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        self.error(
+                            file,
+                            keyword(clause, KW_use),
+                            "the use expansion clause cannot be used with a default selection clause (§33.4.1.2)"
+                                .to_owned(),
+                        );
+                        let bound =
+                            self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        self.config_overrides(
+                            bound,
+                            Selection::default(),
+                            &use_clause,
+                            file,
+                            scope,
+                        );
+                    }
+                }
+                Some(KW_instance) => {
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        self.config_liblist(&list, file);
+                    }
+                    let bound = clause.child_node(CONFIG_USE).and_then(|use_clause| {
+                        self.config_use(keyword(clause, KW_use), &use_clause, file, scope)
+                    });
+                    let mut selected = Selection::default();
+                    'path: {
+                        let names = clause
+                            .child_node(CELL_REF)
+                            .map(|cell| cell_names(&cell))
+                            .unwrap_or_default();
+                        let Some(first) = names.first() else {
+                            self.error(
+                                file,
+                                start(clause),
+                                format!(
+                                    "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
+                                ),
+                            );
+                            break 'path;
+                        };
+                        let text = CellName::path(&names);
+                        // Nothing is under a top the design statement does not name.
+                        if tops.is_empty() {
+                            break 'path;
+                        }
+                        let Some(&top) = tops
+                            .iter()
+                            .find(|&&top| self.elements[top].name == first.text)
+                        else {
+                            let cells = join(
+                                &tops
+                                    .iter()
+                                    .map(|&top| self.elements[top].name.as_str())
+                                    .collect::<Vec<_>>(),
+                            );
+                            if first.node.is_none() {
+                                self.error(
+                                    file,
+                                    first.range,
+                                    format!(
+                                        "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
+                                    ),
+                                );
+                            } else {
+                                self.error(
+                                    file,
+                                    first.range,
+                                    format!(
+                                        "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
+                                        first.text
+                                    ),
+                                );
+                            }
+                            break 'path;
+                        };
+                        if let Some(symbol) = self.element_symbol(top) {
+                            self.config_reference(first, symbol, file, scope);
+                        }
+                        let Some(chain) =
+                            self.config_instances(top, &names[1..], file, scope, &text)
+                        else {
+                            break 'path;
+                        };
+                        selected = self.instance_selection(&chain, &names);
+                        let bound = bound.or_else(|| {
+                            clause.child_node(CONFIG_USE).and_then(|use_clause| {
+                                self.implicit_config(
+                                    keyword(clause, KW_use),
+                                    &use_clause,
+                                    file,
+                                    selected.cell,
+                                )
+                            })
+                        });
+                        if let Some(config) = bound
+                            .filter(|&config| self.elements[config].kind == ElementKind::Config)
+                        {
+                            configured.push((Self::texts(&names), config));
+                        }
+                        paths.push((names, chain, text));
+                    }
+                    if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        self.config_overrides(bound, selected, &use_clause, file, scope);
+                    }
+                }
+                Some(KW_cell) => {
+                    let names = clause
+                        .child_node(CELL_REF)
+                        .map(|cell| cell_names(&cell))
+                        .unwrap_or_default();
+                    let selection = if names.is_empty() {
+                        self.error(
+                            file,
+                            start(clause),
+                            format!(
+                                "a cell clause of configuration `{name}` names no cell (§33.4.1.4)"
+                            ),
+                        );
+                        None
+                    } else {
+                        if names.len() > 1 && clause.child_node(CONFIG_LIBLIST).is_some() {
+                            self.error(
+                                file,
+                                names[0].range,
+                                "a cell clause that names a library shall not have a liblist clause (§33.4.1.4)"
+                                    .to_owned(),
+                            );
+                        }
+                        let found = self.config_cell(&names, file, scope, false);
+                        if let Some((last, cell)) = names.last().zip(found) {
+                            if !is_selectable(self.elements[cell].kind) {
+                                self.error(
+                                    file,
+                                    last.range,
+                                    format!(
+                                        "`{}` is {}: a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)",
+                                        last.text,
+                                        self.elements[cell].kind.with_article()
+                                    ),
+                                );
+                            }
+                        }
+                        found
+                    };
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        self.config_liblist(&list, file);
+                    }
+                    if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        let bound =
+                            self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        let bound = bound.or_else(|| {
+                            self.implicit_config(
+                                keyword(clause, KW_use),
+                                &use_clause,
+                                file,
+                                selection,
+                            )
+                        });
+                        // What the values name is read where the instances
+                        // of the cell are, when they are all in one element.
+                        let selected = Selection {
+                            cell: selection,
+                            parent: selection.and_then(|cell| self.cell_parent(&tops, cell)),
+                        };
+                        self.config_overrides(bound, selected, &use_clause, file, scope);
+                        if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
+                            self.elements[*config].kind == ElementKind::Config
+                        }) {
+                            cells_configured.push((cell, config));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (names, chain, text) in &paths {
+            for index in 1..chain.len() {
+                let prefix = Self::texts(&names[..index]);
+                let by_instance = configured
+                    .iter()
+                    .find(|(path, _)| *path == prefix)
+                    .map(|(_, config)| *config);
+                let by_cell = cells_configured
+                    .iter()
+                    .find(|(cell, _)| *cell == chain[index - 1])
+                    .map(|(_, config)| *config);
+                let Some(config) = by_instance.or(by_cell) else {
+                    continue;
+                };
+                self.error(
+                    file,
+                    names[index].range,
+                    format!(
+                        "`{text}` names an instance within the hierarchy configuration `{}` specifies for `{}`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)",
+                        self.elements[config].name,
+                        prefix.join(".")
+                    ),
+                );
+                break;
+            }
+        }
+        // `endconfig [ : config_identifier ]` (A.1.5): the label is the name
+        // of the configuration it closes.
+        let label = config
+            .syntax()
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != KW_endconfig)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next();
+        if let Some(node) = label {
+            let named = path::identifier(&node).is_some_and(|label| label == name);
+            if !named {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{}` does not name the configuration `{name}` it closes: the label of `endconfig` is the name of the configuration (A.1.5)",
+                        node.text()
+                    ),
+                );
+            }
+            let symbol = named.then(|| self.element_symbol(element)).flatten();
+            self.connection_reference(scope, file, node, symbol);
+        }
+    }
+
+    /// The cell a `[library .] cell` reference of a configuration names
+    /// (IEEE 1800 §33.4.1.1, §33.4.1.4, §33.4.1.6), as a reference of
+    /// `scope`. With `config`, the cell is a configuration; a module of the
+    /// same name does not hide it (§33.2.1).
+    fn config_cell(
+        &mut self,
+        names: &[CellName],
+        file: FileId,
+        scope: ScopeId,
+        config: bool,
+    ) -> Option<ElementId> {
+        let (library, cell) = match names {
+            [cell] => (None, cell),
+            [library, cell] => (Some(library), cell),
+            [first, ..] if first.node.is_none() => {
+                self.error(
+                    file,
+                    first.range,
+                    "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                        .to_owned(),
+                );
+                return None;
+            }
+            [_, _, third, ..] => {
+                self.error(
+                    file,
+                    third.range,
+                    format!(
+                        "`{}` is one name too many: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)",
+                        third.text
+                    ),
+                );
+                return None;
+            }
+            [] => return None,
+        };
+        if let Some(library) = library {
+            if library.node.is_none() {
+                self.error(
+                    file,
+                    library.range,
+                    "`*` names no library: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                        .to_owned(),
+                );
+                return None;
+            }
+            if library.text != WORK {
+                self.error(
+                    file,
+                    library.range,
+                    format!(
+                        "library `{}` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)",
+                        library.text
+                    ),
+                );
+                return None;
+            }
+        }
+        if cell.node.is_none() {
+            self.error(
+                file,
+                cell.range,
+                "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let symbol = if config {
+            match self.config_named(&cell.text) {
+                Some(symbol) => Some(symbol),
+                None => match self.cell_named(&cell.text) {
+                    Some(symbol) => {
+                        self.error(
+                            file,
+                            cell.range,
+                            format!(
+                                "`{}` is {}: `:config` names a configuration (§33.4.1.6)",
+                                cell.text,
+                                self.elements[self.element_of_symbol(symbol)]
+                                    .kind
+                                    .with_article()
+                            ),
+                        );
+                        return None;
+                    }
+                    None => None,
+                },
+            }
+        } else {
+            self.cell_named(&cell.text)
+        };
+        let Some(symbol) = symbol else {
+            self.error(
+                file,
+                cell.range,
+                format!(
+                    "`{}` is not a cell of the compilation: no module, interface, program, primitive or configuration is declared with that name (§33.2.1)",
+                    cell.text
+                ),
+            );
+            return None;
+        };
+        self.config_reference(cell, symbol, file, scope);
+        Some(self.element_of_symbol(symbol))
+    }
+
+    /// The libraries a liblist clause names (IEEE 1800 §33.4.1.5). `work`
+    /// is the one iapyx knows, as it reads no library map file (§33.3.1).
+    fn config_liblist(&mut self, list: &SyntaxNode, file: FileId) {
+        for library in list.child_nodes(NAME) {
+            let Some(text) = path::identifier(&library) else {
+                continue;
+            };
+            if text != WORK {
+                self.error(
+                    file,
+                    library.text_range(),
+                    format!(
+                        "library `{text}` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The names of a use clause of a configuration (IEEE 1800 §33.4.1.6):
+    /// the cell an instance or a cell is bound to, a module, a primitive, an
+    /// interface, a program or a configuration, and with `:config` a
+    /// configuration. The element the clause binds to.
+    fn config_use(
+        &mut self,
+        at: TextRange,
+        use_clause: &SyntaxNode,
+        file: FileId,
+        scope: ScopeId,
+    ) -> Option<ElementId> {
+        let names = use_clause
+            .child_node(CELL_REF)
+            .map(|cell| cell_names(&cell))
+            .unwrap_or_default();
+        let config = use_clause
+            .children_with_tokens()
+            .any(|element| element.kind() == COLON);
+        let Some(last) = names.last() else {
+            // Parameter overrides alone, `use .W(4)`, bind the cell the
+            // clause selects (§A.1.5), and with `:config` the configuration
+            // of that cell's name ([`Self::implicit_config`]); with no
+            // overrides there is nothing to bind.
+            if use_clause.child_node(CONFIG_PARAM_LIST).is_none() {
+                self.error(
+                    file,
+                    at,
+                    "a use clause of a configuration names no cell (§33.4.1.6)".to_owned(),
+                );
+            }
+            return None;
+        };
+        let found = self.config_cell(&names, file, scope, config);
+        let bound = found.filter(|&found| is_bindable(self.elements[found].kind));
+        if let Some(found) = found.filter(|_| bound.is_none()) {
+            self.error(
+                file,
+                last.range,
+                format!(
+                    "`{}` is {}: a use clause binds an instance to a module, a primitive, an interface, a program or a configuration (§33.4, §33.4.1.6)",
+                    last.text,
+                    self.elements[found].kind.with_article()
+                ),
+            );
+        }
+        bound
+    }
+
+    /// The configuration `use .W(4):config;` binds: the clause names no cell,
+    /// so the suffix names the configuration of the cell the clause selects
+    /// (§33.4.1.6, A.1.5). `cell` is that cell; `None` when the clause is
+    /// not that form or the selection has already been reported.
+    fn implicit_config(
+        &mut self,
+        at: TextRange,
+        use_clause: &SyntaxNode,
+        file: FileId,
+        cell: Option<ElementId>,
+    ) -> Option<ElementId> {
+        let configuration = use_clause
+            .children_with_tokens()
+            .any(|element| element.kind() == COLON);
+        let names_a_cell = use_clause
+            .child_node(CELL_REF)
+            .is_some_and(|cell| !cell_names(&cell).is_empty());
+        if !configuration || names_a_cell || use_clause.child_node(CONFIG_PARAM_LIST).is_none() {
+            return None;
+        }
+        let name = self.elements[cell?].name.clone();
+        let Some(symbol) = self.config_named(&name) else {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{name}` names no configuration: a use clause with `:config` and no cell binds the cell it selects to the configuration of that name (§33.4.1.6)"
+                ),
+            );
+            return None;
+        };
+        Some(self.element_of_symbol(symbol))
+    }
+
+    /// The parameter overrides of a use clause (IEEE 1800 §33.4.3, A.1.5):
+    /// each names a parameter of the cell the clause binds to, or, when it
+    /// names no cell, of the instance or the cell the clause selects, and a
+    /// local parameter is one that cannot be overridden. A clause with
+    /// `:config` binds an instance to a configuration, and no clause of the
+    /// standard says what its overrides name: the values are read and the
+    /// names are not compared.
+    fn config_overrides(
+        &mut self,
+        bound: Option<ElementId>,
+        selected: Selection,
+        use_clause: &SyntaxNode,
+        file: FileId,
+        scope: ScopeId,
+    ) {
+        let Some(list) = use_clause.child_node(CONFIG_PARAM_LIST) else {
+            return;
+        };
+        let configuration = use_clause
+            .children_with_tokens()
+            .any(|element| element.kind() == COLON);
+        let names_a_cell = use_clause
+            .child_node(CELL_REF)
+            .is_some_and(|cell| !cell_names(&cell).is_empty());
+        let target = if configuration {
+            None
+        } else if names_a_cell {
+            bound
+        } else {
+            selected.cell
+        };
+        let body = target.map(|cell| self.elements[cell].scope);
+        let cell = target.map(|cell| self.elements[cell].name.clone());
+        for param in ast::ConfigParam::from_list(&list) {
+            let node = param.syntax();
+            let value = param.value();
+            if let Some(name) = node.child_node(NAME) {
+                let text = path::identifier(&name).unwrap_or_default();
+                let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
+                let symbol = match declared.map(|id| &self.symbols[id].kind) {
+                    Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
+                        if *local {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!(
+                                    "local parameter `{text}` of `{}` cannot be overridden",
+                                    cell.as_deref().unwrap_or_default()
+                                ),
+                            );
+                        }
+                        declared
+                    }
+                    _ => {
+                        if let Some(cell) = &cell {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!("parameter `{text}` is not declared by `{cell}`"),
+                            );
+                        }
+                        None
+                    }
+                };
+                // `.T()` gives a type parameter its declared default
+                // (§33.4.3): only an actual is a type to check.
+                if let Some(argument) = param.argument().filter(|_| value.is_some()) {
+                    if matches!(
+                        symbol.map(|id| &self.symbols[id].kind),
+                        Some(SymbolKind::TypeParam { .. })
+                    ) {
+                        let read = self.config_read_in(scope, selected.parent, &argument);
+                        self.check_type_value(read, file, &argument);
+                    }
+                }
+                self.connection_reference(scope, file, name, symbol);
+            }
+            if let Some(value) = value {
+                self.config_value(scope, selected.parent, file, &value);
+            }
+        }
+    }
+
+    /// The value of a parameter override (IEEE 1800 §33.4.3): a literal, a
+    /// local parameter of the configuration, a parameter identifier read in
+    /// `parent`, the scope the selected instance is in, a built-in constant
+    /// system function of those, or a hierarchical identifier of a design
+    /// parameter, which stands alone. A name the configuration does not
+    /// declare itself is the parent's: a declaration of the compilation unit
+    /// that the configuration also sees does not hide the parent's.
+    fn config_value(
+        &mut self,
+        scope: ScopeId,
+        parent: Option<ScopeId>,
+        file: FileId,
+        value: &SyntaxNode,
+    ) {
+        let paths: Vec<SyntaxNode> = value
+            .descendants()
+            .filter(|node| node.kind() == PATH_EXPR)
+            .collect();
+        // A hierarchical identifier is the whole value.
+        let alone = value.kind() == PATH_EXPR
+            || (value.kind() == EXPR
+                && value.children().count() == 1
+                && value.children().all(|child| child.kind() == PATH_EXPR));
+        let hierarchical = |node: &SyntaxNode| {
+            let parsed = path::parse(node);
+            parsed.segments.len() > 1
+                && parsed
+                    .segments
+                    .first()
+                    .is_some_and(|first| !first.system && first.keyword.is_none())
+        };
+        if let Some(node) = paths.first().filter(|node| alone && hierarchical(node)) {
+            self.config_path(scope, parent, file, node);
+            return;
+        }
+        let mut in_parent = Vec::new();
+        if parent.is_some() {
+            for node in &paths {
+                let parsed = path::parse(node);
+                let Some(first) = parsed.segments.first() else {
+                    continue;
+                };
+                if first.system || first.keyword.is_some() {
+                    continue;
+                }
+                let own = parsed.segments.len() == 1
+                    && self.scopes[scope].symbols.contains_key(&first.text);
+                if !own {
+                    in_parent.push(node.clone());
+                }
+            }
+        }
+        let before = self.references.len();
+        if in_parent.is_empty() {
+            self.walk(scope, file, value);
+        } else {
+            self.walk_in_parent(scope, parent.unwrap_or(scope), file, value, &in_parent);
+        }
+        // Only a built-in constant system function is called (§33.4.3).
+        for call in value.descendants().filter(|node| node.kind() == CALL) {
+            let Some(callee) = call.child_node(PATH_EXPR) else {
+                continue;
+            };
+            let parsed = path::parse(&callee);
+            if parsed.segments.first().is_some_and(|first| first.system) {
+                continue;
+            }
+            // An unresolved callee has been reported.
+            let resolved = self.references[before..]
+                .iter()
+                .any(|reference| reference.node == callee && reference.target.is_some());
+            if resolved {
+                self.error(
+                    file,
+                    callee.text_range(),
+                    format!(
+                        "`{}` is called in the value of an override: a call in an override is of a built-in constant system function, not of a function the design declares (§33.4.3)",
+                        parsed.text()
+                    ),
+                );
+            }
+        }
+        if alone {
+            return;
+        }
+        for node in &paths {
+            if path::parse(node).links.contains(&Link::Member) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the hierarchical identifier `{}` is part of an expression: a hierarchical identifier of a design parameter stands alone as the value of an override (§33.4.3)",
+                        path::parse(node).text()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The scope the type `node`, the value of a type override, is read in:
+    /// the parent of the selected instance, unless the configuration declares
+    /// its name itself (§33.4.3).
+    fn config_read_in(
+        &self,
+        scope: ScopeId,
+        parent: Option<ScopeId>,
+        node: &SyntaxNode,
+    ) -> ScopeId {
+        let own = node
+            .descendants()
+            .find(|inner| inner.kind() == PATH_EXPR)
+            .is_some_and(|inner| {
+                matches!(path::parse(&inner).segments.as_slice(), [only]
+                    if self.scopes[scope].symbols.contains_key(&only.text))
+            });
+        match parent {
+            Some(parent) if !own => parent,
+            _ => scope,
+        }
+    }
+
+    /// A hierarchical identifier that is the whole value of an override
+    /// (IEEE 1800 §33.4.3): read from `parent`, the scope the selected
+    /// instance is in, it names a parameter of the design, not through an
+    /// arrayed instance or a generate block; an index it carries is a
+    /// literal or a local parameter of the configuration.
+    fn config_path(
+        &mut self,
+        scope: ScopeId,
+        parent: Option<ScopeId>,
+        file: FileId,
+        node: &SyntaxNode,
+    ) {
+        let parsed = path::parse(node);
+        let text = parsed.text();
+        for select in node.child_nodes(SELECT) {
+            self.walk(scope, file, &select);
+            if !self.config_index(scope, &select) {
+                self.error(
+                    file,
+                    select.text_range(),
+                    format!(
+                        "the index `{}` of `{text}` is not a literal or a local parameter of the configuration: the index of a hierarchical identifier in an override is one of those (§33.4.3)",
+                        select.text()
+                    ),
+                );
+            }
+        }
+        let read_in = parent.unwrap_or(scope);
+        let Resolved {
+            target,
+            instance,
+            sites,
+            through,
+            ..
+        } = self.resolve_path(read_in, file, node, &parsed, PathUse::ConfigValue, None);
+        if let Some(through) = through {
+            self.error(
+                file,
+                through.at,
+                format!(
+                    "`{text}` resolves through {}: a hierarchical identifier in an override names a parameter without passing an arrayed instance or a generate block (§33.4.3)",
+                    through.what
+                ),
+            );
+        } else if let Some(found) = target {
+            let what = match found {
+                Target::Symbol(symbol) => match &self.symbols[symbol].kind {
+                    SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => None,
+                    kind => Some(kind.as_str().to_owned()),
+                },
+                Target::Instance(_) => Some("an instance".to_owned()),
+                Target::Scope(_) => Some("a scope".to_owned()),
+                Target::Member(_) => Some("a member".to_owned()),
+                Target::Builtin => None,
+            };
+            if let Some(what) = what {
+                self.error(
+                    file,
+                    parsed
+                        .segments
+                        .last()
+                        .map_or(node.text_range(), |last| last.node.text_range()),
+                    format!(
+                        "`{text}` is {what}, not a parameter: a hierarchical identifier in an override names a parameter of the design (§33.4.3)"
+                    ),
+                );
+            }
+        }
+        self.references.push(Reference {
+            node: node.clone(),
+            scope: read_in,
+            file,
+            target,
+            instance,
+            sites,
+        });
+    }
+
+    /// Whether the select of a hierarchical identifier in an override is one
+    /// index that is a literal or a local parameter of the configuration
+    /// `scope`, not a name it only sees (§33.4.3).
+    fn config_index(&self, scope: ScopeId, select: &SyntaxNode) -> bool {
+        let parts: Vec<SyntaxNode> = select.children().collect();
+        let [index] = parts.as_slice() else {
+            return false;
+        };
+        if is_literal(index) {
+            return true;
+        }
+        let Some(ast::ExprKind::Path(name)) = ast::expr_kind(index.clone()) else {
+            return false;
+        };
+        let parsed = path::parse(name.syntax());
+        matches!(parsed.segments.as_slice(), [only]
+        if !only.system && only.keyword.is_none() && only.selects.is_empty()
+            && self.scopes[scope].symbols.get(&only.text).is_some_and(|&symbol| {
+                matches!(self.symbols[symbol].kind, SymbolKind::Param { local: true })
+            }))
+    }
+
+    /// `walk`, with the names `in_parent` read in `parent`.
+    fn walk_in_parent(
+        &mut self,
+        scope: ScopeId,
+        parent: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        in_parent: &[SyntaxNode],
+    ) {
+        for child in node.children() {
+            if in_parent.contains(&child) {
+                self.reference(parent, file, child, false);
+            } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
+                self.walk_in_parent(scope, parent, file, &child, in_parent);
+            } else {
+                self.walk_child(scope, file, node, child);
+            }
+        }
+    }
+
+    /// The instance a path of an instance clause selects and the scope it
+    /// is in: `chain` holds the elements of the path, the top first, and a
+    /// gate instance, which has no parameters, selects nothing.
+    fn instance_selection(&self, chain: &[ElementId], names: &[CellName]) -> Selection {
+        let [.., parent, cell] = chain else {
+            return Selection {
+                cell: chain.first().copied(),
+                parent: None,
+            };
+        };
+        let gate = names.last().is_some_and(|last| {
+            self.scopes[self.elements[*parent].scope]
+                .symbols
+                .get(&last.text)
+                .is_some_and(|&symbol| {
+                    matches!(
+                        self.symbols[symbol].kind,
+                        SymbolKind::Instance { gate: true, .. }
+                    )
+                })
+        });
+        Selection {
+            cell: (!gate).then_some(*cell),
+            parent: Some(self.elements[*parent].scope),
+        }
+    }
+
+    /// The scope the instances of `cell` are declared in, below the top-level
+    /// cells `tops` of the design, when all of them are declared in one
+    /// design element: the scope a cell clause of a configuration reads the
+    /// names of an override in (§33.4.3). `None` when the design has no
+    /// instance of the cell or they are in more than one element.
+    fn cell_parent(&self, tops: &[ElementId], cell: ElementId) -> Option<ScopeId> {
+        let mut seen = vec![false; self.elements.len()];
+        let mut pending = tops.to_vec();
+        let mut owners: Vec<ElementId> = Vec::new();
+        while let Some(owner) = pending.pop() {
+            if std::mem::replace(&mut seen[owner], true) {
+                continue;
+            }
+            for symbol in &self.symbols {
+                let SymbolKind::Instance {
+                    target: Some(target),
+                    gate: false,
+                } = symbol.kind
+                else {
+                    continue;
+                };
+                if self.element_of(symbol.scope) != Some(owner) {
+                    continue;
+                }
+                if target == cell && !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+                pending.push(target);
+            }
+        }
+        let [owner] = owners.as_slice() else {
+            return None;
+        };
+        Some(self.elements[*owner].scope)
+    }
+
+    /// A local parameter of a configuration is assigned a literal value
+    /// (IEEE 1800 §33.4.3).
+    fn config_localparam(&mut self, file: FileId, param: &ast::ParamDecl) {
+        if param.is_type() {
+            return;
+        }
+        for assign in param.assignments() {
+            let Some(value) = assign.value().filter(|value| !is_literal(value)) else {
+                continue;
+            };
+            self.error(
+                file,
+                value.text_range(),
+                format!(
+                    "the value of local parameter `{}` of a configuration is not a literal: a local parameter of a configuration is assigned a literal value (§33.4.3)",
+                    assign.name().unwrap_or_default()
+                ),
+            );
+        }
+    }
+
+    /// The instance path of an instance clause after its first name (IEEE
+    /// 1800 §33.4.1.3): each name shall be an instance declared in the
+    /// element the name before it denotes. The elements the path names, the
+    /// top first; `None` where the path stops.
+    fn config_instances(
+        &mut self,
+        top: ElementId,
+        names: &[CellName],
+        file: FileId,
+        scope: ScopeId,
+        text: &str,
+    ) -> Option<Vec<ElementId>> {
+        let mut chain = vec![top];
+        let mut element = top;
+        for (index, name) in names.iter().enumerate() {
+            if name.node.is_none() {
+                self.error(
+                    file,
+                    name.range,
+                    format!(
+                        "`*` names no instance: the instance name of an instance clause is a path of instance identifiers ({text}) (A.1.5)"
+                    ),
+                );
+                return None;
+            }
+            let owner = &self.elements[element];
+            let Some(&symbol) = self.scopes[owner.scope].symbols.get(&name.text) else {
+                let (kind, owner) = (owner.kind.as_str(), owner.name.clone());
+                self.error(
+                    file,
+                    name.range,
+                    format!(
+                        "`{}` is not declared in {kind} `{owner}` ({text}): the instance name of an instance clause is a path of instances (§33.4.1.3)",
+                        name.text
+                    ),
+                );
+                return None;
+            };
+            let kind = self.symbols[symbol].kind.clone();
+            match kind {
+                SymbolKind::Instance {
+                    target: Some(child),
+                    gate: false,
+                } => element = child,
+                SymbolKind::Instance { gate: true, .. } if index == names.len() - 1 => {}
+                SymbolKind::Instance { gate: true, .. } => {
+                    self.error(
+                        file,
+                        name.range,
+                        format!(
+                            "`{}` is a gate instance, which has no instance in it ({text}) (§33.4.1.3)",
+                            name.text
+                        ),
+                    );
+                    return None;
+                }
+                SymbolKind::Instance { target: None, .. } => return None,
+                _ => {
+                    let what = match (&kind, self.symbols[symbol].members) {
+                        (SymbolKind::Scope | SymbolKind::ConditionalScope(_), Some(members))
+                            if self.scopes[members].kind == ScopeKind::GenerateBlock =>
+                        {
+                            "a generate block"
+                        }
+                        _ => kind.as_str(),
+                    };
+                    self.error(
+                        file,
+                        name.range,
+                        format!(
+                            "`{}` is {what}, not an instance ({text}) (§33.4.1.3)",
+                            name.text
+                        ),
+                    );
+                    return None;
+                }
+            }
+            self.config_reference(name, symbol, file, scope);
+            chain.push(element);
+        }
+        Some(chain)
+    }
+
+    /// A name of a configuration that resolved to `symbol`.
+    fn config_reference(
+        &mut self,
+        name: &CellName,
+        symbol: SymbolId,
+        file: FileId,
+        scope: ScopeId,
+    ) {
+        let Some(node) = &name.node else {
+            return;
+        };
+        self.references.push(Reference {
+            node: node.clone(),
+            scope,
+            file,
+            target: Some(Target::Symbol(symbol)),
+            instance: None,
+            sites: Vec::new(),
+        });
+    }
+
+    /// The symbol of the design element `element` at the compilation unit.
+    fn element_symbol(&self, element: ElementId) -> Option<SymbolId> {
+        self.definitions
+            .values()
+            .chain(self.scopes[self.unit].symbols.values())
+            .copied()
+            .find(|&symbol| self.symbols[symbol].kind == SymbolKind::Element(element))
+    }
+
+    fn element_of_symbol(&self, symbol: SymbolId) -> ElementId {
+        let SymbolKind::Element(element) = self.symbols[symbol].kind else {
+            unreachable!("a cell of a configuration is a design element")
+        };
+        element
+    }
+
+    /// The design element named `name` that a configuration may name as a
+    /// cell: a module, an interface, a program or a primitive of the
+    /// definitions name space, or one declared in the compilation unit
+    /// (§3.13, §33.2.1).
+    fn cell_named(&self, name: &str) -> Option<SymbolId> {
+        if let Some(&symbol) = self.definitions.get(name) {
+            return Some(symbol);
+        }
+        self.scopes[self.unit]
+            .symbols
+            .get(name)
+            .copied()
+            .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+    }
+
+    /// The symbol of the configuration named `name`.
+    fn config_named(&self, name: &str) -> Option<SymbolId> {
+        let &symbol = self.scopes[self.unit].symbols.get(name)?;
+        matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Config)
+            .then_some(symbol)
+    }
+
+    fn texts(names: &[CellName]) -> Vec<String> {
+        names.iter().map(|name| name.text.clone()).collect()
+    }
+
+    /// Whether `scope` is the body of a checker or a scope nested in one.
+    fn written_in_a_checker(&self, scope: ScopeId) -> bool {
+        self.element_of(scope)
+            .is_some_and(|element| self.elements[element].kind == ElementKind::Checker)
     }
 
     /// An element that contains itself, through the instantiations of the
@@ -1070,21 +4505,13 @@ impl Builder {
         done.insert(element);
     }
 
-    /// The base class of each class with an `extends` clause.
-    fn resolve_base(&mut self, scope: ScopeId) {
-        let Some(element) = self.scopes[scope].element else {
-            return;
-        };
-        if self.elements[element].kind != ElementKind::Class {
-            return;
-        }
-        let node = self.elements[element].node.clone();
-        let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
-            return;
-        };
-        let Some(path) = base.path() else {
-            return;
-        };
+    fn base_path(&self, scope: ScopeId) -> Option<(ElementId, ast::PathExpr)> {
+        let element = self.scopes[scope].element?;
+        let class = ClassDecl::cast(self.elements[element].node.clone())?;
+        Some((element, class.extends().next()?.path()?))
+    }
+
+    fn resolve_base(&mut self, element: ElementId, path: &ast::PathExpr) {
         let scope = self.scopes[self.elements[element].scope]
             .parent
             .unwrap_or(self.unit);
@@ -1096,7 +4523,7 @@ impl Builder {
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
             let Resolved { target, .. } =
-                self.resolve_path(scope, file, path.syntax(), &parsed, false);
+                self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
             self.diagnostics.truncate(reported);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
@@ -1149,14 +4576,8 @@ impl Builder {
             for file in 0..self.files.len() {
                 let root = self.files[file].parse.syntax();
                 for item in root.children().collect::<Vec<_>>() {
-                    match item.kind() {
-                        CONFIG_DECL => self.error(
-                            file,
-                            item.text_range(),
-                            "a configuration is not resolved by name resolution yet".to_owned(),
-                        ),
-                        MODULE_ITEM => self.walk(self.unit, file, &item),
-                        _ => {}
+                    if item.kind() == MODULE_ITEM {
+                        self.walk(self.unit, file, &item);
                     }
                 }
             }
@@ -1167,15 +4588,10 @@ impl Builder {
         }
         if let Some(element) = self.scopes[scope].element {
             let kind = self.elements[element].kind;
-            if kind == ElementKind::Checker {
-                self.error(
-                    file,
-                    self.elements[element].node.text_range(),
-                    "a checker is not resolved by name resolution yet".to_owned(),
-                );
-                return;
-            }
-            if !kind.is_instantiated() && kind != ElementKind::Package && kind != ElementKind::Class
+            if !kind.is_instantiated()
+                && kind != ElementKind::Package
+                && kind != ElementKind::Class
+                && kind != ElementKind::Checker
             {
                 return;
             }
@@ -1183,7 +4599,121 @@ impl Builder {
         let Some(node) = self.scopes[scope].node.clone() else {
             return;
         };
+        let prototype_start = self.references.len();
         self.walk(scope, file, &node);
+        if let Some((body, body_file, declared_in)) = self.out_of_block_bodies.get(&scope).cloned()
+        {
+            let definition_start = self.references.len();
+            // The type written before the name of the method is read where
+            // the declaration is, not in the class: `function C::T C::f()`
+            // (§8.24). The rest of the header and the body are read in the
+            // class.
+            let name_start = body
+                .child_node(NAME)
+                .map_or(body.text_range().start, |name| name.text_range().start);
+            for child in body.children() {
+                let leading = child.text_range().end <= name_start;
+                let at = if leading { declared_in } else { scope };
+                self.walk_child(at, body_file, &body, child);
+            }
+            if self.wildcard_uses.is_none() {
+                self.check_external_defaults(
+                    scope,
+                    &body,
+                    body_file,
+                    prototype_start,
+                    definition_start,
+                );
+            }
+        }
+    }
+
+    /// Repeated defaults already match syntactically. Compare their bindings
+    /// after the ordinary walk has resolved each header at its own location (§8.24).
+    fn check_external_defaults(
+        &mut self,
+        scope: ScopeId,
+        definition: &SyntaxNode,
+        file: FileId,
+        prototype_start: usize,
+        definition_start: usize,
+    ) {
+        fn references_in<'a>(
+            default: &SyntaxNode,
+            references: &'a [Reference],
+        ) -> impl Iterator<Item = &'a Reference> + use<'a> {
+            let range = default.text_range();
+            references
+                .iter()
+                .filter(move |reference| range.contains(reference.node.text_range().start))
+        }
+
+        let prototype = self.scopes[scope].node.as_ref().unwrap();
+        let Some(path) = definition
+            .child_node(NAME)
+            .and_then(|name| name.child_node(PATH_EXPR))
+        else {
+            return;
+        };
+        let declared_refs = &self.references[prototype_start..definition_start];
+        let defined_refs = &self.references[definition_start..];
+        for (declared, defined) in method_arguments(prototype)
+            .into_iter()
+            .zip(method_arguments(definition))
+        {
+            let (Some(declared_default), Some(defined_default)) =
+                (declared.default, defined.default)
+            else {
+                continue;
+            };
+            let mismatch = references_in(&declared_default, declared_refs)
+                .zip(references_in(&defined_default, defined_refs))
+                .find(|(declared, defined)| self.default_bindings_differ(declared, defined));
+            if let Some((_, reference)) = mismatch {
+                let method = path.text();
+                let name = defined.name;
+                let expression = reference.node.text();
+                self.error(
+                    file,
+                    path.text_range(),
+                    format!(
+                        "`{method}` specifies a default for argument `{name}` in which `{expression}` resolves to a different declaration than in the prototype ({method})"
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    fn default_bindings_differ(&self, declared: &Reference, defined: &Reference) -> bool {
+        let (Some(declared_target), Some(defined_target)) = (declared.target, defined.target)
+        else {
+            // The name walk reports an unresolved name at its use.
+            return false;
+        };
+        if declared_target != defined_target {
+            return true;
+        }
+        // Two paths can select the same member declaration through different
+        // variables of the same type.
+        let lexical_head = |reference: &Reference| {
+            let path = path::parse(&reference.node);
+            let [first, _, ..] = path.segments.as_slice() else {
+                return None;
+            };
+            if first.system || first.keyword.is_some() {
+                return None;
+            }
+            lookup(
+                &self.tables(),
+                reference.scope,
+                &first.text,
+                self.used(reference.file, &first.node),
+            )
+            .ok()
+            .map(|(symbol, _)| symbol)
+        };
+        matches!((lexical_head(declared), lexical_head(defined)), (Some(a), Some(b)) if a != b)
     }
 
     /// Resolves every name under `node` as written in `scope`, and does not
@@ -1191,9 +4721,39 @@ impl Builder {
     /// own.
     fn walk(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         for child in node.children() {
-            match child.kind() {
-                PATH_EXPR => self.reference(scope, file, child, false),
-                CALL => {
+            self.walk_child(scope, file, node, child);
+        }
+    }
+
+    fn walk_child(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode, child: SyntaxNode) {
+        match child.kind() {
+            PATH_EXPR => self.reference(scope, file, child, false),
+            CALL => {
+                // A selection of a bin of a coverpoint or of a cross that
+                // is a name, `cp with (...)`, names that coverpoint or that
+                // cross (§19.5.1.1, §19.6.1.2), and `binsof ( a )` names a
+                // coverpoint the cross lists, or a bin of one (§19.6.1).
+                let bins = self.in_bins;
+                let argument = bins
+                    .filter(|&owner| self.symbols[owner].kind == SymbolKind::Cross)
+                    .and_then(|_| binsof_argument(&child));
+                let filter = bins.and_then(|_| item_filter(&child));
+                if let Some(argument) = argument {
+                    self.binsof(bins.unwrap(), scope, file, &argument);
+                    // A `with` filter of a cross bin reads the crossed
+                    // values, which are variables (§19.6.1.2).
+                    if let Some(expression) = child
+                        .child_node(WITH_CLAUSE)
+                        .and_then(|filter| filter.child_node(EXPR))
+                    {
+                        self.walk_filter(scope, file, &expression, bins);
+                    }
+                } else if let Some((written, name, filter)) = filter {
+                    self.coverpoint_named(scope, file, &written, &name, bins);
+                    if let Some(expression) = filter {
+                        self.walk_filter(scope, file, &expression, bins);
+                    }
+                } else {
                     let mut callees = Callees::default();
                     for inner in child.children() {
                         if inner.kind() == PATH_EXPR {
@@ -1204,48 +4764,623 @@ impl Builder {
                                 .map(callees_of)
                                 .unwrap_or_default();
                         } else {
-                            if inner.kind() == ARG_LIST {
+                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                                 self.named_arguments(scope, file, &inner, &callees);
                             }
                             self.walk(scope, file, &inner);
                         }
                     }
                 }
-                GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
-                    for conditional in child
-                        .children()
-                        .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
-                    {
-                        self.walk(scope, file, &conditional);
-                    }
+            }
+            GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
+                for conditional in child
+                    .children()
+                    .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
+                {
+                    self.walk(scope, file, &conditional);
                 }
-                GENERATE_FOR => {
-                    if let Some(inner) = self.loop_scope(&child) {
-                        self.walk(inner, file, &child);
-                    }
+            }
+            GENERATE_FOR => {
+                if let Some(inner) = self.loop_scope(&child) {
+                    self.walk(inner, file, &child);
                 }
-                MODULE_HEADER => self.walk_header(scope, file, &child),
-                NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
-                INSTANTIATION => {
-                    self.check_connections(scope, file, &child);
+            }
+            MODULE_HEADER => self.walk_header(scope, file, &child),
+            NET_ASSIGN if self.wildcard_uses.is_none() => {
+                self.walk_net_assignment(scope, file, &child);
+            }
+            INSTANTIATION => {
+                self.check_connections(scope, file, &child);
+                if self.wildcard_uses.is_some() {
+                    // The instantiated module name is in the definition
+                    // namespace. Its parameters and connections are lexical.
+                    for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
+                        self.walk(scope, file, &item);
+                    }
+                } else {
                     self.walk(scope, file, &child);
                 }
-                PORT_CONNECTION => self.implicit_connection(scope, file, &child),
-                BIND_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a `bind` directive is not resolved by name resolution yet".to_owned(),
-                ),
-                COVERGROUP_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a covergroup is not resolved by name resolution yet".to_owned(),
-                ),
-                kind if opens_scope(kind) => {}
-                IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+            }
+            PORT_CONNECTION => self.implicit_connection(scope, file, &child),
+            BIND_DECL => self.resolve_bind(scope, file, &child),
+            // A covergroup is a scope of its own, whose names are read on
+            // its own (IEEE 1800 §19.3).
+            COVERGROUP_DECL => {}
+            // A coverpoint and a cross are read in the covergroup: their
+            // bins are in scopes of their own, which no expression reads
+            // in (§19.5.1.2).
+            COVERPOINT_DECL if self.scopes[scope].kind == ScopeKind::Covergroup => {
+                self.resolve_coverpoint(scope, file, &child)
+            }
+            CROSS_DECL if self.scopes[scope].kind == ScopeKind::Covergroup => {
+                self.resolve_cross(scope, file, &child)
+            }
+            COVERAGE_OPTION => self.coverage_option(
+                scope,
+                file,
+                &child,
+                self.scopes[scope]
+                    .node
+                    .clone()
+                    .unwrap_or_else(|| child.clone()),
+                ScopeKind::Covergroup,
+            ),
+            kind if opens_scope(kind) => {}
+            IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+            _ => self.walk(scope, file, &child),
+        }
+    }
+
+    /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
+    /// guard and the expressions of its bins are read in the covergroup, so
+    /// in the scope of the covergroup and those that enclose it; its bins
+    /// are in a scope of their own, which no expression reads in
+    /// (§19.5.1.2). The name a bin's selection writes alone, `bins f[] = cp
+    /// with (...)`, is the coverpoint's own and no other, and `item` in a
+    /// `with` filter is the candidate value (§19.5.1.1).
+    fn resolve_coverpoint(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        for child in node.children() {
+            match child.kind() {
+                NAME | BINS_DECL => {}
+                COVERAGE_OPTION => {
+                    self.coverage_option(scope, file, &child, node.clone(), ScopeKind::Coverpoint)
+                }
                 _ => self.walk(scope, file, &child),
             }
         }
+        self.in_bins = self
+            .coverage_owner
+            .get(&(file, node.text_range().start))
+            .copied();
+        for bins in node.child_nodes(BINS_DECL) {
+            self.resolve_bins(scope, file, &bins, self.in_bins);
+        }
+        self.in_bins = None;
+    }
+
+    /// A cross of a covergroup (IEEE 1800 §19.6): each item of its list
+    /// names a coverpoint of the covergroup, or a variable visible in it,
+    /// for which a coverpoint is created as if `coverpoint V ;` were
+    /// written. A coverpoint of another covergroup does not take part, and
+    /// neither does a cross. The guard and the expressions of the bins are
+    /// read in the covergroup.
+    fn resolve_cross(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let cross = self
+            .coverage_owner
+            .get(&(file, node.text_range().start))
+            .copied();
+        let group = self.scopes[scope].name.clone().unwrap_or_default();
+        for item in build::cross_items(node) {
+            let Some(name) = path::identifier(&item) else {
+                continue;
+            };
+            let listed = self.scopes[scope].coverage.get(&name).copied();
+            // A coverpoint the build made for the item is not a declaration
+            // of one: the item names a variable, read as any name is.
+            let declared = listed.filter(|&symbol| {
+                let made = &self.symbols[symbol];
+                made.kind != SymbolKind::Coverpoint
+                    || made.file != file
+                    || made.node.text_range() != item.text_range()
+            });
+            if let Some(uses) = &mut self.wildcard_uses {
+                if declared.is_none() {
+                    let parsed = path::Path {
+                        segments: vec![path::Segment {
+                            text: name.clone(),
+                            node: item.clone(),
+                            system: false,
+                            keyword: None,
+                            selects: Vec::new(),
+                        }],
+                        links: Vec::new(),
+                    };
+                    uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+                }
+                continue;
+            }
+            let found = match declared {
+                Some(symbol) if self.symbols[symbol].kind == SymbolKind::Cross => {
+                    self.error(
+                        file,
+                        item.text_range(),
+                        format!(
+                            "`{name}` is a cross of covergroup `{group}`; a cross lists coverpoints and variables (§19.6)"
+                        ),
+                    );
+                    None
+                }
+                Some(coverpoint) => Some(coverpoint),
+                None => match self.lookup(scope, &name, self.used(file, &item)) {
+                    Ok(symbol)
+                        if matches!(
+                            self.symbols[symbol].kind,
+                            SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. }
+                        ) =>
+                    {
+                        // The item stands for the coverpoint made for the
+                        // variable, when the build made one.
+                        listed.or(Some(symbol))
+                    }
+                    Ok(symbol) => {
+                        let what = self.symbols[symbol].kind.as_str();
+                        self.error(
+                            file,
+                            item.text_range(),
+                            format!(
+                                "`{name}` is {what}; a cross of covergroup `{group}` lists its coverpoints and variables (§19.6)"
+                            ),
+                        );
+                        None
+                    }
+                    Err(Miss::NotFound) => {
+                        self.error(
+                            file,
+                            item.text_range(),
+                            format!(
+                                "`{name}` is neither a coverpoint of covergroup `{group}` nor a variable visible in it: a cross lists coverpoints of its own covergroup and variables (§19.6)"
+                            ),
+                        );
+                        None
+                    }
+                    Err(miss) => {
+                        self.miss(file, &item, &name, miss);
+                        None
+                    }
+                },
+            };
+            self.references.push(Reference {
+                node: item,
+                scope,
+                file,
+                target: found.map(Target::Symbol),
+                instance: None,
+                sites: Vec::new(),
+            });
+        }
+        self.in_bins = cross;
+        for child in node.children() {
+            match child.kind() {
+                NAME | KW_cross | BINS_DECL => {}
+                COVERAGE_OPTION => {
+                    self.coverage_option(scope, file, &child, node.clone(), ScopeKind::Cross)
+                }
+                _ => self.walk(scope, file, &child),
+            }
+        }
+        for bins in node.child_nodes(BINS_DECL) {
+            self.resolve_bins(scope, file, &bins, cross);
+        }
+        self.in_bins = None;
+    }
+
+    /// The expressions of the bins of a coverpoint or of a cross (IEEE 1800
+    /// §19.5.1, §19.6.1) are read while `owner` is the item they belong to,
+    /// so that a selection that is a name is read as naming it, and `item`
+    /// in a coverpoint's `with` filter is the candidate value (§19.5.1.1).
+    fn resolve_bins(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        bins: &SyntaxNode,
+        owner: Option<SymbolId>,
+    ) {
+        let mut in_filter = false;
+        for child in bins.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(token) if token.kind() == KW_with => in_filter = true,
+                SyntaxElement::Node(child) => match child.kind() {
+                    NAME => {}
+                    EXPR if in_filter => {
+                        in_filter = false;
+                        self.walk_filter(scope, file, &child, owner);
+                    }
+                    EXPR => self.walk_select(scope, file, &child, owner),
+                    _ => self.walk(scope, file, &child),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// A select expression of a bin of a cross (§19.6.1): conditions, each
+    /// of which may have a `with ( ... )` filter whose expression reads the
+    /// crossed values.
+    fn walk_select(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        select: &SyntaxNode,
+        owner: Option<SymbolId>,
+    ) {
+        let mut in_filter = false;
+        for child in select.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(token) => match token.kind() {
+                    KW_with => in_filter = true,
+                    RPAREN => in_filter = false,
+                    _ => {}
+                },
+                SyntaxElement::Node(child) if in_filter && child.kind() == EXPR => {
+                    in_filter = false;
+                    self.walk_filter(scope, file, &child, owner);
+                }
+                SyntaxElement::Node(child) => self.walk_child(scope, file, select, child),
+            }
+        }
+    }
+
+    /// The name a bin selects, `bins f[] = cp with (...)` or
+    /// `bins c = X with (...)`: it is the coverpoint, or the cross, the bin
+    /// is declared in, and no other (§19.5.1.1, §19.6.1.2).
+    fn coverpoint_named(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        written: &SyntaxNode,
+        name: &str,
+        owner: Option<SymbolId>,
+    ) {
+        let own = owner.filter(|&symbol| self.symbols[symbol].name == name);
+        if let Some(uses) = &mut self.wildcard_uses {
+            if own.is_none() {
+                uses.extend(Self::lexical_path_use(
+                    self.unit,
+                    scope,
+                    file,
+                    &path::parse(written),
+                ));
+            }
+            return;
+        }
+        match own {
+            Some(symbol) => self.references.push(Reference {
+                node: written.clone(),
+                scope,
+                file,
+                target: Some(Target::Symbol(symbol)),
+                instance: None,
+                sites: Vec::new(),
+            }),
+            None => {
+                let (item, rule) = match owner.map(|symbol| &self.symbols[symbol].kind) {
+                    Some(SymbolKind::Cross) => ("cross", "§19.6.1.2"),
+                    _ => ("coverpoint", "§19.5.1.1"),
+                };
+                self.error(
+                    file,
+                    written.text_range(),
+                    format!(
+                        "`{name}` is not the {item} this bin is declared in; the selection of a bin of a {item} names that {item} only ({rule})"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Reads the expression of a `with` filter. In a bin of a coverpoint,
+    /// `item` is the candidate value (IEEE 1800 §19.5.1.1).
+    fn walk_filter(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        expression: &SyntaxNode,
+        coverpoint: Option<SymbolId>,
+    ) {
+        let before = (self.item_in, self.crossed_in);
+        let range = expression.text_range();
+        self.item_in = None;
+        self.crossed_in = None;
+        match coverpoint.map(|symbol| &self.symbols[symbol].kind) {
+            Some(SymbolKind::Coverpoint) => self.item_in = Some(range),
+            Some(SymbolKind::Cross) => self.crossed_in = coverpoint.map(|cross| (range, cross)),
+            _ => {}
+        }
+        self.walk(scope, file, expression);
+        (self.item_in, self.crossed_in) = before;
+    }
+
+    /// A coverage option of a covergroup, a coverpoint or a cross (IEEE
+    /// 1800 §19.7, §19.10): `option` and `type_option` are built-in
+    /// structures, and Tables 19-2 and 19-4 list the members each has at
+    /// each level. An option specified twice for one item is an error. The
+    /// value is read where the option is written.
+    fn coverage_option(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        holder: SyntaxNode,
+        level: ScopeKind,
+    ) {
+        let Some(member) = node.child_node(NAME) else {
+            return;
+        };
+        if self.wildcard_uses.is_none() {
+            let option = node
+                .first_token()
+                .map_or(String::new(), |token| token.text().to_owned());
+            let name = path::identifier_text(member.text());
+            let spelled = format!("{option}.{name}");
+            let allowed = option_levels(&option, name);
+            if allowed.is_empty() {
+                let members = option_members(&option);
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` names no coverage option; `{option}` has the members {members} (§19.10)"
+                    ),
+                );
+            } else if !allowed.contains(&level) {
+                let levels = allowed
+                    .iter()
+                    .map(|kind| format!("a {}", kind.as_str()))
+                    .collect::<Vec<_>>();
+                let at = match levels.as_slice() {
+                    [] => String::new(),
+                    [one] => one.clone(),
+                    [all @ .., last] => format!("{} or {last}", all.join(", ")),
+                };
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` is an option of {at}, not of a {} (§19.7)",
+                        level.as_str()
+                    ),
+                );
+            } else if !self.coverage_options.insert((
+                file,
+                holder.text_range().start,
+                spelled.clone(),
+            )) {
+                self.error(
+                    file,
+                    member.text_range(),
+                    format!(
+                        "`{spelled}` is specified twice for this {}; an option is specified once (§19.7)",
+                        level.as_str()
+                    ),
+                );
+            }
+        }
+        for expression in node.child_nodes(EXPR) {
+            self.walk(scope, file, &expression);
+        }
+    }
+
+    /// `binsof ( a )`, the bins of the coverpoint `a` the cross lists, or
+    /// `binsof ( a.b )`, the bin `b` of that coverpoint (IEEE 1800 §19.6.1).
+    fn binsof(&mut self, cross: SymbolId, scope: ScopeId, file: FileId, list: &SyntaxNode) {
+        let Some(path) = list.descendants().find(|inner| inner.kind() == PATH_EXPR) else {
+            return;
+        };
+        let parsed = path::parse(&path);
+        let Some(first) = parsed.segments.first() else {
+            return;
+        };
+        if let Some(uses) = &mut self.wildcard_uses {
+            uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+            return;
+        }
+        // The argument is the coverpoint, or the coverpoint and a bin of it,
+        // and nothing else: the list holds one argument, which is the path
+        // alone, its white space and comments aside.
+        let written = list.text().trim().to_owned();
+        let whole = only_argument(list)
+            .and_then(|argument| only_child(&argument))
+            .and_then(|expression| only_child(&expression))
+            .is_some_and(|alone| alone == path);
+        if !whole || parsed.segments.len() > 2 || parsed.links.contains(&Link::Scope) {
+            self.error(
+                file,
+                list.text_range(),
+                format!(
+                    "the argument of `binsof` is a coverpoint of the cross or a bin of one, `binsof(a)` or `binsof(a.b)`, not `{}` (§19.6.1)",
+                    written
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .trim()
+                ),
+            );
+            return;
+        }
+        let text = parsed.text();
+        let group = self.scopes[scope].name.clone().unwrap_or_default();
+        let listed = build::cross_items(&self.symbols[cross].node)
+            .iter()
+            .any(|item| path::identifier(item).as_deref() == Some(first.text.as_str()));
+        let coverpoint = if !listed {
+            None
+        } else {
+            // An item the cross lists is a coverpoint; one made for a
+            // variable the build did not see is read as that variable.
+            self.scopes[scope]
+                .coverage
+                .get(&first.text)
+                .copied()
+                .or_else(|| {
+                    self.lookup(scope, &first.text, self.used(file, &first.node))
+                        .ok()
+                        .filter(|&symbol| self.symbols[symbol].kind.is_value())
+                })
+        };
+        let target = match coverpoint {
+            None => {
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`{}` is not a coverpoint cross `{}` lists; `binsof` names a coverpoint of the cross, or a bin of one ({text})",
+                        first.text,
+                        self.symbols[cross].name
+                    ),
+                );
+                None
+            }
+            Some(coverpoint) => match parsed.segments.get(1) {
+                None => Some(Target::Symbol(coverpoint)),
+                Some(bin) => {
+                    let found = self.symbols[coverpoint]
+                        .members
+                        .and_then(|bins| self.scopes[bins].symbols.get(&bin.text).copied());
+                    match found {
+                        Some(bin) => Some(Target::Member(bin)),
+                        None => {
+                            self.error(
+                                file,
+                                bin.node.text_range(),
+                                format!(
+                                    "`{}` is not a bin of coverpoint `{}` of covergroup `{group}` ({text})",
+                                    bin.text,
+                                    self.symbols[coverpoint].name
+                                ),
+                            );
+                            None
+                        }
+                    }
+                }
+            },
+        };
+        self.references.push(Reference {
+            node: path.clone(),
+            scope,
+            file,
+            target,
+            instance: None,
+            sites: Vec::new(),
+        });
+    }
+
+    /// The names of a `bind` directive (IEEE 1800 §23.11). Its target is a
+    /// scope or instances, and the ports and the parameters of the
+    /// instantiation are read from the viewpoint of the target, as if the
+    /// instance were present at the very end of its scope: a name binds to
+    /// what that scope declares or imports and never to a declaration of
+    /// the scope the directive is written in; the declarations of `$unit`
+    /// are not seen; and a wildcard import of the target is visible without
+    /// the directive making it locally visible. A directive that names
+    /// target instances reads its names in those instances alone; one that
+    /// binds into instances of several elements reads them once in each,
+    /// and reports a name that fails the same way everywhere once.
+    fn resolve_bind(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        if !self.bind_allowed_in(scope) {
+            self.error(
+                file,
+                node.text_range(),
+                "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)"
+                    .to_owned(),
+            );
+            return;
+        }
+        let Some(bind) = self.binds.iter().position(|bind| {
+            bind.node.text_range() == node.text_range() && bind.file == file && bind.scope == scope
+        }) else {
+            return;
+        };
+        let (form, placed) = (
+            self.binds[bind].form.clone(),
+            self.binds[bind].placed.clone(),
+        );
+        if matches!(form, BindForm::Unread | BindForm::Rejected) {
+            return;
+        }
+        // The name of a target scope is a definition; a target instance is
+        // recorded with what it named.
+        if matches!(
+            form,
+            BindForm::Scope(_) | BindForm::Instances { scope: Some(_), .. }
+        ) {
+            if let Some(first) = Self::bind_names(node).into_iter().next() {
+                let declared =
+                    path::identifier(&first).and_then(|name| self.definitions.get(&name).copied());
+                if let Some(declared) = declared {
+                    self.references.push(Reference {
+                        node: first,
+                        scope,
+                        file,
+                        target: Some(Target::Symbol(declared)),
+                        instance: None,
+                        sites: Vec::new(),
+                    });
+                }
+            }
+        }
+        if let BindForm::Instances { targets, .. } = &form {
+            self.references
+                .extend(targets.iter().filter_map(|target| target.reference.clone()));
+        }
+        // Where the names of the instantiation are read: the scope of the
+        // target, and, for a directive that names target instances, the
+        // instances of the element it is bound into. Nothing is bound for
+        // a directive that no instance reads or that names no instance it
+        // can bind into, so nothing is read.
+        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &form {
+            BindForm::Scope(element) if placed.is_empty() => return,
+            BindForm::Scope(element) => vec![(self.elements[*element].scope, None)],
+            _ => placed
+                .iter()
+                .map(|(element, parents)| {
+                    (
+                        self.elements[*element].scope,
+                        Some((*element, parents.clone())),
+                    )
+                })
+                .collect(),
+        };
+        if reading.is_empty() {
+            return;
+        }
+        let Some(instantiation) = node.child_node(INSTANTIATION) else {
+            return;
+        };
+        let before = self.diagnostics.len();
+        self.in_bind = InBind::Target;
+        self.checker_scope = Some(scope);
+        for (target, sites) in reading {
+            self.bind_sites = sites;
+            self.check_connections(target, file, &instantiation);
+            for item in instantiation
+                .children()
+                .filter(|item| item.kind() != PATH_EXPR)
+            {
+                self.walk(target, file, &item);
+            }
+        }
+        self.bind_sites = None;
+        self.checker_scope = None;
+        self.in_bind = InBind::None;
+        let mut reported = Vec::new();
+        for diagnostic in self.diagnostics.split_off(before) {
+            if !reported.contains(&diagnostic) {
+                reported.push(diagnostic);
+            }
+        }
+        self.diagnostics.extend(reported);
     }
 
     /// A module header. The name of a non-ANSI port and the expression of
@@ -1283,25 +5418,68 @@ impl Builder {
         }
     }
 
-    /// Checks the named connections of an instantiation against the element
-    /// it instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
-    /// the element does not declare is an error, and `.*` binds each port the
-    /// instantiation does not name to the same name in the instantiating
-    /// scope. Compatibility of the connected types is not checked here.
+    /// Checks the connections of an instantiation against the element it
+    /// instantiates (IEEE 1800 §23.3.2, §23.10), a checker instance against
+    /// the formals of its checker (§17.3): a named port or parameter the
+    /// element does not declare is an error, positional and named port
+    /// connections are not mixed in one instantiation, `.*` binds each port
+    /// the instantiation does not name to the same name in the instantiating
+    /// scope, and an ordered connection reaches the port at its position in
+    /// the header (§23.3.2.1), while one past the last position is an
+    /// error. What is connected to an interface port is checked, by name
+    /// and by position; the compatibility of the other ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
         };
-        let Some(type_name) = path::identifier(&type_node) else {
-            return;
+        let type_name = path::parse(&type_node).text();
+        // A module is named in the definitions namespace; a checker where
+        // the instance is written (§17.3).
+        let element = match path::identifier(&type_node)
+            .and_then(|name| self.definitions.get(&name).copied())
+            .map(|symbol| match self.symbols[symbol].kind {
+                SymbolKind::Element(element) => element,
+                _ => unreachable!("a definition is a design element"),
+            })
+            .filter(|&element| self.elements[element].kind.is_instantiated())
+        {
+            Some(element) => element,
+            None => match self.checker_named(self.checker_scope.unwrap_or(scope), &type_node) {
+                Some(declared) => match self.symbols[declared].kind {
+                    SymbolKind::Element(element) => element,
+                    _ => unreachable!("checker_named returns a design element"),
+                },
+                None => return,
+            },
         };
-        let Some(&definition) = self.definitions.get(&type_name) else {
-            return;
-        };
-        let SymbolKind::Element(element) = self.symbols[definition].kind else {
-            return;
-        };
-        if !self.elements[element].kind.is_instantiated() {
+        if let Some(uses) = &mut self.wildcard_uses {
+            for instance in inst.child_nodes(INSTANCE) {
+                let Some(connections) = ast::Instance::from_syntax(instance).connections() else {
+                    continue;
+                };
+                let mut named = BTreeSet::new();
+                let mut wildcard = None;
+                for connection in connections.connections() {
+                    if connection.is_wildcard() {
+                        wildcard = Some(Use::at(file, connection.syntax()));
+                    } else if let Some(name) = connection
+                        .syntax()
+                        .child_node(NAME)
+                        .and_then(|name| path::identifier(&name))
+                    {
+                        named.insert(name);
+                    }
+                }
+                if let Some(used) = wildcard {
+                    uses.extend(
+                        self.elements[element]
+                            .ports
+                            .keys()
+                            .filter(|name| !named.contains(*name))
+                            .map(|name| (used, OrderedUse::Name(scope, name.clone()))),
+                    );
+                }
+            }
             return;
         }
         let body = self.elements[element].scope;
@@ -1343,16 +5521,47 @@ impl Builder {
             }
         }
         for instance in inst.child_nodes(INSTANCE) {
-            let Some(connections) = instance.child_node(PORT_CONNECTIONS) else {
+            let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
+            else {
                 continue;
             };
             let mut named = BTreeSet::new();
             let mut wildcard = None;
-            for connection in connections.child_nodes(PORT_CONNECTION) {
-                let dot = connection
-                    .children_with_tokens()
-                    .any(|element| element.kind() == DOT);
-                if !dot {
+            // Whether the connections are by name; positional and named
+            // connections are not mixed (§23.3.2), and the first connection
+            // written in the other form is reported.
+            let mut by_name: Option<bool> = None;
+            let mut mixed = false;
+            for (position, connection) in connections.connections().enumerate() {
+                let is_named = connection.is_named();
+                let connection = connection.syntax();
+                if by_name.is_some_and(|first| first != is_named) && !mixed {
+                    mixed = true;
+                    self.error(
+                        file,
+                        connection.text_range(),
+                        format!(
+                            "positional and named port connections shall not be mixed in one instantiation of `{type_name}`"
+                        ),
+                    );
+                }
+                by_name.get_or_insert(is_named);
+                if !is_named {
+                    // The port an ordered connection reaches is the one at
+                    // its position in the header (§23.3.2.1).
+                    let order = &self.elements[element].port_order;
+                    if position >= order.len() {
+                        self.no_port(file, connection, &type_name, position, order.len());
+                        continue;
+                    }
+                    let port = order
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .filter(|&formal| self.is_interface_formal(formal));
+                    if let Some(port) = port {
+                        self.check_interface_connection(scope, file, &instance, port, connection);
+                    }
                     continue;
                 }
                 match connection.child_node(NAME) {
@@ -1378,21 +5587,20 @@ impl Builder {
                         self.connection_reference(scope, file, name, symbol);
                         // What is connected to an interface port, and the
                         // named connection a generic one needs (§25.3.3).
-                        let Some(port) = symbol.filter(|&symbol| {
-                            matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
-                        }) else {
+                        let Some(port) = symbol.filter(|&formal| self.is_interface_formal(formal))
+                        else {
                             continue;
                         };
                         let generic = matches!(
-                            self.symbols[port].kind,
+                            self.symbols[self.backing_port(port)].kind,
                             SymbolKind::InterfacePort { generic: true, .. }
                         );
                         if generic && connection.child_node(ARG_LIST).is_none() {
                             self.implicit_ports.push(connection.clone());
                         }
-                        self.check_interface_connection(file, &instance, port);
+                        self.check_interface_connection(scope, file, &instance, port, connection);
                     }
-                    None => wildcard = Some(connection),
+                    None => wildcard = Some(connection.clone()),
                 }
             }
             let Some(wildcard) = wildcard else {
@@ -1405,20 +5613,17 @@ impl Builder {
                 .cloned()
                 .collect();
             for port in ports {
-                let interface_port =
-                    self.elements[element]
-                        .ports
-                        .get(&port)
-                        .copied()
-                        .filter(|&symbol| {
-                            matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
-                        });
+                let interface_port = self.elements[element]
+                    .ports
+                    .get(&port)
+                    .copied()
+                    .filter(|&formal| self.is_interface_formal(formal));
                 // No implicit connection gives a generic interface port an
                 // interface (§25.3.3): the connection is reported, and its
                 // name is not looked for.
                 let generic = interface_port.is_some_and(|symbol| {
                     matches!(
-                        self.symbols[symbol].kind,
+                        self.symbols[self.backing_port(symbol)].kind,
                         SymbolKind::InterfacePort { generic: true, .. }
                     )
                 });
@@ -1447,10 +5652,43 @@ impl Builder {
                 };
                 self.connection_reference(scope, file, wildcard.clone(), target);
                 if let Some(port) = interface_port {
-                    self.check_interface_connection(file, &instance, port);
+                    self.check_interface_connection(scope, file, &instance, port, &wildcard);
                 }
             }
         }
+    }
+
+    /// An ordered connection past the last position of the header of
+    /// `type_name`: the port expressions listed for an instance are in the
+    /// order of the ports of the declaration (IEEE 1800 §23.3.2.1), so it
+    /// has no port to connect to. Reported at its expression, or at the
+    /// connection when it is blank.
+    fn no_port(
+        &mut self,
+        file: FileId,
+        connection: &SyntaxNode,
+        type_name: &str,
+        position: usize,
+        ports: usize,
+    ) {
+        let port = ast::PortConnection::from_syntax(connection.clone());
+        let (written, at) = match port.expr() {
+            Some(expr) => (format!("`{}`", expr.text()), expr.text_range()),
+            None => ("blank".to_owned(), connection.text_range()),
+        };
+        let declared = match ports {
+            0 => "no ports".to_owned(),
+            1 => "one port".to_owned(),
+            _ => format!("{ports} ports"),
+        };
+        self.error(
+            file,
+            at,
+            format!(
+                "`{type_name}` declares {declared}; ordered connection {} ({written}) has no port",
+                position + 1
+            ),
+        );
     }
 
     /// A named argument `.a(x)` of a call binds `a` to the formal of the
@@ -1515,6 +5753,25 @@ impl Builder {
         }
     }
 
+    /// A class name may resolve to its declaration or to its qualified scope.
+    fn require_type(&self, target: Target) -> Result<(), &'static str> {
+        match target {
+            Target::Symbol(id) | Target::Member(id) => match &self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => Ok(()),
+                SymbolKind::Element(element)
+                    if self.elements[*element].kind == ElementKind::Class =>
+                {
+                    Ok(())
+                }
+                kind => Err(kind.as_str()),
+            },
+            Target::Scope(id) if self.scopes[id].kind == ScopeKind::Class => Ok(()),
+            Target::Scope(_) => Err("a scope"),
+            Target::Instance(_) => Err("an instance"),
+            Target::Builtin => Err("a built-in name"),
+        }
+    }
+
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
     fn check_type_actual(&mut self, scope: ScopeId, file: FileId, value: &SyntaxNode) {
@@ -1524,6 +5781,13 @@ impl Builder {
         else {
             return;
         };
+        self.check_type_value(scope, file, &argument);
+    }
+
+    /// Checks the outer type of an override (§6.20.3): `argument` holds the
+    /// data type or the expression given to a type parameter, the argument
+    /// of a `.name(value)`.
+    fn check_type_value(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
         let actual = if let Some(data_type) = argument.child_node(DATA_TYPE) {
             data_type
                 .child_node(CLASS_TYPE)
@@ -1558,23 +5822,9 @@ impl Builder {
             mut target,
             instance,
             mut sites,
-        } = self.resolve_path(scope, file, &actual, &parsed, false);
-        let wrong_kind = match target {
-            Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
-                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
-                SymbolKind::Element(element)
-                    if self.elements[*element].kind == ElementKind::Class =>
-                {
-                    None
-                }
-                kind => Some(kind.as_str()),
-            },
-            Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => None,
-            Some(Target::Scope(_)) => Some("a scope"),
-            Some(Target::Instance(_)) => Some("an instance"),
-            Some(Target::Builtin) => Some("a built-in name"),
-            None => None,
-        };
+            ..
+        } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
+        let wrong_kind = target.and_then(|target| self.require_type(target).err());
         if let Some(kind) = wrong_kind {
             let name = parsed.text();
             let range = parsed
@@ -1599,9 +5849,7 @@ impl Builder {
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
     /// §23.3.2.3); `.x()` is explicitly open and `.x(expr)` is walked as written.
     fn implicit_connection(&mut self, scope: ScopeId, file: FileId, connection: &SyntaxNode) {
-        let bare = connection
-            .children_with_tokens()
-            .any(|element| element.kind() == DOT)
+        let bare = ast::PortConnection::from_syntax(connection.clone()).is_named()
             && connection.child_node(ARG_LIST).is_none();
         let Some(name) = connection.child_node(NAME).filter(|_| bare) else {
             self.walk(scope, file, connection);
@@ -1615,6 +5863,10 @@ impl Builder {
         let Some(text) = path::identifier(&name) else {
             return;
         };
+        if let Some(uses) = &mut self.wildcard_uses {
+            uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
+            return;
+        }
         let target = match self.lookup(scope, &text, self.used(file, &name)) {
             Ok(symbol) => Some(symbol),
             Err(miss) => {
@@ -1695,11 +5947,70 @@ impl Builder {
             return;
         }
         let parsed = path::parse(&node);
+        // `item` in the `with` filter of a coverpoint's bin is the
+        // candidate value, which no scope declares (§19.5.1.1); in the
+        // filter of a cross's bin, a coverpoint the cross lists stands for
+        // the crossed value (§19.6.1.2). Either is the head of the path:
+        // the selects and the members after it are the value's.
+        let head = parsed.segments.first().filter(|head| {
+            !head.system
+                && head.keyword.is_none()
+                && head
+                    .node
+                    .first_token()
+                    .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+        });
+        let at = node.text_range().start;
+        let bound = head.and_then(|head| {
+            if self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item" {
+                return Some(Target::Builtin);
+            }
+            let (range, cross) = self.crossed_in?;
+            if !range.contains(at)
+                || !build::cross_items(&self.symbols[cross].node)
+                    .iter()
+                    .any(|item| path::identifier(item).as_deref() == Some(head.text.as_str()))
+            {
+                return None;
+            }
+            match self.scopes[scope].coverage.get(&head.text) {
+                Some(&coverpoint) if parsed.segments.len() == 1 => Some(Target::Symbol(coverpoint)),
+                _ => Some(Target::Builtin),
+            }
+        });
+        if let Some(target) = bound {
+            if self.wildcard_uses.is_some() {
+                return;
+            }
+            self.references.push(Reference {
+                node,
+                scope,
+                file,
+                target: Some(target),
+                instance: None,
+                sites: Vec::new(),
+            });
+            return;
+        }
+        if let Some(uses) = &mut self.wildcard_uses {
+            if !self.binding_ports {
+                uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+            }
+            return;
+        }
+        let usage = if is_call {
+            PathUse::Call
+        } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
+            *usage
+        } else {
+            PathUse::Value
+        };
         let Resolved {
             target,
             instance,
             sites,
-        } = self.resolve_path(scope, file, &node, &parsed, is_call);
+            ..
+        } = self.resolve_path(scope, file, &node, &parsed, usage, None);
         self.references.push(Reference {
             node,
             scope,
@@ -1710,13 +6021,152 @@ impl Builder {
         });
     }
 
+    fn lexical_path_use(
+        unit: ScopeId,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+    ) -> Option<(Use, OrderedUse)> {
+        let first = path.segments.first()?;
+        let (scope, segment) =
+            if first.system && first.text == "$unit" && path.links.first() == Some(&Link::Scope) {
+                (unit, path.segments.get(1)?)
+            } else if first.system || first.keyword.is_some() {
+                return None;
+            } else {
+                (scope, first)
+            };
+        Some((
+            Use::at(file, &segment.node),
+            OrderedUse::Name(scope, segment.text.clone()),
+        ))
+    }
+
+    /// A nested class has no handle to an instance of the class that
+    /// declares it, so its code reads a property of that class through an
+    /// object, or reads a static one by name (IEEE 1800 §8.23): a bare name
+    /// that is a non-static property of an enclosing class is an error.
+    /// A member is static by the class-item qualifier `static` (§8.9,
+    /// §8.10), not by the lifetime of the same spelling (§6.21).
+    fn check_outer_instance_property(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        symbol: SymbolId,
+        name: &str,
+    ) {
+        let declared = &self.symbols[symbol];
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) {
+            return;
+        }
+        let Some(owner) = self.scopes[declared.scope]
+            .element
+            .filter(|&element| self.elements[element].kind == ElementKind::Class)
+        else {
+            return;
+        };
+        // The classes that enclose the reference, innermost first.
+        let mut classes = Vec::new();
+        let mut at = Some(scope);
+        while let Some(current) = at {
+            if let Some(element) = self.scopes[current]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            {
+                classes.push(element);
+            }
+            at = self.scopes[current].parent;
+        }
+        let Some((&inner, outer)) = classes.split_first() else {
+            return;
+        };
+        // A member the innermost class declares or inherits is its own.
+        if self.tables().class_member(inner, name) == Some(symbol) {
+            return;
+        }
+        // Lookup found it through an enclosing class, declared there or in
+        // a base class of it.
+        let tables = self.tables();
+        let Some(&through) = outer
+            .iter()
+            .find(|&&class| tables.class_member(class, name) == Some(symbol))
+        else {
+            return;
+        };
+        // The symbol names a declarator. Its enclosing declaration owns the qualifiers.
+        let range = self.symbols[symbol].node.text_range();
+        let is_static = self.elements[owner].node.descendants().any(|holder| {
+            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
+                && holder.text_range().contains(range.start)
+                && has_static_qualifier(&holder)
+        });
+        if is_static {
+            return;
+        }
+        let class = self.elements[through].name.clone();
+        let what = if self.symbols[symbol].kind == SymbolKind::Var {
+            "property"
+        } else {
+            "method"
+        };
+        self.error(
+            file,
+            node.text_range(),
+            format!(
+                "`{name}` is a {what} of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
+            ),
+        );
+    }
+
+    /// A method of a class does not take a static lifetime (IEEE 1800
+    /// §6.21): `static` after `function` or `task` is the lifetime, where
+    /// the `static` of a static method stands before (§8.10). The lifetime
+    /// is reported where it is written, and the method is read as declared.
+    fn check_method_lifetimes(&mut self) {
+        for symbol in 0..self.symbols.len() {
+            let declared = &self.symbols[symbol];
+            if !matches!(declared.kind, SymbolKind::Function | SymbolKind::Task) {
+                continue;
+            }
+            let Some(class) = self.scopes[declared.scope]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                continue;
+            };
+            let Some(at) = static_lifetime(&declared.node) else {
+                continue;
+            };
+            let (file, name, class) = (
+                declared.file,
+                declared.name.clone(),
+                self.elements[class].name.clone(),
+            );
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{name}` is a method of the class `{class}`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it ({name})"
+                ),
+            );
+        }
+    }
+
+    /// What a name resolves to. A path of one name is an ordinary
+    /// reference; a path of two names or more is hierarchical
+    /// ([`Self::resolve_hierarchical`]).
     fn resolve_path(
         &mut self,
         scope: ScopeId,
         file: FileId,
         node: &SyntaxNode,
         parsed: &Path,
-        is_call: bool,
+        usage: PathUse,
+        site: Option<InstanceId>,
     ) -> Resolved {
         let mut segments = parsed.segments.iter();
         let Some(first) = segments.next() else {
@@ -1727,7 +6177,68 @@ impl Builder {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
-                    Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), None),
+                    Ok(symbol) if self.bound.contains_key(&symbol) => {
+                        let mut resolved =
+                            self.resolve_hierarchical(scope, file, parsed, usage, site);
+                        // A simple expression names its declaration, including when
+                        // a different bind supplies it in each enclosing instance.
+                        let declaration =
+                            |target: &mut Option<Target>, owner: &mut Option<InstanceId>| {
+                                if let Some(Target::Instance(id)) = *target {
+                                    let instance = &self.instances[id];
+                                    if let Some(symbol) = instance.symbol {
+                                        *target = Some(Target::Symbol(symbol));
+                                        *owner = instance.parent;
+                                    }
+                                }
+                            };
+                        declaration(&mut resolved.target, &mut resolved.instance);
+                        for read in &mut resolved.sites {
+                            declaration(&mut read.target, &mut read.descended);
+                        }
+                        resolved.compact_sites()
+                    }
+                    Ok(symbol) => {
+                        self.check_outer_instance_property(scope, file, node, symbol, &first.text);
+                        let array = self
+                            .cursor_of(symbol, site)
+                            .and_then(|cursor| self.array_at(&cursor, first));
+                        let mut resolved = Resolved::single(Some(Target::Symbol(symbol)), site);
+                        let sites = self.reference_sites(scope, &site);
+                        if !first.selects.is_empty() && !sites.is_empty() {
+                            let text = parsed.text();
+                            let found = sites
+                                .iter()
+                                .map(|&reading| {
+                                    let cursor = self
+                                        .cursor_of(symbol, Some(reading))
+                                        .unwrap_or(Cursor::Symbol(symbol));
+                                    (reading, Some(cursor))
+                                })
+                                .collect();
+                            resolved = self
+                                .follow_each(found, &text, true, |this, cursor, text, sites| {
+                                    let read_in = ReadIn {
+                                        scope,
+                                        sites,
+                                        iterations: &[],
+                                    };
+                                    match this.outside_last(&cursor, first, text, usage, read_in) {
+                                        Some(problem) => {
+                                            let (range, message) = problem.diagnostic(first);
+                                            this.error(file, range, message);
+                                            Resolved::single(None, None)
+                                        }
+                                        None => {
+                                            Resolved::single(Some(Target::Symbol(symbol)), site)
+                                        }
+                                    }
+                                })
+                                .compact_sites();
+                        }
+                        resolved.array = resolved.target.and(array);
+                        resolved
+                    }
                     Err(miss) => {
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
@@ -1735,18 +6246,48 @@ impl Builder {
                 },
             };
         }
+        self.resolve_hierarchical(scope, file, parsed, usage, site)
+    }
+
+    /// A path of two names or more: its first name is searched where the
+    /// name is written and then upward through the instances that enclose
+    /// it (§23.8), or starts from `$root`; the names after it are read from
+    /// where the first one got to. The target instance of a `bind` directive
+    /// is read this way with one name as well (§23.11).
+    fn resolve_hierarchical(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+    ) -> Resolved {
+        let Some(first) = parsed.segments.first() else {
+            return Resolved::single(None, None);
+        };
         let text = parsed.text();
-        let head = match first.keyword {
-            Some("local") if parsed.links[0] == Link::Scope => {
-                Head::Lexical(Some(Cursor::Scope(scope, self.site(scope))))
+        // An instance select is read where the name is written, in each
+        // instance of its element that reads it (§23.6).
+        let sites = self.reference_sites(scope, &site).to_vec();
+        let read_in = ReadIn {
+            scope,
+            sites: &sites,
+            iterations: &[],
+        };
+        let mut head = match first.keyword {
+            Some("local") if parsed.links.first() == Some(&Link::Scope) => {
+                self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
             }
-            Some("this") if parsed.links[0] == Link::Member => {
+            Some("this") if parsed.links.first() == Some(&Link::Member) => {
                 Head::Lexical(self.class_context(scope, file, first, &text, false))
             }
-            Some("super") if parsed.links[0] == Link::Member => {
+            Some("super") if parsed.links.first() == Some(&Link::Member) => {
                 Head::Lexical(self.class_context(scope, file, first, &text, true))
             }
-            _ if first.system && first.text == "$unit" && parsed.links[0] == Link::Scope => {
+            _ if first.system
+                && first.text == "$unit"
+                && parsed.links.first() == Some(&Link::Scope) =>
+            {
                 Head::Lexical(Some(Cursor::Scope(self.unit, None)))
             }
             _ if first.system && first.text == "$root" => {
@@ -1763,111 +6304,411 @@ impl Builder {
                 );
                 return Resolved::single(None, None);
             }
-            _ if parsed.links[0] == Link::Scope => {
+            _ if parsed.links.first() == Some(&Link::Scope) => {
                 Head::Lexical(self.scope_link(scope, file, &text, first))
             }
-            _ => self.head(scope, file, &text, first),
+            _ => self.head(scope, file, &text, first, site),
+        };
+        // Even readers that reach the same declaration can supply different
+        // indices. Keep their results separate until the diagnostics are
+        // combined.
+        let indexed = parsed
+            .segments
+            .iter()
+            .any(|segment| !segment.selects.is_empty());
+        if indexed && sites.len() > 1 {
+            if let Head::Lexical(Some(cursor)) = &head {
+                head = Head::Downward(
+                    sites
+                        .iter()
+                        .map(|&site| (site, Some(cursor.clone())))
+                        .collect(),
+                );
+            }
+        }
+        let read = |this: &mut Self, cursor, text: &str, sites: &[InstanceId]| {
+            this.follow(
+                cursor,
+                parsed,
+                file,
+                text,
+                usage,
+                ReadIn { sites, ..read_in },
+            )
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => {
-                let (target, instance) = self.follow(cursor, parsed, file, &text, is_call);
-                Resolved::single(target, instance)
-            }
-            Head::Each(found) => self.follow_each(found, parsed, file, &text, is_call),
+            Head::Lexical(Some(cursor)) => read(self, cursor, &text, &sites),
+            Head::Each(found) => self.follow_each(found, &text, indexed, read),
+            Head::Downward(found) => self
+                .follow_each(found, &text, indexed, read)
+                .compact_sites(),
         }
     }
 
     /// The names after the first, read from where the first name got to.
+    /// `read_in` is where the name is written: an instance select is read
+    /// there, in each instance that reads the name.
     fn follow(
         &mut self,
         head: Cursor,
         parsed: &Path,
         file: FileId,
         text: &str,
-        is_call: bool,
-    ) -> (Option<Target>, Option<InstanceId>) {
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+    ) -> Resolved {
         let mut cursor = Some(head);
         let mut last_instance = None;
+        let mut through = None;
+        let mut array = None;
+        let mut iterations: Vec<Iteration> = Vec::new();
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some((range, problem)) = self.indexed(&current, previous, text) {
-                self.error(file, range, problem);
-                return (None, last_instance);
+            if through.is_none() {
+                through = self.through(&current, previous, segment, usage);
+            }
+            // The last interface instance, instance array or interface port
+            // the path reaches gives an actual its dimensions; a modport
+            // after it selects a view of that array.
+            array = self.array_at(&current, previous).or(array);
+            // An index is compared in the iterations the path selected
+            // before it.
+            let read = ReadIn {
+                iterations: &iterations,
+                ..read_in
+            };
+            let select = self.indexed(&current, previous, text);
+            if let Some(problem) = select
+                .as_ref()
+                .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
+            {
+                // An array port may take a modport of the remaining subarray (§25.3, §25.5).
+                if usage == PathUse::ArrayPort
+                    && index + 1 == parsed.segments.len()
+                    && parsed.links[index - 1] == Link::Member
+                    && matches!(problem, IndexProblem::Missing(_))
+                    && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
+                {
+                    match self.step_member(current.clone(), segment, file, text, false) {
+                        view @ Some(Cursor::Modport(..)) => {
+                            if let Some(problem) = self.outside(&current, previous, text, read) {
+                                let (range, message) = problem.diagnostic(previous);
+                                self.error(file, range, message);
+                                return Resolved::single(None, last_instance);
+                            }
+                            cursor = view;
+                            break;
+                        }
+                        None => return Resolved::single(None, last_instance),
+                        _ => {}
+                    }
+                }
+                let (range, message) = problem.diagnostic(previous);
+                self.error(file, range, message);
+                return Resolved::single(None, last_instance);
+            }
+            // Each index written selects an element (§23.6).
+            if select.is_none() {
+                if let Some(problem) = self.outside(&current, previous, text, read) {
+                    let (range, message) = problem.diagnostic(previous);
+                    self.error(file, range, message);
+                    return Resolved::single(None, last_instance);
+                }
             }
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
             }
+            if let Cursor::Scope(scope, instance) = &current {
+                if let [index] = previous.selects.as_slice() {
+                    if self.scopes[*scope].kind == ScopeKind::GenerateLoop {
+                        // The index names one iteration of the block (§27.4):
+                        // what the path reads after it is declared there.
+                        iterations.push(Iteration {
+                            scope: *scope,
+                            instance: *instance,
+                            index: index.clone(),
+                        });
+                    }
+                }
+            }
             let link = parsed.links[index - 1];
-            let call = is_call && index == parsed.segments.len() - 1;
+            let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             cursor = match link {
                 Link::Scope => self.step_scope(current, segment, file, text),
                 Link::Member => self.step_member(current, segment, file, text, call),
             };
         }
+        // The last name's own index selects an element too (§23.6).
+        if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
+            let read = ReadIn {
+                iterations: &iterations,
+                ..read_in
+            };
+            if let Some(problem) = self.outside_last(current, last, text, usage, read) {
+                let (range, message) = problem.diagnostic(last);
+                self.error(file, range, message);
+                return Resolved::single(None, last_instance);
+            }
+        }
         let target = cursor.as_ref().map(|cursor| match cursor {
-            Cursor::Symbol(symbol) => Target::Symbol(*symbol),
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => Target::Symbol(*symbol),
             Cursor::Member(symbol) => Target::Member(*symbol),
             Cursor::Scope(scope, _) => Target::Scope(*scope),
             Cursor::Instance(instance) => Target::Instance(*instance),
             Cursor::Interface { port, .. } => Target::Symbol(*port),
             Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
-            Cursor::Builtin => Target::Builtin,
+            Cursor::Builtin | Cursor::CoverageOption(..) => Target::Builtin,
         });
+        // The last name can be the array itself, as in `.p(a[0])`.
+        if let Some(found) = cursor
+            .as_ref()
+            .zip(parsed.segments.last())
+            .and_then(|(cursor, last)| self.array_at(cursor, last))
+        {
+            array = Some(found);
+        }
         let instance = match cursor {
             Some(Cursor::Instance(id)) => Some(id),
+            Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
             _ => last_instance,
         };
-        (target, instance)
+        Resolved {
+            target,
+            instance,
+            sites: Vec::new(),
+            through,
+            array,
+        }
     }
 
-    /// Reads the names after the first from what each instance found. The
-    /// instances that found the same thing are read together, once; a
-    /// diagnostic of some of the instances and not all names them.
+    /// The unpacked dimensions of what `cursor` denotes when it is an
+    /// interface instance, an instance array or an interface port, which
+    /// the actual of an interface port can be.
+    fn arrayed(&self, cursor: &Cursor) -> Option<usize> {
+        match cursor {
+            Cursor::Instance(id) => Some(
+                self.instances[*id]
+                    .symbol
+                    .map_or(0, |id| self.hierarchy_rank(id)),
+            ),
+            Cursor::Symbol(id) => matches!(
+                &self.symbols[*id].kind,
+                SymbolKind::Instance { gate: false, .. } | SymbolKind::InterfacePort { .. }
+            )
+            .then(|| self.hierarchy_rank(*id)),
+            Cursor::Interface { port, .. } => Some(self.hierarchy_rank(*port)),
+            _ => None,
+        }
+    }
+
+    /// The array the name `segment` denotes from `cursor`: its unpacked
+    /// dimensions, and how many of them the single indices written after
+    /// the name select. A range select keeps its dimension (§25.3).
+    fn array_at(&self, cursor: &Cursor, segment: &Segment) -> Option<Array> {
+        let rank = self.arrayed(cursor)?;
+        Some(Array {
+            rank,
+            selected: segment
+                .selects
+                .iter()
+                .filter(|select| !is_range(select))
+                .count(),
+            ranges: segment
+                .selects
+                .iter()
+                .filter(|select| is_range(select))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// What the name `previous` denotes that a hierarchical reference
+    /// resolves through to the name `next`: an arrayed instance or a
+    /// generate block, which the actual of an interface port shall not
+    /// (IEEE 1800 §25.3). A modport selects a view of an interface instance
+    /// array; the reference does not resolve through the array to reach it.
+    fn through(
+        &self,
+        cursor: &Cursor,
+        previous: &Segment,
+        next: &Segment,
+        usage: PathUse,
+    ) -> Option<Through> {
+        if !usage.records_through() {
+            return None;
+        }
+        let arrayed = match cursor {
+            Cursor::Instance(id) => self.instances[*id].array,
+            Cursor::Symbol(id) => {
+                matches!(self.symbols[*id].kind, SymbolKind::Instance { .. })
+                    && self.hierarchy_rank(*id) > 0
+            }
+            _ => false,
+        };
+        let what = if arrayed {
+            if self
+                .instance_element(cursor)
+                .is_some_and(|element| self.names_modport(element, next))
+            {
+                return None;
+            }
+            format!("the arrayed instance `{}`", previous.text)
+        } else {
+            match cursor {
+                Cursor::Scope(scope, _)
+                    if matches!(
+                        self.scopes[*scope].kind,
+                        ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+                    ) =>
+                {
+                    format!("the {}", self.describe_scope(*scope))
+                }
+                _ => return None,
+            }
+        };
+        Some(Through {
+            what,
+            at: previous.node.text_range(),
+        })
+    }
+
+    /// Whether the problem with the index of `previous` is reported where
+    /// the path is read. An actual of an interface port that resolves
+    /// through `cursor` is illegal whatever index is written (§25.3): the
+    /// path is read on to what it refers to, and the connection is refused
+    /// there. Reading a data member of an interface instance array still
+    /// requires an index.
+    fn index_reported(
+        &self,
+        cursor: &Cursor,
+        next: &Segment,
+        through: Option<&Through>,
+        problem: &IndexProblem,
+    ) -> bool {
+        if through.is_none() || !matches!(problem, IndexProblem::Missing(_)) {
+            return true;
+        }
+        let Some(interface) = self
+            .instance_element(cursor)
+            .filter(|&id| self.is_interface(id))
+        else {
+            return false;
+        };
+        // A data member needs an element of the array. For a path into the
+        // hierarchy or to a modport, keep the first forbidden hop (§25.3).
+        let members = &self.scopes[self.elements[interface].scope].symbols;
+        !matches!(
+            members.get(&next.text).map(|&id| &self.symbols[id].kind),
+            Some(
+                SymbolKind::Instance { .. }
+                    | SymbolKind::InterfacePort { .. }
+                    | SymbolKind::Scope
+                    | SymbolKind::ConditionalScope(_)
+                    | SymbolKind::Modport
+            )
+        )
+    }
+
+    /// The element the instance `cursor` denotes.
+    fn instance_element(&self, cursor: &Cursor) -> Option<ElementId> {
+        match cursor {
+            Cursor::Instance(id) => self.instances[*id].element,
+            Cursor::Symbol(id) => match self.symbols[*id].kind {
+                SymbolKind::Instance {
+                    target: Some(element),
+                    gate: false,
+                } => Some(element),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `segment` names a modport the interface `element` declares.
+    fn names_modport(&self, element: ElementId, segment: &Segment) -> bool {
+        self.is_interface(element)
+            && matches!(
+                self.scopes[self.elements[element].scope].symbols.get(&segment.text),
+                Some(&symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Modport)
+            )
+    }
+
+    /// Reads the path from what each instance found. Readers with the same
+    /// cursor can share a result when they supply no indices. A diagnostic
+    /// shared by only some of the readers names those instances.
     fn follow_each(
         &mut self,
         found: Vec<(InstanceId, Option<Cursor>)>,
-        parsed: &Path,
-        file: FileId,
         text: &str,
-        is_call: bool,
+        indexed: bool,
+        resolve: impl Fn(&mut Self, Cursor, &str, &[InstanceId]) -> Resolved,
     ) -> Resolved {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
-        for (index, (_, cursor)) in found.iter().enumerate() {
-            match groups.iter_mut().find(|(first, _)| first == cursor) {
-                Some((_, indices)) => indices.push(index),
-                None => groups.push((cursor.clone(), vec![index])),
-            }
+        let mut by_cursor = HashMap::new();
+        for (index, (site, cursor)) in found.iter().enumerate() {
+            let own = indexed.then_some(*site);
+            let group = by_cursor.entry((cursor.clone(), own)).or_insert_with(|| {
+                groups.push((cursor.clone(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[*group].1.push(index);
         }
         // Each group is read on its own, and its diagnostics held back: groups
         // that fail the same way report once, naming the instances of all of
         // them (§23.8).
         let mut read = vec![None; total];
-        let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
+        let mut through = None;
+        let mut array = None;
+        let mut failures: Vec<Failure> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
                 continue;
             };
+            // The instances this group reads the name in.
+            let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
             let before = self.diagnostics.len();
-            let resolved = self.follow(cursor.clone(), parsed, file, text, is_call);
+            let Resolved {
+                target,
+                instance,
+                through: found,
+                array: found_array,
+                ..
+            } = resolve(self, cursor.clone(), text, &sites);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
-                read[index] = Some(resolved);
+                read[index] = Some((target, instance));
             }
+            through = through.or(found);
+            array = array.or(found_array);
             if reported.is_empty() {
                 continue;
             }
-            match failures.iter_mut().find(|(first, _, _)| *first == reported) {
-                Some((_, _, covered)) => covered.extend(indices),
-                None => failures.push((reported, cursor, indices)),
+            match failures
+                .iter_mut()
+                .find(|failure| failure.reported == reported)
+            {
+                Some(failure) => failure.covered.extend(indices),
+                None => failures.push(Failure {
+                    reported,
+                    cursor,
+                    covered: indices,
+                    sites,
+                }),
             }
         }
-        for (reported, cursor, mut covered) in failures {
+        for Failure {
+            reported,
+            cursor,
+            mut covered,
+            sites,
+        } in failures
+        {
             if covered.len() == total {
                 self.diagnostics.extend(reported);
                 continue;
@@ -1875,7 +6716,7 @@ impl Builder {
             covered.sort_unstable();
             let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
-            self.follow(cursor, parsed, file, &named, is_call);
+            resolve(self, cursor, &named, &sites);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
@@ -1894,6 +6735,8 @@ impl Builder {
             target,
             instance,
             sites,
+            through,
+            array,
         }
     }
 
@@ -1949,18 +6792,21 @@ impl Builder {
         self.sites(scope).first().copied()
     }
 
-    /// Instances in which this lexical scope is active, in instance-tree order.
+    /// Instances in which this lexical scope is active, in instance-tree
+    /// order. While the instantiation of a directive that names target
+    /// instances is read, the scopes of the element those instances
+    /// instantiate are active in those instances alone (§23.11).
     fn sites(&self, scope: ScopeId) -> &[InstanceId] {
+        if let Some((element, instances)) = &self.bind_sites {
+            if self.element_of(scope) == Some(*element) {
+                return instances;
+            }
+        }
         self.sites_of.get(scope).map_or(&[], Vec::as_slice)
     }
 
     /// The diagnostic for an invalid or missing index before descending.
-    fn indexed(
-        &self,
-        cursor: &Cursor,
-        previous: &Segment,
-        text: &str,
-    ) -> Option<(super::TextRange, String)> {
+    fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<IndexProblem> {
         let name = &previous.text;
         let selects = &previous.selects;
         let (kind, rank) = match cursor {
@@ -1974,57 +6820,395 @@ impl Builder {
                 ("loop generate block", 1)
             }
             Cursor::Scope(_, _) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("`{name}` is not a loop generate block and cannot be indexed ({text})"),
                 ))
             }
             Cursor::Interface { port, .. } => ("interface port array", self.hierarchy_rank(*port)),
+            Cursor::Modport(..) => ("modport", 0),
             Cursor::Symbol(id) if matches!(self.symbols[*id].kind, SymbolKind::Instance { .. }) => {
                 ("instance array", self.hierarchy_rank(*id))
             }
             Cursor::Package(_) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("a package cannot be indexed ({text})"),
                 ))
             }
             _ => return None,
         };
-        if selects.len() != rank {
-            let message = if rank == 0 {
-                format!("`{name}` is not an array and cannot be indexed ({text})")
-            } else if rank == 1 && selects.is_empty() {
-                format!("{kind} `{name}` requires an index ({text})")
-            } else {
-                let unit = if rank == 1 { "index" } else { "indices" };
-                format!(
-                    "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
-                    selects.len()
-                )
-            };
-            return Some((
-                selects.get(rank).unwrap_or(&previous.node).text_range(),
-                message,
-            ));
+        if selects.len() <= rank {
+            if let Some(range) = selects.iter().find(|select| is_range(select)) {
+                return Some(IndexProblem::Range(
+                    range.text_range(),
+                    format!("a range select cannot select one element of {kind} `{name}` ({text})"),
+                ));
+            }
+            if selects.len() == rank {
+                return None;
+            }
         }
-        let range = selects.iter().find(|select| {
-            select
-                .children_with_tokens()
-                .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
-        })?;
-        Some((
-            range.text_range(),
-            format!("a range select cannot select one element of {kind} `{name}` ({text})"),
-        ))
+        let message = if rank == 0 {
+            format!("`{name}` is not an array and cannot be indexed ({text})")
+        } else if rank == 1 && selects.is_empty() {
+            format!("{kind} `{name}` requires an index ({text})")
+        } else {
+            let unit = if rank == 1 { "index" } else { "indices" };
+            format!(
+                "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
+                selects.len()
+            )
+        };
+        Some(match selects.get(rank) {
+            Some(extra) => IndexProblem::Excess(extra.text_range(), message),
+            None => IndexProblem::Missing(message),
+        })
     }
 
-    fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
-        let decl = &self.symbols[symbol].node;
-        // Instantiations and interface-typed declarators use different syntax nodes.
-        decl.children()
+    /// At the end of an array-port actual, a single index can select a
+    /// subarray and a range can keep its dimension (§25.3).
+    fn outside_last(
+        &self,
+        cursor: &Cursor,
+        last: &Segment,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+    ) -> Option<IndexProblem> {
+        if last.selects.is_empty() {
+            return None;
+        }
+        match self.indexed(cursor, last, text) {
+            None => {}
+            Some(IndexProblem::Missing(_) | IndexProblem::Range(..))
+                if usage == PathUse::ArrayPort => {}
+            Some(_) => return None,
+        }
+        self.outside(cursor, last, text, read_in)
+    }
+
+    /// The instance select of the name `previous`, when one of its indices
+    /// selects no element of what `cursor` denotes: an index of an instance
+    /// array or of an array of interface ports that is not one of the legal
+    /// index values of the dimension it selects, or of a loop generate block
+    /// that is not a value its genvar assumed (IEEE 1800 §23.6, §27.4). An
+    /// index is a constant expression a hierarchical name reads where it is
+    /// written, so it is compared in each instance that reads the name and,
+    /// within a generate loop, in each iteration; the first index that
+    /// selects nothing is reported, once in each instance. `None` when every
+    /// index selects an element, when the name has no index, and when the
+    /// elaboration plan gives no value to an index or to the extent of what
+    /// it selects. What the array declares is read in the iteration of each
+    /// loop generate block an earlier index of the path selected
+    /// ([`Self::in_iterations`]), and without one, where the name is
+    /// written.
+    fn outside(
+        &self,
+        cursor: &Cursor,
+        previous: &Segment,
+        text: &str,
+        read_in: ReadIn<'_>,
+    ) -> Option<IndexProblem> {
+        // A name without an index selects all of what it names.
+        if previous.selects.is_empty() {
+            return None;
+        }
+        let plan = self.plan.as_ref()?;
+        let (what, selected) = match cursor {
+            // An instance array, declared in the instance above it.
+            Cursor::Instance(id) => {
+                let symbol = self.instances[*id].symbol?;
+                (
+                    "instance array",
+                    Selected::Array {
+                        declared: (self.instances[*id].parent?, self.symbols[symbol].scope),
+                        dimensions: self.dimensions_of(symbol),
+                    },
+                )
+            }
+            // An array of interface ports, declared in the element of the
+            // instance it is read in.
+            Cursor::Interface { port, site, .. } => (
+                "interface port array",
+                Selected::Port {
+                    port: *port,
+                    instance: *site,
+                },
+            ),
+            Cursor::Scope(scope, instance)
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop =>
+            {
+                (
+                    "loop generate block",
+                    Selected::Loop {
+                        construct: *self.generate_sources.get(scope)?,
+                        enclosing: self.scopes[*scope].parent?,
+                        instance: *instance,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        for &site in read_in.sites {
+            let declared = self.declared_in(plan, &selected, site);
+            let mut failure = None;
+            for reference in self.plan_scopes_in(plan, site, read_in.scope) {
+                let declared = self.in_iterations(plan, &declared, site, reference, read_in);
+                let legal = self.legal_values(
+                    plan,
+                    &selected,
+                    &declared,
+                    reference,
+                    !read_in.iterations.is_empty(),
+                );
+                for (values, select) in legal.iter().zip(&previous.selects) {
+                    let Some(values) = values.as_ref().filter(|_| !is_range(select)) else {
+                        continue;
+                    };
+                    let Some(index) = ast::exprs(select).next() else {
+                        continue;
+                    };
+                    // A name the index reads that a named block or a
+                    // subprogram declares is no name of the plan.
+                    if self.declared_locally(read_in.scope, &index) {
+                        continue;
+                    }
+                    let Some(value) = plan.constant(reference, &index) else {
+                        continue;
+                    };
+                    if values.contains(value) {
+                        continue;
+                    }
+                    // A name inside a generate block is read once per
+                    // iteration; the iteration whose index selects nothing
+                    // is named.
+                    let block = matches!(
+                        plan.scopes[reference].kind,
+                        crate::elab::plan::ScopeKind::Generate { .. }
+                    )
+                    .then(|| format!(" in the generate block `{}`", plan.path(reference)))
+                    .unwrap_or_default();
+                    failure = Some(IndexProblem::Outside(
+                        select.text_range(),
+                        format!(
+                            "index {value} of {what} `{}` is out of range: {} ({text}{block})",
+                            previous.text,
+                            values.describe()
+                        ),
+                    ));
+                    break;
+                }
+                if failure.is_some() {
+                    break;
+                }
+            }
+            if let Some(failure) = failure {
+                return Some(failure);
+            }
+        }
+        None
+    }
+
+    /// Whether the expression `index` reads a name that a block or a
+    /// subprogram around `scope` declares: the plan has no scope for it, so
+    /// the value it would give is that of an outer name.
+    fn declared_locally(&self, scope: ScopeId, index: &SyntaxNode) -> bool {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if !matches!(
+                self.scopes[id].kind,
+                ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
+            ) {
+                break;
+            }
+            if index
+                .descendant_tokens()
+                .any(|token| self.scopes[id].symbols.contains_key(token.text()))
+            {
+                return true;
+            }
+            current = self.scopes[id].parent;
+        }
+        false
+    }
+
+    /// The plan scopes that elaborate the declaration in the instance the
+    /// path reached. A lexical loop name without a bound instance uses the
+    /// reading instance `site`, as an interface port does, which is declared
+    /// in the element of each instance that reads it. There is one scope per
+    /// iteration when an enclosing generate loop repeats the declaration.
+    fn declared_in(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        selected: &Selected,
+        site: InstanceId,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        let (instance, scope) = match selected {
+            Selected::Array {
+                declared: (instance, scope),
+                ..
+            } => (*instance, *scope),
+            Selected::Port { port, instance } => {
+                (instance.unwrap_or(site), self.symbols[*port].scope)
+            }
+            Selected::Loop {
+                enclosing,
+                instance,
+                ..
+            } => (instance.unwrap_or(site), *enclosing),
+        };
+        self.plan_scopes_in(plan, instance, scope)
+    }
+
+    /// The scopes among `declared` that elaborate a declaration in the
+    /// iteration of each loop generate block an earlier index of the path
+    /// selected, as the scope `reference` of the plan reads those indices
+    /// (IEEE 1800 §23.6, §27.4): the iteration is the block whose genvar
+    /// took the value of the index, below the iteration selected before it
+    /// and in the instance the path reached its loop in. Every scope when
+    /// the path selected none, and when the plan gives an index no value it
+    /// can read or no iteration takes it; `legal_values` then needs the
+    /// scopes to agree.
+    fn in_iterations(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        declared: &[crate::elab::plan::ScopeId],
+        site: InstanceId,
+        reference: crate::elab::plan::ScopeId,
+        read_in: ReadIn<'_>,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        // The plan scope of the iteration the path has selected so far.
+        let mut reached = None;
+        for iteration in read_in.iterations {
+            // A name the index reads that a named block or a subprogram
+            // declares is no name of the plan, as in `outside`.
+            let Some(index) = ast::exprs(&iteration.index).next() else {
+                return declared.to_vec();
+            };
+            if self.declared_locally(read_in.scope, &index) {
+                return declared.to_vec();
+            }
+            let Some(value) = plan.constant(reference, &index) else {
+                return declared.to_vec();
+            };
+            let mut blocks =
+                self.plan_scopes_in(plan, iteration.instance.unwrap_or(site), iteration.scope);
+            if let Some(reached) = reached {
+                blocks.retain(|&block| within(plan, block, reached));
+            }
+            let Some(&block) = blocks
+                .iter()
+                .find(|&&block| plan.scopes[block].index() == Some(value))
+            else {
+                return declared.to_vec();
+            };
+            reached = Some(block);
+        }
+        let Some(reached) = reached else {
+            return declared.to_vec();
+        };
+        let narrowed: Vec<_> = declared
+            .iter()
+            .copied()
+            .filter(|&scope| within(plan, scope, reached))
+            .collect();
+        match narrowed.is_empty() {
+            true => declared.to_vec(),
+            false => narrowed,
+        }
+    }
+
+    /// The legal index values of what `selected` is, for a hierarchical name
+    /// written in the scope `reference` of the plan, among the scopes
+    /// `declared` that elaborate its declaration: one per dimension of an
+    /// instance array or of an array of interface ports, or the values the
+    /// genvar of a loop generate block assumed. An array dimension has no
+    /// values when its bounds are unavailable or differ across the scopes
+    /// reached by the name. A loop has no result when the plan cannot run
+    /// it or the scopes disagree on the values its genvar assumed.
+    fn legal_values(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        selected: &Selected,
+        declared: &[crate::elab::plan::ScopeId],
+        reference: crate::elab::plan::ScopeId,
+        pinned: bool,
+    ) -> Vec<Option<Values>> {
+        // The scopes that enclose the one the name is written in give the
+        // values there. When none does, the name is written outside what it
+        // selects, which must be the same in every scope.
+        let inner: Vec<_> = declared
+            .iter()
+            .copied()
+            .filter(|&scope| within(plan, reference, scope))
+            .collect();
+        let scopes = if inner.is_empty() || pinned {
+            declared
+        } else {
+            inner.as_slice()
+        };
+        let Some((&first, rest)) = scopes.split_first() else {
+            return Vec::new();
+        };
+        // The legal index values of each dimension of an array, as every one
+        // of the scopes reads its constant expressions.
+        let array = |dimensions: &[SyntaxNode]| {
+            dimensions
+                .iter()
+                .map(|dimension| {
+                    let (low, high) = dimension_range(plan, first, dimension)?;
+                    rest.iter()
+                        .all(|&scope| dimension_range(plan, scope, dimension) == Some((low, high)))
+                        .then_some(Values::Between(low, high))
+                })
+                .collect()
+        };
+        match selected {
+            Selected::Array { dimensions, .. } => array(dimensions),
+            Selected::Port { port, .. } => array(&self.dimensions_of(*port)),
+            Selected::Loop { construct, .. } => {
+                let mut first: Option<Vec<i128>> = None;
+                for &scope in scopes {
+                    // A loop the plan could not run leaves the index values open.
+                    if plan.scopes[scope]
+                        .incomplete_generates
+                        .iter()
+                        .any(|range| construct.start <= range.start && range.end <= construct.end)
+                    {
+                        return Vec::new();
+                    }
+                    let mut indices: Vec<i128> = nested_blocks(plan, &[scope], *construct)
+                        .iter()
+                        .filter_map(|&block| plan.scopes[block].index())
+                        .collect();
+                    indices.sort_unstable();
+                    match &first {
+                        None => first = Some(indices),
+                        // Another set of index values in another scope.
+                        Some(set) if *set != indices => return Vec::new(),
+                        _ => {}
+                    }
+                }
+                first.map_or_else(Vec::new, |values| vec![Some(Values::Assumed(values))])
+            }
+        }
+    }
+
+    /// The unpacked dimensions a declaration writes, in order: those of an
+    /// instance array, of an array of interface ports or of an array
+    /// variable. Instantiations and interface-typed declarators use different
+    /// syntax nodes.
+    pub(super) fn dimensions_of(&self, symbol: SymbolId) -> Vec<SyntaxNode> {
+        self.symbols[symbol]
+            .node
+            .children()
             .filter(|child| matches!(child.kind(), DIMENSION | UNPACKED_DIMENSION))
-            .count()
+            .collect()
+    }
+
+    pub(super) fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
+        self.dimensions_of(symbol).len()
     }
 
     fn describe_scope(&self, scope: ScopeId) -> String {
@@ -2039,11 +7223,47 @@ impl Builder {
     /// then upward through the enclosing instances (§23.8). A generic
     /// interface port is read in each instance of the element the name is
     /// written in, through the connection of the port there (§25.3.3).
-    fn head(&mut self, scope: ScopeId, file: FileId, text: &str, first: &Segment) -> Head {
+    fn head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+        site: Option<InstanceId>,
+    ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
+        if let Ok(symbol) = found {
+            self.check_outer_instance_property(scope, file, &first.node, symbol, &first.text);
+        }
         match found {
+            Ok(symbol) if self.bound.contains_key(&symbol) => {
+                let used = self.used(file, &first.node);
+                let mut found = Vec::new();
+                let mut missing = Vec::new();
+                for &reader in self.reference_sites(scope, &site) {
+                    let cursor = self
+                        .cursor_of(symbol, Some(reader))
+                        .or_else(|| self.search_upward(reader, &first.text, used));
+                    if cursor.is_none() {
+                        missing.push(reader);
+                    }
+                    found.push((reader, cursor));
+                }
+                if !missing.is_empty() {
+                    self.error(
+                        file,
+                        first.node.text_range(),
+                        format!(
+                            "`{}` is not declared {} ({text})",
+                            first.text,
+                            self.among(&missing)
+                        ),
+                    );
+                }
+                Head::Downward(found)
+            }
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
-                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound))
+                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))
             }
             Ok(symbol)
                 if matches!(
@@ -2051,21 +7271,28 @@ impl Builder {
                     SymbolKind::InterfacePort { generic: true, .. }
                 ) =>
             {
-                Head::Each(self.generic_port(scope, file, text, first, symbol))
+                Head::Each(self.generic_port(scope, file, text, first, symbol, site))
             }
-            Ok(symbol) => {
-                if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
-                    if let Some(branch) =
-                        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
-                            .find(|id| branches.contains(id))
-                    {
-                        return Head::Lexical(Some(Cursor::Scope(branch, self.site(scope))));
+            Ok(symbol) => match &self.symbols[symbol].kind {
+                SymbolKind::Instance { .. }
+                | SymbolKind::Scope
+                | SymbolKind::InterfacePort { .. } => {
+                    self.downward(scope, site, |site| self.cursor_of(symbol, site))
+                }
+                SymbolKind::ConditionalScope(branches) => {
+                    let branch = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                        .find(|id| branches.contains(id));
+                    match branch {
+                        Some(branch) => {
+                            self.downward(scope, site, |site| Some(Cursor::Scope(branch, site)))
+                        }
+                        None => Head::Lexical(self.cursor_of(symbol, None)),
                     }
                 }
-                Head::Lexical(self.cursor_of(symbol, self.site(scope)))
-            }
+                _ => Head::Lexical(self.cursor_of(symbol, None)),
+            },
             Err(miss @ (Miss::NotFound | Miss::DeclaredLater(_))) => {
-                Head::Each(self.upward(scope, file, text, first, &miss))
+                Head::Each(self.upward(scope, file, text, first, &miss, site))
             }
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
@@ -2074,14 +7301,45 @@ impl Builder {
         }
     }
 
-    /// The instances in which a name written in `scope` is read: each
-    /// instance of the element the scope belongs to, an instance of an
-    /// inactive generate branch excluded. A name written outside every
-    /// instantiated element is read once, from `$root`.
-    fn reference_sites(&self, scope: ScopeId) -> &[InstanceId] {
+    /// A local instance or scope can lead to a differently connected port
+    /// in each instance of the enclosing element (§25.3).
+    fn downward(
+        &self,
+        scope: ScopeId,
+        site: Option<InstanceId>,
+        cursor: impl Fn(Option<InstanceId>) -> Option<Cursor>,
+    ) -> Head {
+        let sites = self.sites(scope);
+        if site.is_none() && sites.len() > 1 {
+            return Head::Downward(sites.iter().map(|&id| (id, cursor(Some(id)))).collect());
+        }
+        Head::Lexical(cursor(site.or_else(|| self.site(scope))))
+    }
+
+    /// A connection is read in its enclosing instance. Other names are
+    /// read in each active instance of the scope's element, or once from
+    /// `$root` when written outside an instantiated element.
+    fn reference_sites<'a>(
+        &'a self,
+        scope: ScopeId,
+        site: &'a Option<InstanceId>,
+    ) -> &'a [InstanceId] {
+        if site.is_some() {
+            return site.as_slice();
+        }
         match self.element_of(scope) {
             Some(element)
                 if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
+            {
+                self.sites(scope)
+            }
+            // A checker's names are resolved from the scope it is declared
+            // in (§17.2): an upward name is searched from each instance of
+            // the element that declares it.
+            Some(element)
+                if !self.sites_of.is_empty()
+                    && self.elements[element].kind == ElementKind::Checker
+                    && !self.sites(scope).is_empty() =>
             {
                 self.sites(scope)
             }
@@ -2094,8 +7352,8 @@ impl Builder {
     /// 1800 §25.3.3). As with an upward search, an element instantiated more
     /// than once resolves the port in each of its instances, so one member
     /// may be declared by the interface of some connections and not of
-    /// others. A port that no named connection gives an interface is
-    /// reported where its member is read, in each instance that reads it.
+    /// others. A port nothing is connected to is reported where its member
+    /// is read, in each instance that reads it.
     fn generic_port(
         &mut self,
         scope: ScopeId,
@@ -2103,27 +7361,26 @@ impl Builder {
         text: &str,
         first: &Segment,
         port: SymbolId,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         if self.sites_of.is_empty() {
             return Vec::new();
         }
-        let sites = self.reference_sites(scope).to_vec();
+        let sites = self.reference_sites(scope, &site).to_vec();
         let mut found = Vec::with_capacity(sites.len());
         let mut open = Vec::new();
         for site in sites {
             let cursor = match self.connection(port, site) {
-                Connection::Interface(interface, modport) => Some(Cursor::Interface {
+                Connection::Interface(binding) => Some(Cursor::Interface {
                     port,
-                    interface: Some(interface),
-                    modport,
                     site: None,
+                    binding: Some(binding),
                 }),
                 Connection::Open {
                     port: origin,
                     site: at,
-                    positioned,
                 } => {
-                    open.push((site, origin, at, positioned));
+                    open.push((site, origin, at));
                     None
                 }
                 _ => None,
@@ -2135,10 +7392,9 @@ impl Builder {
     }
 
     /// The diagnostics for a generic interface port `port` whose member is
-    /// read where no named connection gives it an interface. `open` holds
-    /// each instance that reads it, with the port no connection gives an
-    /// interface, the instance of it, and whether that port is connected by
-    /// position: the port is this port itself, or a port of an enclosing
+    /// read where nothing is connected to it. `open` holds each instance
+    /// that reads it, with the port nothing is connected to and the instance
+    /// of it: the port is this port itself, or a port of an enclosing
     /// instance it is connected on to. No instance is named when all
     /// `total` of them read so; the ones that do are named otherwise.
     fn unconnected(
@@ -2147,57 +7403,42 @@ impl Builder {
         node: &SyntaxNode,
         text: &str,
         port: SymbolId,
-        open: &[(InstanceId, SymbolId, InstanceId, bool)],
+        open: &[(InstanceId, SymbolId, InstanceId)],
         total: usize,
     ) {
         let name = self.symbols[port].name.clone();
-        for positioned in [false, true] {
-            let direct: Vec<InstanceId> = open
-                .iter()
-                .filter(|(_, origin, _, by_position)| *origin == port && *by_position == positioned)
-                .map(|(site, _, _, _)| *site)
-                .collect();
-            if direct.is_empty() {
-                continue;
-            }
+        let direct: Vec<InstanceId> = open
+            .iter()
+            .filter(|(_, origin, _)| *origin == port)
+            .map(|(site, _, _)| *site)
+            .collect();
+        if !direct.is_empty() {
             let named = self.named_unless_all(&direct, total);
-            let unconnected = if positioned {
-                "the interface of a port connected by position is not resolved yet"
-            } else {
-                "no named connection gives it an interface"
-            };
             self.error(
                 file,
                 node.text_range(),
-                format!("`{name}` is a generic interface port, and {unconnected}{named} ({text})"),
+                format!("`{name}` is a generic interface port, and nothing is connected to it{named} ({text})"),
             );
         }
-        let mut passed_on: Vec<(SymbolId, InstanceId, bool, Vec<InstanceId>)> = Vec::new();
-        for &(site, origin, at, positioned) in open.iter().filter(|(_, origin, ..)| *origin != port)
-        {
+        let mut passed_on: Vec<(SymbolId, InstanceId, Vec<InstanceId>)> = Vec::new();
+        for &(site, origin, at) in open.iter().filter(|(_, origin, _)| *origin != port) {
             match passed_on
                 .iter_mut()
-                .find(|(first, instance, by_position, _)| {
-                    *first == origin && *instance == at && *by_position == positioned
-                }) {
-                Some((_, _, _, sites)) => sites.push(site),
-                None => passed_on.push((origin, at, positioned, vec![site])),
+                .find(|(first, instance, _)| *first == origin && *instance == at)
+            {
+                Some((_, _, sites)) => sites.push(site),
+                None => passed_on.push((origin, at, vec![site])),
             }
         }
-        for (origin, at, positioned, sites) in passed_on {
+        for (origin, at, sites) in passed_on {
             let named = self.named_unless_all(&sites, total);
             let origin = self.symbols[origin].name.clone();
             let at = self.hierarchical_path(at);
-            let unconnected = if positioned {
-                "whose connection by position is not resolved yet"
-            } else {
-                "which has nothing connected to it"
-            };
             self.error(
                 file,
                 node.text_range(),
                 format!(
-                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, {unconnected}{named} ({text})"
+                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, which has nothing connected to it{named} ({text})"
                 ),
             );
         }
@@ -2218,84 +7459,121 @@ impl Builder {
     /// modport of one, or an interface port of the instantiating element. A
     /// named connection gives its expression; `.name` and `.*` read the name
     /// of the port where the instantiation is written (§23.3.2.3,
-    /// §23.3.2.4), which no generic interface port takes (§25.3.3). The
-    /// names of the expression are read silently: its own reference says
-    /// what does not resolve.
+    /// §23.3.2.4), which no generic interface port takes (§25.3.3). An
+    /// ordered connection gives the expression at the position of the port
+    /// in the header (§23.3.2.1), and a blank one leaves the port
+    /// unconnected. The names of the expression are read silently: its own
+    /// reference says what does not resolve.
     fn connection(&mut self, port: SymbolId, site: InstanceId) -> Connection {
-        let name = self.symbols[port].name.clone();
+        let backing = self.backing_port(port);
         // A top-level instance has no instantiation that connects it.
         let Some(declaration) = self.instances[site].symbol else {
             return Connection::Open {
-                port,
+                port: backing,
                 site,
-                positioned: false,
             };
         };
+        // An ordered connection reaches the port at its position in the header.
+        let slot = self.port_slots.get(&port);
+        let position = slot.map(|slot| slot.position);
+        let formal = slot.map_or(port, |slot| slot.formal);
+        let name = self.symbols[formal].name.clone();
         let mut wildcard = None;
         let mut named = None;
-        // An ordered connection may be the port's; none is matched to a port.
-        let mut ordered = false;
+        let mut ordered = None;
         if let Some(connections) = ast::Instance::cast(self.symbols[declaration].node.clone())
             .and_then(|i| i.connections())
         {
-            for connection in connections.connections() {
-                let node = connection.syntax();
+            for (index, connection) in connections.connections().enumerate() {
                 if connection.is_wildcard() {
-                    wildcard = Some(node.clone());
-                } else if connection.is_named()
-                    && node
-                        .child_node(NAME)
-                        .and_then(|name| path::identifier(&name))
-                        .as_deref()
-                        == Some(name.as_str())
-                {
-                    named = Some(node.clone());
-                    break;
-                } else if !connection.is_named() && !connection.is_empty() {
-                    ordered = true;
+                    wildcard = Some(connection);
+                } else if connection.is_named() {
+                    let formal = connection.syntax().child_node(NAME);
+                    if formal.as_ref().and_then(path::identifier).as_deref() == Some(name.as_str())
+                    {
+                        named = Some(connection);
+                        break;
+                    }
+                } else if Some(index) == position {
+                    ordered = Some(connection);
                 }
             }
         }
         let open = Connection::Open {
-            port,
+            port: backing,
             site,
-            positioned: ordered,
         };
+        let Some(connection) = named.or(ordered).or(wildcard) else {
+            return open;
+        };
+        let key = (backing, site);
+        if let Some(start) = self
+            .resolving_connections
+            .iter()
+            .position(|entry| entry.key == key)
+        {
+            // Choose the same actual whichever port started the search.
+            let origin = self.resolving_connections[start..]
+                .iter_mut()
+                .min_by_key(|entry| entry.key)
+                .unwrap();
+            origin.circular = true;
+            return Connection::Unresolved;
+        }
+        self.resolving_connections.push(ActiveConnection {
+            key,
+            circular: false,
+        });
         let file = self.symbols[declaration].file;
         let scope = self.instances[site].scope;
-        let Some(connection) = named else {
-            return match wildcard {
-                Some(connection) => self.implicit(port, site, scope, &connection),
-                None => open,
-            };
+        let expr = connection.expr();
+        let binding = if connection.is_named() && connection.syntax().child_node(ARG_LIST).is_none()
+        {
+            self.implicit(backing, &name, site, scope, connection.syntax())
+        } else if let Some(expr) = &expr {
+            self.expression(backing, site, scope, file, expr)
+        } else {
+            open
         };
-        // `.p` reads the name of the port.
-        let Some(args) = connection.child_node(ARG_LIST) else {
-            return self.implicit(port, site, scope, &connection);
-        };
-        // `.p()` is open.
-        let Some(arg) = args.child_node(ARG) else {
-            return Connection::Open {
-                port,
-                site,
-                positioned: false,
-            };
-        };
-        let Some(expr) = arg
-            .child_node(EXPR)
-            .and_then(|expr| expr.child_node(PATH_EXPR))
-        else {
-            return self.other(
-                arg.text(),
-                arg.text_range(),
-                "not an interface instance, a modport or an interface port".to_owned(),
-            );
-        };
-        self.actual(port, site, scope, file, &expr)
+        if self.resolving_connections.pop().unwrap().circular {
+            let at = expr
+                .as_ref()
+                .and_then(ast::Expr::node)
+                .unwrap_or(connection.syntax());
+            return Connection::Wrong(Problem {
+                written: at.text().to_owned(),
+                at: at.text_range(),
+                kind: ProblemKind::Circular,
+            });
+        }
+        binding
+    }
+
+    /// The interface the expression gives the port, read where the
+    /// instantiation is written. Parentheses preserve what the expression
+    /// denotes for the interface connection (IEEE 1800 §25.3).
+    fn expression(
+        &mut self,
+        port: SymbolId,
+        site: InstanceId,
+        scope: ScopeId,
+        file: FileId,
+        expr: &ast::Expr,
+    ) -> Connection {
+        if let Some(path) = connection_path(expr) {
+            return self.actual(port, site, scope, file, &path);
+        }
+        self.other(
+            expr.text(),
+            expr.text_range(),
+            "not an interface instance, a modport or an interface port".to_owned(),
+        )
     }
 
     /// `.p(expr)`: the interface the expression names, read where the
-    /// instantiation is written.
+    /// instantiation is written. A hierarchical reference that resolves
+    /// through an arrayed instance or a generate block is refused (IEEE
+    /// 1800 §25.3).
     fn actual(
         &mut self,
         port: SymbolId,
@@ -2305,14 +7583,21 @@ impl Builder {
         expr: &SyntaxNode,
     ) -> Connection {
         let parsed = path::parse(expr);
-        // The names of the expression are for its own reference to report.
+        // Read the actual in the instance where this instantiation occurs.
+        // Its own reference reports any name-resolution diagnostics.
+        let enclosing = self.instances[site].parent;
         let before = self.diagnostics.len();
-        let Resolved { target, .. } = self.resolve_path(scope, file, expr, &parsed, false);
+        let usage = if self.hierarchy_rank(port) > 0 {
+            PathUse::ArrayPort
+        } else {
+            PathUse::InterfaceActual
+        };
+        let resolved = self.resolve_path(scope, file, expr, &parsed, usage, enclosing);
         self.diagnostics.truncate(before);
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
         };
-        self.classify(port, site, target, last, &parsed.text())
+        self.classify(port, last, &parsed.text(), resolved, site, scope)
     }
 
     /// `.p` or `.*`: the name of the port, read where the instantiation is
@@ -2321,6 +7606,7 @@ impl Builder {
     fn implicit(
         &mut self,
         port: SymbolId,
+        name: &str,
         site: InstanceId,
         scope: ScopeId,
         connection: &SyntaxNode,
@@ -2335,110 +7621,128 @@ impl Builder {
                 kind: ProblemKind::Implicit,
             });
         }
-        let name = self.symbols[port].name.clone();
-        let Ok(symbol) = self.lookup(scope, &name, None) else {
+        let Ok(symbol) = self.lookup(scope, name, None) else {
             return Connection::Unresolved;
         };
         let last = Segment {
-            text: name.clone(),
+            text: name.to_owned(),
             node: connection.clone(),
             system: false,
             keyword: None,
             selects: Vec::new(),
         };
-        self.classify(port, site, Some(Target::Symbol(symbol)), &last, &name)
+        let mut resolved =
+            Resolved::single(Some(Target::Symbol(symbol)), self.instances[site].parent);
+        resolved.array = self.array_at(&Cursor::Symbol(symbol), &last);
+        self.classify(port, &last, name, resolved, site, scope)
     }
 
     /// Whether what the expression connected to `port` gives the port an
-    /// interface: `target` is what the expression resolved to, `last` its
-    /// last name and `written` its text.
+    /// interface: `resolved` is what the expression's path resolved to, with
+    /// the arrayed instance or the generate block it resolves through and
+    /// the interface array it denotes, `last` its last name and `written`
+    /// its text (§25.3). The port is a port of the instance `site`, and the
+    /// connection is written in the scope `scope` of the instance above it.
     fn classify(
         &mut self,
         port: SymbolId,
-        site: InstanceId,
-        target: Option<Target>,
         last: &Segment,
         written: &str,
+        resolved: Resolved,
+        site: InstanceId,
+        scope: ScopeId,
     ) -> Connection {
-        let at = last.node.text_range();
+        let Resolved {
+            target,
+            instance: owner,
+            through,
+            array,
+            ..
+        } = resolved;
+        let at = At {
+            read_in: owner,
+            site,
+            scope,
+        };
+        let place = last.node.text_range();
         let denoted = match target {
             Some(Target::Instance(id)) => match self.instances[id].element {
                 Some(element) if self.is_interface(element) => Denoted {
-                    interface: element,
-                    modport: None,
+                    binding: InterfaceBinding {
+                        interface: element,
+                        modport: None,
+                        instance: Some(id),
+                    },
                     what: "an instance",
                     cursor: Cursor::Instance(id),
                 },
-                Some(element) => return self.instance_of(element, written, at),
+                Some(element) => return self.instance_of(element, written, place),
                 None => return Connection::Unresolved,
             },
             Some(Target::Symbol(id)) => {
-                let cursor = self.cursor_of(id, None).unwrap_or(Cursor::Symbol(id));
+                let cursor = self.cursor_of(id, owner).unwrap_or(Cursor::Symbol(id));
                 match &self.symbols[id].kind {
                     SymbolKind::Instance {
                         target: Some(element),
                         gate: false,
                     } if self.is_interface(*element) => Denoted {
-                        interface: *element,
-                        modport: None,
+                        binding: InterfaceBinding {
+                            interface: *element,
+                            modport: None,
+                            instance: match cursor {
+                                Cursor::Instance(site) => Some(site),
+                                _ => None,
+                            },
+                        },
                         what: "an instance",
                         cursor,
                     },
                     SymbolKind::Instance {
                         target: Some(element),
-                        ..
-                    } => return self.instance_of(*element, written, at),
-                    SymbolKind::Instance { target: None, .. } => return Connection::Unresolved,
+                        gate: false,
+                    } => return self.instance_of(*element, written, place),
+                    SymbolKind::Instance {
+                        target: None,
+                        gate: false,
+                    } => return Connection::Unresolved,
                     SymbolKind::Modport => {
                         let Some(interface) = self.scopes[self.symbols[id].scope].element else {
                             return Connection::Unresolved;
                         };
                         Denoted {
-                            interface,
-                            modport: Some(self.symbols[id].name.clone()),
+                            binding: InterfaceBinding {
+                                interface,
+                                modport: Some(self.symbols[id].name.clone()),
+                                instance: owner,
+                            },
                             what: "a modport",
                             cursor,
                         }
                     }
-                    SymbolKind::InterfacePort {
-                        interface: Some(element),
-                        modport,
-                        ..
-                    } => Denoted {
-                        interface: *element,
-                        modport: modport.clone(),
-                        what: "an interface port",
-                        cursor,
+                    SymbolKind::InterfacePort { .. } => match self.port_binding(id, owner) {
+                        Connection::Interface(binding) => Denoted {
+                            binding,
+                            what: "an interface port",
+                            cursor,
+                        },
+                        open @ Connection::Open { .. } => {
+                            // The forbidden hop is refused whatever the last
+                            // name denotes (§25.3).
+                            return match through {
+                                Some(through) => Connection::Wrong(Problem {
+                                    written: written.to_owned(),
+                                    at: through.at,
+                                    kind: ProblemKind::Through(through.what),
+                                }),
+                                None => open,
+                            };
+                        }
+                        _ => return Connection::Unresolved,
                     },
-                    // A generic interface port of the instantiating element
-                    // has the interface its own connection names, in the
-                    // instance that encloses `site` (§25.3.3).
-                    SymbolKind::InterfacePort {
-                        interface: None, ..
-                    } => {
-                        return match self.instances[site]
-                            .parent
-                            .map(|parent| self.connection(id, parent))
-                        {
-                            Some(Connection::Interface(interface, modport)) => self.suits(
-                                port,
-                                Denoted {
-                                    interface,
-                                    modport,
-                                    what: "an interface port",
-                                    cursor,
-                                },
-                                last,
-                                written,
-                            ),
-                            Some(open @ Connection::Open { .. }) => open,
-                            _ => Connection::Unresolved,
-                        };
-                    }
                     SymbolKind::Element(element) => {
                         return self.other(
                             written,
-                            at,
+                            place,
                             format!(
                                 "the definition of {} `{}`, not an instance of it",
                                 self.elements[*element].kind.as_str(),
@@ -2446,18 +7750,50 @@ impl Builder {
                             ),
                         );
                     }
-                    kind => return self.other(written, at, kind.as_str().to_owned()),
+                    kind => return self.other(written, place, kind.as_str().to_owned()),
                 }
             }
             Some(Target::Scope(scope)) => {
-                return self.other(written, at, self.describe_scope(scope));
+                return self.other(written, place, self.describe_scope(scope));
             }
             Some(Target::Member(_) | Target::Builtin) => {
-                return self.other(written, at, "a member of a value".to_owned());
+                return self.other(written, place, "a member of a value".to_owned());
             }
             None => return Connection::Unresolved,
         };
-        self.suits(port, denoted, last, written)
+        // The forbidden hop is refused whatever the last name denotes (§25.3).
+        if let Some(through) = through {
+            return Connection::Wrong(Problem {
+                written: written.to_owned(),
+                at: through.at,
+                kind: ProblemKind::Through(through.what),
+            });
+        }
+        self.suits(port, denoted, last, written, array, at)
+    }
+
+    /// The view exposed by a port at its declaring instance (§25.3, §25.5.3).
+    /// A typed port has a declared interface even in a top-level module.
+    /// Its connection may supply the modport when the declaration omits it.
+    fn port_binding(&mut self, port: SymbolId, site: Option<InstanceId>) -> Connection {
+        let declared = match &self.symbols[port].kind {
+            SymbolKind::InterfacePort { generic: true, .. } => None,
+            SymbolKind::InterfacePort {
+                interface: Some(interface),
+                modport,
+                ..
+            } => Some(Connection::Interface(InterfaceBinding {
+                interface: *interface,
+                modport: modport.clone(),
+                instance: None,
+            })),
+            _ => return Connection::Unresolved,
+        };
+        let connected = site.map_or(Connection::Unresolved, |site| self.connection(port, site));
+        match connected {
+            Connection::Interface(..) => connected,
+            _ => declared.unwrap_or(connected),
+        }
     }
 
     /// The connection of an expression that names an instance of an element
@@ -2490,11 +7826,24 @@ impl Builder {
         self.elements[element].kind == ElementKind::Interface
     }
 
-    /// Whether what the expression denotes suits the port `port`: the port
-    /// declares that interface, or, being generic, declares no modport the
-    /// interface lacks (§25.3.3). An array is connected by one single index
-    /// per dimension, unless the port is an array of interface ports itself.
-    fn suits(&self, port: SymbolId, denoted: Denoted, last: &Segment, written: &str) -> Connection {
+    /// Whether what the expression denotes suits the port `port`, which it
+    /// does not resolve through an arrayed instance or a generate block to
+    /// reach (§25.3): the port declares that interface, or, being generic,
+    /// declares no modport the interface lacks (§25.3.3). An array is
+    /// connected by one single index per dimension, unless the port is an
+    /// array of interface ports itself, which takes an actual with as many
+    /// dimensions as it declares, each of the size of the dimension of the
+    /// port it corresponds to (§23.3.3.5). `at` is where the expression was
+    /// read and the port connected.
+    fn suits(
+        &self,
+        port: SymbolId,
+        mut denoted: Denoted,
+        last: &Segment,
+        written: &str,
+        array: Option<Array>,
+        at: At,
+    ) -> Connection {
         let SymbolKind::InterfacePort {
             interface: declared,
             modport,
@@ -2510,46 +7859,242 @@ impl Builder {
                 kind,
             })
         };
-        if self.hierarchy_rank(port) == 0 {
-            if let Some((at, message)) = self.indexed(&denoted.cursor, last, written) {
+        if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
+            // An array actual may be a subarray or slice, but every supplied
+            // select still needs a dimension on the declaration.
+            if matches!(problem, IndexProblem::Excess(..)) || self.hierarchy_rank(port) == 0 {
+                let (at, message) = problem.diagnostic(last);
                 return wrong(at, ProblemKind::Unindexed(message));
             }
         }
         if *generic {
             if let Some(modport) = modport {
-                if !self.elements[denoted.interface]
+                if !self.elements[denoted.binding.interface]
                     .modports
                     .contains_key(modport)
                 {
                     return wrong(
                         last.node.text_range(),
-                        ProblemKind::NoModport(denoted.interface),
+                        ProblemKind::NoModport(denoted.binding.interface),
                     );
                 }
             }
-            return Connection::Interface(denoted.interface, modport.clone().or(denoted.modport));
-        }
-        if let Some(declared) = declared {
-            if *declared != denoted.interface {
+        } else if let Some(declared) = declared {
+            if *declared != denoted.binding.interface {
                 return wrong(
                     last.node.text_range(),
-                    ProblemKind::OtherInterface(denoted.what, denoted.interface),
+                    ProblemKind::OtherInterface(denoted.what, denoted.binding.interface),
                 );
             }
         }
-        Connection::Interface(denoted.interface, None)
+        // An array of interface ports takes an actual with as many dimensions
+        // as it declares, each of the size of the dimension of the port it
+        // corresponds to (§23.3.3.5).
+        if let Some(array) = array {
+            let remaining = array.remaining();
+            if remaining != self.hierarchy_rank(port) {
+                return wrong(last.node.text_range(), ProblemKind::Dimensions(remaining));
+            }
+            if remaining > 0 {
+                if let Some((port_sizes, actual_sizes)) =
+                    self.different_sizes(port, &denoted.cursor, &array, at)
+                {
+                    return wrong(
+                        last.node.text_range(),
+                        ProblemKind::Size {
+                            port: port_sizes,
+                            actual: actual_sizes,
+                        },
+                    );
+                }
+            }
+        }
+        // A connection that names a modport names the one the port names
+        // (§25.5).
+        if let (Some(declared), Some(named)) = (modport, denoted.binding.modport.as_deref()) {
+            if named != declared {
+                return wrong(
+                    last.node.text_range(),
+                    ProblemKind::OtherModport {
+                        interface: denoted.binding.interface,
+                        declared: declared.clone(),
+                        named: named.to_owned(),
+                    },
+                );
+            }
+        }
+        if modport.is_some() {
+            denoted.binding.modport.clone_from(modport);
+        }
+        Connection::Interface(denoted.binding)
+    }
+
+    /// The sizes of the dimensions of the port and of the actual when a
+    /// dimension of the actual has another size than the dimension of the
+    /// port it corresponds to (IEEE 1800 §23.3.3.5): `cursor` is what the
+    /// actual's path ended at, and `array` the dimensions of the interface
+    /// array on that path with its selects; `at` is where the expression was
+    /// read and the port connected. The dimensions that remain were
+    /// counted to be as many as the port declares. `None` when every
+    /// dimension agrees, and when a size is not read: it is the value of a
+    /// constant expression, which the elaboration plan gives in each scope
+    /// that elaborates the expression in, and nowhere else.
+    ///
+    /// A loop that repeats the instantiation may give the port one size in
+    /// an iteration and another in the next, the actual likewise, so the
+    /// two are read in the scopes the plan elaborates together: the scope of
+    /// the connection and that of the actual's declaration are the ones
+    /// enclosing the scope of the port's instance.
+    fn different_sizes(
+        &self,
+        port: SymbolId,
+        cursor: &Cursor,
+        array: &Array,
+        at: At,
+    ) -> Option<(Vec<i128>, Vec<i128>)> {
+        let plan = self.plan.as_ref()?;
+        let (declared, written_in) = self.declaration_of(cursor, at.read_in)?;
+        let parent = self.instances[at.site].parent?;
+        let scopes = Scopes {
+            port: self.plan_scopes_in(plan, at.site, self.symbols[port].scope),
+            connection: self.plan_scopes_in(plan, parent, at.scope),
+            declared: self.plan_scopes_in(plan, written_in, self.symbols[declared].scope),
+        };
+        if scopes.port.is_empty() || scopes.connection.is_empty() || scopes.declared.is_empty() {
+            return None;
+        }
+        let port_dimensions = self.dimensions_of(port);
+        let dimensions = self.dimensions_of(declared);
+        // A single index consumes a dimension; a range keeps its dimension,
+        // of the size the range selects, which is written at the connection.
+        let unselected = array.selected + array.ranges.len();
+        let mut mismatched = None;
+        for scope in &scopes.port {
+            let port_sizes = port_dimensions
+                .iter()
+                .map(|dimension| dimension_size(plan, *scope, dimension))
+                .collect::<Option<Vec<_>>>()?;
+            let connection = scopes
+                .connection
+                .iter()
+                .copied()
+                .find(|connection| within(plan, *scope, *connection))?;
+            // The declaration is written in the scope that encloses the
+            // connection when the actual is the instantiating element's own,
+            // and in one that the connection's scope encloses when the
+            // actual is declared in an instance below it.
+            let enclosing = scopes.declared.iter().copied().find(|declared| {
+                if written_in == parent {
+                    within(plan, connection, *declared)
+                } else {
+                    within(plan, *declared, connection)
+                }
+            })?;
+            let mut actual = Vec::with_capacity(port_sizes.len());
+            for select in &array.ranges {
+                actual.push(range_size(plan, connection, select));
+            }
+            for dimension in dimensions.iter().skip(unselected) {
+                actual.push(dimension_size(plan, enclosing, dimension));
+            }
+            // A size the plan does not read leaves the comparison to the
+            // elaboration; an iteration that differs is reported.
+            if let Some(actual) = actual.into_iter().collect::<Option<Vec<_>>>() {
+                if actual != port_sizes {
+                    mismatched = mismatched.or(Some((port_sizes, actual)));
+                }
+            }
+        }
+        mismatched
+    }
+
+    /// The declaration whose dimensions give the actual its own, and the
+    /// instance they are written in: an interface instance, or an array a
+    /// modport selects a view of, is declared in the instance above it; an
+    /// interface port is declared in the element of the instance it is read
+    /// in.
+    fn declaration_of(
+        &self,
+        cursor: &Cursor,
+        owner: Option<InstanceId>,
+    ) -> Option<(SymbolId, InstanceId)> {
+        match cursor {
+            Cursor::Instance(id) | Cursor::Modport(_, Some(id)) => {
+                Some((self.instances[*id].symbol?, self.instances[*id].parent?))
+            }
+            Cursor::Interface {
+                port,
+                site: Some(id),
+                ..
+            } => Some((*port, *id)),
+            Cursor::Symbol(id) => Some((*id, owner?)),
+            _ => None,
+        }
+    }
+
+    /// The scopes of the plan where the names scope `scope` is elaborated in
+    /// the instance `instance`: those of the instance when the scope is the
+    /// one of its element, else those of the generate blocks below them
+    /// whose constructs enclose the scope, nested as in the source. A named
+    /// block or a subprogram body is no scope of the plan: the generate
+    /// blocks that enclose it are the ones looked for.
+    fn plan_scopes_in(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        instance: InstanceId,
+        scope: ScopeId,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        let Some(element) = self.instances[instance].element else {
+            return Vec::new();
+        };
+        // The generate constructs between the element and the scope,
+        // outermost first.
+        let mut constructs = Vec::new();
+        let mut current = scope;
+        while current != self.elements[element].scope {
+            if let Some(construct) = self.generate_sources.get(&current) {
+                constructs.push(*construct);
+            }
+            let Some(parent) = self.scopes[current].parent else {
+                return Vec::new();
+            };
+            current = parent;
+        }
+        constructs.reverse();
+        let Some(scopes) = self.instance_scopes.get(instance) else {
+            return Vec::new();
+        };
+        let mut scopes = scopes.clone();
+        for construct in constructs {
+            scopes = nested_blocks(plan, &scopes, construct);
+        }
+        scopes
     }
 
     /// The instances of the static tree that the `INSTANCE` node declares.
-    fn sites_of_instance(&self, instance: &SyntaxNode) -> Vec<InstanceId> {
-        self.instances
+    fn sites_of_instance(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        instance: &SyntaxNode,
+    ) -> Vec<InstanceId> {
+        let symbol = instance
+            .child_node(NAME)
+            .and_then(|name| path::identifier(&name))
+            .and_then(|name| self.scopes[scope].symbols.get(&name));
+        let symbol = symbol.and_then(|&id| match self.bound.get(&id) {
+            Some(bound) => bound
+                .declarations
+                .get(&(file, instance.text_range()))
+                .copied(),
+            None => (self.symbols[id].node == *instance).then_some(id),
+        });
+        let Some(symbol) = symbol else {
+            return Vec::new();
+        };
+        self.sites(scope)
             .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.symbol
-                    .is_some_and(|symbol| self.symbols[symbol].node == *instance)
-            })
-            .map(|(id, _)| id)
+            .filter_map(|&parent| self.instance_children.get(&(parent, symbol)).copied())
             .collect()
     }
 
@@ -2559,12 +8104,35 @@ impl Builder {
     /// connection when all of them are, and naming the instances otherwise.
     /// An instantiation in no active generate branch has no instance to
     /// connect.
-    fn check_interface_connection(&mut self, file: FileId, instance: &SyntaxNode, port: SymbolId) {
-        let sites = self.sites_of_instance(instance);
+    fn check_interface_connection(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        instance: &SyntaxNode,
+        formal: SymbolId,
+        connection: &SyntaxNode,
+    ) {
+        if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
+            .expr()
+            .as_ref()
+            .and_then(connection_path)
+        {
+            // The reference walk reads the expression as the actual of the
+            // port: an array port may name a modport of a subarray (§25.3,
+            // §25.5), and no actual resolves through an arrayed instance or
+            // a generate block (§25.3).
+            let usage = if self.hierarchy_rank(self.backing_port(formal)) > 0 {
+                PathUse::ArrayPort
+            } else {
+                PathUse::InterfaceActual
+            };
+            self.actual_uses.insert((file, path.text_range()), usage);
+        }
+        let sites = self.sites_of_instance(scope, file, instance);
         let total = sites.len();
         let mut failures: Vec<(Problem, Vec<InstanceId>)> = Vec::new();
         for site in sites {
-            let Connection::Wrong(problem) = self.connection(port, site) else {
+            let Connection::Wrong(problem) = self.connection(formal, site) else {
                 continue;
             };
             match failures.iter_mut().find(|(first, _)| *first == problem) {
@@ -2575,7 +8143,7 @@ impl Builder {
         for (problem, wrong) in failures {
             let of = (wrong.len() < total).then_some(wrong.as_slice());
             self.diagnostics
-                .push(self.problem(&problem, port, of, file));
+                .push(self.problem(&problem, formal, of, file));
         }
     }
 
@@ -2585,11 +8153,12 @@ impl Builder {
     fn problem(
         &self,
         problem: &Problem,
-        port: SymbolId,
+        formal: SymbolId,
         of: Option<&[InstanceId]>,
         file: FileId,
     ) -> super::Diagnostic {
-        let name = self.symbols[port].name.as_str();
+        let name = self.symbols[formal].name.as_str();
+        let port = self.backing_port(formal);
         let owner = self
             .element_of(self.symbols[port].scope)
             .map_or("", |element| self.elements[element].name.as_str());
@@ -2611,6 +8180,9 @@ impl Builder {
                 "`{}` is {what}; the port `{name}` of `{owner}` is an interface port ({written})",
                 problem.written
             ),
+            ProblemKind::Circular => format!(
+                "circular interface connection for port `{name}` of `{owner}` ({written})"
+            ),
             ProblemKind::Unindexed(message) => message.clone(),
             ProblemKind::Implicit => format!(
                 "an implicit connection cannot give the generic interface port `{name}` of `{owner}` an interface; connect it by name, `.{name}(expr)` ({written})"
@@ -2627,6 +8199,40 @@ impl Builder {
             ProblemKind::NoModport(interface) => format!(
                 "interface `{}` has no modport `{modport}`, which the port `{name}` of `{owner}` names ({written})",
                 self.elements[*interface].name
+            ),
+            ProblemKind::OtherModport {
+                interface,
+                declared,
+                named,
+            } => format!(
+                "`{}` specifies modport `{named}` of interface `{}`; the port `{name}` of `{owner}` specifies modport `{declared}`, and the two shall be identical ({written})",
+                problem.written,
+                self.elements[*interface].name
+            ),
+            ProblemKind::Through(what) => format!(
+                "`{}` resolves through {what}; the actual of the interface port `{name}` of `{owner}` shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block ({written})",
+                problem.written
+            ),
+            ProblemKind::Dimensions(remaining) => {
+                let actual = if *remaining == 0 {
+                    "is not an array".to_owned()
+                } else {
+                    format!("is an array of {}", dimensions(*remaining))
+                };
+                format!(
+                    "`{}` {actual}; the port `{name}` of `{owner}` is an array of {} of interface ports ({written})",
+                    problem.written,
+                    dimensions(self.hierarchy_rank(port))
+                )
+            }
+            ProblemKind::Size {
+                port: port_sizes,
+                actual,
+            } => format!(
+                "`{}` is an array of {}; the port `{name}` of `{owner}` is an array of interface ports with {} ({written})",
+                problem.written,
+                elements(actual),
+                elements(port_sizes)
             ),
         };
         super::Diagnostic {
@@ -2652,9 +8258,10 @@ impl Builder {
         text: &str,
         first: &Segment,
         miss: &Miss,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
-        let sites = self.reference_sites(scope);
+        let sites = self.reference_sites(scope, &site);
         let found: Vec<(InstanceId, Option<Cursor>)> = sites
             .iter()
             .map(|&site| {
@@ -2669,7 +8276,11 @@ impl Builder {
             .filter(|(_, found)| found.is_none())
             .map(|(site, _)| *site)
             .collect();
-        let reason = "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance";
+        let reason = if self.in_bind == InBind::Instance {
+            BIND_TARGET
+        } else {
+            "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance"
+        };
         let message = match miss {
             Miss::DeclaredLater(symbol) if missing.len() == sites.len() => {
                 Some(format!("{} ({text})", self.used_before(*symbol, file)))
@@ -2711,7 +8322,9 @@ impl Builder {
                 if let Some(&symbol) = self.scopes[id].symbols.get(name).filter(|&symbol| {
                     current != site || declared_before(&self.tables(), id, *symbol, used)
                 }) {
-                    return self.cursor_of(symbol, instance.parent);
+                    if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
+                        return Some(cursor);
+                    }
                 }
                 if self.scopes[id].element.is_some() {
                     break;
@@ -2755,6 +8368,11 @@ impl Builder {
                 SymbolKind::Typedef {
                     members: Some(members),
                 } => Some(Cursor::Scope(members, None)),
+                // A covergroup type, a coverpoint or a cross is read after
+                // `::` (§19.5, §19.6, §8.23).
+                SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
+                    Some(Cursor::Symbol(symbol))
+                }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
                     self.error(
@@ -2804,6 +8422,35 @@ impl Builder {
         }
     }
 
+    fn scope_member(
+        &mut self,
+        scope: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> Option<SymbolId> {
+        let found = self.scopes[scope]
+            .symbols
+            .get(&segment.text)
+            .copied()
+            .or_else(|| {
+                (self.scopes[scope].kind == ScopeKind::Class)
+                    .then(|| self.scopes[scope].element)
+                    .flatten()
+                    .and_then(|element| self.tables().class_member(element, &segment.text))
+            });
+        let Some(found) = found else {
+            let where_ = self.describe_scope(scope);
+            self.error(
+                file,
+                segment.node.text_range(),
+                format!("`{}` is not declared in {where_} ({text})", segment.text),
+            );
+            return None;
+        };
+        Some(found)
+    }
+
     fn step_scope(
         &mut self,
         cursor: Cursor,
@@ -2837,36 +8484,14 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
-                let found = self.scopes[scope]
-                    .symbols
-                    .get(&segment.text)
-                    .copied()
-                    .or_else(|| {
-                        (self.scopes[scope].kind == ScopeKind::Class)
-                            .then(|| self.scopes[scope].element)
-                            .flatten()
-                            .and_then(|element| self.tables().class_member(element, &segment.text))
-                    });
-                match found {
-                    Some(symbol) => {
-                        if self.scopes[scope].kind == ScopeKind::Enum {
-                            Some(Cursor::Member(symbol))
-                        } else {
-                            self.cursor_of(symbol, instance)
-                        }
-                    }
-                    None => {
-                        let where_ = self.describe_scope(scope);
-                        self.error(
-                            file,
-                            segment.node.text_range(),
-                            format!("`{}` is not declared in {where_} ({text})", segment.text),
-                        );
-                        None
-                    }
+                let symbol = self.scope_member(scope, segment, file, text)?;
+                if self.scopes[scope].kind == ScopeKind::Enum {
+                    Some(Cursor::Member(symbol))
+                } else {
+                    self.member_cursor(symbol, instance, segment, file, text)
                 }
             }
-            Cursor::Symbol(symbol) => {
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => {
                 let declaration = &self.symbols[symbol];
                 let members = declaration.members.filter(|&scope| {
                     !matches!(
@@ -2875,6 +8500,36 @@ impl Builder {
                     )
                 });
                 match members {
+                    Some(members) if self.scopes[members].kind == ScopeKind::Covergroup => {
+                        match self.scopes[members].coverage.get(&segment.text) {
+                            Some(&member) => Some(Cursor::Member(member)),
+                            None if matches!(
+                                segment.text.as_str(),
+                                "type_option" | "get_coverage"
+                            ) =>
+                            {
+                                // The type options of a covergroup type and
+                                // its coverage (§19.7.1, §19.8).
+                                if segment.text == "type_option" {
+                                    Some(Cursor::CoverageOption(true, ScopeKind::Covergroup))
+                                } else {
+                                    Some(Cursor::Builtin)
+                                }
+                            }
+                            None => {
+                                let owner = self.symbols[symbol].name.clone();
+                                self.error(
+                                    file,
+                                    segment.node.text_range(),
+                                    format!(
+                                        "`{owner}` has no coverage item `{}` ({text})",
+                                        segment.text
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    }
                     Some(members) => match self.scopes[members].symbols.get(&segment.text) {
                         Some(&member) => Some(Cursor::Member(member)),
                         None => {
@@ -2900,6 +8555,24 @@ impl Builder {
                 }
             }
             Cursor::Interface { port, .. } | Cursor::Member(port) => {
+                // After a coverpoint or a cross of a covergroup type, `::`
+                // reads its type options and its coverage (§19.6, §19.8).
+                if matches!(
+                    self.symbols[port].kind,
+                    SymbolKind::Coverpoint | SymbolKind::Cross
+                ) && matches!(segment.text.as_str(), "type_option" | "get_coverage")
+                {
+                    return Some(if segment.text == "type_option" {
+                        let level = if self.symbols[port].kind == SymbolKind::Cross {
+                            ScopeKind::Cross
+                        } else {
+                            ScopeKind::Coverpoint
+                        };
+                        Cursor::CoverageOption(true, level)
+                    } else {
+                        Cursor::Builtin
+                    });
+                }
                 let owner = self.symbols[port].name.clone();
                 self.error(
                     file,
@@ -2908,7 +8581,7 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Instance(_) | Cursor::Builtin => {
+            Cursor::Instance(_) | Cursor::Builtin | Cursor::CoverageOption(..) => {
                 self.error(
                     file,
                     segment.node.text_range(),
@@ -2928,30 +8601,25 @@ impl Builder {
         is_call: bool,
     ) -> Option<Cursor> {
         match cursor {
-            Cursor::Scope(scope, instance) => {
-                let found = self.scopes[scope]
-                    .symbols
-                    .get(&segment.text)
-                    .copied()
-                    .or_else(|| {
-                        (self.scopes[scope].kind == ScopeKind::Class)
-                            .then(|| self.scopes[scope].element)
-                            .flatten()
-                            .and_then(|element| self.tables().class_member(element, &segment.text))
-                    });
-                match found {
-                    Some(symbol) => self.cursor_of(symbol, instance),
-                    None => {
-                        let where_ = self.describe_scope(scope);
-                        self.error(
-                            file,
-                            segment.node.text_range(),
-                            format!("`{}` is not declared in {where_} ({text})", segment.text),
-                        );
-                        None
-                    }
-                }
+            // Hierarchical references into checkers are not permitted
+            // (IEEE 1800 §23.6): neither through an instance of one, which
+            // is refused below, nor through the checker itself.
+            Cursor::Scope(at, _)
+                if self.scopes[at]
+                    .element
+                    .is_some_and(|element| self.elements[element].kind == ElementKind::Checker) =>
+            {
+                let checker = &self.elements[self.scopes[at].element.unwrap()].name;
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`{checker}` is a checker; a hierarchical name does not reach into a checker ({text})"),
+                );
+                None
             }
+            Cursor::Scope(scope, instance) => self
+                .scope_member(scope, segment, file, text)
+                .and_then(|symbol| self.member_cursor(symbol, instance, segment, file, text)),
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {
@@ -2972,8 +8640,8 @@ impl Builder {
                     .element
                     .expect("only the root instance has no element");
                 let body = self.elements[element].scope;
-                match self.scopes[body].symbols.get(&segment.text) {
-                    Some(&symbol) => self.cursor_of(symbol, Some(id)),
+                match self.scopes[body].symbols.get(&segment.text).copied() {
+                    Some(symbol) => self.member_cursor(symbol, Some(id), segment, file, text),
                     None => {
                         self.error(
                             file,
@@ -2989,54 +8657,48 @@ impl Builder {
             }
             Cursor::Interface {
                 port,
-                mut interface,
-                mut modport,
                 site,
+                binding,
             } => {
                 let port_name = self.symbols[port].name.clone();
-                let generic = matches!(
-                    self.symbols[port].kind,
-                    SymbolKind::InterfacePort { generic: true, .. }
-                );
-                // A generic interface port has the interface of its
-                // connection in the instance it is read in (§25.3.3).
-                if interface.is_none() && generic {
-                    match site {
-                        Some(site) => match self.connection(port, site) {
-                            Connection::Interface(found, named) => {
-                                interface = Some(found);
-                                modport = named;
-                            }
-                            Connection::Open {
-                                port: origin,
-                                site: at,
-                                positioned,
-                            } => {
-                                self.unconnected(
-                                    file,
-                                    &segment.node,
-                                    text,
-                                    port,
-                                    &[(site, origin, at, positioned)],
-                                    1,
-                                );
-                                return None;
-                            }
-                            _ => return None,
-                        },
-                        None => {
-                            self.error(
-                                file,
-                                segment.node.text_range(),
-                                format!(
-                                    "`{port_name}` is a generic interface port whose connection is not read here ({text})"
-                                ),
-                            );
-                            return None;
-                        }
+                let binding = match binding
+                    .map(Connection::Interface)
+                    .unwrap_or_else(|| self.port_binding(port, site))
+                {
+                    Connection::Interface(binding) => binding,
+                    Connection::Open {
+                        port: origin,
+                        site: at,
+                    } => {
+                        self.unconnected(
+                            file,
+                            &segment.node,
+                            text,
+                            port,
+                            &[(site?, origin, at)],
+                            1,
+                        );
+                        return None;
                     }
-                }
-                let interface = interface?;
+                    Connection::Unresolved
+                        if site.is_none()
+                            && matches!(
+                                self.symbols[port].kind,
+                                SymbolKind::InterfacePort { generic: true, .. }
+                            ) =>
+                    {
+                        self.error(file, segment.node.text_range(), format!(
+                            "`{port_name}` is a generic interface port whose connection is not read here ({text})"
+                        ));
+                        return None;
+                    }
+                    _ => return None,
+                };
+                let InterfaceBinding {
+                    interface,
+                    modport,
+                    instance,
+                } = binding;
                 let interface_name = self.elements[interface].name.clone();
                 let body = self.elements[interface].scope;
                 let declaration = match &modport {
@@ -3085,7 +8747,7 @@ impl Builder {
                         return None;
                     }
                 }
-                Some(Cursor::Symbol(symbol))
+                self.member_cursor(symbol, instance, segment, file, text)
             }
             Cursor::Package(package) => {
                 let name = self.elements[package].name.clone();
@@ -3093,6 +8755,29 @@ impl Builder {
                     file,
                     segment.node.text_range(),
                     format!("`{name}` is a package; its names are read with `::` ({text})"),
+                );
+                None
+            }
+            // Hierarchical references into checkers are not permitted
+            // (IEEE 1800 §23.6).
+            Cursor::Symbol(symbol)
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::CheckerInstance { .. }
+                ) =>
+            {
+                let instance = &self.symbols[symbol];
+                let SymbolKind::CheckerInstance { target } = instance.kind else {
+                    unreachable!("matched above")
+                };
+                let checker = &self.elements[target].name;
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{}` is an instance of checker `{checker}`; a hierarchical name does not reach into a checker ({text})",
+                        instance.name
+                    ),
                 );
                 None
             }
@@ -3160,10 +8845,41 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
                 self.member_of_value(symbol, segment, file, text, is_call)
             }
-            Cursor::Builtin => None,
+            // The members of a built-in member, `option.weight`, are
+            // built-in too (§19.10).
+            Cursor::Builtin => Some(Cursor::Builtin),
+            Cursor::CoverageOption(type_option, level) => {
+                let option = if type_option { "type_option" } else { "option" };
+                if option_levels(option, path::identifier_text(&segment.text)).is_empty() {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{}.{}` names no coverage option; `{option}` has the members {} ({text})",
+                            option,
+                            segment.text,
+                            option_members(option)
+                        ),
+                    );
+                    return None;
+                }
+                if !option_levels(option, path::identifier_text(&segment.text)).contains(&level) {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{option}.{}` is not an option of a {} (§19.7, {text})",
+                            segment.text,
+                            level.as_str()
+                        ),
+                    );
+                    return None;
+                }
+                Some(Cursor::Builtin)
+            }
         }
     }
 
@@ -3178,17 +8894,52 @@ impl Builder {
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
+        let kind = self.symbols[symbol]
+            .members
+            .map(|members| self.scopes[members].kind);
+        let coverage = match (kind, &self.symbols[symbol].kind) {
+            (Some(ScopeKind::Covergroup), _) | (_, SymbolKind::Covergroup) => {
+                Some(ScopeKind::Covergroup)
+            }
+            (Some(ScopeKind::Cross), _) | (_, SymbolKind::Cross) => Some(ScopeKind::Cross),
+            (Some(ScopeKind::Coverpoint), _) | (_, SymbolKind::Coverpoint) => {
+                Some(ScopeKind::Coverpoint)
+            }
+            _ => None,
+        };
+        let builtin = |name: &str| {
+            // `option` and `type_option` are built-in members of every
+            // covergroup, coverpoint and cross (§19.7), with the methods of
+            // Table 19-5.
+            (coverage.is_some() && matches!(name, "option" | "type_option"))
+                || (is_call
+                    && coverage.is_some_and(|level| {
+                        matches!(
+                            name,
+                            "get_coverage" | "get_inst_coverage" | "start" | "stop"
+                        ) || (level == ScopeKind::Covergroup
+                            && matches!(name, "sample" | "set_inst_name"))
+                    }))
+        };
         let member = self.symbols[symbol].members.and_then(|members| {
-            if self.scopes[members].kind == ScopeKind::Class {
-                self.scopes[members]
+            match self.scopes[members].kind {
+                ScopeKind::Class => self.scopes[members]
                     .element
-                    .and_then(|element| self.tables().class_member(element, &segment.text))
-            } else {
-                self.scopes[members].symbols.get(&segment.text).copied()
+                    .and_then(|element| self.tables().class_member(element, &segment.text)),
+                // A covergroup value reaches its coverage items; its formal
+                // arguments are not reached through it (§19.3).
+                ScopeKind::Covergroup => self.scopes[members].coverage.get(&segment.text).copied(),
+                _ => self.scopes[members].symbols.get(&segment.text).copied(),
             }
         });
         match member {
             Some(member) => Some(Cursor::Member(member)),
+            None if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
+                ("option" | "type_option", Some(level)) => {
+                    Some(Cursor::CoverageOption(segment.text == "type_option", level))
+                }
+                _ => Some(Cursor::Builtin),
+            },
             None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
                 Some(Cursor::Builtin)
             }
@@ -3228,26 +8979,43 @@ impl Builder {
         false
     }
 
+    fn member_cursor(
+        &mut self,
+        symbol: SymbolId,
+        instance: Option<InstanceId>,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> Option<Cursor> {
+        let cursor = self.cursor_of(symbol, instance);
+        if let Some(id) = instance.filter(|_| cursor.is_none() && self.bound.contains_key(&symbol))
+        {
+            self.error(file, segment.node.text_range(), format!(
+                "`{}` is not an instance in `{}`: a `bind` directive binds it into the instances it names ({text})",
+                segment.text, self.instances[id].name
+            ));
+        }
+        cursor
+    }
+
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
+        let symbol = match (self.bound.get(&symbol), instance) {
+            (Some(name), Some(parent)) => *name.at.get(&parent)?,
+            _ => symbol,
+        };
         match &self.symbols[symbol].kind {
             SymbolKind::Instance { .. } => Some(
                 instance
-                    .and_then(|instance| {
-                        self.instances.iter().position(|child| {
-                            child.parent == Some(instance) && child.symbol == Some(symbol)
-                        })
-                    })
+                    .and_then(|instance| self.instance_children.get(&(instance, symbol)).copied())
                     .map_or(Cursor::Symbol(symbol), Cursor::Instance),
             ),
-            SymbolKind::InterfacePort {
-                interface, modport, ..
-            } => Some(Cursor::Interface {
+            SymbolKind::InterfacePort { .. } => Some(Cursor::Interface {
                 port: symbol,
-                interface: *interface,
-                modport: modport.clone(),
                 site: instance,
+                binding: None,
             }),
+            SymbolKind::Modport => Some(Cursor::Modport(symbol, instance)),
             SymbolKind::Scope => self.symbols[symbol]
                 .members
                 .map(|scope| Cursor::Scope(scope, instance)),
@@ -3317,6 +9085,7 @@ impl Design {
             scopes: &self.scopes,
             elements: &self.elements,
             symbols: &self.symbols,
+            hide_unit: false,
         }
     }
 }
@@ -3326,7 +9095,7 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name, None).map(|(_, symbol)| symbol)
+    lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
 }
 
 /// The design element named `name` at the compilation unit.

@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 /// A node of the tree with one kind, seen through a type.
 pub trait AstNode {
@@ -241,6 +242,11 @@ node_type!(
     ConfigDecl = CONFIG_DECL
 );
 node_type!(
+    /// One parameter override of a use clause of a configuration, as IEEE
+    /// 1800 writes it (§A.1.5): `.parameter_identifier([expression])`.
+    ConfigParam = CONFIG_PARAM
+);
+node_type!(
     /// A text macro substitution kept as an item.
     MacroItem = MACRO_ITEM
 );
@@ -404,6 +410,14 @@ impl Expr {
         }
     }
 
+    /// The source range of the expression's node or literal token.
+    pub fn text_range(&self) -> TextRange {
+        match self {
+            Expr::Node(kind) => kind.syntax().text_range(),
+            Expr::Str(token) | Expr::Token(token) => token.text_range(),
+        }
+    }
+
     /// The expression's node, when it is one.
     pub fn node(&self) -> Option<&SyntaxNode> {
         match self {
@@ -551,10 +565,15 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
     })
 }
 
+/// Whether a node is an expression: an `EXPR`, or one of the nodes the
+/// parser builds for an operator, a literal or a name.
+pub fn is_expr(node: &SyntaxNode) -> bool {
+    node.kind() == EXPR || expr_kind(node.clone()).is_some()
+}
+
 /// The expression nodes that are the direct children of a node.
 pub fn exprs(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
-    node.children()
-        .filter(|child| child.kind() == EXPR || expr_kind(child.clone()).is_some())
+    node.children().filter(is_expr)
 }
 
 /// The first expression among a node's direct children, a string
@@ -1160,7 +1179,7 @@ impl ModuleHeader {
 }
 
 impl PortList {
-    /// The ports of the list: names and declarations.
+    /// The ports of the list, including empty slots in a non-ANSI header.
     pub fn ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
@@ -1300,6 +1319,16 @@ impl DeclItem {
             .filter_map(UnpackedDimension::cast)
     }
 
+    /// The unpacked dimensions the name adds, whichever way the text was
+    /// read: the nodes of [`Self::dimensions`], or, read as Verilog-2005,
+    /// the fixed ranges of a memory, `reg mem [0:255]` (IEEE 1364-2005
+    /// §3.10), which are `SELECT` nodes.
+    pub fn unpacked_dimensions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|child| child.kind() == UNPACKED_DIMENSION || child.kind() == SELECT)
+    }
+
     /// The initial value, when there is one.
     pub fn value(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()
@@ -1381,10 +1410,7 @@ impl VarDecl {
 
     /// Whether the declaration is `const` (IEEE 1800 §6.20.6).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// Whether the declaration is of a variable, `var` (IEEE 1800 §6.3).
@@ -1499,11 +1525,9 @@ impl PortConnections {
 }
 
 impl PortConnection {
-    /// Whether the connection is named, `.name(expr)`.
+    /// Whether the connection starts with a dot after any attributes.
     pub fn is_named(&self) -> bool {
-        self.0
-            .first_token()
-            .is_some_and(|token| token.kind() == DOT)
+        has_direct_token(&self.0, DOT)
     }
 
     /// Whether this is the wildcard connection `.*`.
@@ -1511,9 +1535,11 @@ impl PortConnection {
         self.is_named() && has_direct_token(&self.0, STAR)
     }
 
-    /// Whether the connection is empty.
+    /// Whether this is a blank ordered connection, possibly with attributes.
     pub fn is_empty(&self) -> bool {
-        self.0.first_token().is_none()
+        self.0
+            .children_with_tokens()
+            .all(|part| part.is_trivia() || part.kind() == ATTRIBUTE)
     }
 
     /// The port's name, for a named connection.
@@ -1654,11 +1680,7 @@ impl TfPort {
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
     pub fn direction(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .find(|token| matches!(token.kind(), KW_input | KW_output | KW_inout | KW_ref))
-            .map(|token| token.kind().name())
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
     }
 
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
@@ -1668,10 +1690,7 @@ impl TfPort {
 
     /// Whether the port is `const ref` (IEEE 1800 §13.5.2).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// The default value of the port, when it has one (IEEE 1800).
@@ -1969,9 +1988,19 @@ impl UdpEntry {
 }
 
 impl ConfigDecl {
-    /// The configuration's name, when it has one.
+    /// The configuration's name, when it has one: the name before the
+    /// first `;`, not a label after `endconfig`.
     pub fn name(&self) -> Option<&str> {
-        name_of(&self.0)
+        let name = self
+            .0
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SEMI)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(name.first_token()?.text_range()))
     }
 
     /// The clauses of the configuration.
@@ -1979,6 +2008,52 @@ impl ConfigDecl {
         self.0
             .children()
             .filter(|node| matches!(node.kind(), CONFIG_DESIGN | CONFIG_INSTANCE | CONFIG_CELL))
+    }
+
+    /// The local parameters the configuration declares (§A.1.5, §33.4.3).
+    pub fn localparams(&self) -> impl Iterator<Item = ParamDecl> + use<> {
+        self.0.child_nodes(PARAM_DECL).map(ParamDecl::from_syntax)
+    }
+
+    /// The `: name` after `endconfig`, when there is one (IEEE 1800).
+    pub fn end_label(&self) -> Option<&str> {
+        let label = self
+            .0
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != KW_endconfig)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(label.first_token()?.text_range()))
+    }
+}
+
+impl ConfigParam {
+    /// The parameter overrides in a `CONFIG_PARAM_LIST` node.
+    pub fn from_list(list: &SyntaxNode) -> impl Iterator<Item = Self> + use<> {
+        list.child_nodes(CONFIG_PARAM).map(Self::from_syntax)
+    }
+
+    /// The name of the parameter.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The node that holds the value, the argument of `.name(value)`; `None`
+    /// for `.name()`.
+    pub fn argument(&self) -> Option<SyntaxNode> {
+        self.0.child_node(ARG_LIST)?.child_node(ARG)
+    }
+
+    /// The value: an expression, or the data type a type parameter takes;
+    /// `None` for `.name()`.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        let argument = self.argument()?;
+        exprs(&argument)
+            .next()
+            .or_else(|| argument.child_node(DATA_TYPE))
     }
 }
 
@@ -2154,6 +2229,17 @@ impl ArgList {
     /// The expressions of the arguments that are not empty.
     pub fn exprs(&self) -> impl Iterator<Item = Expr> + use<> {
         self.0.child_nodes(ARG).flat_map(all_exprs)
+    }
+
+    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
+    /// The parser holds that comma as a token alone, without an `ARG` node.
+    pub fn has_trailing_comma(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != SyntaxKind::RPAREN)
+            .last()
+            .is_some_and(|element| element.kind() == SyntaxKind::COMMA)
     }
 }
 

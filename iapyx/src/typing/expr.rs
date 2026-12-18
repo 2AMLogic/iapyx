@@ -7,10 +7,14 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
+use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
+use crate::typing::diagnostics::Diagnostics;
+use crate::typing::evaluator::{
+    checked_width, Context, Evaluated, Evaluator, OperandState, Unwrapped, SELF,
+};
 use crate::typing::literal;
-use crate::typing::scope::Binding;
+use crate::typing::methods::{dotted_method_name, EnumMethod, Method};
+use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -127,16 +131,41 @@ pub(crate) enum Index {
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
-    Bits(Selection, u32),
+    Bits(Selection, DataType),
     /// An element of an unpacked array, at its position in the declared
     /// range; `None` for an index outside the range or one that is not known.
     Element(Option<usize>),
+    /// A member of an unpacked struct, at its index among the declared
+    /// members.
+    Member(usize, DataType),
 }
 
-/// A selection's least significant storage position and its width in bits.
+/// After resolving the leading names to a value, only dot members and
+/// bracket selects can follow. The resolved prefix may itself contain `::`.
+pub(super) fn value_selections(
+    path: &SyntaxNode,
+    bound_names: usize,
+) -> impl Iterator<Item = Result<SyntaxNode, (TextRange, &'static str)>> {
+    let mut suffix = path.children_with_tokens();
+    for _ in 0..bound_names {
+        suffix.find(|child| child.kind() == SyntaxKind::PATH_NAME);
+    }
+    suffix.filter_map(|child| match child.kind() {
+        SyntaxKind::PATH_NAME | SyntaxKind::SELECT => child.into_node().map(Ok),
+        SyntaxKind::COLON2 => Some(Err((
+            child.text_range(),
+            "a value cannot be used as the scope of `::`",
+        ))),
+        _ => None,
+    })
+}
+
+/// Where a packed selection reads or writes, and how to read its bits.
 pub(crate) struct Selection {
     lsb: Option<i128>,
     width: u32,
+    sign: Sign,
+    two_state: bool,
 }
 
 impl Selection {
@@ -149,19 +178,36 @@ impl Selection {
         u32::try_from(self.lsb?.checked_add(i128::from(bit))?).ok()
     }
 
-    pub(crate) fn of(&self, base: &Vec4) -> Vec4 {
-        let mut selected = Vec4::unknown(self.width);
+    /// The bits of a member of a packed struct: the member's width at the
+    /// member's offset from the least significant bit of the struct (IEEE
+    /// 1800-2017 §7.2.1). A read outside the base yields `0` where the
+    /// member is two-state, else `x`.
+    fn member(offset: u32, ty: &DataType) -> Self {
+        Self {
+            lsb: Some(i128::from(offset)),
+            width: ty.bit_width().unwrap_or(0),
+            sign: ty.sign().unwrap_or_default(),
+            two_state: ty.is_two_state(),
+        }
+    }
+
+    pub(crate) fn read(&self, base: &Vec4) -> Value {
+        let fill = if self.two_state { Bit::Zero } else { Bit::X };
+        let mut selected = Vec4::filled(self.width, fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
                 selected.set_bit(bit, base.bit(index));
             }
         }
-        selected
+        Value::Int(selected, self.sign)
     }
 
     /// Map a replacement bit back through every select to the original
     /// variable. A bit outside any intermediate dimension has no destination.
-    pub(crate) fn store(path: &[Self], base: &mut Vec4, value: &Vec4, two_state: bool) {
+    pub(crate) fn store(path: &[Self], base: &mut Vec4, value: &Vec4) {
+        // A select inside a two-state member still writes its two-state bits,
+        // even when the enclosing packed struct also has four-state members.
+        let two_state = path.iter().any(|selection| selection.two_state);
         for bit in 0..value.width() {
             let index = path
                 .iter()
@@ -182,6 +228,14 @@ impl Selection {
     }
 }
 
+pub(super) fn variable_read(name: &str) -> String {
+    format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
+}
+
+pub(crate) fn specparam_read(name: &str) -> String {
+    format!("`{name}` is a specparam: its value is unavailable in this constant expression")
+}
+
 impl Evaluator<'_> {
     /// Types `node`, and evaluates it when `want` is set, in the `ctx` its
     /// context gives it. The depth is bounded: a deeper expression is
@@ -189,16 +243,7 @@ impl Evaluator<'_> {
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
-            if self.spendings.depth_reported.replace(true) {
-                return Self::poison();
-            }
-            return self.error(
-                node.text_range(),
-                format!(
-                    "the expression nests deeper than {} levels",
-                    self.options.max_depth
-                ),
-            );
+            return self.depth_error(node.text_range());
         }
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
@@ -210,23 +255,32 @@ impl Evaluator<'_> {
         result
     }
 
+    pub(super) fn depth_error(&mut self, range: TextRange) -> Evaluated {
+        self.diags.evaluation_limited = true;
+        if self.spendings.depth_reported.replace(true) {
+            return Self::poison();
+        }
+        self.error(
+            range,
+            format!(
+                "the expression nests deeper than {} levels",
+                self.options.max_depth
+            ),
+        )
+    }
+
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx),
             Some(ExprKind::Path(path)) if path.is_system() => {
-                let name = path.name().unwrap_or_default().to_owned();
-                self.system_function(&name, &[], path.syntax().text_range(), want)
+                self.system_function(&path, None, want)
             }
             Some(ExprKind::Path(path)) => self.path(&path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
-            Some(ExprKind::Concat(concat)) => {
-                self.concat(concat.syntax(), ctx.zero_replication, want)
-            }
-            Some(ExprKind::Replication(replication)) => {
-                self.replication(&replication, ctx.zero_replication, want)
-            }
+            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
+            Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
             Some(ExprKind::Call(call)) => self.call(&call, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
@@ -234,6 +288,16 @@ impl Evaluator<'_> {
             },
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(&min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(&cast, want),
+            Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
+                ty: self.type_reference(reference.syntax()),
+                value: None,
+                is_type: true,
+                state: OperandState::Typed,
+            },
+            Some(ExprKind::Type(reference)) => self.error(
+                reference.syntax().text_range(),
+                "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==` or `!=`",
+            ),
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -245,7 +309,6 @@ impl Evaluator<'_> {
                 match other {
                     ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
-                    ExprKind::Type(_) => "`type ( expression )` as an expression",
                     ExprKind::New(_) => "`new`",
                     ExprKind::Tagged(_) => "a tagged union expression",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",
@@ -327,7 +390,10 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        self.index_element(&SyntaxElement::Node(node.clone()))
+        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let index = self.index_element(&SyntaxElement::Node(node.clone()));
+        self.probing_constant = probing_constant;
+        index
     }
 
     /// Reads a constant index expression on its own, from an operand.
@@ -347,10 +413,44 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
-    /// A known number outside i128 returns None so a selection can read
-    /// its default, while a declaration can diagnose an unrepresentable bound.
+    /// The key of an entry of an assignment pattern (IEEE 1800-2017
+    /// §10.9.1): a constant index, read as a constant whatever is asked of
+    /// the pattern's values. A type reached this way is one written with a
+    /// select or a qualifier; the keyword and the one name a pattern reads
+    /// are resolved before.
+    pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
+        let element = SyntaxElement::Node(node.clone());
+        let evaluated = self.in_scope(self.constant_scope).eval(node, SELF, true);
+        if evaluated.is_type {
+            self.unsupported(
+                node.text_range(),
+                "a type as the key of an assignment pattern, written with a select or a qualifier",
+            );
+            return Index::Broken;
+        }
+        self.index_of(evaluated, &element, true).unwrap_or_else(|| {
+            self.diags
+                .error(node.text_range(), "the number is too large for an index");
+            Index::Broken
+        })
+    }
+
+    /// Reads a constant index expression from an operand: an index to
+    /// select with, or `None` for a known number outside i128.
     fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Option<Index> {
         let evaluated = self.eval_element(node, SELF, want);
+        self.index_of(evaluated, node, want)
+    }
+
+    /// The index a read expression names. A known number outside i128
+    /// returns None so a selection can read its default, while a declaration
+    /// can diagnose an unrepresentable bound.
+    fn index_of(
+        &mut self,
+        evaluated: Evaluated,
+        node: &SyntaxElement,
+        want: bool,
+    ) -> Option<Index> {
         if evaluated.ty == DataType::Error {
             return Some(Index::Broken);
         }
@@ -459,7 +559,10 @@ impl Evaluator<'_> {
             literal::decimal(node.first_token_text().unwrap_or_default())
         };
         match read {
-            Ok(literal) => self.integral(literal.value, literal.width, literal.sign, ctx),
+            Ok(read) => Evaluated {
+                state: OperandState::Literal,
+                ..self.integral(read.value, read.width, read.sign, ctx)
+            },
             Err(error) => self.error(node.text_range(), error.message()),
         }
     }
@@ -481,10 +584,13 @@ impl Evaluator<'_> {
             );
         };
         let width = ctx.width.unwrap_or(1).max(1);
-        Evaluated::new(
-            DataType::logic(),
-            Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
-        )
+        Evaluated {
+            state: OperandState::Literal,
+            ..Evaluated::new(
+                DataType::logic(),
+                Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
+            )
+        }
     }
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
@@ -511,8 +617,14 @@ impl Evaluator<'_> {
         Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
     }
 
+    /// A string literal: an unsigned constant of eight bits a character,
+    /// and the one NUL character, eight bits of zero, for a literal of zero
+    /// characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        let bytes = iapyx_syntax::string::unescape(token.text()).bytes;
+        let mut bytes = iapyx_syntax::string::unescape(token.text()).bytes;
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
         let max_bytes = (literal::MAX_WIDTH / 8) as usize;
         if bytes.len() > max_bytes {
             return self.error(token.text_range(), "a string literal is too long");
@@ -525,21 +637,91 @@ impl Evaluator<'_> {
         )
     }
 
+    /// After separating member selections from a name, a dot in the
+    /// remaining path denotes hierarchy. Only `::` can qualify a name
+    /// inside the operand of a type reference (§6.23).
+    pub(super) fn hierarchical_type_reference(&mut self, path: &SyntaxNode) -> Option<Evaluated> {
+        (self.in_type_reference
+            && path
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT))
+        .then(|| {
+            self.error(
+                path.text_range(),
+                "a type reference shall not contain a hierarchical name",
+            )
+        })
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
+            return result;
+        }
+        self.path_before(path, ctx, want, None)
+    }
+
+    /// An enum query can read the type of a receiver without evaluating it.
+    fn bare_enum_query(&mut self, path: &ast::PathExpr, ctx: Context) -> Option<Evaluated> {
+        let name = dotted_method_name(path)?;
+        let method = EnumMethod::type_query(identifier_key(name.first_token_text()?))?;
+        // A binding of the whole path takes precedence over a method.
+        if path.selects().next().is_none() {
+            let segments: Vec<_> = path.segments().collect();
+            let names: Vec<_> = segments.iter().map(String::as_str).collect();
+            if self.scope.lookup_type(&names).is_some() {
+                return None;
+            }
+        }
+        let receiver = self.path_before(path, SELF, false, Some(&name));
+        if receiver.ty == DataType::Error {
+            return Some(receiver);
+        }
+        if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
+            return None;
+        }
+        let result = self.method_call(receiver, Method::Enum(method), &name, None, true);
+        Some(self.leaf(result.ty, result.value, ctx))
+    }
+
+    /// [`Self::path`] with its selects read only up to `before`: a name of
+    /// the path that the method called on what precedes it writes, as the
+    /// `len` of `s.len()` (IEEE 1800-2017 §6.16, §6.19.5).
+    pub(super) fn path_before(
+        &mut self,
+        path: &ast::PathExpr,
+        ctx: Context,
+        want: bool,
+        before: Option<&SyntaxNode>,
+    ) -> Evaluated {
         let node = path.syntax();
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
         let names: Vec<_> = node
-            .children()
-            .take_while(|child| child.kind() != SyntaxKind::SELECT)
+            .children_with_tokens()
+            .take_while(|child| {
+                child.kind() != SyntaxKind::SELECT
+                    && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
+            })
+            .filter_map(SyntaxElement::into_node)
             .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
             .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
             .collect();
+        if let Some(message) = names
+            .first()
+            .and_then(|name| self.scope.reference_error(name, node.text_range()))
+        {
+            return self.error(node.text_range(), message);
+        }
         let mut found = None;
         for len in (1..=names.len()).rev() {
-            if let Some(binding) = self.scope.lookup(&names[..len]) {
+            let binding = if want {
+                self.scope.lookup(&names[..len])
+            } else {
+                self.scope.lookup_type(&names[..len])
+            };
+            if let Some(binding) = binding {
                 found = Some((len, binding));
                 break;
             }
@@ -547,7 +729,9 @@ impl Evaluator<'_> {
         let Some((len, binding)) = found else {
             // A name in another scope, `top.u1.p` or `pkg::T`, is for name
             // resolution to find; the flat scopes here do not read it.
-            return if self.scope.is_constant_function() {
+            return if let Some(error) = self.hierarchical_type_reference(node) {
+                error
+            } else if self.scope.is_constant_function() {
                 self.error(
                     node.text_range(),
                     "a constant function shall not read a hierarchical name",
@@ -567,10 +751,22 @@ impl Evaluator<'_> {
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
             Binding::Type(ty) if len == names.len() => {
+                let ty = if self.in_type_reference {
+                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > len {
+                        return self.error(
+                            node.text_range(),
+                            "a member of a type must be qualified with `::`",
+                        );
+                    }
+                    self.referenced_named_type(ty, path)
+                } else {
+                    ty
+                };
                 return Evaluated {
                     ty,
                     value: None,
                     is_type: true,
+                    state: OperandState::Typed,
                 };
             }
             Binding::Type(ty) => {
@@ -586,7 +782,12 @@ impl Evaluator<'_> {
                         format!("the type `{ty}` has no member `{member}`"),
                     );
                 };
-                let Some(name) = enumeration.names.iter().find(|name| name.name == *member) else {
+                let key = identifier_key(member);
+                let Some(name) = enumeration
+                    .names
+                    .iter()
+                    .find(|name| identifier_key(&name.name) == key)
+                else {
                     return self.error(
                         node.text_range(),
                         format!("`{member}` is not a name of the enum `{ty}`"),
@@ -597,14 +798,13 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
-                    return self.error(
-                        node.text_range(),
-                        format!(
-                            "`{}` is a variable: a constant expression may only read parameters, \
-                             localparams, specparams, genvars and the members of enums",
-                            names[..len].join(".")
-                        ),
-                    );
+                    let name = names[..len].join(".");
+                    if self.scope.constant_name(&name) == ConstantName::Specparam {
+                        return self.error(node.text_range(), specparam_read(&name));
+                    }
+                    self.diags
+                        .runtime_value_error(node.text_range(), variable_read(&name));
+                    return Self::poison();
                 }
                 (ty, value)
             }
@@ -619,16 +819,15 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
-        let suffix = node
-            .children()
-            .filter(|child| matches!(child.kind(), SyntaxKind::PATH_NAME | SyntaxKind::SELECT))
-            .skip(rest);
-        for child in suffix {
-            let selected = if child.kind() == SyntaxKind::SELECT {
-                self.select(&ty, value, &child, want)
-            } else {
-                self.select_member(&ty, value, &child)
+        for step in value_selections(node, rest) {
+            let child = match step {
+                Ok(child) => child,
+                Err((range, message)) => return self.error(range, message),
             };
+            if before == Some(&child) {
+                break;
+            }
+            let selected = self.select(&ty, value, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -638,17 +837,20 @@ impl Evaluator<'_> {
         self.leaf(ty, value, ctx)
     }
 
-    fn select_member(
+    /// What a name after a value of type `ty` selects (IEEE 1800-2017 §6.7,
+    /// §7.2.1): the bits of a member of a packed struct, at the member's
+    /// offset, or a member of an unpacked struct, at its index. `Err`
+    /// carries the error a select reports: the methods of a real or of an
+    /// array are not read yet, a name after a string or an enum value is
+    /// a method of it, and a value of another type has no members.
+    pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
-        value: Option<Value>,
         node: &SyntaxNode,
-    ) -> Evaluated {
+    ) -> Result<Selected, Evaluated> {
         let segment = node.first_token_text().unwrap_or_default();
         let DataType::Struct(record) = ty else {
-            // The methods of a string, an enum, a real or an array are
-            // not read yet; a name after a value of such a type is one.
-            return match ty {
+            return Err(match ty {
                 DataType::String
                 | DataType::Enum(_)
                 | DataType::Real(_)
@@ -662,38 +864,28 @@ impl Evaluator<'_> {
                     node.text_range(),
                     format!("`{ty}` has no member `{segment}`"),
                 ),
-            };
+            });
         };
-        let Some((index, member)) = record
-            .members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.name == segment)
-        else {
-            return self.error(
+        let Some(index) = record.member_index(segment) else {
+            return Err(self.error(
                 node.text_range(),
                 format!("`{ty}` has no member `{segment}`"),
-            );
+            ));
         };
+        let member = &record.members[index];
         let member_type = member.ty.clone();
-        let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
-        let value = match value {
-            Some(Value::Int(bits, _)) if member_type.bit_width().is_some() => Some(Value::Int(
-                bits.part_select(offset + width - 1, offset)
-                    .unwrap_or_else(|| Vec4::unknown(width)),
-                member_type.sign().unwrap_or(Sign::Unsigned),
-            )),
-            // A member of an unpacked struct is a value of its own.
-            Some(Value::Struct(members)) => members.into_iter().nth(index),
-            _ => None,
-        };
-        Evaluated::new(member_type, value)
+        if record.packed {
+            let selection = Selection::member(member.offset, &member_type);
+            Ok(Selected::Bits(selection, member_type))
+        } else {
+            Ok(Selected::Member(index, member_type))
+        }
     }
 
     /// A leaf read in its context: an integral value is extended to the
     /// context's width by the context's sign, and a string becomes its bits
     /// when the context is integral.
-    fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
+    pub(crate) fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
         if ty == DataType::Error {
             return Self::poison();
         }
@@ -718,28 +910,36 @@ impl Evaluator<'_> {
         Evaluated::new(ty, value)
     }
 
-    /// One select of a path: `[i]`, `[msb:lsb]`, `[base+:width]` or
-    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), or
-    /// the element of an unpacked array that `[i]` names.
-    fn select(
+    /// One select of a path, of a concatenation or of a replication: `[i]`,
+    /// `[msb:lsb]`, `[base+:width]` or `[base-:width]` (IEEE 1364-2005
+    /// §5.2.1; IEEE 1800-2017 §11.5.1), the element of an unpacked array
+    /// that `[i]` names, or the member a name after a value selects.
+    pub(crate) fn select(
         &mut self,
         ty: &DataType,
         value: Option<Value>,
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        match self.selection(ty, select, want) {
-            Ok(Selected::Bits(selection, width)) => {
-                let selected =
-                    value
-                        .filter(|value| matches!(value, Value::Int(_, _)))
-                        .map(|value| {
-                            Value::Int(
-                                selection.of(value.bits().expect("an integral value")),
-                                Sign::Unsigned,
-                            )
-                        });
-                Evaluated::new(Self::selected_type(ty, width), selected)
+        // A name after a string or an enum value is a method of it, as
+        // `e.next` is (IEEE 1800-2017 §6.16, §6.19.5).
+        if select.kind() == SyntaxKind::PATH_NAME
+            && matches!(ty, DataType::String | DataType::Enum(_))
+        {
+            return self.named_method(ty, value, select, want);
+        }
+        let selected = if select.kind() == SyntaxKind::PATH_NAME {
+            self.member_selection(ty, select)
+        } else {
+            self.selection(ty, select, want)
+        };
+        match selected {
+            Ok(Selected::Bits(selection, ty)) => {
+                let selected = value
+                    .as_ref()
+                    .and_then(Value::bits)
+                    .map(|bits| selection.read(bits));
+                Evaluated::new(ty, selected)
             }
             Ok(Selected::Element(position)) => {
                 let element = ty.array().expect("an array").element_type();
@@ -755,7 +955,15 @@ impl Evaluator<'_> {
                 };
                 Evaluated::new(element, selected)
             }
-            Err(selected) => selected,
+            // A member of an unpacked struct is a value of its own.
+            Ok(Selected::Member(index, ty)) => Evaluated::new(
+                ty,
+                match value {
+                    Some(Value::Struct(members)) => members.into_iter().nth(index),
+                    _ => None,
+                },
+            ),
+            Err(reported) => reported,
         }
     }
 
@@ -779,6 +987,14 @@ impl Evaluator<'_> {
             })
             .map(|token| token.kind());
         if let Some(array) = ty.array() {
+            if self.in_type_reference
+                && !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+            {
+                return Err(self.error(
+                    select.text_range(),
+                    "a type reference shall not select an element of a dynamic object",
+                ));
+            }
             if exprs.len() != 1 || operator.is_some() {
                 return Err(self.error(
                     select.text_range(),
@@ -801,10 +1017,13 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
-        let (lsb, elements) = match (exprs.as_slice(), operator) {
+        // A select of a packed array counts elements of its first dimension
+        // (IEEE 1800-2017 §7.4.6), whatever its element type.
+        let packed_array = !layout.bits;
+        let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
-                Index::Known { number } => (Some(layout.offset(number)), 1),
-                Index::Unknown => (None, 1),
+                Index::Known { number } => (Some(layout.offset(number)), None),
+                Index::Unknown => (None, None),
                 Index::Broken => return Err(Self::poison()),
             },
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
@@ -821,10 +1040,7 @@ impl Evaluator<'_> {
                             "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
                         ));
                     }
-                    (
-                        Some(layout.offset(lsb)),
-                        msb.abs_diff(lsb).saturating_add(1),
-                    )
+                    (Some(layout.offset(lsb)), Some(Range::new(msb, lsb)))
                 }
                 (first, second) if first == Index::Broken || second == Index::Broken => {
                     return Err(Self::poison());
@@ -838,7 +1054,7 @@ impl Evaluator<'_> {
             },
             ([base, len], Some(kind)) => {
                 let width = match self.index(len) {
-                    Index::Known { number } if number > 0 => number as u128,
+                    Index::Known { number } if number > 0 => number,
                     Index::Known { .. } => {
                         return Err(self.error(
                             select.text_range(),
@@ -853,21 +1069,34 @@ impl Evaluator<'_> {
                     }
                     Index::Broken => return Err(Self::poison()),
                 };
-                let span = width as i128 - 1;
-                let lsb = match self.index_for(base, want) {
+                let span = width - 1;
+                let plus = kind == SyntaxKind::PLUS_COLON;
+                // A constant base fixes the type bounds of a packed array's slice.
+                // A variable base moves the selected bits within a fixed type.
+                let fixed_base = if packed_array {
+                    self.constant_slice_base(base)?
+                } else {
+                    None
+                };
+                let index = match fixed_base {
+                    Some(number) => Index::Known { number },
+                    None => self.index_for(base, want),
+                };
+                let lsb = match index {
                     Index::Known { number } => {
-                        let plus = kind == SyntaxKind::PLUS_COLON;
-                        let right = match (plus, layout.range.is_ascending()) {
-                            (true, true) => number.saturating_add(span),
-                            (false, false) => number.saturating_sub(span),
-                            _ => number,
-                        };
-                        Some(layout.offset(right))
+                        let offset = layout.offset(number);
+                        Some(if plus == layout.range.is_ascending() {
+                            offset.saturating_sub(
+                                span.saturating_mul(i128::from(layout.element_width)),
+                            )
+                        } else {
+                            offset
+                        })
                     }
                     Index::Unknown => None,
                     Index::Broken => return Err(Self::poison()),
                 };
-                (lsb, width)
+                (lsb, Some(layout.indexed_range(fixed_base, span, plus)))
             }
             _ => {
                 return Err(self.error(
@@ -876,65 +1105,169 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let bits = elements.saturating_mul(u128::from(layout.element_width));
-        let width = u32::try_from(bits).unwrap_or(u32::MAX);
+        let elements = slice.map_or(1, |range| range.width());
+        let width = elements.saturating_mul(layout.element_width);
         if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
-        Ok(Selected::Bits(Selection { lsb, width }, width))
+        let selected_type = layout.selected(slice);
+        // A bit outside the declared range, and every bit of an unknown
+        // index, reads the default of the base's bits: `0` where the base is
+        // two-state and `x` where it is four-state (IEEE 1800-2017 §11.5.1).
+        let selection = Selection {
+            lsb,
+            width,
+            sign: selected_type.sign().unwrap_or_default(),
+            two_state: ty.is_two_state(),
+        };
+        Ok(Selected::Bits(selection, selected_type))
     }
 
-    /// The type of `width` bits selected from a value of type `ty`: whole
-    /// elements of its first packed dimension, with the dimensions after it
-    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1).
-    pub(crate) fn selected_type(ty: &DataType, width: u32) -> DataType {
-        let layout = PackedLayout::of(ty);
-        let count = width / layout.element_width.max(1);
-        let mut dims = Vec::new();
-        if count > 1 {
-            dims.push(Range::new(i128::from(count) - 1, 0));
-        }
-        dims.extend(layout.rest);
-        DataType::Vector(VectorType {
-            element: layout.element,
-            sign: Sign::Unsigned,
-            dims,
+    /// An indexed slice allows a variable base. Try its declaration-time value
+    /// for the result type, even when only typing a query such as `$left`.
+    /// The caller checks a nonconstant base in the normal expression scope.
+    fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
+        let index = self.probe_constant(|probe| probe.index_for(base, true))?;
+        Ok(match index {
+            Some(Index::Known { number }) => Some(number),
+            _ => None,
         })
+    }
+
+    /// Try a declaration-time value when the type of an expression depends
+    /// on whether it is constant. Only a runtime read permits a fallback.
+    pub(super) fn probe_constant<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> Result<Option<T>, Evaluated> {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_constant_scope();
+        probe.probing_constant = true;
+        probe.diags = &mut diagnostics;
+        let result = read(&mut probe);
+        if diagnostics.failed_constant_probe() {
+            self.diags.extend(diagnostics);
+            return Err(Self::poison());
+        }
+        Ok(diagnostics.is_empty().then_some(result))
     }
 }
 
 /// How the first packed dimension of an integral type is laid out in its
 /// bits: the declared range, the element of one index, and what follows.
-pub(crate) struct PackedLayout {
+struct PackedLayout {
     range: Range,
-    element: ElementType,
+    /// The type of one index of the first dimension: a vector's element,
+    /// unsigned, or the element a packed array repeats.
+    element: DataType,
     rest: Vec<Range>,
     /// The bits one index of the first dimension selects.
     element_width: u32,
+    /// Whether the dimension repeats plain bits, whose part-selects take the
+    /// zero-based bit range of a vector.
+    bits: bool,
 }
 
 impl PackedLayout {
-    pub(crate) fn of(ty: &DataType) -> Self {
-        if let DataType::Vector(vector) = ty {
-            if let Some((range, rest)) = vector.dims.split_first() {
-                let inner = rest.iter().fold(vector.element.width(), |bits, dim| {
-                    bits.saturating_mul(dim.width())
-                });
-                return Self {
-                    range: *range,
+    fn of(ty: &DataType) -> Self {
+        let (element, dims, bits) = match ty {
+            DataType::Vector(vector) => (
+                DataType::Vector(VectorType {
                     element: vector.element,
-                    rest: rest.to_vec(),
-                    element_width: inner,
-                };
-            }
+                    sign: Sign::Unsigned,
+                    dims: Vec::new(),
+                }),
+                &vector.dims,
+                true,
+            ),
+            // A packed array repeats its element over each of its
+            // dimensions, before the element's own (IEEE 1800-2017 §7.4.1).
+            DataType::PackedArray(array) => ((*array.element).clone(), &array.dims, false),
+            // Other integral types keep their flat bit-select layout.
+            _ => return Self::of_bits(ty),
+        };
+        let Some((range, rest)) = dims.split_first() else {
+            return Self::of_bits(ty);
+        };
+        let inner = rest
+            .iter()
+            .fold(element.bit_width().unwrap_or(0), |bits, dim| {
+                bits.saturating_mul(dim.width())
+            });
+        Self {
+            range: *range,
+            element,
+            rest: rest.to_vec(),
+            element_width: inner,
+            bits,
         }
-        // A scalar, an integer atom, a packed struct or an enum is a vector
-        // of bits `[width-1:0]`.
+    }
+
+    /// The layout of a type with no packed dimension of its own: one bit to
+    /// an index, over `[width-1:0]`.
+    fn of_bits(ty: &DataType) -> Self {
         Self {
             range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
-            element: ElementType::Logic,
+            element: if ty.is_two_state() {
+                DataType::bit()
+            } else {
+                DataType::logic()
+            },
             rest: Vec::new(),
             element_width: 1,
+            bits: true,
+        }
+    }
+
+    /// Bounds of a slice in the declared direction. A variable position
+    /// keeps the right bound of the declared dimension (IEEE 1800-2017 §7.4.6).
+    fn indexed_range(&self, base: Option<i128>, span: i128, plus: bool) -> Range {
+        let ascending = self.range.is_ascending();
+        let (bound, is_low) = match base {
+            Some(base) => (base, plus),
+            None => (self.range.right, !ascending),
+        };
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if is_low {
+            bound.min(i128::MAX - span)
+        } else {
+            bound.saturating_sub(span)
+        };
+        let high = low + span;
+        if ascending {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
+        }
+    }
+
+    /// An index removes the first dimension. A slice of a packed array
+    /// retains it, even for a single element (IEEE 1800-2017 §7.4.6).
+    fn selected(self, slice: Option<Range>) -> DataType {
+        let mut dims = self.rest;
+        match self.element {
+            DataType::Vector(mut vector) if self.bits => {
+                // Vector part-selects use the existing zero-based bit range.
+                if let Some(range) = slice.filter(|range| range.width() > 1) {
+                    dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
+                }
+                vector.dims = dims;
+                DataType::Vector(vector)
+            }
+            element => {
+                if let Some(range) = slice {
+                    dims.insert(0, range);
+                }
+                if dims.is_empty() {
+                    element
+                } else {
+                    DataType::PackedArray(PackedArrayType {
+                        element: Box::new(element),
+                        sign: Sign::Unsigned,
+                        dims,
+                    })
+                }
+            }
         }
     }
 

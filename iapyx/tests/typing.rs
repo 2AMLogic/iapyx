@@ -8,10 +8,13 @@
 mod common;
 
 use common::{
-    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, typed, typed_diags,
-    with_scope,
+    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, scope_of_sv, typed,
+    typed_diags, with_scope,
 };
-use iapyx::typing::{DataType, Diagnostics, Evaluator, Options, Sign, Value};
+use iapyx::typing::{
+    ArrayDimension, ArrayType, DataType, Diagnostics, Evaluator, MapScope, Options, Range, Sign,
+    Value,
+};
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
 
@@ -280,6 +283,47 @@ fn string_literals_are_eight_bits_a_character() {
     );
 }
 
+/// A string literal of zero characters is the one NUL character: an
+/// unsigned constant of eight bits of zero, alone, in parentheses and in a
+/// concatenation, so `$bits` gives 8 and `$clog2` 0, as both references do
+/// (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
+#[test]
+fn an_empty_string_literal_is_one_nul_character() {
+    let scope = scope_of("");
+    assert_eq!(typed(&scope, "\"\""), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval(&scope, "\"\""), Value::int(0, 8, Sign::Unsigned));
+    assert_eq!(eval(&scope, "\"\" == 8'd0"), Value::bit(true));
+    assert_eq!(eval(&scope, "\"\" + 8'h01").to_string(), "8'b00000001");
+    assert_eq!(
+        eval_in(&scope, "\"\"", "reg [15:0] s"),
+        Value::int(0, 16, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_in(&scope, "\"\"", "reg [3:0] n"),
+        Value::int(0, 4, Sign::Unsigned)
+    );
+    let scope = scope_of_sv("");
+    let mut diagnostics = Diagnostics::new();
+    for (text, expected) in [
+        (r#"$bits("")"#, 8),
+        (r#"$bits((""))"#, 8),
+        (r#"$bits({""})"#, 8),
+        (r#"$clog2("")"#, 0),
+        (r#"$bits(("A"))"#, 8),
+    ] {
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "`{text}`"
+        );
+    }
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        diagnostics.messages().join("; ")
+    );
+}
+
 // ---- declarations (IEEE 1364-2005 §3.2, §3.3) --------------------------------
 
 /// A net keeps the range and the signing its declaration writes, as a
@@ -331,6 +375,105 @@ fn a_net_keeps_its_range_and_signing() {
          localparam [3:0] R = f(4'b1000);",
     );
     assert_eq!(eval(&scope, "R").to_string(), "4'b1100");
+}
+
+// ---- arrays (IEEE 1364-2005 §3.10) ------------------------------------------
+
+/// A memory keeps the range before its name as its element's and the ranges
+/// after it as unpacked ones: `reg [7:0] mem [0:3]` is four elements of
+/// eight bits, as `logic [7:0] mem [0:3]` is in IEEE 1800, so the array
+/// queries answer for the array first and for its element next (IEEE
+/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions.
+#[test]
+fn a_memory_keeps_its_element_type_and_unpacked_range() {
+    let scope = scope_of(
+        "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; wire [7:0] bus [3:0]; \
+         localparam integer W = 4; reg [W-1:0] word [0:W];",
+    );
+    let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let fixed = |left: i128, right: i128| ArrayDimension::Fixed(Range::new(left, right));
+    assert_eq!(
+        bound("mem"),
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::vector(8, Sign::Unsigned)),
+            dims: vec![fixed(0, 3)],
+        })
+    );
+    for (name, expected) in [
+        ("mem", "logic [7:0] $ [0:3]"),
+        ("grid", "logic [3:0] $ [1:0] [0:2]"),
+        ("ages", "integer $ [4:7]"),
+        ("bus", "logic [7:0] $ [3:0]"),
+        ("word", "logic [3:0] $ [0:4]"),
+    ] {
+        assert_eq!(bound(name).to_string(), expected, "the binding of `{name}`");
+    }
+    assert_eq!(
+        declared_in(&scope, Language::Verilog2005, "reg [7:0] mem [0:3]"),
+        DataType::vector(8, Sign::Unsigned),
+        "the declaration's type has no unpacked range"
+    );
+    assert_eq!(typed(&scope, "mem"), bound("mem"));
+    assert!(!bound("mem").is_integral());
+    for (expression, expected) in [
+        ("$size(mem)", 4),
+        ("$bits(mem)", 32),
+        ("$dimensions(mem)", 2),
+        ("$unpacked_dimensions(mem)", 1),
+        ("$left(mem)", 0),
+        ("$right(mem)", 3),
+        ("$low(mem)", 0),
+        ("$high(mem)", 3),
+        ("$increment(mem)", -1),
+        ("$left(mem, 2)", 7),
+        ("$right(mem, 2)", 0),
+        ("$size(mem, 2)", 8),
+        ("$bits(mem[0])", 8),
+        ("$size(grid)", 2),
+        ("$size(grid, 2)", 3),
+        ("$size(grid, 3)", 4),
+        ("$dimensions(grid)", 3),
+        ("$bits(grid)", 24),
+        ("$left(ages)", 4),
+        ("$right(ages)", 7),
+        ("$size(ages)", 4),
+        ("$bits(ages)", 128),
+        ("$left(bus)", 3),
+        ("$right(bus)", 0),
+        ("$increment(bus)", 1),
+        ("$size(word)", 5),
+        ("$bits(word)", 20),
+    ] {
+        assert_eq!(
+            eval(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+        assert_eq!(
+            typed(&scope, expression),
+            DataType::int(),
+            "the type of `{expression}`"
+        );
+    }
+}
+
+#[test]
+fn a_memory_declaration_rejects_indexed_part_selects() {
+    for range in ["[0+:3]", "[3-:2]"] {
+        let source = format!("module m; reg [7:0] mem {range}; endmodule");
+        let parse = Language::Verilog2005.parse(&source);
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(
+            diagnostics.messages(),
+            ["a range is `[msb:lsb]`"],
+            "{range}"
+        );
+        assert_eq!(typed(&scope, "mem"), DataType::Error, "{range}");
+    }
 }
 
 // ---- the width rules (IEEE 1364-2005 §5.4.1, Table 5-22) --------------------
@@ -969,6 +1112,17 @@ fn conversion_functions() {
     assert_eq!(eval(&scope, "$rtoi(r)").to_i128(), Some(-3));
     assert_eq!(eval(&scope, "$rtoi(3.9)").to_i128(), Some(3));
     assert_eq!(eval(&scope, "$rtoi(-0.5)").to_i128(), Some(0));
+    // Beyond the range of an `integer`, the low 32 bits, as Icarus Verilog
+    // 13.0 reads it.
+    assert_eq!(eval(&scope, "$rtoi(1.5e18)").to_i128(), Some(2065039360));
+    assert_eq!(eval(&scope, "$rtoi(1e30)").to_i128(), Some(0));
+    assert_eq!(
+        eval(&scope, "$rtoi(64'h0020000000000001)").to_i128(),
+        Some(1)
+    );
+    assert_eq!(eval(&scope, "$rtoi(8'hff)").to_i128(), Some(255));
+    assert_eq!(eval(&scope, "$rtoi(8'shff)").to_i128(), Some(-1));
+    assert_eq!(eval(&scope, "$rtoi(8'hx1)").to_i128(), Some(1));
     assert_eq!(eval(&scope, "$itor(3) / 2"), Value::Real(1.5));
     assert_eq!(typed(&scope, "$bitstoreal(b)"), DataType::real());
     assert_eq!(
@@ -1044,7 +1198,7 @@ fn a_variable_is_not_a_constant() {
     );
     assert_eq!(typed(&scope, "count"), DataType::integer());
     let mut diagnostics = Diagnostics::new();
-    let node = expr(&scope, "v + P");
+    let node = expr("v + P");
     let value = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&node, None)
     });
@@ -1119,7 +1273,7 @@ fn a_constant_function_reports_what_it_may_not_contain() {
     ];
     for (function, expected) in cases {
         let scope = scope_of(&format!("parameter P = 1; {function}"));
-        let node = expr(&scope, "f(1)");
+        let node = expr("f(1)");
         let mut diagnostics = Diagnostics::new();
         let value = with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.evaluate(&node, None)
@@ -1146,7 +1300,7 @@ fn an_unclassified_statement_stops_constant_function_evaluation() {
     for item in common::module_items(&parse) {
         scope.add_item(&item, &mut diagnostics);
     }
-    let call = expr(&scope, "f(1)");
+    let call = expr("f(1)");
     let result = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&call, None)
     });
@@ -1164,7 +1318,7 @@ fn an_unclassified_statement_stops_constant_function_evaluation() {
 #[test]
 fn a_constant_function_that_does_not_end_is_reported() {
     let scope = scope_of("function [7:0] f; input [7:0] a; integer i; begin i = 0; while (1) i = i + 1; f = a; end endfunction");
-    let node = expr(&scope, "f(8'd1)");
+    let node = expr("f(8'd1)");
     let mut diagnostics = Diagnostics::new();
     let options = Options {
         max_steps: 50,
@@ -1194,7 +1348,7 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
     );
     assert_eq!(eval(&scope, "fact(5)").to_i128(), Some(120));
     assert_eq!(typed(&scope, "fact(5)"), DataType::integer());
-    let node = expr(&scope, "endless(0)");
+    let node = expr("endless(0)");
     let mut diagnostics = Diagnostics::new();
     let value = {
         let mut evaluator = Evaluator::with_options(
@@ -1218,6 +1372,49 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
     );
 }
 
+/// A local of a constant function declared as a memory is an array of whole
+/// elements, as the same declaration is when it is read as IEEE 1800
+/// (IEEE 1364-2005 §3.10, §10.3.5): a select names an element, of the
+/// declaration's type, `$bits` and `$size` count the array, and an element
+/// assigned in the function is read the same way in either notation.
+#[test]
+fn a_constant_function_local_keeps_its_unpacked_range() {
+    let scope = scope_of(
+        "function integer bits_of; integer L[0:2]; begin bits_of = $bits(L); end endfunction \
+         function integer size_of; integer L[0:2]; begin size_of = $size(L); end endfunction \
+         function integer element; input integer i; integer L[0:2]; \
+         begin element = $bits(L[i]); end endfunction \
+         function [7:0] word; input integer i; reg [7:0] L[0:2][0:1]; \
+         begin word = L[i][1]; end endfunction \
+         function integer row; input integer i; reg [7:0] L[0:2][0:1]; begin row = $size(L[i]); end endfunction \
+         localparam integer B = bits_of(); localparam integer S = size_of(); \
+         localparam integer E = element(0); localparam [7:0] D = word(1); localparam integer R = row(0);",
+    );
+    for (name, expected) in [("B", 96), ("S", 3), ("E", 32), ("R", 2)] {
+        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    assert_eq!(
+        typed(&scope, "word(1)"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(eval(&scope, "D").to_string(), "8'bxxxxxxxx");
+    let function = "function integer f; input integer i; integer L[0:2]; \
+                    begin L[0] = 7; L[1] = 8; L[2] = 9; f = L[i]; end endfunction";
+    let call = |language: Language, scope: &MapScope| {
+        let node = common::expr_in(language, "f(0)");
+        with_scope(scope, &mut Diagnostics::new(), |evaluator| {
+            evaluator.evaluate(&node, None)
+        })
+    };
+    let verilog_value = call(Language::Verilog2005, &scope_of(function));
+    assert_eq!(verilog_value.as_ref().and_then(Value::to_i128), Some(7));
+    assert_eq!(
+        verilog_value,
+        call(Language::SystemVerilog, &scope_of_sv(function)),
+        "`f(0)` in the notation of Verilog-2005 and of IEEE 1800"
+    );
+}
+
 /// A long chain of operators builds a tree as deep as it is long, past
 /// what the parser's own nesting limit sees; the evaluator reports it rather
 /// than overflowing the stack.
@@ -1228,7 +1425,7 @@ fn a_deep_expression_is_reported() {
         .map(|_| "1 + ")
         .chain(std::iter::once("1"))
         .collect::<String>();
-    let node = expr(&scope, &chain);
+    let node = expr(&chain);
     let mut diagnostics = Diagnostics::new();
     let ty = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
@@ -1249,7 +1446,7 @@ fn a_deep_expression_is_reported() {
         .map(|_| "1 + ")
         .chain(std::iter::once("1"))
         .collect::<String>();
-    let node = expr(&scope, &chain);
+    let node = expr(&chain);
     let value = with_scope(&scope, &mut Diagnostics::new(), |evaluator| {
         evaluator.evaluate(&node, None)
     });
@@ -1261,7 +1458,7 @@ fn a_deep_expression_is_reported() {
             ..Options::default()
         };
         let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
-        evaluator.evaluate(&expr(&scope, "1 + (2 + (3 + (4 + (5 + 6))))"), None)
+        evaluator.evaluate(&expr("1 + (2 + (3 + (4 + (5 + 6))))"), None)
     };
     assert_eq!(value, Some(Value::int(21, 32, Sign::Signed)));
     let value = {
@@ -1270,7 +1467,7 @@ fn a_deep_expression_is_reported() {
             ..Options::default()
         };
         let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
-        evaluator.evaluate(&expr(&scope, "1 + (2 + (3 + (4 + (5 + 6))))"), None)
+        evaluator.evaluate(&expr("1 + (2 + (3 + (4 + (5 + 6))))"), None)
     };
     assert_eq!(value, None);
     assert!(
@@ -1295,7 +1492,7 @@ fn the_helpers_report_what_an_expression_is() {
     let unknown = typed_diags(&scope, "Q", &mut diagnostics);
     assert_eq!(unknown, DataType::Error);
     assert!(diagnostics.has_errors());
-    let node = expr(&scope, "N + 1");
+    let node = expr("N + 1");
     let mut diagnostics = Diagnostics::new();
     let value = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&node, Some(&DataType::integer()))
@@ -1306,13 +1503,13 @@ fn the_helpers_report_what_an_expression_is() {
 }
 
 /// A parameter declared `signed` with no type has the type of its value,
-/// signed (§3.11); a `specparam` is a constant of the type of its value
-/// (§3.12).
+/// signed (§3.11). A specparam takes its declared range, or the type of
+/// its initializer when the declaration omits the range (§3.12).
 #[test]
 fn signed_parameters_and_specparams() {
     let scope = scope_of(
         "localparam signed s4 = -4'sd3, s8 = -8'sd100; parameter U = 8'd7; \
-         specparam t_rise = 1.5, t_fall = 3;",
+         specparam t_rise = 1.5, t_fall = 3; specparam [7:0] A = 257, B = A - 2;",
     );
     assert_eq!(typed(&scope, "s4"), DataType::vector(4, Sign::Signed));
     assert_eq!(typed(&scope, "s8"), DataType::vector(8, Sign::Signed));
@@ -1325,6 +1522,10 @@ fn signed_parameters_and_specparams() {
     assert_eq!(eval(&scope, "t_rise"), Value::Real(1.5));
     assert_eq!(typed(&scope, "t_fall"), DataType::vector(32, Sign::Signed));
     assert_eq!(eval(&scope, "t_rise * 2"), Value::Real(3.0));
+    for (name, expected) in [("A", 1), ("B", 255)] {
+        assert_eq!(typed(&scope, name), DataType::vector(8, Sign::Unsigned));
+        assert_eq!(eval(&scope, name), Value::int(expected, 8, Sign::Unsigned));
+    }
     // A `PATHPULSE$` specparam is not read yet, and says so where it is.
     use iapyx_syntax::ast::AstNode;
     let tree = iapyx_syntax::parse("module m; specparam PATHPULSE$ = (1, 2); endmodule");

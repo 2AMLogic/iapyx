@@ -7,13 +7,16 @@
 //! totals under the table agree with its rows, and every construct a row
 //! lists as not done is reported as unsupported where it is written.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+mod common;
 
+use common::{
+    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, tables,
+    ScanDepth,
+};
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, SyntaxKind};
+use std::collections::BTreeMap;
 
 const DOC: &str = "docs/typing-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -28,43 +31,6 @@ const COLUMNS: [&str; 7] = [
 ];
 const STANDARDS: [&str; 2] = ["1364-2005", "1800-2017"];
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn document() -> String {
-    fs::read_to_string(crate_dir().parent().unwrap().join(DOC)).expect(DOC)
-}
-
-fn table_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let start = lines
-        .iter()
-        .position(|line| line.trim() == "## The table")
-        .expect("the table has its heading");
-    lines[start + 1..]
-        .iter()
-        .skip_while(|line| line.trim().is_empty())
-        .take_while(|line| !line.trim().is_empty())
-        .copied()
-        .collect()
-}
-
-fn raw_cells(line: &str) -> Vec<&str> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(str::trim)
-        .collect()
-}
-
-fn cells(line: &str) -> Vec<String> {
-    raw_cells(line)
-        .iter()
-        .map(|cell| cell.replace('`', ""))
-        .collect()
-}
-
 fn code_spans(cell: &str) -> Vec<&str> {
     cell.split('`').skip(1).step_by(2).collect()
 }
@@ -76,41 +42,12 @@ fn names(cell: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The sources of the typing module.
-fn sources() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![crate_dir().join("src/typing")];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir).expect("the typing directory") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    found
-}
-
-/// Whether a function of this name is defined in the typing module.
+/// Whether a function of this name is defined in the typing module, with
+/// generic parameters or without.
 fn function_defined(name: &str) -> bool {
-    let needle = format!("fn {name}(");
-    sources().iter().any(|path| {
-        fs::read_to_string(path)
-            .map(|text| text.lines().any(|line| line.contains(&needle)))
-            .unwrap_or(false)
-    })
-}
-
-/// Whether a test of this name is defined in a file of the crate's tests.
-fn test_defined(file: &str, function: &str) -> bool {
-    fs::read_to_string(crate_dir().join("tests").join(file))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.contains(&format!("fn {function}(")))
-        })
-        .unwrap_or(false)
+    rust_files_under(&crate_dir().join("src/typing"), ScanDepth::Recursive)
+        .iter()
+        .any(|path| defines_function(path, name))
 }
 
 /// A construct a row lists as not done, with the body of a module it is
@@ -122,26 +59,16 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 25] = [
-    Probe {
-        section: "§20.9",
-        construct: "$countbits",
-        source: "localparam int N = $countbits(8'hA5, 1'b1);",
-    },
+const PROBES: [Probe; 26] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
-        section: "§6.16",
-        construct: "len",
-        source: "localparam string S = \"ab\"; localparam N = S.len();",
-    },
-    Probe {
-        section: "§6.19",
-        construct: "next",
-        source: "typedef enum { a, b } e_t; localparam e_t E = a; localparam M = E.next;",
+        section: "§5.6.3, §20.6.2, §20.9",
+        construct: "unpacked operand of a bit-vector query",
+        source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
     },
     Probe {
         section: "§6.19",
@@ -155,23 +82,13 @@ const PROBES: [Probe; 25] = [
     },
     Probe {
         section: "§10.9",
-        construct: "keys",
-        source: "localparam int A[2] = '{0: 1, 1: 2};",
+        construct: "type key with a select",
+        source: "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
     },
     Probe {
         section: "§10.9",
-        construct: "default",
-        source: "localparam int A[2] = '{default: 1};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "replication",
-        source: "localparam int A[4] = '{2{1, 2}};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "nested",
-        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}};",
+        construct: "mixed",
+        source: "localparam int A[2] = '{1, default: 0};",
     },
     Probe {
         section: "§10.9",
@@ -190,8 +107,23 @@ const PROBES: [Probe; 25] = [
     },
     Probe {
         section: "§10.9",
-        construct: "value of another type",
-        source: "localparam int A = '{1};",
+        construct: "real",
+        source: "localparam real R = '{1.5};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "enum",
+        source: "typedef enum logic [1:0] { E0, E1 } e_t; localparam e_t E = '{1'b01};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "scalar of one bit",
+        source: "localparam logic V = '{1'b1};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "union",
+        source: "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
     },
     Probe {
         section: "§10.9",
@@ -209,22 +141,34 @@ const PROBES: [Probe; 25] = [
         source: "int d[] = new[3];",
     },
     Probe {
-        section: "§10.3.5",
-        construct: "element of an array",
-        source: "function integer f; input integer x; integer a [0:2]; \
-                 begin a[0] = x; f = a[0]; end endfunction localparam P = f(1);",
+        section: "§7.5, §7.8, §7.10",
+        construct: "a dynamic array element",
+        source: "function automatic int f(); int d[]; d[0] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "an associative array element",
+        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "a queue element",
+        source: "function automatic int f(); int q[$]; q[0] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "foreach",
+        source: "function automatic int f(); int q[$]; int n = 0; foreach (q[i]) n++; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§13.4",
         construct: "foreach",
-        source: "function integer f; input integer x; integer a [0:2]; integer s; \
-                 begin s = 0; foreach (a[i]) s = s + 1; f = s; end endfunction \
-                 localparam P = f(1);",
-    },
-    Probe {
-        section: "§6.23",
-        construct: "type ( expression )",
-        source: "localparam W = 8; typedef type (W) t_t;",
+        source: "function automatic int f(); int d[]; int n = 0; foreach (d[i]) n++; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§8, §25",
@@ -256,19 +200,13 @@ const PROBES: [Probe; 25] = [
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
-    let document = document();
-    let lines: Vec<&str> = document.lines().collect();
-    let table = table_lines(&lines);
-    assert_eq!(cells(table[0]), COLUMNS, "the table's columns");
-    let rows: Vec<Vec<String>> = table
-        .iter()
-        .filter(|line| line.starts_with("| 1364-2005") || line.starts_with("| 1800-2017"))
-        .map(|line| cells(line))
-        .collect();
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, tables);
+    let rows = &table.rows;
     assert!(rows.len() >= 40, "{} rows under the table", rows.len());
     let mut counts: BTreeMap<&str, usize> = STATUSES.iter().map(|status| (*status, 0)).collect();
     let mut problems = Vec::new();
-    for row in &rows {
+    for row in rows {
         let section = &row[1];
         for standard in names(&row[0]) {
             if !STANDARDS.contains(&standard) {
@@ -314,7 +252,9 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
                 problems.push(format!("{section}: `{test}` is not `file::function`"));
                 continue;
             };
-            if !file.ends_with(".rs") || !test_defined(file, function) {
+            if !file.ends_with(".rs")
+                || !defines_function(&crate_dir().join("tests").join(file), function)
+            {
                 problems.push(format!("{section}: `{test}` names no test function"));
             }
         }
@@ -322,8 +262,8 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     // The totals under the table agree with its rows.
-    let totals = lines
-        .iter()
+    let totals = document
+        .lines()
         .find(|line| line.contains(" rows: "))
         .expect("a totals line under the table")
         .trim();
@@ -349,17 +289,12 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
 
 #[test]
 fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
-    let document = document();
-    let lines: Vec<&str> = document.lines().collect();
-    let rows: Vec<Vec<&str>> = table_lines(&lines)
-        .into_iter()
-        .filter(|line| line.starts_with("| 1364-2005") || line.starts_with("| 1800-2017"))
-        .map(raw_cells)
-        .collect();
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
     let mut problems = Vec::new();
     let mut probed = Vec::new();
-    for row in &rows {
-        let (section, status, not_done) = (row[1], row[3], row[4]);
+    for row in &table.rows {
+        let (section, status, not_done) = (row[1].as_str(), row[3].as_str(), row[4].as_str());
         let constructs = code_spans(not_done);
         for construct in &constructs {
             let Some(probe) = PROBES

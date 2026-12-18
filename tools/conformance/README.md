@@ -11,7 +11,8 @@ so a feature lands against a known pass rate per clause.
 | Path | What it is |
 |---|---|
 | [`conformance`](conformance) | The one script: fetch, select, run, summarise |
-| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../pinned.py`](../pinned.py) | The pin-file line reader, and the pinned-archive download, digest check and safe unpack, that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path; every tool that needs another one takes it from here, and [`tools/tests`](../tests) tests it |
 | [`suite.toml`](suite.toml) | The one file the suite's revision lives in: `revision`, `url`, `sha256` and `licence` |
 | [`baselines/`](baselines) | A summary per reference simulator, produced by the commands below |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |

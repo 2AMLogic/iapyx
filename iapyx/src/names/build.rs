@@ -6,7 +6,7 @@
 //! scope per design element, subprogram, generate block and named block.
 //! The third resolves names; it is in `resolve`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -14,6 +14,7 @@ use iapyx_syntax::ast::{
     StructMember, TfPort, VarDecl,
 };
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::text::TextSize;
 use iapyx_syntax::Parse;
 use iapyx_syntax::SyntaxKind::*;
 
@@ -25,6 +26,7 @@ use super::{
     path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
+use crate::elab::plan;
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -51,6 +53,85 @@ pub(super) struct PendingType {
     pub interface_candidate: bool,
 }
 
+/// The external name and local declaration at one position in an element header.
+#[derive(Clone, Copy)]
+pub(super) struct PortSlot {
+    pub position: usize,
+    pub formal: SymbolId,
+    pub backing: SymbolId,
+}
+
+/// How the third pass reads a `bind` directive (IEEE 1800 §23.11).
+#[derive(Clone, Debug)]
+pub(super) enum BindForm {
+    /// The directive is not read yet.
+    Unread,
+    /// `bind scope instantiation ;` names a target scope: its instances go
+    /// into every instance of that element.
+    Scope(ElementId),
+    /// `bind scope : instance, ... instantiation ;`, with the target scope,
+    /// and `bind instance instantiation ;`, without: the instances of the
+    /// instantiation go into the instances the directive names and no
+    /// others. What each name denotes is read once the instance tree
+    /// stands.
+    Instances {
+        scope: Option<ElementId>,
+        targets: Vec<BindTarget>,
+    },
+    /// The directive is written where the standard does not allow it, or
+    /// names a target scope that is not a module or an interface: reported
+    /// where it is written or named, and nothing else is read.
+    Rejected,
+}
+
+/// The instances of one element that a `bind` directive binds into (IEEE
+/// 1800 §23.11).
+pub(super) type BoundInstances = (ElementId, Vec<InstanceId>);
+
+/// The instances a `bind` directive binds into, by the element they
+/// instantiate.
+pub(super) type Placed = Vec<BoundInstances>;
+
+/// A `bind_target_instance` of a directive, and what it named once the
+/// instance tree stands.
+#[derive(Clone, Debug)]
+pub(super) struct BindTarget {
+    pub node: SyntaxNode,
+    pub reference: Option<Reference>,
+}
+
+/// Which part of a `bind` directive is being read (IEEE 1800 §23.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InBind {
+    None,
+    /// The ports and the parameters of the instantiation, which refer to
+    /// objects from the viewpoint of the target: read in the target scope,
+    /// at the end of it, so a wildcard import is not made locally visible.
+    Target,
+    /// A target instance, which is read where the directive is written.
+    Instance,
+}
+
+/// A `bind` directive, with the scope it is written in and how it is read.
+pub(super) struct PendingBind {
+    pub scope: ScopeId,
+    pub file: FileId,
+    pub node: SyntaxNode,
+    pub form: BindForm,
+    /// The instances the directive binds into, by the element they
+    /// instantiate, once they are placed.
+    pub placed: Placed,
+}
+
+/// A name introduced by one or more bind declarations in the same element.
+#[derive(Default)]
+pub(super) struct BoundName {
+    pub declarations: HashMap<(FileId, TextRange), SymbolId>,
+    /// Which declaration occupies the name in each target instance. Includes
+    /// checkers, which have no child in the static instance tree.
+    pub at: HashMap<InstanceId, SymbolId>,
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -60,6 +141,10 @@ pub(crate) struct Builder {
     pub instances: Vec<Instance>,
     /// The instances in which each lexical scope exists, in instance-tree order.
     pub(super) sites_of: Vec<Vec<InstanceId>>,
+    pub(super) instance_children: HashMap<(InstanceId, SymbolId), InstanceId>,
+    /// A slot can be reached by its external name or its local declaration.
+    pub(super) port_slots: HashMap<SymbolId, PortSlot>,
+    pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
@@ -89,6 +174,87 @@ pub(crate) struct Builder {
     /// interface implicitly (§25.3.3). The instantiation reports them, so
     /// the walk does not read their name again.
     pub(super) implicit_ports: Vec<SyntaxNode>,
+    /// How the reference walk reads each path expression wired to an
+    /// interface port, which follows the instantiation's connection checks:
+    /// as the actual of an array port, which may name a modport of a
+    /// subarray, or of one interface port. Either shall not resolve through
+    /// an arrayed instance or a generate block (§25.3).
+    pub(super) actual_uses: HashMap<(FileId, TextRange), resolve::PathUse>,
+    /// The elaboration plan of the design, from its top-level elements, when
+    /// name resolution reads it: the generate scopes active in each instance
+    /// (clause 27) and the value of a constant expression written in a
+    /// scope, which the dimensions of an array of interface ports are
+    /// (§23.3.3.5).
+    pub(super) plan: Option<plan::Plan>,
+    /// For each instance, the scopes of the plan that elaborate it, one per
+    /// element of an instance array and per iteration of a loop that repeats
+    /// its declaration.
+    pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
+    /// Lexical uses collected before resolving names in pass order.
+    pub(super) wildcard_uses: Option<Vec<(resolve::Use, resolve::OrderedUse)>>,
+    /// The declarations of methods outside their class, `function C::m`
+    /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
+    /// the kind of subprogram it is, to give its body to the prototype the
+    /// class declares.
+    pub(super) out_of_block: Vec<(ScopeId, FileId, SyntaxNode, ScopeKind)>,
+    /// The scope of each method whose body is written outside its class,
+    /// and that body with its file.
+    pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId, ScopeId)>,
+    /// The prototypes a class declares with `extern`, whose body a
+    /// declaration outside the class gives (IEEE 1800 §8.24).
+    pub(super) extern_methods: BTreeSet<SymbolId>,
+    /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
+    pub(super) binds: Vec<PendingBind>,
+    /// Per-instance declarations for each bound name, keyed by the symbol
+    /// in the target element's lexical scope.
+    pub(super) bound: BTreeMap<SymbolId, BoundName>,
+    /// What names of a `bind` directive are being read (IEEE 1800 §23.11).
+    pub(super) in_bind: InBind,
+    /// Restricts lookup to a directive's new readers during placement, or to
+    /// its target instances while resolving its ports and parameters (§23.11).
+    pub(super) bind_sites: Option<BoundInstances>,
+    /// The scope the name of an instantiated checker is read in, when it
+    /// is not the scope of the connections: where a `bind` directive is
+    /// written, while its connections are read in its target (§17.3,
+    /// §23.11).
+    pub(super) checker_scope: Option<ScopeId>,
+    /// The range of the expression of a `with` filter of a coverpoint bin,
+    /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
+    pub(super) item_in: Option<TextRange>,
+    /// The range of the expression of a `with` filter of a cross's bin,
+    /// and the cross: the coverpoints it lists stand for the crossed values
+    /// in it (IEEE 1800 §19.6.1.2).
+    pub(super) crossed_in: Option<(TextRange, SymbolId)>,
+    /// The coverpoint or the cross whose bins are being read (IEEE 1800
+    /// §19.5.1.1, §19.6.1): a bin's selection names it, and the `binsof` of
+    /// a cross's bin names the coverpoints the cross lists.
+    pub(super) in_bins: Option<SymbolId>,
+    /// Each coverage option read so far, by the item whose it is, so that
+    /// one specified twice is reported (§19.7).
+    pub(super) coverage_options: BTreeSet<(FileId, TextSize, String)>,
+    /// The symbol of each coverpoint and cross declaration, by where it is
+    /// written: one with no name has a symbol too, which no name reaches
+    /// (IEEE 1800 §19.5, §19.6).
+    pub(super) coverage_owner: BTreeMap<(FileId, TextSize), SymbolId>,
+}
+
+/// The body name in an explicit header port of the form `.external(internal)`.
+fn simple_port_alias(args: &ast::ArgList) -> Option<String> {
+    let mut args = args.args();
+    let ast::Expr::Node(ast::ExprKind::Path(path)) = args.next()?.expr()? else {
+        return None;
+    };
+    if args.next().is_some() {
+        return None;
+    }
+    path::identifier(&plain_port_name(path.syntax())?)
+}
+
+/// A port expression consisting of a single identifier (§23.2.2.1).
+fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut parts = path.children();
+    let first = parts.next()?;
+    (first.kind() == PATH_NAME && parts.next().is_none()).then_some(first)
 }
 
 impl Builder {
@@ -108,6 +274,9 @@ impl Builder {
             symbols: Vec::new(),
             instances: Vec::new(),
             sites_of: Vec::new(),
+            instance_children: HashMap::new(),
+            port_slots: HashMap::new(),
+            resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             explicit_imports: Vec::new(),
@@ -124,6 +293,23 @@ impl Builder {
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
+            actual_uses: HashMap::new(),
+            plan: None,
+            instance_scopes: Vec::new(),
+            wildcard_uses: None,
+            out_of_block: Vec::new(),
+            out_of_block_bodies: BTreeMap::new(),
+            extern_methods: BTreeSet::new(),
+            binds: Vec::new(),
+            bound: BTreeMap::new(),
+            in_bind: InBind::None,
+            bind_sites: None,
+            checker_scope: None,
+            item_in: None,
+            crossed_in: None,
+            in_bins: None,
+            coverage_options: BTreeSet::new(),
+            coverage_owner: BTreeMap::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -145,6 +331,7 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
+        builder.resolve_out_of_block();
         builder.index_scopes();
         builder.resolve();
         builder.diagnostics.sort_by(|a, b| {
@@ -194,8 +381,11 @@ impl Builder {
             owner: None,
             symbols: BTreeMap::new(),
             wildcard_imports: Vec::new(),
+            explicit_import_sites: BTreeMap::new(),
+            active_wildcards: BTreeMap::new(),
             imported: BTreeMap::new(),
             exports: Vec::new(),
+            coverage: BTreeMap::new(),
         });
         id
     }
@@ -219,7 +409,7 @@ impl Builder {
 
     /// Declares `name` in `scope`, or reports that the scope declares it
     /// already. Two explicit imports of one name are one symbol.
-    fn declare(
+    pub(super) fn declare(
         &mut self,
         scope: ScopeId,
         name: &str,
@@ -227,7 +417,7 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> Option<SymbolId> {
-        let name = name.strip_prefix('\\').unwrap_or(name);
+        let name = path::identifier_text(name);
         if name.is_empty() {
             return None;
         }
@@ -298,12 +488,15 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> ElementId {
+        // The scope and element carry the name the symbol table keys.
+        let name = path::identifier_text(name);
         let scope_kind = match kind {
             ElementKind::Module | ElementKind::Macromodule => ScopeKind::Module,
             ElementKind::Interface => ScopeKind::Interface,
             ElementKind::Program => ScopeKind::Program,
             ElementKind::Package => ScopeKind::Package,
             ElementKind::Class => ScopeKind::Class,
+            ElementKind::Checker => ScopeKind::Checker,
             _ => ScopeKind::Block,
         };
         let id = self.elements.len();
@@ -323,6 +516,7 @@ impl Builder {
             file,
             scopes: Vec::new(),
             ports: BTreeMap::new(),
+            port_order: Vec::new(),
             modports: BTreeMap::new(),
             reexports: BTreeMap::new(),
             exports: Vec::new(),
@@ -408,7 +602,66 @@ impl Builder {
                 }
             }
             ElementKind::Class => self.build_class(scope, &ClassDecl::from_syntax(node)),
+            ElementKind::Checker => {
+                let checker = ast::CheckerDecl::from_syntax(node);
+                self.build_checker(element, scope, file, &checker);
+            }
+            ElementKind::Config => {
+                // A configuration declares local parameters (IEEE 1800 §33.4.3).
+                let config = ast::ConfigDecl::from_syntax(node);
+                for param in config.localparams() {
+                    self.declare_params(scope, file, &param, false);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// A checker is a scope (IEEE 1800 §17.2): its formal arguments and what
+    /// its body declares are its names. An omitted direction inherits from
+    /// the previous formal and defaults to input for the first formal.
+    /// When neither direction nor type is written, the formal inherits the
+    /// previous type and defaults to untyped for the first formal. An
+    /// explicit direction requires a type. Each formal is a port an
+    /// instantiation connects (§17.3).
+    fn build_checker(
+        &mut self,
+        element: ElementId,
+        scope: ScopeId,
+        file: FileId,
+        checker: &ast::CheckerDecl,
+    ) {
+        if let Some(ports) = checker.ports() {
+            let mut direction = Direction::Input;
+            let mut ty = None;
+            let mut symbols = Vec::new();
+            for port in ports.ports() {
+                let header = port
+                    .syntax()
+                    .children_with_tokens()
+                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
+                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                    self.bind_declared_type(scope, file, ty.take(), std::mem::take(&mut symbols));
+                    ty = port.child(DATA_TYPE).and_then(DataType::cast);
+                }
+                if let Some(written) = port.direction().and_then(Direction::parse) {
+                    direction = written;
+                }
+                let node = port.syntax().clone();
+                let Some(symbol) = port.name().and_then(|name| {
+                    self.declare(scope, name, SymbolKind::Port { direction }, node, file)
+                }) else {
+                    continue;
+                };
+                let name = self.symbols[symbol].name.clone();
+                self.elements[element].ports.insert(name, symbol);
+                self.push_port_slot(element, Some(symbol), None);
+                symbols.push(symbol);
+            }
+            self.bind_declared_type(scope, file, ty, symbols);
+        }
+        for item in checker.items() {
+            self.declare_item(scope, file, Item::from_node(item.syntax().clone()));
         }
     }
 
@@ -450,7 +703,9 @@ impl Builder {
     }
 
     /// Index the names available for named connections after non-ANSI body
-    /// declarations are known. An unnamed select or concatenation is positional.
+    /// declarations are known, with the order of the header, which an
+    /// ordered connection connects by (IEEE 1800 §23.3.2.1). An empty slot,
+    /// unnamed select or concatenation holds its position and names no port.
     fn index_ports(
         &mut self,
         element: ElementId,
@@ -459,22 +714,26 @@ impl Builder {
         ports: &ast::PortList,
     ) {
         for port in ports.ports() {
-            if port.child_node(ARG_LIST).is_some() {
-                if let Some(name) = port.child_text(NAME) {
-                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file);
-                }
+            if let Some(args) = port.child_node(ARG_LIST).and_then(ast::ArgList::cast) {
+                let alias = port.child_text(NAME).and_then(|name| {
+                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file)
+                });
+                let backing = simple_port_alias(&args)
+                    .and_then(|name| self.scopes[scope].symbols.get(&name).copied());
+                self.push_port_slot(element, alias, backing);
                 continue;
             }
-            let plain = port.child_node(PATH_EXPR).and_then(|path| {
-                let mut children = path.children();
-                let first = children.next()?;
-                (first.kind() == PATH_NAME && children.next().is_none()).then_some(first)
-            });
+            let plain = port
+                .child_node(PATH_EXPR)
+                .and_then(|path| plain_port_name(&path));
+            let before = self.elements[element].port_order.len();
             for item in port.child_nodes(DECL_ITEM).chain(plain) {
                 let Some(name) = path::identifier(&item) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 let Some(&symbol) = self.scopes[scope].symbols.get(&name) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 // A header name is a port only when the body declares it as
@@ -486,14 +745,42 @@ impl Builder {
                         .iter()
                         .any(|pending| pending.symbols.contains(&symbol))
                 };
-                if matches!(
+                let port = (matches!(
                     self.symbols[symbol].kind,
                     SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type())
-                {
-                    self.elements[element].ports.insert(name, symbol);
+                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
+                .then_some(symbol);
+                if let Some(port) = port {
+                    self.elements[element].ports.insert(name, port);
                 }
+                self.push_port_slot(element, port, port);
             }
+            if self.elements[element].port_order.len() == before {
+                self.elements[element].port_order.push(None);
+            }
+        }
+    }
+
+    fn push_port_slot(
+        &mut self,
+        element: ElementId,
+        formal: Option<SymbolId>,
+        backing: Option<SymbolId>,
+    ) {
+        let ports = &mut self.elements[element].port_order;
+        let position = ports.len();
+        ports.push(formal);
+        if let Some(formal) = formal {
+            let backing = backing.unwrap_or(formal);
+            let slot = PortSlot {
+                position,
+                formal,
+                backing,
+            };
+            // The external name always identifies its own slot, including when
+            // an earlier alias also mentions that name in its backing expression.
+            self.port_slots.insert(formal, slot);
+            self.port_slots.entry(backing).or_insert(slot);
         }
     }
 
@@ -722,7 +1009,7 @@ impl Builder {
         scope
     }
 
-    fn declare_item(&mut self, scope: ScopeId, file: FileId, item: Item) {
+    pub(super) fn declare_item(&mut self, scope: ScopeId, file: FileId, item: Item) {
         match item {
             Item::Port(port) => {
                 let direction = port
@@ -895,26 +1182,18 @@ impl Builder {
                     file,
                 );
             }
-            Item::Covergroup(covergroup) => {
-                let name = covergroup.name().unwrap_or_default();
-                self.declare(
-                    scope,
-                    name,
-                    SymbolKind::Covergroup,
-                    covergroup.syntax().clone(),
-                    file,
-                );
-            }
+            Item::Covergroup(covergroup) => self.build_covergroup(scope, file, &covergroup),
             Item::Checker(_) => {
                 let checker = ast::CheckerDecl::from_syntax(item.syntax().clone());
                 let name = checker.name().unwrap_or_default();
-                self.new_element(
+                let element = self.new_element(
                     ElementKind::Checker,
                     name,
                     scope,
                     checker.syntax().clone(),
                     file,
                 );
+                self.build_checker(element, self.elements[element].scope, file, &checker);
             }
             Item::Specify(block) => {
                 for item in block.items() {
@@ -933,16 +1212,288 @@ impl Builder {
                 }
             }
             Item::Process(node) => self.walk_statements(scope, file, &node),
+            Item::Bind(node) => self.binds.push(PendingBind {
+                scope,
+                file,
+                node,
+                form: BindForm::Unread,
+                placed: Vec::new(),
+            }),
             Item::Assign(_)
             | Item::Defparam(_)
             | Item::Timeunit(_)
             | Item::Macro(_)
-            | Item::Bind(_)
             | Item::DefaultDisable(_)
             | Item::Assertion(_)
             | Item::Dpi(_)
             | Item::Error(_) => {}
         }
+    }
+
+    /// A covergroup is a scope (IEEE 1800 §19.3): its formal arguments, those
+    /// of `with function sample` included, are its names, and its coverpoints
+    /// and crosses are its coverage items. A covergroup declared in a class
+    /// is embedded: it declares an instance variable of an anonymous
+    /// covergroup type, and its name names that variable (§19.4). Anywhere
+    /// else its name is the covergroup type, which `new` instantiates.
+    fn build_covergroup(&mut self, scope: ScopeId, file: FileId, covergroup: &ast::CovergroupDecl) {
+        let Some(name) = covergroup.name().map(str::to_owned) else {
+            return;
+        };
+        let node = covergroup.syntax().clone();
+        let group = self.new_scope(
+            ScopeKind::Covergroup,
+            Some(path::identifier_text(&name).to_owned()),
+            Some(scope),
+            Some(node.clone()),
+            file,
+        );
+        let sample_at = node
+            .descendant_tokens()
+            .find(|token| token.kind() == KW_function)
+            .map(|token| token.text_range().start);
+        for list in node.child_nodes(ARG_LIST) {
+            let sample = sample_at.is_some_and(|at| list.text_range().start >= at);
+            self.declare_covergroup_formals(group, file, &list, sample);
+        }
+        // Names are registered in source order, so that a duplicate is
+        // reported at the second declaration; a cross lists coverpoints
+        // declared before or after it, so the implicit coverpoints of the
+        // crosses come last.
+        for item in node.children() {
+            match item.kind() {
+                COVERPOINT_DECL => self.declare_coverpoint(group, file, &item),
+                CROSS_DECL => self.declare_cross(group, file, &item),
+                _ => {}
+            }
+        }
+        for item in node.child_nodes(CROSS_DECL) {
+            self.declare_implicit_coverpoints(group, file, &item);
+        }
+        let embedded = self.scopes[scope].kind == ScopeKind::Class;
+        let kind = if embedded {
+            SymbolKind::Var
+        } else {
+            SymbolKind::Covergroup
+        };
+        if let Some(symbol) = self.declare(scope, &name, kind, node, file) {
+            self.symbols[symbol].members = Some(group);
+        }
+    }
+
+    /// The formal arguments of a covergroup, and those of its sample method:
+    /// one lexical scope, so a name in both is declared twice (§19.3,
+    /// §19.8.1). A formal with no direction is an input (§13.5.1). An
+    /// `output` or an `inout` is illegal as a formal argument of a
+    /// covergroup, and a formal of the sample method does not take an
+    /// `output` either.
+    fn declare_covergroup_formals(
+        &mut self,
+        group: ScopeId,
+        file: FileId,
+        list: &SyntaxNode,
+        sample: bool,
+    ) {
+        let mut ty = None;
+        let mut symbols = Vec::new();
+        for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
+            let header = port
+                .syntax()
+                .children_with_tokens()
+                .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
+            if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                self.bind_declared_type(group, file, ty.take(), std::mem::take(&mut symbols));
+                ty = port.child(DATA_TYPE).and_then(DataType::cast);
+            }
+            for token in port.syntax().descendant_tokens() {
+                let written = match token.kind() {
+                    KW_output => "output",
+                    KW_inout if !sample => "inout",
+                    _ => continue,
+                };
+                let rule = if sample {
+                    "a formal argument of the sample method does not take an output direction (§19.8.1)"
+                } else {
+                    "an output or an inout is illegal as a formal argument of a covergroup (§19.3)"
+                };
+                self.error(
+                    file,
+                    token.text_range(),
+                    format!(
+                        "`{written}` is written before a formal argument of a covergroup: {rule}"
+                    ),
+                );
+            }
+            if let Some(name) = port.name() {
+                symbols.extend(self.declare(
+                    group,
+                    name,
+                    SymbolKind::Var,
+                    port.syntax().clone(),
+                    file,
+                ));
+            }
+        }
+        self.bind_declared_type(group, file, ty, symbols);
+    }
+
+    /// A coverpoint is named by its label. With no label it takes the name
+    /// of the single variable its expression is; a coverpoint of another
+    /// expression has no name the language can use (§19.5), but it has bins,
+    /// so it has a symbol no name reaches. A data type is written with a
+    /// label only. The bins are declared in a scope of the coverpoint, which
+    /// a hierarchical name reaches.
+    fn declare_coverpoint(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        if node.child_node(DATA_TYPE).is_some() && coverpoint_label(node).is_none() {
+            self.error(
+                file,
+                node.text_range(),
+                "a coverpoint with a data type is named by its label (§19.5)".to_owned(),
+            );
+        }
+        let named = coverpoint_name(node);
+        let bins = self.new_scope(
+            ScopeKind::Coverpoint,
+            named.as_ref().map(|(name, _)| name.clone()),
+            Some(group),
+            None,
+            file,
+        );
+        self.declare_bins(bins, file, node);
+        let symbol = match named {
+            Some((name, written)) => self.declare_coverage_item(
+                group,
+                Some(&name),
+                SymbolKind::Coverpoint,
+                written,
+                file,
+            ),
+            None => {
+                self.declare_coverage_item(group, None, SymbolKind::Coverpoint, node.clone(), file)
+            }
+        };
+        let Some(symbol) = symbol else {
+            return;
+        };
+        self.scopes[bins].owner = Some(symbol);
+        self.symbols[symbol].members = Some(bins);
+        self.coverage_owner
+            .insert((file, node.text_range().start), symbol);
+        // The type written before the coverpoint is read where it is.
+        if let Some(named) = node
+            .child_node(DATA_TYPE)
+            .and_then(DataType::cast)
+            .and_then(|ty| ty.type_name().map(|named| named.syntax().clone()))
+        {
+            self.types[group].push(PendingType {
+                node: named,
+                symbols: vec![symbol],
+                interface_candidate: false,
+            });
+        }
+    }
+
+    fn declare_bins(&mut self, bins: ScopeId, file: FileId, node: &SyntaxNode) {
+        for bin in node.child_nodes(BINS_DECL) {
+            if let Some(written) = bin.child_node(NAME) {
+                if let Some(text) = path::identifier(&written) {
+                    self.declare(bins, &text, SymbolKind::Bin, written.clone(), file);
+                }
+            }
+        }
+    }
+
+    /// A cross is named by its label, if it has one (§19.6); one with no
+    /// label has a symbol no name reaches. The names its list gives are
+    /// read in `resolve_cross`.
+    fn declare_cross(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        let label = cross_label(node)
+            .and_then(|label| path::identifier(&label).map(|name| (name, label.clone())));
+        let bins = self.new_scope(
+            ScopeKind::Cross,
+            label.as_ref().map(|(name, _)| name.clone()),
+            Some(group),
+            None,
+            file,
+        );
+        self.declare_bins(bins, file, node);
+        let symbol = match label {
+            Some((name, _)) => self.declare_coverage_item(
+                group,
+                Some(&name),
+                SymbolKind::Cross,
+                node.clone(),
+                file,
+            ),
+            None => self.declare_coverage_item(group, None, SymbolKind::Cross, node.clone(), file),
+        };
+        if let Some(symbol) = symbol {
+            self.scopes[bins].owner = Some(symbol);
+            self.symbols[symbol].members = Some(bins);
+            self.coverage_owner
+                .insert((file, node.text_range().start), symbol);
+        }
+    }
+
+    /// Each item of the list of a cross that no coverpoint or cross of the
+    /// covergroup names is a coverpoint as if `coverpoint V ;` were written,
+    /// named after the item. Whether it names a variable visible in the
+    /// covergroup is read in `resolve_cross`, with the lookup of any other
+    /// name, so that an import and a shadowing declaration count (§19.6).
+    fn declare_implicit_coverpoints(&mut self, group: ScopeId, file: FileId, node: &SyntaxNode) {
+        for item in cross_items(node) {
+            let Some(name) = path::identifier(&item) else {
+                continue;
+            };
+            if self.scopes[group].coverage.contains_key(&name) {
+                continue;
+            }
+            self.declare_coverage_item(group, Some(&name), SymbolKind::Coverpoint, item, file);
+        }
+    }
+
+    /// Declares a coverage item of a covergroup, a coverpoint or a cross,
+    /// in the name space of the coverage items; with no name it is declared
+    /// nowhere. A name declared twice there is reported at the second
+    /// declaration.
+    fn declare_coverage_item(
+        &mut self,
+        group: ScopeId,
+        name: Option<&str>,
+        kind: SymbolKind,
+        node: SyntaxNode,
+        file: FileId,
+    ) -> Option<SymbolId> {
+        let name = name.map(path::identifier_text);
+        if let Some(name) = name {
+            if let Some(&first) = self.scopes[group].coverage.get(name) {
+                let first = &self.symbols[first];
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{name}` is already {} of this covergroup; the first declaration is at {}",
+                        first.kind.as_str(),
+                        self.position(first.file, first.node.text_range())
+                    ),
+                );
+                return None;
+            }
+        }
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            name: name.unwrap_or_default().to_owned(),
+            kind,
+            scope: group,
+            file,
+            node,
+            members: None,
+            array: false,
+        });
+        if let Some(name) = name {
+            self.scopes[group].coverage.insert(name.to_owned(), id);
+        }
+        Some(id)
     }
 
     /// A variable, or an interface instance: `bus b ;` declares an instance
@@ -1180,8 +1731,10 @@ impl Builder {
             return;
         };
         // A method declared outside its class, `function C::m`, is not
-        // declared here: its scope is the class.
+        // declared here: its scope is the class, which declares the
+        // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
+            self.out_of_block.push((scope, file, node.clone(), kind));
             return;
         }
         let Some(name) = path::identifier(&name_node) else {
@@ -1245,6 +1798,16 @@ impl Builder {
                             ast::MethodBody::Task(_) => (ScopeKind::Task, SymbolKind::Task),
                         };
                         self.declare_subprogram(scope, file, body.syntax(), kind, symbol_kind);
+                        if method.is_extern() {
+                            let declared = body
+                                .syntax()
+                                .child_node(NAME)
+                                .and_then(|name| path::identifier(&name))
+                                .and_then(|name| self.scopes[scope].symbols.get(&name).copied());
+                            if let Some(symbol) = declared {
+                                self.extern_methods.insert(symbol);
+                            }
+                        }
                     }
                 }
                 ast::ClassItemKind::Property(property) => self.declare_var(scope, file, &property),
@@ -1261,23 +1824,17 @@ impl Builder {
                 ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param, false),
                 ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
                 ast::ClassItemKind::Import(import) => self.declare_import(scope, file, &import),
-                ast::ClassItemKind::Class(_) => {
-                    let nested = ClassDecl::from_syntax(item.syntax().clone());
+                ast::ClassItemKind::Class(nested) => {
+                    // A nested class is a member of the outer class,
+                    // declared in its scope and named through it outside
+                    // it, `C::D` (IEEE 1800 §8.23).
                     let name = nested.name().unwrap_or_default();
                     let node = nested.syntax().clone();
-                    let element =
-                        self.new_element(ElementKind::Class, name, scope, node.clone(), file);
-                    self.build_class(self.elements[element].scope, &ClassDecl::from_syntax(node));
+                    let element = self.new_element(ElementKind::Class, name, scope, node, file);
+                    self.build_class(self.elements[element].scope, &nested);
                 }
                 ast::ClassItemKind::Covergroup(covergroup) => {
-                    let name = covergroup.name().unwrap_or_default();
-                    self.declare(
-                        scope,
-                        name,
-                        SymbolKind::Covergroup,
-                        covergroup.syntax().clone(),
-                        file,
-                    );
+                    self.build_covergroup(scope, file, &covergroup);
                 }
                 ast::ClassItemKind::Error(_) => {}
             }
@@ -1461,14 +2018,19 @@ impl Builder {
                 }
                 item => self.declare_item(scope, file, item),
             },
-            GenerateKind::CheckerItem(_) => {}
+            // What a generate construct of a checker repeats is a checker
+            // item (§A.4.2), declared in the scope of the iteration or of
+            // the branch as any other.
+            GenerateKind::CheckerItem(item) => {
+                self.declare_item(scope, file, Item::from_node(item.syntax().clone()))
+            }
         }
     }
 
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
-    fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+    pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         for child in node.children() {
             self.statement_node(scope, file, child);
         }
@@ -1559,6 +2121,22 @@ impl Builder {
             }
             if let Some(element) = owner {
                 self.elements[element].scopes.push(scope);
+                // The scopes of a checker exist in each instance of the
+                // element it is declared in too: its names are resolved from
+                // there (§17.2), an upward hierarchical name included.
+                let mut checker = Some(element);
+                while let Some(declared) =
+                    checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
+                {
+                    let around = self.scopes[self.elements[declared].scope]
+                        .parent
+                        .and_then(|parent| element_of(self, parent));
+                    let Some(around) = around else {
+                        break;
+                    };
+                    self.elements[around].scopes.push(scope);
+                    checker = Some(around);
+                }
             }
         }
     }
@@ -1567,6 +2145,82 @@ impl Builder {
     pub(super) fn element_of(&self, scope: ScopeId) -> Option<ElementId> {
         element_of(self, scope)
     }
+}
+
+/// The name a coverpoint takes and where it is written: its label, or the
+/// single variable its expression is (IEEE 1800 §19.5). A coverpoint of
+/// another expression, with no label, has none.
+pub(super) fn coverpoint_name(node: &SyntaxNode) -> Option<(String, SyntaxNode)> {
+    if let Some(label) = coverpoint_label(node) {
+        return path::identifier(&label).map(|name| (name, label.clone()));
+    }
+    let mut after = false;
+    for child in node.children_with_tokens() {
+        match child.kind() {
+            KW_coverpoint => after = true,
+            KW_iff => break,
+            EXPR if after => {
+                let SyntaxElement::Node(expression) = child else {
+                    return None;
+                };
+                let mut parts = expression.children();
+                let path = parts.next().filter(|part| part.kind() == PATH_EXPR)?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                let mut names = path.children();
+                let name_node = names.next().filter(|part| part.kind() == PATH_NAME)?;
+                if names.next().is_some() {
+                    return None;
+                }
+                return path::identifier(&name_node).map(|name| (name, name_node.clone()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The label of a coverpoint, `[ [ type ] label : ] coverpoint ...`
+/// (IEEE 1800 §19.5).
+pub(super) fn coverpoint_label(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.children()
+        .take_while(|child| child.kind() != KW_coverpoint)
+        .find(|child| child.kind() == NAME)
+}
+
+/// The label of a cross, `[ label : ] cross ...` (IEEE 1800 §19.6).
+pub(super) fn cross_label(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut elements = node
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (elements.next(), elements.next()) {
+        (Some(SyntaxElement::Node(first)), Some(next))
+            if first.kind() == NAME && next.kind() == COLON =>
+        {
+            Some(first)
+        }
+        _ => None,
+    }
+}
+
+/// The names in the list of a cross, after `cross` (IEEE 1800 §19.6).
+pub(super) fn cross_items(node: &SyntaxNode) -> Vec<SyntaxNode> {
+    let mut items = Vec::new();
+    let mut listed = false;
+    for child in node.children_with_tokens() {
+        match child.kind() {
+            KW_cross => listed = true,
+            KW_iff | LBRACE | SEMI => break,
+            NAME if listed => {
+                if let iapyx_syntax::syntax::SyntaxElement::Node(node) = child {
+                    items.push(node);
+                }
+            }
+            _ => {}
+        }
+    }
+    items
 }
 
 fn split_port_type(direction: Direction, kind: &SymbolKind) -> bool {

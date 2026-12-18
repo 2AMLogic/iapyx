@@ -166,9 +166,28 @@ the file still parses.
   statement and may name several ports.
 - `pullup` and `pulldown` take one strength or a pair (A.3.1); every
   other gate needs a pair.
-- A configuration's `use` clause ends in the keyword `config` after a
-  colon (`use lib.cell:config`, A.1.5), never a name after it. `cell` is a
-  keyword (Annex B), so `use lib.cell` names no cell and is reported.
+- A configuration's `use` clause takes the keyword `config` after a
+  colon (`use lib.cell:config`, A.1.5), never a name after the colon.
+  IEEE 1364-2005 ends the clause there (§13.3.1.6): a parameter list after
+  the cell is a syntax error. IEEE 1800-2017 may override the parameters of
+  its cell with named parameter assignments before the colon
+  (`use lib.cell.W(4), .X(1)`, `use lib.cell.W(4):config`), alone or after
+  no cell (`use .W(4)`), so a `.` that a named parameter assignment
+  follows does not continue the cell, and an entry without its dot is
+  reported.
+  `cell` is a keyword (Annex B), so `use lib.cell` names no cell and is
+  reported.
+- A configuration declares local parameters before its design statement
+  (A.1.5 `{ local_parameter_declaration ; }`), which the parameter
+  overrides of its use clauses read, and may end with its name
+  (`endconfig : cfg`); both are IEEE 1800's, and a local parameter after
+  the design statement is not read. Two transcriptions of Annex A were
+  read for this, the grammar of Verible at `18044dc` and the grammar of
+  slang at `d958dd0` ([`sources.md`](sources.md)), and the pinned
+  Verilator 5.054, which reads a local parameter before the design
+  statement and refuses it as `Unsupported: config localparam
+  declaration`, and refuses one after it ("expecting cell or default or
+  endconfig or instance").
 
 - A module instance array needs no parameter override: `DFF u[7:0] (...)`
   is an instance (A.4.1 `name_of_instance`), while `logic b [3:0];` stays
@@ -357,8 +376,17 @@ the file still parses.
 - `typedef name;` and `typedef struct name;` are forward declarations
   (§6.18): the first a `TYPEDEF_DECL` with a name and no type, the second
   a type whose struct has no members.
-- A concatenation may carry a part select, `{b, c}[9:6]` (§11.4.12), and
-  an empty concatenation `{}` is the empty queue or string (§5.11).
+- A concatenation and a replication may carry one select, `{b, c}[9:6]`
+  (Annex A.8.1; §11.4.12). A second is a syntax error at its bracket, and
+  a concatenation that stands as an lvalue carries none (A.8.3): the
+  bracket is left for the assignment to report. In `{2{a,b}}[3:0]` the select
+  applies to the whole replication. In `{2{{a,b}[3:0]}}` it applies to an
+  operand. A bracket between the closing braces of `{2{a,b}}` is a syntax
+  error, as is a select after the repeated list in an assignment pattern or
+  after the braced list of port references in a module header. Verilator
+  5.054 diagnoses these brackets. Icarus Verilog 13.0 reports a syntax
+  error at every select after a concatenation. An empty concatenation `{}`
+  is the empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or

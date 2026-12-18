@@ -95,6 +95,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     Parse {
         source: Arc::from(source),
         green,
+        language,
         diagnostics: parser.diagnostics,
         lines,
     }
@@ -152,6 +153,13 @@ enum VerilogPorts {
 enum GenerateContext {
     Module,
     Checker,
+}
+
+/// Only a concatenation used as a primary may carry a trailing select (A.8.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcatContext {
+    Primary,
+    Bare,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -614,21 +622,7 @@ fn is_unary_keyword(kind: SyntaxKind) -> bool {
 
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        PLUS_EQ
-            | DASH_EQ
-            | STAR_EQ
-            | SLASH_EQ
-            | PERCENT_EQ
-            | AMP_EQ
-            | PIPE_EQ
-            | CARET_EQ
-            | SHL_EQ
-            | SHR_EQ
-            | ASHL_EQ
-            | ASHR_EQ
-    )
+    kind.compound_assignment_operator().is_some()
 }
 
 /// The precedence of a binary operator: a larger number binds tighter
@@ -982,10 +976,20 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let mut sv_ansi = false;
         let mut verilog_ports = VerilogPorts::NonAnsi;
-        while !self.at_any(&[RPAREN, EOF]) {
+        let mut after_comma = false;
+        let mut empty_slot = None;
+        while !self.at(EOF) {
+            let non_ansi = !sv_ansi && verilog_ports == VerilogPorts::NonAnsi;
+            if self.at(RPAREN) && (!after_comma || !non_ansi) {
+                break;
+            }
             let before = self.raw();
             self.reset_suppress();
-            if self.is_sv() {
+            if non_ansi && self.at_any(&[COMMA, RPAREN]) {
+                empty_slot.get_or_insert(self.range());
+                let slot = self.start(PORT);
+                self.complete(slot);
+            } else if self.is_sv() {
                 self.sv_port_or_decl(&mut sv_ansi);
             } else {
                 self.port_or_decl(&mut verilog_ports);
@@ -993,6 +997,11 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
+            after_comma = true;
+        }
+        if let Some(slot) = empty_slot.filter(|_| sv_ansi || verilog_ports != VerilogPorts::NonAnsi)
+        {
+            self.error_at(slot, "an empty port is only allowed in a non-ANSI header");
         }
         self.expect(RPAREN);
         self.complete(mark);
@@ -1033,7 +1042,7 @@ impl<'s> Parser<'s> {
             self.complete(mark);
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
-            self.concat();
+            self.concat(ConcatContext::Bare);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);
@@ -1770,13 +1779,20 @@ impl<'s> Parser<'s> {
     /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        self.instantiation_body();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// The `name [#(params)] instance {, instance }` of an instantiation,
+    /// without its `;`: as a module item writes it, or as the
+    /// `bind_instantiation` of a `bind` directive does (§23.11).
+    fn instantiation_body(&mut self) {
         self.instantiated_name();
         if self.at(HASH) {
             self.param_value_assignment();
         }
         self.instances();
-        self.expect(SEMI);
-        self.complete(mark);
     }
 
     /// The type name of an instance, with any scope qualifiers.
@@ -1896,28 +1912,25 @@ impl<'s> Parser<'s> {
             loop {
                 // Keep an empty slot even when the comma is followed by the closing parenthesis.
                 let connection = self.start(PORT_CONNECTION);
+                self.attributes();
                 if self.at(DOT) && self.nth(1) == STAR {
                     self.bump();
                     self.bump();
-                } else if !self.at_any(&[COMMA, RPAREN]) {
-                    self.attributes();
-                    if self.at(DOT) {
+                } else if self.eat(DOT) {
+                    self.name();
+                    if self.at_paren_expr() {
+                        let args = self.start(ARG_LIST);
                         self.bump();
-                        self.name();
-                        if self.at_paren_expr() {
-                            let args = self.start(ARG_LIST);
-                            self.bump();
-                            if !self.at(RPAREN) {
-                                let arg = self.start(ARG);
-                                actual(self);
-                                self.complete(arg);
-                            }
-                            self.expect(RPAREN);
-                            self.complete(args);
+                        if !self.at(RPAREN) {
+                            let arg = self.start(ARG);
+                            actual(self);
+                            self.complete(arg);
                         }
-                    } else {
-                        actual(self);
+                        self.expect(RPAREN);
+                        self.complete(args);
                     }
+                } else if !self.at_any(&[COMMA, RPAREN]) {
+                    actual(self);
                 }
                 self.complete(connection);
                 if !self.eat(COMMA) || self.at(EOF) {
@@ -2629,7 +2642,9 @@ impl<'s> Parser<'s> {
 
     // ---- configurations --------------------------------------------------------
 
-    /// `config name ; design ... ; { rule } endconfig` (§13).
+    /// `config name ; { localparam ... ; } design ... ; { rule } endconfig
+    /// [: name]` (§13, §A.1.5). The local parameters, which come before the
+    /// design statement, and the label are IEEE 1800's.
     fn config_decl(&mut self) {
         let mark = self.start(CONFIG_DECL);
         self.attributes();
@@ -2638,11 +2653,13 @@ impl<'s> Parser<'s> {
             self.name();
         }
         self.expect(SEMI);
+        let mut designed = false;
         while !self.at_any(&[KW_endconfig, EOF]) {
             let before = self.raw();
             self.begin_item();
             match self.kind() {
                 KW_design => {
+                    designed = true;
                     let item = self.start(CONFIG_DESIGN);
                     self.bump();
                     while self.cell_ref() {
@@ -2676,6 +2693,7 @@ impl<'s> Parser<'s> {
                     self.expect(SEMI);
                     self.complete(item);
                 }
+                KW_localparam if self.is_sv() && !designed => self.param_decl(),
                 _ => {
                     self.error(format!(
                         "expected a configuration clause, found {}",
@@ -2687,6 +2705,9 @@ impl<'s> Parser<'s> {
             self.recover_stuck(before);
         }
         self.expect(KW_endconfig);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.eat(SEMI);
         self.complete(mark);
     }
@@ -2701,22 +2722,108 @@ impl<'s> Parser<'s> {
             self.complete(list);
         } else if self.eat(KW_use) {
             let clause = self.start(CONFIG_USE);
-            self.cell_ref();
-            if self.eat(COLON) {
-                self.expect(KW_config);
-            }
+            self.config_use_clause();
             self.complete(clause);
         } else {
             self.error("expected `liblist` or `use`");
         }
     }
 
+    /// What follows `use` (§A.1.5). IEEE 1364-2005 writes
+    /// `[library .] cell [: config]` and IEEE 1800
+    /// `[library .] cell [named_parameter_assignment { , ... }] [: config]`
+    /// or `named_parameter_assignment { , ... } [: config]`.
+    fn config_use_clause(&mut self) {
+        if self.is_sv() {
+            self.config_use_cell();
+            self.config_named_params();
+        } else {
+            self.cell_ref();
+        }
+        if self.eat(COLON) {
+            self.expect(KW_config);
+        }
+    }
+
+    /// The cell a use clause names, `[library .] cell`, which a `.` that a
+    /// named parameter assignment follows does not continue (IEEE 1800
+    /// §A.1.5, `use lib.cell.name(value)`).
+    fn config_use_cell(&mut self) {
+        let mark = self.start(CELL_REF);
+        loop {
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+            } else if self.at(STAR) {
+                self.bump();
+            } else {
+                break;
+            }
+            if !self.at(DOT) || self.at_named_param(0) {
+                break;
+            }
+            self.bump();
+        }
+        self.complete(mark);
+    }
+
+    /// The `named_parameter_assignment { , named_parameter_assignment }` of
+    /// a use clause (IEEE 1800 §A.1.5): `.name([value])`.
+    fn config_named_params(&mut self) {
+        if !self.at_named_param(0) {
+            return;
+        }
+        let list = self.start(CONFIG_PARAM_LIST);
+        loop {
+            let param = self.start(CONFIG_PARAM);
+            if self.eat(DOT) {
+                self.name();
+                let args = self.start(ARG_LIST);
+                self.expect(LPAREN);
+                if !self.at(RPAREN) {
+                    let arg = self.start(ARG);
+                    self.param_value();
+                    self.complete(arg);
+                }
+                self.expect(RPAREN);
+                self.complete(args);
+            } else {
+                // Each entry is a named assignment (§A.1.5): a name alone,
+                // as in `use leaf.W(4), X;`, lacks its dot and its value.
+                self.error(format!(
+                    "expected `.` and a named parameter assignment, found {}",
+                    self.found()
+                ));
+                if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                    self.name();
+                }
+                self.recover_until_comma_or_close();
+            }
+            self.complete(param);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.complete(list);
+    }
+
+    /// Whether a `.` at `dot`, an identifier after it and a `(` after that
+    /// stand at the current token: a named parameter assignment begins.
+    fn at_named_param(&self, dot: usize) -> bool {
+        self.nth(dot) == DOT
+            && matches!(self.nth(dot + 1), IDENT | ESCAPED_IDENT)
+            && self.nth(dot + 2) == LPAREN
+    }
+
     /// `[library .] cell` in a configuration, with `*` and `.` as a path.
+    /// Each name is a `NAME` node, as the names of a liblist are.
     fn cell_ref(&mut self) -> bool {
         let mark = self.start(CELL_REF);
         let mut any = false;
         loop {
-            if self.at_any(&[IDENT, ESCAPED_IDENT, STAR]) {
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+                any = true;
+            } else if self.at(STAR) {
                 self.bump();
                 any = true;
             } else if !any {
@@ -3250,7 +3357,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             self.path_from(false, self.is_sv());
         }
@@ -3492,7 +3599,7 @@ impl<'s> Parser<'s> {
                 }
                 self.complete(mark);
             }
-            LBRACE => self.concat(),
+            LBRACE => self.concat(ConcatContext::Primary),
             // `expression` takes an attribute instance only after an
             // operator (A.8.3).
             LPAREN if self.at_attribute() => {
@@ -3672,8 +3779,10 @@ impl<'s> Parser<'s> {
     }
 
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
-    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14).
-    fn concat(&mut self) {
+    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14). In
+    /// a primary (IEEE 1800 Annex A.8.4) one select may follow the closing
+    /// brace. A replication's inner operand list ends at its own brace.
+    fn concat(&mut self, context: ConcatContext) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
             return;
@@ -3698,22 +3807,32 @@ impl<'s> Parser<'s> {
         self.expr();
         if self.at(LBRACE) {
             self.retype(mark, REPLICATION);
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             while self.eat(COMMA) {
                 self.expr();
             }
         }
-        self.expect(RBRACE);
-        // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
-        while self.is_sv()
-            && self.at(LBRACKET)
-            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
-        {
+        let closed = self.expect(RBRACE);
+        // A select of the concatenation: `{b, c}[9:6]`, `{2{b}}[6:3]` (IEEE
+        // 1800 Annex A.8.1, A.8.4; §11.4.12). The production takes one, and a
+        // second is a syntax error at its bracket.
+        if closed && context == ConcatContext::Primary && self.at_concat_select() {
             self.select();
+            if self.at_concat_select() {
+                self.error("a second select after a concatenation or a replication");
+            }
         }
         self.complete(mark);
         self.leave();
+    }
+
+    /// Whether a select of a concatenation follows: a `[` that is not the
+    /// repetition of a sequence expression (§A.2.10, §16.9).
+    fn at_concat_select(&self) -> bool {
+        self.is_sv()
+            && self.at(LBRACKET)
+            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
     }
 
     /// The `( args )` of a call; an empty argument is allowed where the

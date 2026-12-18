@@ -654,6 +654,10 @@ pub enum SyntaxKind {
     CONFIG_USE,
     /// A `cell [.lib] [design]` reference in a configuration.
     CELL_REF,
+    /// The parameter overrides of a use clause of a configuration (§A.1.5).
+    CONFIG_PARAM_LIST,
+    /// One override of that list: `.name(value)`.
+    CONFIG_PARAM,
     /// A list of comma-separated elements.
     LIST,
     /// A parenthesised list `( ... )` not covered by a more specific kind.
@@ -762,7 +766,9 @@ pub enum SyntaxKind {
     WITH_CLAUSE,
     /// `let name ( ports ) = expression ;` (§11.12).
     LET_DECL,
-    /// `bind scope [ : instance [range] ] target [ ( connections ) ] ;` (§23.11).
+    /// `bind target [ : target {, target} ] instantiation ;`, where a target
+    /// is a scope or an instance and the instantiation is an
+    /// `INSTANTIATION` without its `;` (§23.11).
     BIND_DECL,
 
     // ---- nodes of the verification half of IEEE 1800, a production of
@@ -1375,6 +1381,26 @@ impl SyntaxKind {
     /// Whether a keyword opens a module or a primitive.
     pub fn is_module_keyword(self) -> bool {
         matches!(self, Self::KW_module | Self::KW_macromodule)
+    }
+
+    /// The binary operator a compound assignment names, `+` for `+=` up to
+    /// `>>>` for `>>>=` (IEEE 1800 §11.4.1); `None` for any other kind.
+    pub fn compound_assignment_operator(self) -> Option<SyntaxKind> {
+        Some(match self {
+            Self::PLUS_EQ => Self::PLUS,
+            Self::DASH_EQ => Self::DASH,
+            Self::STAR_EQ => Self::STAR,
+            Self::SLASH_EQ => Self::SLASH,
+            Self::PERCENT_EQ => Self::PERCENT,
+            Self::AMP_EQ => Self::AMP,
+            Self::PIPE_EQ => Self::PIPE,
+            Self::CARET_EQ => Self::CARET,
+            Self::SHL_EQ => Self::SHL,
+            Self::SHR_EQ => Self::SHR,
+            Self::ASHL_EQ => Self::ASHL,
+            Self::ASHR_EQ => Self::ASHR,
+            _ => return None,
+        })
     }
 
     /// The name a token kind prints in a diagnostic.

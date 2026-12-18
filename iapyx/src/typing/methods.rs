@@ -1,0 +1,924 @@
+//! The built-in methods of a string and of an enum value, read in a
+//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5).
+//!
+//! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
+//! `e.next(2)`. Each argument is read in the type of the method's formal
+//! argument and converted to it, as an argument of a function is. The
+//! methods that write their string, `putc` and the `itoa`, `hextoa`,
+//! `octtoa`, `bintoa` and `realtoa` methods, give no value: a constant
+//! function calls one as a statement, and it gives the string it is called
+//! on its new value (`Frame::string_method` in `const_fn.rs`).
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign};
+
+use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
+use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
+use crate::typing::scope::identifier_key;
+use crate::typing::value::Value;
+
+/// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StringMethod {
+    Len,
+    Getc,
+    Toupper,
+    Tolower,
+    Compare,
+    Icompare,
+    Substr,
+    Atoi,
+    Atohex,
+    Atooct,
+    Atobin,
+    Atoreal,
+    /// `putc` (§6.16.2).
+    Putc,
+    /// `itoa`, `hextoa`, `octtoa` and `bintoa` (§6.16.11 to §6.16.14).
+    Itoa,
+    Hextoa,
+    Octtoa,
+    Bintoa,
+    /// `realtoa` (§6.16.15).
+    Realtoa,
+}
+
+/// A method of an enum value (IEEE 1800-2017 §6.19.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnumMethod {
+    First,
+    Last,
+    Next,
+    Prev,
+    Num,
+    Name,
+}
+
+/// A built-in method of a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Method {
+    String(StringMethod),
+    Enum(EnumMethod),
+}
+
+/// A formal argument of a method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Formal {
+    Int,
+    /// The `integer` of the methods that write an integer (§6.16.11 to
+    /// §6.16.14).
+    Integer,
+    /// The `byte` of `putc` (§6.16.2).
+    Byte,
+    /// The `real` of `realtoa` (§6.16.15).
+    Real,
+    String,
+}
+
+impl Formal {
+    fn data_type(self) -> DataType {
+        match self {
+            Formal::Int => DataType::int(),
+            Formal::Integer => DataType::integer(),
+            Formal::Byte => DataType::Vector(VectorType::scalar(ElementType::Byte)),
+            Formal::Real => DataType::real(),
+            Formal::String => DataType::String,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Formal::Int => "an `int`",
+            Formal::Integer => "an `integer`",
+            Formal::Byte => "a `byte`",
+            Formal::Real => "a `real`",
+            Formal::String => "a `string`",
+        }
+    }
+}
+
+impl StringMethod {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "len" => Self::Len,
+            "getc" => Self::Getc,
+            "toupper" => Self::Toupper,
+            "tolower" => Self::Tolower,
+            "compare" => Self::Compare,
+            "icompare" => Self::Icompare,
+            "substr" => Self::Substr,
+            "atoi" => Self::Atoi,
+            "atohex" => Self::Atohex,
+            "atooct" => Self::Atooct,
+            "atobin" => Self::Atobin,
+            "atoreal" => Self::Atoreal,
+            "putc" => Self::Putc,
+            "itoa" => Self::Itoa,
+            "hextoa" => Self::Hextoa,
+            "octtoa" => Self::Octtoa,
+            "bintoa" => Self::Bintoa,
+            "realtoa" => Self::Realtoa,
+            _ => return None,
+        })
+    }
+
+    /// Whether the method writes the string it is called on and gives no
+    /// value of its own (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+    pub(crate) fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Putc | Self::Itoa | Self::Hextoa | Self::Octtoa | Self::Bintoa | Self::Realtoa
+        )
+    }
+}
+
+impl EnumMethod {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "first" => Self::First,
+            "last" => Self::Last,
+            "next" => Self::Next,
+            "prev" => Self::Prev,
+            "num" => Self::Num,
+            "name" => Self::Name,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn type_query(name: &str) -> Option<Self> {
+        Self::from_name(name)
+            .filter(|method| matches!(method, Self::First | Self::Last | Self::Num))
+    }
+}
+
+/// The method of a string that `name` writes, when it is one that writes
+/// the string it is called on and gives no value: `putc` (IEEE 1800-2017
+/// §6.16.2) or `itoa`, `hextoa`, `octtoa`, `bintoa` or `realtoa` (§6.16.11
+/// to §6.16.15). Its name alone tells it, so a statement of a constant
+/// function finds it before the type of the string it is called on is read.
+pub(crate) fn writing_method(name: &SyntaxNode) -> Option<StringMethod> {
+    let text = identifier_key(name.first_token_text()?);
+    StringMethod::from_name(text).filter(|method| method.writes())
+}
+
+/// The method of a value of type `ty` that `name` writes, when it is one.
+pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
+    match ty {
+        DataType::String => StringMethod::from_name(name).map(Method::String),
+        DataType::Enum(_) => EnumMethod::from_name(name).map(Method::Enum),
+        _ => None,
+    }
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Method::String(StringMethod::Len) => "len",
+            Method::String(StringMethod::Getc) => "getc",
+            Method::String(StringMethod::Toupper) => "toupper",
+            Method::String(StringMethod::Tolower) => "tolower",
+            Method::String(StringMethod::Compare) => "compare",
+            Method::String(StringMethod::Icompare) => "icompare",
+            Method::String(StringMethod::Substr) => "substr",
+            Method::String(StringMethod::Atoi) => "atoi",
+            Method::String(StringMethod::Atohex) => "atohex",
+            Method::String(StringMethod::Atooct) => "atooct",
+            Method::String(StringMethod::Atobin) => "atobin",
+            Method::String(StringMethod::Atoreal) => "atoreal",
+            Method::String(StringMethod::Putc) => "putc",
+            Method::String(StringMethod::Itoa) => "itoa",
+            Method::String(StringMethod::Hextoa) => "hextoa",
+            Method::String(StringMethod::Octtoa) => "octtoa",
+            Method::String(StringMethod::Bintoa) => "bintoa",
+            Method::String(StringMethod::Realtoa) => "realtoa",
+            Method::Enum(EnumMethod::First) => "first",
+            Method::Enum(EnumMethod::Last) => "last",
+            Method::Enum(EnumMethod::Next) => "next",
+            Method::Enum(EnumMethod::Prev) => "prev",
+            Method::Enum(EnumMethod::Num) => "num",
+            Method::Enum(EnumMethod::Name) => "name",
+        }
+    }
+
+    /// The method of a string that writes its string, when it is one.
+    pub(crate) fn writes(self) -> Option<StringMethod> {
+        match self {
+            Method::String(method) if method.writes() => Some(method),
+            _ => None,
+        }
+    }
+
+    /// Whether the method has a formal argument that may not be left out.
+    fn takes_arguments(self) -> bool {
+        self.formals().iter().any(|(_, optional)| !optional)
+    }
+
+    /// What the method is called on, for the diagnostics.
+    fn receiver(self) -> &'static str {
+        match self {
+            Method::String(_) => "a string",
+            Method::Enum(_) => "an enum",
+        }
+    }
+
+    /// The formal arguments, the optional ones last, and whether each may
+    /// be left out (IEEE 1800-2017 §6.16.2, §6.16.3, §6.16.6 to §6.16.8,
+    /// §6.16.11 to §6.16.15, §6.19.5).
+    fn formals(self) -> &'static [(Formal, bool)] {
+        match self {
+            Method::String(StringMethod::Getc) => &[(Formal::Int, false)],
+            Method::String(StringMethod::Compare | StringMethod::Icompare) => {
+                &[(Formal::String, false)]
+            }
+            Method::String(StringMethod::Substr) => &[(Formal::Int, false); 2],
+            Method::String(StringMethod::Putc) => &[(Formal::Int, false), (Formal::Byte, false)],
+            Method::String(
+                StringMethod::Itoa
+                | StringMethod::Hextoa
+                | StringMethod::Octtoa
+                | StringMethod::Bintoa,
+            ) => &[(Formal::Integer, false)],
+            Method::String(StringMethod::Realtoa) => &[(Formal::Real, false)],
+            Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
+            _ => &[],
+        }
+    }
+
+    /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5).
+    /// `first`, `last`, `next` and `prev` return the receiver's enum type,
+    /// and a method that writes its string returns `void`.
+    fn result_type(self, receiver: &DataType) -> DataType {
+        match self {
+            Method::String(method) if method.writes() => DataType::Void,
+            Method::String(StringMethod::Getc) => {
+                DataType::Vector(VectorType::scalar(ElementType::Byte))
+            }
+            Method::String(
+                StringMethod::Toupper | StringMethod::Tolower | StringMethod::Substr,
+            ) => DataType::String,
+            Method::String(
+                StringMethod::Atoi
+                | StringMethod::Atohex
+                | StringMethod::Atooct
+                | StringMethod::Atobin,
+            ) => DataType::integer(),
+            Method::String(StringMethod::Atoreal) => DataType::real(),
+            Method::Enum(EnumMethod::Num) => DataType::int(),
+            Method::Enum(EnumMethod::Name) => DataType::String,
+            Method::Enum(_) => receiver.clone(),
+            Method::String(_) => DataType::int(),
+        }
+    }
+}
+
+impl Evaluator<'_> {
+    /// A method of a value (IEEE 1800-2017 §6.16, §6.19.5): `receiver` is
+    /// the value the method is called on and `name` where the method is
+    /// written. `call` is the call, with its arguments, when the method is
+    /// written with parentheses. Omitting the list supplies no arguments.
+    pub(crate) fn method_call(
+        &mut self,
+        receiver: Evaluated,
+        method: Method,
+        name: &SyntaxNode,
+        call: Option<&ast::Call>,
+        want: bool,
+    ) -> Evaluated {
+        let ty = method.result_type(&receiver.ty);
+        // The argument list of a call is optional in the grammar (Annex
+        // A.8.2): a method that needs no argument may be written without.
+        if call.is_none() && matches!(method, Method::String(_)) && method.takes_arguments() {
+            return self.error(
+                name.text_range(),
+                format!(
+                    "`{}` is a method of a string: call it with parentheses and its required arguments",
+                    method.name()
+                ),
+            );
+        }
+        let values = match call {
+            Some(call) => match self.method_arguments(method, call, want) {
+                Ok(values) => values,
+                Err(reported) => return reported,
+            },
+            None => Vec::new(),
+        };
+        if !want {
+            return Evaluated::new(ty, None);
+        }
+        // Writing methods are valid as statements, but cannot supply a value
+        // (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+        if method.writes().is_some() {
+            return self.error(
+                name.text_range(),
+                format!(
+                    "the `{}` method of a string gives no value: it writes the string \
+                     it is called on, and is called as a statement",
+                    method.name()
+                ),
+            );
+        }
+        let result = match method {
+            Method::String(string) => receiver
+                .value
+                .as_ref()
+                .map(|value| string_result(string, &text_of(value), &values)),
+            Method::Enum(method) => {
+                let DataType::Enum(enumeration) = &receiver.ty else {
+                    return Self::poison();
+                };
+                enum_result(enumeration, method, receiver.value.as_ref(), &values)
+            }
+        };
+        Evaluated::new(ty, result)
+    }
+
+    /// The arguments of the call `call` of `method`, each read in the type
+    /// of the formal argument it is passed to and converted to it: checked
+    /// for their count, that none is empty or named, and for its type.
+    /// A value is `None` when the argument has none. `Err` is what was
+    /// reported.
+    pub(crate) fn method_arguments(
+        &mut self,
+        method: Method,
+        call: &ast::Call,
+        want: bool,
+    ) -> Result<Vec<Option<Value>>, Evaluated> {
+        let node = call.syntax();
+        let what = method.name();
+        let args = Self::arguments(call);
+        let formals = method.formals();
+        let required = formals.iter().filter(|(_, optional)| !optional).count();
+        // The parser represents a final omitted argument by its comma alone.
+        let trailing = call.args().is_some_and(|list| list.has_trailing_comma());
+        let count = args.len() + usize::from(trailing);
+        if !(required..=formals.len()).contains(&count) {
+            let takes = match (required, formals.len()) {
+                (_, 0) => "takes no arguments".to_owned(),
+                (required, total) if required == total => {
+                    format!(
+                        "takes {required} argument{}",
+                        if required == 1 { "" } else { "s" }
+                    )
+                }
+                (required, total) => format!("takes {required} or {total} arguments"),
+            };
+            return Err(self.error(
+                node.text_range(),
+                format!(
+                    "the `{what}` method of {} {takes}, not {count}",
+                    method.receiver()
+                ),
+            ));
+        }
+        if trailing || args.iter().any(ast::Arg::is_empty) {
+            return Err(self.error(
+                node.text_range(),
+                format!("the `{what}` method takes no empty argument"),
+            ));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (argument, (formal, _)) in args.iter().zip(formals) {
+            let Some(value) = self.method_argument(method, *formal, argument, want) else {
+                return Err(Self::poison());
+            };
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    /// One argument of a method, read in the type of its formal argument
+    /// and converted to it. `None` after a diagnostic; `Some(None)` when
+    /// the argument has no value.
+    fn method_argument(
+        &mut self,
+        method: Method,
+        formal: Formal,
+        argument: &ast::Arg,
+        want: bool,
+    ) -> Option<Option<Value>> {
+        if argument.name().is_some() {
+            self.diags.error(
+                argument.syntax().text_range(),
+                format!("the `{}` method takes no named argument", method.name()),
+            );
+            return None;
+        }
+        let ty = formal.data_type();
+        let evaluated = self.argument(argument, Context::of_target(&ty), want);
+        let evaluated = self.only_value(evaluated, argument.syntax().text_range());
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if evaluated.incompatible_assignment(&ty, want) {
+            self.diags.error(
+                argument.syntax().text_range(),
+                format!(
+                    "the argument of `{}` is a value of type `{}`, and the method takes {}",
+                    method.name(),
+                    evaluated.ty,
+                    formal.name()
+                ),
+            );
+            return None;
+        }
+        Some(evaluated.value.map(|value| value.convert_to(&ty)))
+    }
+}
+
+/// The result of an enum method (IEEE 1800-2017 §6.19.5). Only `name`,
+/// `next` and `prev` use the receiver's value.
+fn enum_result(
+    enumeration: &EnumType,
+    method: EnumMethod,
+    value: Option<&Value>,
+    args: &[Option<Value>],
+) -> Option<Value> {
+    let of_enum = |bits| Value::Int(bits, enumeration.sign());
+    match method {
+        EnumMethod::First => return Some(of_enum(enumeration.names.first()?.value.clone())),
+        EnumMethod::Last => return Some(of_enum(enumeration.names.last()?.value.clone())),
+        EnumMethod::Num => {
+            return Some(Value::int(
+                enumeration.names.len() as i128,
+                32,
+                Sign::Signed,
+            ));
+        }
+        _ => {}
+    }
+
+    let Value::Int(bits, _) = value? else {
+        return None;
+    };
+    let index = enumeration
+        .names
+        .iter()
+        .position(|member| &member.value == bits);
+    if method == EnumMethod::Name {
+        return Some(match index {
+            Some(index) => {
+                let name = identifier_key(&enumeration.names[index].name);
+                Value::string(name.strip_prefix('\\').unwrap_or(name).trim_end())
+            }
+            None => Value::Str(Vec::new()),
+        });
+    }
+
+    // An unnamed value gives the base type's default initial value.
+    let Some(index) = index else {
+        return Value::initial(&enumeration.base);
+    };
+    let count = enumeration.names.len() as u64;
+    // The default is one step, and the formal is an `int unsigned`.
+    let steps = args
+        .first()
+        .and_then(Option::as_ref)
+        .map_or(1, |value| u64::from(value.to_i128().unwrap_or(0) as u32))
+        % count;
+    let moved = if method == EnumMethod::Prev {
+        (index as u64 + count - steps) % count
+    } else {
+        (index as u64 + steps) % count
+    };
+    Some(of_enum(enumeration.names[moved as usize].value.clone()))
+}
+
+/// The bytes of a string value; an integral value assigned to a string is
+/// its bytes (IEEE 1800-2017 §6.16).
+fn text_of(value: &Value) -> Vec<u8> {
+    match value {
+        Value::Str(bytes) => bytes.clone(),
+        other => match other.convert_to(&DataType::String) {
+            Value::Str(bytes) => bytes,
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// The value of an argument read as an `int`.
+fn int_of(args: &[Option<Value>]) -> i128 {
+    args.iter()
+        .flatten()
+        .next()
+        .and_then(|value| value.to_i128())
+        .unwrap_or(0)
+}
+
+/// The result of a method of a string.
+fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> Value {
+    match method {
+        // These give no value: a statement of a constant function reads
+        // them (`Frame::string_method` in `const_fn.rs`).
+        StringMethod::Putc
+        | StringMethod::Itoa
+        | StringMethod::Hextoa
+        | StringMethod::Octtoa
+        | StringMethod::Bintoa
+        | StringMethod::Realtoa => unreachable!("a method that writes its string gives no value"),
+        StringMethod::Len => Value::int(bytes.len() as i128, 32, Sign::Signed),
+        StringMethod::Getc => string_byte(getc(bytes, int_of(args))),
+        StringMethod::Toupper => Value::Str(fold_case(bytes, true)),
+        StringMethod::Tolower => Value::Str(fold_case(bytes, false)),
+        StringMethod::Compare | StringMethod::Icompare => {
+            let other = args
+                .first()
+                .and_then(Option::as_ref)
+                .map(text_of)
+                .unwrap_or_default();
+            let difference = compare(bytes, &other, method == StringMethod::Icompare);
+            Value::int(i128::from(difference), 32, Sign::Signed)
+        }
+        StringMethod::Substr => Value::Str(substr(bytes, int_of(args), second_int(args))),
+        StringMethod::Atoi | StringMethod::Atohex | StringMethod::Atooct | StringMethod::Atobin => {
+            let base = match method {
+                StringMethod::Atohex => 16,
+                StringMethod::Atooct => 8,
+                StringMethod::Atobin => 2,
+                _ => 10,
+            };
+            Value::int(i128::from(atoi(bytes, base)), 32, Sign::Signed)
+        }
+        StringMethod::Atoreal => Value::Real(atoreal(bytes)),
+    }
+}
+
+/// The second argument of a call, read as an `int`.
+fn second_int(args: &[Option<Value>]) -> i128 {
+    args.get(1)
+        .and_then(Option::as_ref)
+        .and_then(Value::to_i128)
+        .unwrap_or(0)
+}
+
+/// The byte at `index` of a string (IEEE 1800-2017 §6.16.3): 0 when the
+/// index is negative or past the end of the string.
+pub(super) fn getc(bytes: &[u8], index: i128) -> u8 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| bytes.get(index).copied())
+        .unwrap_or(0)
+}
+
+/// A byte read from a string, as both spellings read it: `getc` returns a
+/// `byte` (IEEE 1800-2017 §6.16.3), an index of a string returns a byte and
+/// is equivalent to `getc` (§6.16, Table 6-9), and `byte` is signed
+/// (§6.11.1). A byte at or above 0x80 is negative, and a wider type takes
+/// it extended with its sign bit (§6.11.2). Its type is the type of the
+/// `byte` keyword, `VectorType::scalar(ElementType::Byte)`.
+pub(super) fn string_byte(byte: u8) -> Value {
+    Value::int(i128::from(byte), 8, Sign::Signed)
+}
+
+/// A copy of the string with its ASCII letters in the other case
+/// (§6.16.4, §6.16.5).
+fn fold_case(bytes: &[u8], upper: bool) -> Vec<u8> {
+    bytes
+        .iter()
+        .map(|&byte| {
+            if upper {
+                byte.to_ascii_uppercase()
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// The comparison of two strings (IEEE 1800-2017 §6.16.6, §6.16.7): at
+/// the first byte that differs, the difference of the two, the byte of the
+/// first less the byte of the second, a byte past the end of a string
+/// being 0; 0 when no byte differs. The standard fixes the sign alone; the
+/// size is this crate's, as the pinned Verilator's. The relational
+/// operators of two strings read that sign.
+pub(super) fn compare(first: &[u8], second: &[u8], fold: bool) -> i32 {
+    let end = first.len().max(second.len());
+    let at = |bytes: &[u8], index: usize| -> i32 {
+        i32::from(bytes.get(index).copied().map_or(0, |byte| {
+            if fold {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            }
+        }))
+    };
+    (0..end)
+        .find_map(|index| {
+            let difference = at(first, index) - at(second, index);
+            (difference != 0).then_some(difference)
+        })
+        .unwrap_or(0)
+}
+
+/// The bytes from `first` through `last` of a string (IEEE 1800-2017
+/// §6.16.8). An index that is negative or past the end of the string, or
+/// a first past the last, gives the empty string.
+fn substr(bytes: &[u8], first: i128, last: i128) -> Vec<u8> {
+    match (usize::try_from(first), usize::try_from(last)) {
+        (Ok(first), Ok(last)) if first <= last && last < bytes.len() => {
+            bytes[first..=last].to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The integer a string writes in `base` (IEEE 1800-2017 §6.16.9): the
+/// leading digits of the base with `_` among them, up to the first byte
+/// that is neither; no white space, sign or prefix is skipped. A string
+/// that does not begin with a digit gives 0. The value is that of a
+/// 32-bit `integer`, so a longer number keeps its low 32 bits.
+fn atoi(bytes: &[u8], base: u32) -> i32 {
+    let mut value = 0u32;
+    for byte in bytes {
+        if *byte == b'_' {
+            continue;
+        }
+        let Some(digit) = digit_of(*byte, base) else {
+            break;
+        };
+        value = value.wrapping_mul(base).wrapping_add(digit);
+    }
+    value as i32
+}
+
+/// The value of a digit of `base`, or `None` for a byte that is not one.
+fn digit_of(byte: u8, base: u32) -> Option<u32> {
+    let digit = match byte {
+        b'0'..=b'9' => u32::from(byte - b'0'),
+        b'a'..=b'f' => u32::from(byte - b'a') + 10,
+        b'A'..=b'F' => u32::from(byte - b'A') + 10,
+        _ => return None,
+    };
+    (digit < base).then_some(digit)
+}
+
+/// A decimal digit followed by digits or underscores (Annex A.8.7).
+fn decimal_digits(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let suffix = bytes[start + 1..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit() || **byte == b'_')
+        .count();
+    Some(start + 1 + suffix)
+}
+
+/// Scan the longest decimal prefix, with an optional sign, fraction and
+/// exponent (IEEE 1800-2017 §6.16.10 and Annex A.8.7).
+fn atoreal(bytes: &[u8]) -> f64 {
+    let sign = |byte: &u8| matches!(byte, b'+' | b'-');
+    let start = usize::from(bytes.first().is_some_and(sign));
+    let Some(mut end) = decimal_digits(bytes, start) else {
+        return 0.0;
+    };
+    if bytes.get(end) == Some(&b'.') {
+        end = decimal_digits(bytes, end + 1).unwrap_or(end);
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|byte| matches!(byte, b'e' | b'E'))
+    {
+        let exponent = end + 1 + usize::from(bytes.get(end + 1).is_some_and(sign));
+        if let Some(digits) = decimal_digits(bytes, exponent) {
+            end = digits;
+        }
+    }
+    let text: String = bytes[..end]
+        .iter()
+        .filter(|byte| **byte != b'_')
+        .map(|byte| char::from(*byte))
+        .collect();
+    text.parse().unwrap_or(0.0)
+}
+
+/// A call of a method on a value: the last name of the callee writes the
+/// method, and what precedes it in the callee names the value (IEEE
+/// 1800-2017 §6.16, §6.19.5). `Some` is the result, or the error of a
+/// receiver that was reported; `None` when the callee does not call a
+/// method of a string or an enum value, as `cfg.f()` on a struct `cfg`
+/// does not.
+impl Evaluator<'_> {
+    pub(crate) fn method_call_on(
+        &mut self,
+        callee: &ast::PathExpr,
+        call: &ast::Call,
+        want: bool,
+    ) -> Option<Evaluated> {
+        let method = dotted_method_name(callee)?;
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        let needs_value = EnumMethod::type_query(text).is_none();
+        let receiver = self.path_before(callee, SELF, want && needs_value, Some(&method));
+        if receiver.ty == DataType::Error {
+            return Some(Self::poison());
+        }
+        if !matches!(receiver.ty, DataType::String | DataType::Enum(_)) {
+            return None;
+        }
+        Some(match method_of(&receiver.ty, text) {
+            Some(found) => self.method_call(receiver, found, &method, Some(call), want),
+            None => self.error(
+                method.text_range(),
+                format!(
+                    "`{text}` is not a method of a value of type `{}`",
+                    receiver.ty
+                ),
+            ),
+        })
+    }
+
+    /// A method of a value of type `ty` named where a member would be,
+    /// without parentheses (IEEE 1800-2017 Annex A.8.2).
+    pub(crate) fn named_method(
+        &mut self,
+        ty: &DataType,
+        value: Option<Value>,
+        name: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
+        let text = identifier_key(name.first_token_text().unwrap_or_default());
+        let Some(found) = method_of(ty, text) else {
+            return self.error(
+                name.text_range(),
+                format!("a value of type `{ty}` has no method `{text}`"),
+            );
+        };
+        self.method_call(Evaluated::new(ty.clone(), value), found, name, None, want)
+    }
+}
+
+/// The final dot name of a path, if it can name a method.
+pub(super) fn dotted_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    let (separator, name) = path
+        .syntax()
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia())
+        .fold((None, None), |(_, last), element| (last, Some(element)));
+    let name = name?.into_node()?;
+    (name.kind() == SyntaxKind::PATH_NAME && separator?.kind() == SyntaxKind::DOT).then_some(name)
+}
+
+/// The string a method that writes its string gives the string `bytes` it
+/// is called on, from its arguments, each read in the type of its formal
+/// argument (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). A method that
+/// gives a value leaves the string as it is.
+pub(crate) fn string_written(
+    method: StringMethod,
+    bytes: &[u8],
+    args: &[Option<Value>],
+) -> Vec<u8> {
+    let argument = |index: usize| args.get(index).and_then(Option::as_ref);
+    match method {
+        StringMethod::Putc => putc(bytes, argument(0), argument(1)),
+        StringMethod::Itoa | StringMethod::Hextoa | StringMethod::Octtoa | StringMethod::Bintoa => {
+            match argument(0) {
+                Some(value) => integer_text(
+                    value,
+                    match method {
+                        StringMethod::Hextoa => 16,
+                        StringMethod::Octtoa => 8,
+                        StringMethod::Bintoa => 2,
+                        _ => 10,
+                    },
+                ),
+                None => bytes.to_vec(),
+            }
+        }
+        StringMethod::Realtoa => argument(0)
+            .and_then(Value::as_real)
+            .map_or_else(|| bytes.to_vec(), real_text),
+        _ => bytes.to_vec(),
+    }
+}
+
+/// The string after `putc` writes the byte `byte` where the index `index`
+/// names (IEEE 1800-2017 §6.16.2). A character that is 0, a negative index
+/// and an index at or past the end of the string leave the string
+/// unchanged, as slang and the pinned Verilator read the clause. The index
+/// and the byte are read in the two-state types of the formal arguments,
+/// so a bit that is not known is 0 in them.
+fn putc(bytes: &[u8], index: Option<&Value>, byte: Option<&Value>) -> Vec<u8> {
+    let (Some(index), Some(byte)) = (
+        index.and_then(Value::to_i128),
+        byte.and_then(Value::to_i128),
+    ) else {
+        return bytes.to_vec();
+    };
+    let Ok(index) = usize::try_from(index) else {
+        return bytes.to_vec();
+    };
+    let byte = byte as u8;
+    if byte == 0 || index >= bytes.len() {
+        return bytes.to_vec();
+    }
+    let mut written = bytes.to_vec();
+    written[index] = byte;
+    written
+}
+
+/// The text of an integral value in `base`, 2, 8, 10 or 16, without
+/// leading zeros, as `itoa`, `hextoa`, `octtoa` and `bintoa` write an
+/// `integer` (IEEE 1800-2017 §6.16.11 to §6.16.14): the decimal is signed,
+/// and the other bases write the bits of the value, so a negative value
+/// is its two's complement, as slang and the pinned Verilator write it.
+/// A decimal with a bit that is not known is `x`. In another base, a
+/// digit with such a bit is `x`, or `z` when each of its bits is `z`.
+fn integer_text(value: &Value, base: u32) -> Vec<u8> {
+    let Some(bits) = value.bits() else {
+        return Vec::new();
+    };
+    if base == 10 {
+        return value
+            .to_i128()
+            .map_or_else(|| b"x".to_vec(), |number| number.to_string().into_bytes());
+    }
+    let per = base.ilog2() as usize;
+    let width = bits.width() as usize;
+    let mut text = Vec::new();
+    for digit in (0..width.div_ceil(per)).rev() {
+        let low = digit * per;
+        let high = ((digit + 1) * per).min(width);
+        let mut value = 0u32;
+        let (mut unknown, mut impedance) = (false, true);
+        for bit in low..high {
+            match bits.bit(bit as u32) {
+                Bit::Zero => impedance = false,
+                Bit::One => {
+                    value |= 1 << (bit - low);
+                    impedance = false;
+                }
+                Bit::X => {
+                    unknown = true;
+                    impedance = false;
+                }
+                Bit::Z => unknown = true,
+            }
+        }
+        let character = match (unknown, impedance, value) {
+            (true, true, _) => b'z',
+            (true, false, _) => b'x',
+            (false, _, value) if value < 10 => b'0' + value as u8,
+            (false, _, value) => b'a' + (value - 10) as u8,
+        };
+        // A zero before every other digit is a leading zero.
+        if text.is_empty() && character == b'0' {
+            continue;
+        }
+        text.push(character);
+    }
+    if text.is_empty() {
+        text.push(b'0');
+    }
+    text
+}
+
+/// The text of a real, as `realtoa` writes it (IEEE 1800-2017 §6.16.15):
+/// for a finite input, the fewest digits that `atoreal` reads back as the
+/// same value, following the inverse conversion in §6.16.10. The
+/// clause says nothing of the notation, so it is the pinned Verilator's,
+/// the C format `%g` with six significant digits: exponential below 1e-4
+/// and from one million, with a signed exponent of two digits at least,
+/// and decimal in between. A real with more than six digits of its own
+/// keeps them all, where Verilator rounds to six.
+fn real_text(real: f64) -> Vec<u8> {
+    if !real.is_finite() {
+        return real.to_string().into_bytes();
+    }
+    // The shortest digits that read back as the value: `-1.25e-3` is
+    // `-1.25` times ten to the power of `-3`.
+    let shown = format!("{real:e}");
+    let (sign, rest) = match shown.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", shown.as_str()),
+    };
+    let Some((mantissa, exponent)) = rest.split_once('e') else {
+        return shown.into_bytes();
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return shown.into_bytes();
+    };
+    let digits: String = mantissa.chars().filter(|&digit| digit != '.').collect();
+    let count = digits.len();
+    let precision = (count as i64).max(6);
+    let text = if !(-4..precision).contains(&(exponent as i64)) {
+        let mut text = format!("{sign}{}", &digits[..1]);
+        if count > 1 {
+            text.push('.');
+            text.push_str(&digits[1..]);
+        }
+        text.push('e');
+        text.push_str(&format!("{exponent:+03}"));
+        text
+    } else if exponent >= count as i32 - 1 {
+        let zeros = "0".repeat(exponent as usize - (count - 1));
+        format!("{sign}{digits}{zeros}")
+    } else if exponent >= 0 {
+        let split = exponent as usize;
+        format!("{sign}{}.{}", &digits[..=split], &digits[split + 1..])
+    } else {
+        let zeros = "0".repeat(-exponent as usize - 1);
+        format!("{sign}0.{zeros}{digits}")
+    };
+    text.into_bytes()
+}

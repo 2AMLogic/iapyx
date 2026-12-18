@@ -86,6 +86,7 @@ impl Language {
 pub struct Parse {
     source: Arc<str>,
     green: Arc<GreenNode>,
+    language: Language,
     diagnostics: Vec<Diagnostic>,
     lines: LineIndex,
 }
@@ -93,7 +94,7 @@ pub struct Parse {
 impl Parse {
     /// The root of the tree.
     pub fn syntax(&self) -> SyntaxNode {
-        SyntaxNode::new_root(self.green.clone(), self.source.clone())
+        SyntaxNode::new_root_in(self.green.clone(), self.source.clone(), self.language)
     }
 
     /// The source text, whole.

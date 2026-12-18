@@ -35,11 +35,11 @@ reported as unsupported where it is written.
 |---|---|---|---|---|---|---|
 | 1364-2005 | §2.5 | Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation | done | | `based`, `decimal` | `tests/typing.rs::decimal_literals_are_32_bits_and_signed`, `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`, `tests/typing.rs::sized_based_literals_pad_and_truncate`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
-| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax | done | | `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_bytes_of_a_string_literal` |
-| 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration` |
-| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is` |
-| 1364-2005 | §3.12 | Specparams: a constant of the type of its value | partial | `PATHPULSE$` | `specparam` | `tests/typing.rs::signed_parameters_and_specparams` |
+| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax, and a literal of zero characters is the one NUL character | done | | `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_bytes_of_a_string_literal`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
+| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`, `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`, `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's. An untyped parameter takes the type of its value, so a two-state one, a `bit` vector, `int` or another integer atom type, only when the value holds no unknown bit; a value with an unknown bit gives it the four-state type of the same bits | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value` |
+| 1364-2005 | §3.12 | Specparams use their declared range or take the type of their initializer | partial | `PATHPULSE$` | `specparam_with_type` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1364-2005 | §5.1.1 | `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder | done | | `arithmetic`, `power` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`, `tests/typing.rs::a_power_is_as_wide_as_its_base`, `tests/typing_differential.rs::constant_expressions_match_icarus_verilog` |
 | 1364-2005 | §5.1.3, §5.1.4 | Relational and equality operators, `===` and `!==`, with unknown bits | done | | `comparison` | `tests/typing.rs::comparisons_are_one_bit_outside_the_context` |
 | 1364-2005 | §5.1.5 | Logical operators over the truth of their operands | done | | `logical`, `logical_not` | `tests/typing.rs::logical_operators_are_one_bit` |
@@ -47,50 +47,50 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
+| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
-| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain | partial | an assignment to an `element of an array` | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array` |
-| 1364-2005 | §17.11 | The mathematical functions and `$clog2` | done | | `math_function`, `clog2` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2` |
+| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs; the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references`, `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`, `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`, `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`, `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted` |
+| 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first | done | | `math_function`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
 | 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
 | 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
-| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness; a two-state type turns `x` and `z` into `0` | done | | `type_in`, `convert_to` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero` |
+| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string; two strings compare with `==` and `!=` | partial | the methods of a string, as `len` | `comparison` | `tests/typing_sv.rs::string_parameters` |
+| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings, or a string and an integral value, compare by their characters with `==` and `!=`. The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less; the case and the wildcard equalities take no string. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. An integral value assigned to a string gives a character for each of its bytes that is not 0. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. A byte read from a string is a `byte`, signed, through both spellings, `getc` and a single index of a concatenation or of a replication (§6.16.3, Table 6-9; §6.11.1), so a byte at or above 0x80 reads negative and a wider type takes it extended with its sign bit. Method arguments are positional values, with empty arguments and type names diagnosed. The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and for a finite input `realtoa` writes the fewest digits that `atoreal` reads back as the same value; the string is a variable of the function, an argument it receives, or an element or a member of one. Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for. A concatenation with an operand of the string type is a string: each operand is converted to a string as an assignment converts it, and the characters are joined in order; a replication repeats them, and the characters are bounded as the bits of a value are. The result initializes a string and compares as a string, and reaches an integral target only by an explicit conversion. A string literal alone is still the unsigned constant it stands for | done | | `comparison`, `incompatible_assignment`, `concat`, `concatenated`, `joined`, `replication`, `repeated`, `method_call`, `method_arguments`, `string_result`, `string_written`, `putc`, `integer_text`, `real_text`, `string_method`, `compare`, `substr`, `atoi`, `atoreal`, `getc`, `string_byte`, `selected` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::strings_compare_in_lexicographic_order`, `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`, `tests/typing_sv.rs::strings_compare_in_a_constant_function`, `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`, `tests/typing_differential.rs::string_relations_match_both_references`, `tests/typing_differential.rs::string_orders_match_verilator`, `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_string_operand_makes_a_concatenation_a_string`, `tests/typing_sv.rs::a_string_concatenation_in_a_constant_function`, `tests/typing_sv.rs::a_string_concatenation_is_bounded_as_a_value_is`, `tests/typing_differential.rs::string_concatenations_match_both_references`, `tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`, `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`, `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`, `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`, `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`, `tests/typing_sv.rs::a_string_concatenation_or_replication_can_be_indexed_by_character`, `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`, `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`, `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
-| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
+| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses. `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope. `name` returns the identifier spelling without escape delimiters. `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum; a value the enum does not name has an empty name, and `next` and `prev` give the default value of the base type, the step count being an `int unsigned` | partial | a `range` on an enum name | `enumeration`, `incompatible_assignment`, `method_call`, `enum_result` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`, `tests/typing_sv.rs::enum_queries_use_the_declared_type_of_the_receiver`, `tests/typing_sv.rs::enum_queries_read_declared_types_in_constant_functions`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type` |
-| 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members` |
+| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand and reads a real operand signed; a signing, a named type, `const'`; and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`, `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`, `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`, `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`, `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`, `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value` |
+| 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
-| 1800-2017 | §7.4 | Packed arrays of several dimensions | done | | `packed_dims` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
-| 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
-| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, each converted to its declared type; a count that differs from the aggregate is an error at the pattern | partial | a pattern with `keys`, a `default` value, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables` |
-| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
+| 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, a constant of such a type, assignments in constant functions to `a dynamic array element`, `an associative array element`, and `a queue element`, and a `foreach` over one | | |
+| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does; a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value; each assignment-compatible value is converted to its destination type. An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value; a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer | partial | a pattern with a `type key with a select`, one that is `mixed`, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `placed_values`, `replication_count`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `type_keyed_slots`, `fill_from_keys`, `filled_from_keys`, `fill_parts`, `pattern_key`, `type_key`, `packed_dimension`, `assembled` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_replicated_pattern`, `tests/typing_sv.rs::replicated_assignment_patterns_report_the_count_before_the_values`, `tests/typing_sv.rs::replicated_assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::replicated_assignment_patterns_charge_each_copy`, `tests/typing_sv.rs::replicated_assignment_patterns_read_a_value_once`, `tests/typing_sv.rs::replicated_assignment_patterns_count_a_nested_pattern_as_a_level`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`, `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`, `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`, `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`, `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`, `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`, `tests/typing_sv.rs::a_constant_function_reads_keys_that_reach_into_aggregate_locals`, `tests/typing_sv.rs::keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::nested_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`, `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::positional_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::packed_patterns_inside_aggregates_variables_and_constant_functions`, `tests/typing_differential.rs::packed_positional_patterns_match_both_references`, `tests/typing_differential.rs::ascending_vector_patterns_match_icarus_verilog`, `tests/typing_differential.rs::keyed_and_replicated_patterns_of_packed_values_match_verilator` |
+| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
 | 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits` |
-| 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
-| 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
+| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §5.6.3, §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count; each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs | partial | a fixed-size bit-stream `unpacked operand of a bit-vector query`, reported as unsupported at the operand | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
+| 1800-2017 | §6.23 | A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand. It preserves declared bounds, signing and aggregate identity. Hierarchical names and elements of dynamic objects are illegal in the expression. Two type references are compared by `==` and `!=`, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise. Each operand gives the type of its expression and no value is read. A type reference beside another operator, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression. | done | | `type_reference`, `path`, `selection`, `type_comparison`, `type_reference_in`, `binary`, `matches_type` | `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`, `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`, `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`, `tests/typing_sv.rs::type_references_compare_by_the_matching_rules`, `tests/typing_sv.rs::a_type_comparison_reads_no_value_and_stands_in_a_constant_expression`, `tests/typing_sv.rs::a_type_reference_is_compared_with_another_by_equality_alone`, `tests/typing_differential.rs::type_reference_declarations_match_verilator`, `tests/typing_differential.rs::type_reference_comparisons_match_verilator` |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
 | 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
 | 1364-2005, 1800-2017 | §4.3, §26 | A name or a type in another scope: a hierarchical name, a name qualified by a package | not started | a `hierarchical name`, a `type in another scope` | | |
 
 ## Totals
 
-54 rows: 40 done, 8 partial, 6 not started.
+54 rows: 43 done, 7 partial, 4 not started.
 
 ## Reference disagreements
 
@@ -130,6 +130,36 @@ IEEE 1364-2005 §17.11 defines `$clog2` for a nonnegative argument. This
 crate reads the argument's bits as Verilog reads an unsigned value; such
 an expression is not compared with Icarus Verilog.
 
+### `$clog2` of a real
+
+A real operand is rounded to the nearest integer, away from zero at a
+half (IEEE 1364-2005 §4.8.2), before §17.11 is applied to it. Icarus
+Verilog 13.0 counts the bits of that integer at any magnitude, and prints
+`x` for a NaN or an infinity, which name no integer. Verilator 5.054
+agrees with it for an operand below 2^32, reads other values from 2^32
+on, `0` for most of them, and `0` for a NaN or an infinity. Measured on
+2026-12-18:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$clog2(0.5)`, `$clog2(1.5)`, `$clog2(2.5)`, `$clog2(3.5)` | 0, 1, 2, 2 | the same | the same |
+| `$clog2(2.0**31 + 2.0**30)` | 32 | 32 | 32 |
+| `$clog2(2.0**32)` | 32 | 0 | 32 |
+| `$clog2(2.0**32 + 2.0)` | 33 | 1 | 33 |
+| `$clog2(2.0**65)` | 65 | 0 | 65 |
+| `$clog2(2.0**127)` | 127 | 0 | 127 |
+| `$clog2(1e40)` | 133 | 0 | 133 |
+| `$clog2(1.0/0.0)`, `$clog2(0.0/0.0)` | x | 0 | x |
+
+This crate reads a real operand as Icarus Verilog 13.0 does. An operand
+that rounds to an integer below 2^32 is compared with both references and
+the others with Icarus Verilog alone, in
+`tests/typing_differential.rs::clog2_of_a_real_matches_the_references`.
+A negative real gives 0 here. Both references print 32 for `-2.5`, and
+for `-1e40` Icarus Verilog 13.0 prints 134 and Verilator 5.054 prints 0;
+the standard sets no value for a negative argument, so such a call is
+compared with neither.
+
 ### A literal wider than 32 bits
 
 | Literal, untyped | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
@@ -151,12 +181,347 @@ Verilator 5.054 reports 64. IEEE 1800-2017 §20.6.2 restricts the argument to th
 bit-stream types defined in §6.24.3. That list excludes real types, so
 iapyx diagnoses the call. `$realtobits(r)` gives its 64-bit encoding.
 
+For a net or a variable of a fixed-size type, both references read the
+declared type and do not evaluate the operand: Icarus Verilog 13.0 and
+Verilator 5.054 both print `8` for `$bits(n)` of `wire [7:0] n`, `5` for
+`$bits(v)` of `logic [4:0] v`, `3` for `$bits(n[3:1])` and `13` for
+`$bits({n, v})`, measured on 2026-12-18. `bits_function` answers the same
+here, alone, selected, concatenated, as an unpacked array and for an
+integer atom type. Elaboration reads that type for a `$bits` operand that
+names a net, a variable or a specparam in a parameter initializer, a
+declaration range, a generate condition, an instance override or a
+defparam, where its own evaluator reads a value and cannot read one of
+those; what each reference does there, with a real, a string or an
+undeclared operand, is in
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+
+### An operand a bit-vector query does not read
+
+IEEE 1800-2017 §20.9 takes a bit-stream expression, and §6.24.3 counts an
+unpacked array of bit-stream types among the bit-stream types and
+excludes the real types; a value of the string type is of no fixed size.
+Measured on 2026-12-18:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$countones(A)` of `localparam int A[2] = '{1, 2}` | does not read the array parameter; of an unpacked array variable, `` `$countones`'s argument must be numeric. `` | rejects: `Operator COUNTONES expects a numeric LHS operand, but it has data type 'int$[0:1]'`; `$isunknown(A)` reads `0` | unsupported at `A`: `` `$countones` of an unpacked value is not supported yet `` |
+| `$countbits(1.5, '1)` and `$countones(1.5)` | rejects the parameter initializer | accepts with `REALCVT` at the operand and reads `1` | an error at `1.5`: `` `$countbits` requires a bit-stream expression `` |
+
+The fixed-size unpacked bit-stream operand is a form the language admits
+and this crate has yet to read, so it is reported as unsupported at the
+operand. The real operand is an error of the design at the operand.
+A bit-vector query of an unpacked
+aggregate whose members or elements fail the fixed-size bit-stream
+requirement is also an error at the operand. Examples include arrays of
+real, string or chandle elements and structs with members of those types,
+including when nested in other aggregates. All five bit-vector queries
+classify their value operands alike, and
+[elaboration-coverage.md](elaboration-coverage.md) records every outcome
+of both references, with what the elaborator's own evaluator reports.
+
 ### A part-select past the declared range
 
 For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
 this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### Out-of-range and unknown selects of packed values
+
+IEEE 1800-2017 §11.5.1 fills bits outside the declared range with `0` for
+a two-state base and `x` for a four-state base. If the index contains
+`x` or `z`, the fill applies to every bit of the result. The results
+below use binary displays and the exact `localparam` declarations in the
+[SystemVerilog typing regressions](../iapyx/tests/typing_sv.rs).
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `BB[2]`, `BY[7]` | `1` | `1` | `1` |
+| `BB[7:4]` | `1010` | `1010` | `1010` |
+| `BB[9]`, `BB[9:9]`, `BY[9]`, `SH[20]`, `IN[40]` | `x` | `0` | `0` |
+| `BB[9:6]`, `BB[6 +: 4]` | `xx10` | `0010` | `0010` |
+| `LL[9]`, `N[40]`, `T[70]` | `x` | `0` | `x` |
+| `LL[9:6]`, `LL[6 +: 4]` | `xx10` | `0010` | `xx10` |
+| `BY[9:8]` | `xx` | `01` | `00` |
+| `IN[40:33]` | `xxxxxxxx` | `00101101` | `00000000` |
+| `LO[70]` | `x` | `1` | `0` |
+| `PA[3]` | unsupported parameter | `00010010` | `00010010` |
+| `PA[4]` | unsupported parameter | `01111000` | `00000000` |
+| `PA[5:3]` | unsupported parameter | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+| `PL[4]` | unsupported parameter | `01111000` | `xxxxxxxx` |
+| `B[2]` | unsupported parameter | `0101` | `0000` |
+| `BB[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `0` |
+| `LL[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `x` |
+| `IN[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `0` |
+| `N[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `x` |
+| `PA[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `00000000` |
+| `PL[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `xxxxxxxx` |
+
+Icarus reports “packed array parameters are not supported yet” for the
+`PA`, `PL`, and `B` declarations. In a separate Icarus probe,
+`bit [3:0][7:0] PA = 32'h12345678;` and `logic [3:0] index = 4;` are
+variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
+`SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
+`B[2]`.
+
+### A select after a concatenation or a replication
+
+IEEE 1800-2017 Annex A.8.1 lets one select follow a concatenation and a
+multiple concatenation. §11.4.12 makes the operands one unsigned vector and
+§11.5.1 reads the select from it as from a vector, with the default of the
+type where it reaches outside. Concatenating only two-state operands produces
+a two-state vector, so an out-of-range bit reads `0`. Any four-state operand
+makes it read `x`. Replication preserves the state type of the operand list.
+Icarus Verilog 13.0 reports a syntax error at every such select, and Verilator
+5.054 reads it in the language of IEEE 1364-2005 as well, whose Annex A.8.1
+takes none. The differential cases for these selects are compared with
+Verilator alone in `tests/typing_differential.rs`. For `localparam [7:0] u8 = 8'hA5;` and
+`localparam [3:0] u4 = 4'h3;`, so that `{u8, u4}` is `1010_0101_0011`:
+
+| Expression | Verilator 5.054 | This crate |
+|---|---|---|
+| `{u8, u4}[7:4]`, `{u8, u4}[11:8]`, `{u8, u4}[5]`, `{u8, u4}[7]` | `0101`, `1010`, `0`, `0` | the same |
+| `{2{u4}}[6:3]`, `{x4, u4}[6:3]` of `4'b1x01 x4` | `0110`, `x010` | the same |
+| `{u8, u4}[9+:4]`, which names bit 12 | `0101`; warns `SELRANGE` | `x101` |
+| `{u8, u4}[12]`, `{u8, u4}[13:11]` | `0`, `001`; warns `SELRANGE` | `x`, `xx1` |
+| `{u8, u4}[0-:4]`, `{u8, u4}[-2+:4]`, which reach below bit 0 | `xxxx`, `xxxx` | `1xxx`, `11xx` |
+| `{u8, u4}[-1]` | `x` | `x` |
+| `{u8, u4}[1'bx]`, `{u8, u4}[1'bx+:4]` | internal error, `toUInt with 4-state 1'bx` | `x`, `xxxx` |
+
+For `localparam bit [3:0] A = 0, B = 0;`, both this crate and Verilator
+give `{A,B}[7:4]` and `{2{A}}[7:4]` the type `bit [3:0]`, and both
+`[8]` reads give zero. Replacing `B` with a four-state `logic [3:0]`
+changes the concatenation's part-select type to `logic [3:0]`.
+
+Which operands count as two-state is one rule for this crate's two
+evaluators, the typing layer and the elaborator's constant evaluator, and
+the table row above states it. Each expression carries the state it gives
+the operator or the concatenation it stands in:
+
+- a name, a select of one, a cast to a data type or a call gives the state of its type,
+  so `bit'(x)` is two-state where `logic'(x)` and `integer'(x)` are not,
+  `$bits`, `$clog2`, `$countones` and `$countbits` are as an `int`,
+  `$onehot`, `$onehot0` and `$isunknown` as a `logic` bit, and a constant
+  function as its declared return type;
+- a `signed'` or `unsigned'` cast keeps the state its operand would give a
+  concatenation, including the computed state of an operator and the
+  four-state classification of a bare number literal;
+- an operator, a conditional (its predicate too), a nested concatenation
+  or a replication is two-state when each of its operands is;
+- a number literal is of a four-state type whatever its digits (§5.7), so
+  it never makes the vector two-state where it stands as an operand,
+  alone or in its parentheses or as the typical expression of
+  `min:typ:max`, and inside an operator it is two-state when its value
+  holds no unknown bit;
+- an operand whose value holds an unknown bit is four-state, even when a
+  later operator masks it, as `(A / 8'd0) & 8'd0` is.
+
+For `localparam bit [7:0] A = 8'h5A, B = 8'hA5` and
+`logic [7:0] C = 8'h5A`, with the select `[9+:8]`, which names one bit
+above the 16-bit vector `{A, B}`:
+
+| Operand | Type | Value |
+|---|---|---|
+| `{A, B}`, `{A + 8'd0, B}`, `{A & 8'hFF, B}`, `{~A, B}`, `{A[7:0], B}`, `{ {A, B} }`, `{byte'(C), B}` | `bit [7:0]` | `00101101` |
+| `{signed'(A + 8'd0), B}`, `{unsigned'(A + 8'd0), B}` | `bit [7:0]` | `00101101` |
+| `{A ? B : A, B}` | `bit [7:0]` | `01010010` |
+| `{A == B, B}`, `{bit'(8'h5A), B}`, a nine-bit vector | `bit [7:0]` | `00000000` |
+| `{8'h5A, B}`, `{(8'h5A), B}`, `{(8'h01:8'h5A:8'hFF), B}`, `{C, B}`, `{signed'(8'h5A), B}` | `logic [7:0]` | `x0101101` |
+| `{A + C, B}` | `logic [7:0]` | `x1011010` |
+| `{A + 8'hx0, B}`, `{A / 8'd0, B}`, `{logic'(A), B}` | `logic [7:0]` | `xxxxxxxx` |
+| `{(A / 8'd0) & 8'd0, B}` | `logic [7:0]` | `x0000000` |
+
+Icarus Verilog 13.0 reports a syntax error at each such select. The
+readings of Verilator 5.054, which holds no `x`, are in
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+The result of `inside` and of the streaming concatenation stays of a
+four-state type; elaboration reads neither in a constant expression, so the
+two layers have no shared reading of one.
+
+The typing layer sees an unknown bit only where it evaluates. Typed
+without evaluation, as a process expression is, `A / 8'd0` has the
+two-state type of its operands, and so has the select after a
+concatenation of it.
+
+#### The arm a known condition leaves
+
+A conditional evaluates the branch its condition selects and not the other
+(IEEE 1800-2017 §11.4.11), so an unknown bit that only the branch left
+would produce is not seen, whether an operator, a nested concatenation or a
+call would produce it. The branch left is still typed: its width and its
+signedness count for the result, and a name it does not declare is
+reported. A call in this branch contributes its declared return type without
+running its body. A replication count still supplies the width of the branch.
+For `localparam bit Y = 1'b1, N = 1'b0;` and the `A`, `B`, `C`
+and `X` above:
+
+| Expression | Type | Value |
+|---|---|---|
+| `{Y ? A : (A / 8'd0), B}[9+:8]`, `{N ? (A / 8'd0) : A, B}[9+:8]` | `bit [7:0]` | `00101101` |
+| `{Y ? A : {A / 8'd0}, B}[9+:8]`, `{N ? {A / 8'd0} : A, B}[9+:8]` | `bit [7:0]` | `00101101` |
+| `{Y ? A : $clog2(X), B}[40+:8]`, `{N ? $clog2(X) : A, B}[40+:8]` | `bit [7:0]` | `00000000` |
+| `{Y ? (A / 8'd0) : A, B}[9+:8]`, the branch selected | `bit [7:0]` | `xxxxxxxx` |
+| `{Y ? A : C, B}[9+:8]`, `{N ? C : A, B}[9+:8]`, an arm of a four-state type | `logic [7:0]` | `x0101101` |
+
+Icarus Verilog 13.0 reports a syntax error at each such select. Verilator
+5.054 reads `00101101`, `00101101` and `00000000` for the first three rows
+and `0xxxxxxx` and `xx101001` for the branch selected by `[9+:8]` and by
+`[9:2]`: it holds no `x` outside a constant vector, so it reads the same
+above a four-state arm. The elaborator's evaluator reads these rows the
+same way, which
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records. Measured on 2026-12-18.
+
+#### The state of an untyped parameter
+
+An untyped parameter takes the type of its value (IEEE 1364-2005 §3.11;
+IEEE 1800-2017 §6.20.2), so `localparam P = A + B` is `bit [7:0]` and
+`P[9]` reads `0`, as a select of `A` does. A value that holds an unknown
+bit gives it a four-state type, since a two-state type would turn the `x`
+into `0` (§11.4.3, §6.11.2): `localparam Q = A / 8'd0` is `logic [7:0]`,
+and so is an `int` result that holds an unknown bit, as `localparam N =
+$clog2(X)` is `logic signed [31:0]` and `x`. A number literal is of a
+four-state type, so `localparam P = A + 8'd0` is `logic [7:0]`.
+`$signed(P)` and `$unsigned(P)` preserve that state. The concatenation
+`{A + 8'd0, B}` and the replication `{2{A + 8'd0}}` each infer
+`bit [15:0]` from the state their operands contribute. A specparam reads
+the same.
+
+Icarus Verilog 13.0 prints `xxxxxxxx` for `Q` and `x` for `N`, and so does
+Verilator 5.054: both keep the unknown bits in an untyped parameter. A
+select outside a parameter does not say which state either gives its type:
+Icarus Verilog 13.0 reads `x` for every one, `A[15:8]` of the declared
+`bit [7:0]` included, and Verilator 5.054 warns `SELRANGE` and reads the
+parameter's own bits, `P[15:8]` being `11111111`. Elaboration reads these
+parameters the same way, which
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records. Measured on 2026-12-18.
+
+For the four-state cases in the table, Verilator warns `SELRANGE` when
+a select reaches above the vector and can give a different value. Measured
+on 2026-12-17. The same select in a constant expression of elaboration is
+read by the elaborator's own evaluator, which
+[elaboration-coverage.md](elaboration-coverage.md) records.
+
+### A part-select of a packed array of signed structs
+
+For `typedef struct packed signed { logic [3:0] x; logic [3:0] y; } S;` and
+`typedef S [1:0] SA;` with `localparam SA V = 16'h80F0;`, all three read an
+element in its own type and the array as a whole as unsigned: `V[1]` is
+-128, `V < 0` is false and `V[1] < 0` is true in Icarus Verilog 13.0, in
+Verilator 5.054 and in this crate. A part-select of two elements is where
+they part ways.
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `V[1:0]` | -32528, signed | 33008, unsigned |
+| `V[0 +: 2] < 0` | true | false |
+
+An index gives the declared element type. An ordinary or indexed slice gives
+an unsigned packed array of the selected elements, including a slice of one
+element (IEEE 1800-2017 §7.4.6 and §11.5.1). Icarus Verilog 13.0 misreads
+packed struct array parameters and aborts on member access, so the typing
+differential suite checks these expressions with Verilator alone.
+
+For dimension queries, Verilator 5.054 keeps the element bounds of an
+ordinary slice but counts bits for an indexed slice. For four-bit struct
+elements declared over `[3:2]`, it gives 1 for `$size(V[3:3])` and 4 for
+`$size(V[3 +: 1])`. This crate gives 1 for both, consistent with §7.4.6 and
+with slang 12.2.0. For a variable base, the result type takes its right
+bound from the declared dimension and its size from the slice width.
+`tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`
+covers both directions and the constant-function assignment path.
+
+For a signed four-bit struct element holding `4'hA`, `t[i] /= 2.0` and
+`t[i] = t[i] / 2.0` both store −3 (`4'hD`) in iapyx and Verilator 5.054.
+Slang 12.2.0 stores `4'h5` with the compound assignment and `4'hD` with
+the expanded assignment. The Verilator differential case returns the stored
+bits through `logic [7:0]`. With a packed array of signed structs as the
+function return type, Verilator infers a signed localparam from the call,
+while iapyx and slang infer an unsigned localparam.
+
+### The dimensions of a packed array of unions
+
+For `typedef union packed { logic [3:0] u; } U;` and `typedef U [1:0] UA;`
+with a variable `UA uv = 8'hA5;`, both references and this crate read the
+same bounds and elements: `$left(uv)`, `$size(uv)`, `$left(uv, 2)` and
+`$size(uv, 2)` are 1, 2, 3 and 4, and `uv[1]` is four bits holding `4'hA`.
+They part ways on the count.
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$dimensions(u)` | 1 | 0 | 1 |
+| `$dimensions(uv)` | 2 | 1 | 2 |
+
+IEEE 1800-2017 §7.4.1 lets a packed array repeat any packed type, with the
+element's dimensions after the array's own, and §20.7 has the array query
+functions read them in that order. A packed union has a single size in bits
+(§7.3.1): the one bit range `[width-1:0]` that a packed struct or an
+integer atom type also has, and which counts as a dimension here and in
+Icarus Verilog. Verilator answers the queries of that second dimension
+without counting it, so this crate reports 2.
+`tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`
+pins `$dimensions(uv)`, and the differential suite has no `$dimensions`
+case on a union array.
+
+An ordinary slice of a `[1:0]` array of `logic signed [3:0]` follows the
+signed structs above: `SE[1:0] < 0` is false in Verilator 5.054 and in this
+crate, and true in Icarus Verilog 13.0.
+
+### Type references in declarations
+
+IEEE 1800-2017 §6.23 permits an expression's type in a declaration or cast.
+Icarus Verilog 13.0 rejects `typedef type(sample) sample_t;` at the type
+reference. Verilator 5.054 accepts it and checks the bounds, widths, signs
+and cast values in `type_reference_declarations_match_verilator`.
+Verilator also accepts `type(sample) v;` and `typedef type(q[0]) t;` for
+a queue `q`. This crate diagnoses both. Section 6.23 requires `var` for
+the variable declaration and forbids elements of dynamic objects in the
+operand.
+
+The reference uses the same expression typing as the rest of the evaluator.
+For two `bit [7:0]` variables, `type(a+b)` gives `bit [7:0]` here and in
+Verilator 5.054, since the type of an operator's result has a two-state
+element when each operand's type has one (§11.3.4). For `bit [7:0] a` and
+the literal `8'd0`, `type(a+8'd0)` gives `logic [7:0]` here: a number
+literal is of a four-state type whatever its digits (§5.7). Verilator
+5.054 gives that expression `bit [7:0]`: `type(a + 8'd0) == type(bit
+[7:0])` is `1` there and `0` here. The case is in no differential test, and
+`tests/typing_sv.rs::type_references_compare_by_the_matching_rules`
+records this crate's reading.
+
+### The comparison of two type references
+
+IEEE 1800-2017 §6.23 compares two type references with `==` and `!=`.
+`type(a) == type(b)` is `1` when the two types match under §6.22.1, as the
+type key of an assignment pattern matches a slot, and `0` otherwise; `!=`
+gives the other bit. The result is one `bit`. A predefined-width integer
+matches the bit vector of its width, signing and state, so `type(i) ==
+type(bit signed [31:0])` is `1` for an `int` and `type(i) ==
+type(logic signed [31:0])` is `0`; the declared bounds count, so `bit signed
+[31:0]` and `bit signed [0:31]` differ; a packed array of two dimensions is
+not the vector of its width; `real` matches `realtime`; a string matches a
+string; a struct or an enum matches its own declaration and the typedefs of
+it; two unpacked arrays match when their dimensions and base type do, a
+fixed range by its bounds; two dynamic arrays, two queues whatever bound, and
+two associative arrays of the same index type match each other. Each operand
+gives the type of its expression and no value is read, as in a declaration:
+a variable, a select, a call that is not made and a data type. Grouping
+parentheses around a reference change nothing.
+
+Verilator 5.054 reads the comparison in a parameter initializer, in a
+constant function and at run time, and the 55 cases of
+`type_reference_comparisons_match_verilator` follow it alone, since Icarus
+Verilog 13.0 does not parse a type reference. Verilator 5.054 makes
+`shortreal` one type with `real`, so `type(r) == type(shortreal)` is `1`
+there for a `real` `r` and `0` here, as for a type key. It gives a string
+literal a two-state type: `type("a") == type(bit [7:0])` is `1` there and
+`0` here, where a string literal is typed as the unsigned constant row §2.6
+reads it as, `logic [7:0]`. That case is in no differential test. It accepts
+`type(a) === type(b)`, where this crate reports an error, since §6.23
+compares with `==` and `!=`; and it does not parse `(type(a)) == (type(b))`,
+which this crate reads. For `type(a) == 3` it reports a syntax error; this
+crate reports the operand that is not a type reference.
 
 ### Array queries with a type argument
 
@@ -192,6 +557,214 @@ index of `1'bx` it stops with an internal error. Such reads are not in the
 differential test; `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`
 checks them against the standard.
 
+### An assignment to an element of an array in a constant function
+
+For `int L[3] = '{7, 8, 9}; L[i] = v;` in a constant function, the element
+the index names in the declared range takes the value converted to the
+element's type, the other elements keep theirs, and a select inside the
+element writes its bits (IEEE 1364-2005 §5.2.1, §10.3.5; IEEE 1800-2017
+§11.5.1, §13.4). Verilator 5.054 reads it from an initializer pattern, with
+`+=` and `++`, through a variable index of two dimensions and after a whole
+array is assigned. Icarus Verilog 13.0 reads it with a literal index or an
+argument, in a loop, over a range with a nonzero or a descending bound, and
+into a narrower element type.
+`tests/typing_differential.rs::array_element_assignments_match_both_references`
+compares the forms both read with each of them, and the IEEE 1800 forms are
+compared with Verilator alone. Where the references do not follow:
+
+- A select inside the element, as `L[1][2] = 1'b1` for `logic [3:0] L[2]`:
+  Verilator 5.054 reports `Select LHS isn't simple variable`, and Icarus
+  Verilog 13.0 leaves the element as it was. This crate writes the bit.
+- An element of a two-dimensional array written through a variable index,
+  as `L[i][j] = 9` with `i` and `j` arguments: Icarus Verilog 13.0 aborts
+  (`assert: eval_tree.cc:216: failed assertion lval.len() == wid`). A literal
+  index it reads.
+- An index outside the declared range, or one with an `x` or a `z`, leaves
+  the array unchanged. This crate still evaluates the right-hand side,
+  using the element's type for a plain assignment and the operator's rules
+  for a compound assignment. Icarus Verilog 13.0 also leaves the array
+  unchanged and warns `ignoring out of bounds l-value array access` or
+  `ignoring undefined l-value array access`.
+  Verilator 5.054 ignores a literal index outside the range, but an index
+  that is an argument writes into another element: `L[i] = 5` with `i` 2 for
+  `int L[2] = '{1, 2}` leaves `5, 2`, and with `i` -1 leaves `1, 5`, where
+  this crate and Icarus Verilog keep `1, 2`. An index of `1'bx` stops it
+  with `Internal Error: ../V3Number.cpp:1118: toUInt with 4-state 1'bx`.
+
+`tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
+checks these against the standard.
+
+A local declared `const int a[2] = '{10, 20};` can be read after
+initialization. IEEE 1800-2017 §6.20.6 prohibits a subsequent write to
+`a[0]`. Icarus Verilog 13.0 diagnoses the write and separately rejects
+the array initializer pattern during constant evaluation. Verilator 5.054
+accepts the write with `--lint-only`. This crate diagnoses the write at
+`a[0]`.
+
+An enum element requires a value of the same enum type or an explicit cast
+(IEEE 1800-2017 §6.19.3). Both references reject an integer literal or a
+member of another enum and accept a member of the destination enum.
+For `+= 1`, `++` and `--` on an enum element, Verilator 5.054 diagnoses
+the implicit conversion of the arithmetic result. Icarus Verilog 13.0 aborts.
+A string element also rejects an implicit conversion from `real` (§6.16).
+For `string a[1]; a[0] = 2.5; return 1;`, Icarus Verilog 13.0 aborts
+and Verilator 5.054 accepts the assignment with a real-to-integer warning
+when warnings are nonfatal.
+
+An assignment from a variable declared `string` to an `int`, `real`,
+`shortreal` or `realtime` element requires an explicit conversion (§6.16).
+For `string s = "12"; a[i] = s;` at a valid index, Icarus Verilog 13.0
+diagnoses the implicit conversion and Verilator 5.054 reports an internal
+error during constant evaluation. Both accept `a[i] = "12"` and
+`a[i] = int'(s)` for an integer element, and `a[i] = s` for a string
+element. The regression
+`tests/typing_sv.rs::array_element_writes_check_assignment_compatibility_even_when_the_index_misses`
+checks the destination type for valid, out-of-range and unknown indices.
+
+The differential cases use SystemVerilog syntax.
+`tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
+checks that a write to a local declared as `integer L[0:2]` produces the
+same value in Verilog-2005 and SystemVerilog.
+
+### An assignment to a member of a struct in a constant function
+
+For `s_t s = '{1, 2, 3}; s.a = v;` in a constant function, where `s_t` is
+an unpacked struct, the member takes the value converted to its type and
+the other members keep theirs; a member of a packed struct is a part select
+of the struct's bits, which a select inside the member writes, and a
+two-state member takes `x` and `z` as zero (IEEE 1364-2005 §5.2.1,
+§10.3.5; IEEE 1800-2017 §6.3.1, §7.2.1, §11.5.1, §13.4). Both references
+read a member of a packed struct: assigned a value, with `++` and `+=`,
+through a bit or part select inside the member, of an element of a packed
+array by a compound assignment, as a whole, with the whole struct assigned
+before or after, and inside a packed struct that is itself a member.
+Verilator 5.054 also reads the unpacked forms:
+several members, a compound assignment and `++`, a member of an element of
+an array by an argument's index, a member nested in a struct, a member
+assigned a whole struct, and a whole struct assigned before or after.
+`tests/typing_differential.rs::struct_member_assignments_match_both_references`
+compares the packed forms with each reference, and the unpacked forms are
+compared with Verilator alone. Where the references do not follow:
+
+- A select inside a member of an unpacked struct, as `s.a[3] = 1'b1`:
+  Verilator 5.054 reports `Select LHS isn't simple variable`, and Icarus
+  Verilog 13.0 reads no unpacked struct. This crate writes the bit.
+- A member of a packed struct that is an element of an unpacked array, as
+  `a[1].x = 4'hF` for `pk_t a[2]`: Verilator 5.054 reports the same
+  `Select LHS isn't simple variable`, and Icarus Verilog 13.0 rejects the
+  assignment (`cannot be implicitly cast to the target type`). This crate
+  writes the member.
+- A member of an element of a packed array that a variable names, as
+  `q[i].x = 4'hF` with `i` an argument: Icarus Verilog 13.0 aborts
+  (`Array index expressions must be constant here`, then an assertion in
+  `collapse_array_indices`). This crate writes the member.
+- An index outside the declared range before the member, as `q[2].x = 4'hF`
+  for `pk_t q[1:0]`: Icarus Verilog 13.0 leaves the value unchanged, as this
+  crate does, and Verilator 5.054 writes into another element (`16'h12F4`
+  for `16'h1234`). The case is not in the differential test.
+- An unknown bit written to a member: Verilator 5.054 prints `X` for the
+  function's result, and Icarus Verilog 13.0 prints a decimal for a struct
+  that still holds an unknown bit (`16` for `pk_t p; p.x = 1;`). A two-state
+  member is not compared either: for `struct packed { logic [3:0] x; bit
+  [3:0] y; }` and `p.y = 4'b1x0z`, Icarus Verilog 13.0 gives `8'h18`, the
+  conversion of the member's type that IEEE 1800-2017 §6.3.1 requires, and
+  Verilator 5.054 prints `X`.
+
+A member of a constant of the enclosing scope is not the function's to
+assign: `S.a = 1` reports `S` as none of the variables a constant function
+assigns, at the left-hand side.
+
+`tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`,
+`tests/typing_sv.rs::writes_to_struct_members_report_their_target` and
+`tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
+check these against the standard; the last also checks assignment
+compatibility in the member's declared type (§6.16, §6.19.3), for a member
+reached through an index that names no element too, and that a string
+member is counted in the size of its struct.
+
+### A `foreach` in a constant function
+
+For `foreach (L[i])` in a constant function, the loop variable takes the
+indices of one dimension of the array from the left bound of its declared
+range to its right bound: 5, 4, 3, 2, 1 for `int L[5:1]` and -2, -1, 0, 1
+for `int L[-2:1]` (IEEE 1800-2017 §12.7.5, §13.4). The loop variables match
+the unpacked dimensions of the array first and the packed dimensions of its
+element after, where an integer atom type has the implicit range of its
+width (§6.3.2): `foreach (v[i])` over an `int` runs 32 passes in Icarus
+Verilog 13.0, in Verilator 5.054 and in this crate, and over `logic
+[3:0][7:0]` it runs four. Both references read the loop over a
+one-dimensional array of a local: filled and summed, over a descending, an
+ascending, a nonzero and a negative range, over a `byte` element converted
+to its type, with `continue`, `break` and `return`, with a loop variable
+that shadows a local and is restored after, and over a packed array, a
+vector, an integer atom type and an enum.
+`tests/typing_differential.rs::foreach_loops_match_both_references`
+compares these with each reference, and
+`tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`
+compares the rest with Verilator alone. Where the references do not follow:
+
+- An element of a multidimensional array that a variable index names, as
+  `L[i][j]` in `foreach (L[i, j])`: Icarus Verilog 13.0 aborts on an
+  assertion in `eval_tree.cc`. Verilator 5.054 reads a loop of two and three
+  dimensions, an empty loop variable, fewer loop variables than dimensions,
+  a nested `foreach`, a loop over an argument, over a constant of the scope
+  and over an element a path names, as `L[1][j]`.
+- A loop variable that the body assigns: the next index follows the value
+  at the end of the pass in both references. For `foreach (L[i]) begin n =
+  n * 10 + i; i = i + 2; end` over `int L[6]`, both return 3, the passes 0
+  and 3. The standard says nothing of it; this crate does the same.
+- A string: Verilator 5.054 iterates its characters (five passes for
+  `"abcde"`), and Icarus Verilog 13.0 runs none. A real gives no pass in
+  Icarus Verilog 13.0 and an error in Verilator 5.054. IEEE 1800-2017
+  §12.7.5 iterates the dimensions of an array, and `string` (§6.16) and the
+  real types (§6.3.3) are not arrays. This crate reports an error at the
+  name, as it does for a one-bit `logic` or `bit` and for a packed struct,
+  which both references reject too.
+- A dynamic array, a queue or an associative array: Icarus Verilog 13.0
+  reports `sorry: I don't know how to initialize +d`, and Verilator 5.054
+  reports `Expecting expression to be constant`. This crate reports the
+  loop variable as unsupported (§7.5, §7.8, §7.10).
+
+`tests/typing_sv.rs::a_constant_function_iterates_with_foreach` checks the
+indices, the nested loops, the scope of a loop variable, the budget a pass
+costs, and the errors: more loop variables than dimensions at the first
+with none, a second loop variable of one name at the second, and a loop
+variable read after its loop. Both references report the last two as
+errors too.
+
+### Assignment compatibility in declarations, calls and pattern defaults
+
+IEEE 1800-2017 §6.16 distinguishes a string literal from an expression
+of type `string`. With `localparam string S = "12";`, the literal
+`"12"` and the explicit cast `int'(S)` both initialize an `int` to
+`0x3132` (12594). The expression `S` requires an explicit conversion
+for an integral or real target, including an input port or a pattern
+element (§10.8, §10.9, §13.5). Under §6.19.3, a value assigned to an
+enum must have the same enum type or be explicitly cast to it.
+
+| Assignment | iapyx | Icarus Verilog 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `localparam color_t C = 7;` for `typedef enum { RED, BLUE } color_t;` | Rejects the integer. `color_t'(7)` gives 7. | Gives 7 | Rejects with `ENUMVALUE` |
+| `localparam int P = S;` | Rejects the string | Gives 12594 | Internal error |
+| `localparam real R = S;` | Rejects the string | Gives 12594.0 | Internal error |
+| `f(S)` for a constant function returning its `input int v` | Rejects the argument | Gives 12594 | Internal error |
+| `localparam string T = 2.5;` | Rejects the real | Rejects the implicit cast | Accepts with a `REALCVT` warning when warnings are nonfatal |
+| `'{default: S}` for an `int` array element or struct member | Diagnoses `S` at the default | Does not parse the keyed pattern | Internal error |
+
+`tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`
+checks the diagnostic and its source range, along with the values of
+compatible literals and explicit casts.
+
+### Packed writes to two-state locals in constant functions
+
+With `int v = 0`, writing `1'bx` to `v[3]` or `4'bx1z1` to `v[3:0]`
+leaves `$isunknown(v)` at `0` in Icarus Verilog 13.0 and at `1` in
+Verilator 5.054. IEEE 1800-2017 §6.3.1 and §6.8 require conversion of `x`
+and `z` to zero in a two-state destination.
+`tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns`
+checks bit and part selects of two-state scalars and fixed-size array
+elements, alongside a four-state case that keeps the unknown bits.
+
 ### An assignment pattern of the wrong count
 
 For `localparam int A[2] = '{1, 2, 3};` Verilator 5.054 reports `Assignment
@@ -202,6 +775,277 @@ the pattern. This crate reports an error at the pattern too, as IEEE
 accepts `localparam int A[2] = 5;` without a diagnostic, and reports
 `types are not assignment compatible` for the same assignment to a struct
 constant; this crate reports the error for the array as well (§6.22).
+
+### A keyed assignment pattern that breaks a rule
+
+For `localparam int A[4] = '{0: 1, 2: 3};` Verilator 5.054 reports
+`Assignment pattern missed initializing elements: 1` and `...: 3`, two errors
+at the pattern; for a key outside the range, `'{4: 1, default: 0}`, it
+reports `Assignment pattern with too many elements`, also at the pattern.
+For a repeated key it reports `Assignment pattern key used multiple times: 0`
+at the second key, for two `default` entries `Multiple '{ default: } clauses`
+at the pattern, for a key with an `x` or a `z` `Assignment pattern key cannot
+contain X or Z` at the key, and for a key that reads a variable `Assignment
+pattern key is not a constant expression` at the key. This includes a function
+input used as a key, even when the caller supplies a literal. A function input
+can supply the entry value for a constant key. A pattern that mixes
+values with no key and keyed entries, `'{1, default: 0}`, is a syntax error.
+
+This crate reports each as one error: an entry whose index is repeated,
+outside the declared range or not a known constant is an error at its index,
+a second `default` at the entry, and elements that no entry and no `default`
+give a value in one error at the pattern that names them. IEEE 1800-2017
+§10.9 makes each of them an error and says nothing of the message or of
+where it is reported. Icarus Verilog 13.0 does not parse a keyed pattern, so
+the values are compared with Verilator alone.
+
+The same holds for a struct. With `typedef struct { int a; byte b;
+logic [7:0] c; } agg_t;`, Verilator 5.054 reports `Assignment pattern
+missed initializing elements: 'int' 'a'` at the pattern of `'{c: 1}` and then
+aborts, `Assignment pattern key 'z' not found as member` at the key of
+`'{z: 1, default: 0}`, `Assignment pattern contains duplicate entry: a` at
+the second key of `'{a: 1, a: 2, default: 0}`, `Multiple '{ default: }
+clauses` at the pattern of `'{default: 1, default: 2}`, and for a key that is
+not a name, `'{1 + 1: 2, a: 1, default: 0}`, `Assignment pattern key not
+supported/understood: ADD` at the key. A `default` no member takes is not
+checked: `'{a: 1, b: 2, c: 3, default: 1.5}` builds. This crate reports a
+key that names no member at the key, a member named twice at the second
+key, a second `default` at the entry, and members that no entry and no
+`default` give a value in one error at the pattern that names them, in the
+order of the declaration. A data type as the key is the next section.
+
+### A data type as the key of a pattern
+
+IEEE 1800-2017 §10.9.2 gives an explicit member name precedence over every
+type key. An unnamed member takes the last type key that matches under
+§6.22.1, then falls back to `default`. For example,
+`'{int: 1, int: 2, default: 0}` assigns 2 to an `int` member in both iapyx
+and Verilator 5.054. A default of exactly the member's type initializes the
+whole member, even when a type key matches inside it. A default that needs
+assignment conversion does so only when no type key matches inside the
+member.
+
+Otherwise the keys reach into a member no entry names (§10.9.2, recursive
+application): the member takes the last type key of its own type as a
+whole, else the `default` when it is of the member's type or is a pattern,
+else each of its members or elements takes, in the same way, the last type
+key of its type, else the `default`, which a part of another type takes
+with its conversion, at every depth. For `typedef struct { int x; byte y; }
+inner_t;` and `typedef struct { inner_t a; byte b; } outer_t;`,
+`'{int: 7, default: 0}` gives `(7, 0), 0`, `'{int: 7, byte: 3}` gives
+`(7, 3), 3`, `'{default: 7}` gives `(7, 7), 7`, and `'{int: 7}` is an
+error at the pattern that names member `a.y` of `outer_t` as having no
+value. A part read inside the member is an error at its own value, a type
+key no part takes is not read, and an entry is read once per type it
+gives a value to. A member declared before the unnamed one that has no
+value is named first, as the pattern has no `default`.
+
+In a constant function, a typedef key uses the nearest declaration visible
+at the pattern. For a struct with an `int` and a `byte` member, a local
+`typedef byte slot_t;` makes `'{slot_t: 7, default: 2}` give the members
+2 and 7. With only the module's `typedef int slot_t;`, the values are 7
+and 2. Leaving a block restores the enclosing declaration. Forward typedefs
+in a constant function are reported as unsupported at the declaration.
+
+With `bit signed [31:0] x` and `bit signed [0:31] y`, the flat pattern
+`'{int: 7, default: 0}` gives `(7, 0)` in iapyx under §6.22.1(e).
+Verilator 5.054 gives `(0, 0)`. The range test records the standard result.
+Both evaluators assign `1.5` to a `realtime` member from `real: 1.5`.
+
+A single packed dimension over a scalar `logic signed` typedef is a
+simple bit vector (§6.11.1). For a `[3:0]` member of this type, iapyx
+and Verilator 5.054 both assign `4'b1001` from `default: 9`. The
+differential test compares the member bits because an inferred local
+parameter holding that member compares below zero in Verilator and above
+zero in iapyx. With bounds `[63:0]`, the unsigned four-state vector
+matches a `time` key under §6.22.1(e).
+
+A packed array of structs, unions or enums matches a type key only when
+the element type and declared bounds match (§6.22.1). Typedef aliases
+preserve declaration identity, and a plain vector of the same width has
+its own type.
+
+Verilator 5.054 accepts the bare numeric keywords as type keys. It rejects
+`string: "x"`, `chandle: null`, an inline signing such as `int unsigned:`,
+and an inline range such as `logic [7:0]:`. For a typedef key it reports
+`Assignment pattern key 'T' not found as member`. The grammar in §10.9 and
+Annex A.2.2.1 specifies a `simple_type`. In iapyx, use a typedef name for
+a modified type or a `chandle`. As an extension to the grammar, iapyx also
+accepts the bare `string` key illustrated in §10.9.2.
+
+Verilator 5.054 reads the value of an entry no member takes, for the names
+it uses: `'{bit: nosuch, int: 2, default: 3}` fails with `Can't find
+definition of variable: 'nosuch'`, as an unused `default` does; this crate
+reads neither. And `shortreal` and `realtime` are one type to Verilator
+5.054, which warns `SHORTREAL` and promotes: `'{time: 5, shortreal: 1.5,
+realtime: 2.5}` gives both real members 2.5, where this crate gives the
+`shortreal` member 1.5 and the `realtime` member 2.5. After it reports a
+member left without a value while a type key of another type stands in the
+pattern, `'{int: 1, byte: 2, logic: 3}` for a `logic [7:0]` member,
+Verilator 5.054 aborts with `Internal Error: ../V3Ast.h:320:Cannot delete
+nullptr node`.
+
+No reference reads a type key of an array. For `localparam int A[2] =
+'{int: 1, default: 0};` Verilator 5.054 reports `Unsupported: Data-type key
+in array assignment pattern`, and for `'{T: 1, default: 0}`, where `T` is
+a typedef, `Assignment pattern key is not a constant expression (IEEE
+1800-2023 10.9)`. Icarus Verilog 13.0 does not parse a keyed pattern. So
+this crate follows IEEE 1800-2017 §10.9.2 alone, with the rules above: an
+index gives its element a value whatever the order of the entries, the last
+matching type key gives every other element a value, a key no element takes
+is not read, and the `default` gives a value to what no key does. A key that
+is one name is a type where that name is visible as one, and an index where
+it is visible as a value. Each element keeps its declared type and its
+value takes the conversion of that type. A type key is read as a keyword or
+as one name: `'{T[1:0]: 1, default: 0}`, a type with a select, is reported
+as unsupported at the key, the `type key with a select` of the table. These
+values are checked against the standard in
+`tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`
+and are in no differential test.
+
+An element of an aggregate type, as the row of a two-dimensional array,
+takes a type key as its whole type where one matches, else the keys reach
+into its elements as they do into the members of a struct: `localparam int
+A[2][2] = '{int: 7, default: 0};` and `'{default: 7}` give every element
+the one value, and `'{0: R, int: 7}` gives the second row two values of 7.
+A `default` of another array type gives the whole element where its
+elements are equivalent and no type key reaches inside, as before. A
+packed element is reached into the same way: for a packed struct of two
+`byte` members, `'{byte: 1, default: '0}` gives each element `16'h0101`,
+and for `typedef logic [1:0][3:0] word_t;`, `'{nibble_t: 1, default: '0}`,
+where `nibble_t` is `logic [3:0]`, gives `8'h11`.
+
+### A pattern as the value of an entry of a pattern
+
+IEEE 1800-2017 §10.9.2 lets the value of an entry be an assignment pattern
+of its own, which has the type of the element or member the entry gives a
+value to. Verilator 5.054 reads it: for a two-dimensional array, an array of
+structs, a struct with a struct or an array member, by position, by index or
+member key, and as the value of a `default` that fills whole elements, it
+gives the values the differential cases compare. Icarus Verilog 13.0 refuses
+the parameter (`sorry: unpacked array parameters are not supported yet`); it
+reads the same pattern assigned to an array variable at run time, which is
+not a constant expression. So the cases are compared with Verilator alone.
+
+A `default` that is a pattern is read in the type of each element or member
+no other entry names, and fills it as a whole, as a default of exactly that
+type does, even when a type key matches inside that member: for
+`typedef struct { int x; s_t s; } o_t;`, `'{int: 7, default: '{6, 7}}` gives
+`(7, 6, 7)` in Verilator 5.054 and in this crate.
+
+A nested pattern with another count is `Assignment pattern with too many
+elements` at the pattern in Verilator 5.054, and an error at the pattern
+here, as at the top of an initializer. A `default` that is a pattern is
+applied to every member no entry names, a member of an integer type too:
+for `typedef struct { int a; int b[2]; } q_t;` and `'{default: '{1, 2}}`,
+the pattern the member `a` takes gives 2 values where `int` has 32 bits, an
+error at the pattern here. Verilator 5.054 treats the pattern as one flat
+value there and reports `Assignment pattern missed initializing elements: 0`
+and as many more, numbered from 0, as its error limit allows.
+
+### A replication in an assignment pattern
+
+A positional pattern takes a replication, `'{N { value, ... }}`, as `N`
+copies of the values of its list, where it stands among the other values
+(IEEE 1800-2017 §10.9). For `int A[5] = '{2{1, 2}, 9};` the elements are 1,
+2, 1, 2 and 9 in this crate and in Verilator 5.054. The count is read as the
+count of a replicated concatenation is (§11.4.12): a constant, known,
+nonnegative integer, and one that is not is an error at the count. Each
+value is read once for each element or member type its copies give a value
+to, and every copy is charged. A pattern with the wrong number of values is
+an error at the pattern, as a positional pattern without a replication is.
+A replication beside a keyed entry is a mixed pattern, which Verilator 5.054
+rejects as a syntax error too.
+
+Verilator 5.054 reads a replication beside other values and beside another
+replication, a count that is a parameter or a conditional expression, a
+nested pattern that is replicated for an array of structs or a
+two-dimensional array, and one inside a nested pattern, in a parameter, in a
+variable's initializer and in a local of a constant function. The 32 cases
+from `AGRPA[0]` to `AGRM()` are compared with it alone: Icarus Verilog 13.0
+does not parse a replication in a pattern, not in a positional pattern it
+reads assigned to an array variable at run time.
+
+The two part ways elsewhere. Verilator 5.054 reports `Pattern replication
+value of 0 is not legal.` for a count of zero, where this crate takes no
+value from it while another entry gives one, as §11.4.12 lets a replication
+of zero count stand beside another operand, and reports an error at the
+replication otherwise. It rounds a real count to the nearest integer, so
+`int A[3] = '{2.5{1}};` builds, where this crate reports at `2.5` that a
+real is not an integer. It requires the count to be constant
+where the pattern stands: `int L[4] = '{n{1}};` with `n` a function input or
+a local is `Expecting expression to be constant`, as a key is, where this
+crate reads the value `n` has at the call. A count with an `x` aborts it
+(`Internal Error: ... toUInt with 4-state`). These are checked against the
+standard in `tests/typing_sv.rs` alone. A replication in an instance's
+array parameter override is still reported as unsupported by the
+elaborator's own reader of patterns in `iapyx/src/elab/plan/param.rs`.
+
+### A pattern for a packed value
+
+A packed struct, a packed array, a vector and an integer atom type take an
+assignment pattern too (IEEE 1800-2017 §10.9, §6.3.2, §7.4.1). A positional
+pattern gives a packed struct one value per member and a packed array or a
+vector one value per element of its first packed dimension; an integer atom
+type has the elements of its implicit range, one bit each. A replication
+stands in it as in a pattern for an unpacked aggregate. Each value is read
+in the type of its member or element and converted to it, and the parts are
+assembled into one packed value, the first the most significant, as the
+members of a declaration are laid out (§7.2.1, §7.4.3). The first value goes
+to the left bound of the range, whichever way the range runs (§7.4.1), as to
+the first element of an unpacked array.
+
+For a packed struct, a member key, a type key and a `default` give the
+members their values as for an unpacked struct (§10.9.2), and for a packed
+array, a vector or an atom type, an index key, a type key and a `default`
+as for a fixed-size unpacked array. A pattern written for a packed member or
+element inside a pattern for an aggregate has that packed type. Icarus
+Verilog 13.0 reads a positional pattern for a packed struct and for the
+bits of a vector, and neither a keyed pattern nor a replication; it reads no
+member of a struct parameter in a constant expression (`A hierarchical
+reference (P.a) is not allowed in a constant expression`). Verilator 5.054
+reads a replication, a name key, a `default` and an index key for a packed
+struct and a vector, and a pattern for a packed array and an atom type. It
+reads no type key: `Assignment pattern key 'n_t' not found as member` for a
+struct, packed or not, and `Unsupported: Data-type key in array assignment
+pattern` for an array or a vector, and for an unpacked array of a packed
+struct type it reads no name key inside the nested pattern
+(`Assignment pattern key 'lo' not found as member`). The 18 comparisons of
+`P` to `N` are made with both references, 4 of a vector of an ascending
+range with Icarus Verilog 13.0 alone, and 39 of the rest with Verilator
+5.054 alone.
+
+A value narrower than an element of a packed struct type takes the
+conversion of an assignment (§10.8), as in any pattern. In a replication
+Verilator 5.054 reads it otherwise: for an array of four such elements and
+`'{2{4'h1, 4'h2}}` it reports `Assignment pattern missed initializing
+elements: 2` and `: 3`, where values as wide as an element give one per
+element in both. The narrow values are checked against the standard in
+`tests/typing_sv.rs` alone.
+
+A pattern shall give one value to each element, a bit included. Both
+references reject `logic [3:0] V = '{2'b11, 2'b00};` (`Packed array
+assignment pattern expects 4 element(s) in this context` in Icarus Verilog
+13.0, `Assignment pattern missed initializing elements: 1` and `: 0` in
+Verilator 5.054), and this crate reports 2 values for 4 elements at the
+pattern.
+
+The references part ways on a vector of an ascending range. For `logic [0:3]
+U = '{1'b1, 1'b0, 1'b1, 1'b1};` Icarus Verilog 13.0 gives `1011`, the first
+value at the left bound, as this crate does by §10.9 and §7.4.1; Verilator
+5.054 gives `1101`, the first value at the right bound, and for `'{0: 1'b1,
+default: 1'b0}` it gives `0001` where an index key names the left bound
+here. The 4 comparisons of `U` are made with Icarus Verilog 13.0 alone.
+
+A pattern for a `real`, an enum, a union or a scalar of one bit is still
+reported as unsupported where it is written. For a real Verilator 5.054
+reports `Unsupported: Assignment pattern applies against non-struct/union
+data type: 'real'` and Icarus Verilog 13.0 aborts; for a scalar of one bit
+`... data type: 'logic'` and `scalar type is not a valid context for
+assignment pattern`. For an enum, Verilator 5.054 gives the pattern the bits
+of the base type and reports `Implicit conversion to enum ... (IEEE
+1800-2023 6.19.3)`, and Icarus Verilog 13.0 reports `sorry: I do not know
+how to elaborate assignment_pattern expressions for ... type yet`.
 
 ### An array assigned to an array of other bounds
 
@@ -227,7 +1071,7 @@ an unpacked array parameter
 Verilator 5.054 reports a true `$isunknown` and a false case comparison
 against `4'b1010` for the parameter.
 
-### A real assigned to a string in a positional pattern
+### A real assigned to a string in a pattern
 
 For `localparam string A[1] = '{2.5};`, iapyx diagnoses `2.5` at the
 pattern element. The implicit conversion to string takes an integral
@@ -237,10 +1081,497 @@ byte `03` after converting the real to an integer. Icarus Verilog 13.0
 declines unpacked array parameters and fails to compile the corresponding
 array variable initialized with the pattern.
 
+The same holds for a `default` of a struct: for `typedef struct { real r;
+string s; logic [3:0] v; } t_t;` and `localparam t_t T = '{default: 1.5};`,
+iapyx diagnoses `1.5`, the value for the member `s`. Verilator 5.054 emits
+C++ that does not compile, `could not convert ‘2’ from ‘long long unsigned
+int’ to ‘std::string’`: it converts the real to the integer 2 for the string
+member. With an integral `default`, `'{default: 1}`, it builds, and so does
+`'{s: "x", default: 1.5}`, whose `default` gives only the real and the
+vector a value.
+
+### A block parameter with the name of its enclosing function
+
+A recursive call can use the function's name. If a named block inside
+the function declares a local parameter of that name, iapyx finds the
+parameter by the scope lookup rule in IEEE 1800-2017 §23.8 and reports
+an error at the call. Icarus Verilog 13.0 rejects the call too.
+Verilator 5.054 accepts the same program with `--lint-only`.
+
+### A size cast of a signed operand in a constant function
+
+IEEE 1800-2017 §6.24.1 gives a size cast the signedness of the expression
+it casts: `4'(x)` of a negative `x` is negative, and `12'(x)` sign-extends
+`x`. In the initializer of a parameter, Icarus Verilog 13.0, Verilator
+5.054 and this crate read it so; the 19 cases with a size cast of
+`known_expressions_match_both_references` are compared with each of them.
+In a constant function the two references part ways. For
+`localparam signed [7:0] sc_signed = -8'sd100;` and
+`localparam [7:0] sc_unsigned = 8'hFD;`, where each function casts its
+input `v`:
+
+| Call | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `sc_value(sc_signed)`, which returns `4'(v)` | -4 | -4 |
+| `sc_assigned(sc_signed)`, which assigns `4'(v)` to an `integer` | -4 | -4 |
+| `sc_wide(sc_signed)`, which returns `12'(v)` | -100 | -100 |
+| `sc_value(8'h9C)`, whose argument an input declared `signed` takes | -4 | -4 |
+| `sc_negative(sc_signed)`, which returns `4'(v) < 0` | 0 | 1 |
+| `sc_wide_negative(sc_signed)`, which returns `12'(v) < 0` | 0 | 1 |
+| `sc_compared(sc_signed)`, which assigns `4'(v) < 0` to a `reg` | 0 | 1 |
+| `sc_half(sc_signed)`, which returns `4'(v) / 2` | 2147483646 | -2 |
+| `sc_shift(sc_signed)`, which returns `4'(v) >>> 1` | 2147483646 | -2 |
+| `sc_plain_value(sc_unsigned)`, which returns `4'(v)` | 13 | 13 |
+| `sc_plain(sc_unsigned)`, which returns `4'(v) < 0` | 0 | 0 |
+
+Icarus Verilog 13.0 keeps the signedness when the function returns the
+cast or assigns it to a variable, and reads the cast as unsigned when a
+comparison, a division or a shift takes it as an operand. The division and
+the shift give the 32 bits `0111…1110`, which is 2147483646 read as
+unsigned, where -2 is `1111…1110`. The standard decides, and this crate
+keeps the signedness as Verilator does. The 12 calls are compared with
+Verilator alone in
+`tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`,
+and `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`
+checks the same forms against the standard. Measured on 2026-12-18.
+
+### The methods of a string and of an enum value
+
+Icarus Verilog 13.0 reads `len` alone of the methods of a string (of the
+others it says `Unknown or unsupport string method`) and no method of an
+enum value: it reads `E.name` as a name it cannot bind and `E.next` as a
+hierarchical reference. It gives an empty string literal four NUL
+characters, where IEEE 1364-2005 §2.6.1 makes `""` the one NUL character,
+and it aborts on an assertion when two `len` calls are added in the
+initializer of a sized `localparam`. Neither is a case. The `len` of four
+strings that are not empty is compared with both references in
+`tests/typing_differential.rs::string_lengths_match_both_references`.
+
+Verilator 5.054 does not read `first`, `last`, `next` and `prev` in the
+initializer of a parameter (`Expecting expression to be constant, but
+variable isn't const: 'CONSARRAY_0'`), takes one argument of `compare` and
+of `icompare`, and does not parse a method called on a string literal. The
+four methods are read in constant functions, and the other methods on
+string parameters, in the 32 comparisons of
+`tests/typing_differential.rs::string_and_enum_methods_match_verilator`;
+the cases where the references disagree are covered in
+`tests/typing_sv.rs`. The standard specifies the sign of the return value
+for `compare` and `icompare` (§§6.16.6–7). This crate returns the
+difference of the two bytes at the first position where they differ, as the
+pinned Verilator does, and the comparisons there include it. A method
+called on the result of a method, as `s.toupper().len()`, does not parse
+here.
+
+Where the references and the standard part:
+
+- `S.len` written without parentheses is a call whose argument list is
+  omitted (Annex A.8.2, `method_call_body`). Verilator 5.054 reads it, as
+  this crate does; Icarus Verilog 13.0 refuses it. A method that needs an
+  argument, as `getc`, is an error without parentheses.
+- `atoi`, `atohex`, `atooct` and `atobin` scan the leading digits and
+  underscores of the string (§6.16.9) and stop at the first other byte.
+  This crate reads `"  -12ab".atoi()` and `"0x1A".atohex()` as 0.
+  Verilator 5.054 skips white space and a sign, and a `0x` prefix, and gives
+  -12 and 26. The two are not in the comparisons.
+- `compare` and `icompare` take exactly one string argument (§§6.16.6–7).
+- `atoreal` scans the decimal prefix, stopping at whitespace or other
+  characters outside the number syntax (§6.16.10 and Annex A.8.7). Slang
+  12.2.0 and iapyx read `"1e1_0"` as 10,000,000,000 and return 0 for
+  `".5"` and `" 2.5"`.
+- `next` and `prev` take an `int unsigned` step count (§6.19.5.3, §6.19.5.4),
+  so `-1` is 4294967295 steps. A value no name stands for gives the default
+  initial value of the base type (`'x` of a four-state base, 0 of a
+  two-state one); a member whose value has `x` bits is a name, and has a
+  successor. Verilator 5.054 does not read these in a parameter initializer
+  (above), so they are checked in `tests/typing_sv.rs` alone.
+
+Measured on 2026-12-18.
+
+### The sign of a byte read from a string
+
+IEEE 1800-2017 gives `getc` as `function byte getc(int i)` (§6.16.3) and
+reads an index of a string as returning a byte, semantically equivalent to
+`getc` (§6.16, Table 6-9). `byte` is an 8-bit two-state signed integer
+(§6.11.1, Table 6-8; §6.11.3), so this crate reads a byte of a string
+through either spelling as a signed `byte`. Of
+`localparam string H = 24'h6162ff`, `H.getc(2)` is -1 and so is
+`int'(H.getc(2))`, as a wider type extends a signed value with its sign
+bit (§6.11.2); of `localparam string S = "ab"`, `{S, 8'hff}[2]` is -1 as
+well. A byte below 0x80 and an index outside the string read as they do of
+an unsigned byte.
+
+Verilator 5.054 reads both spellings as an unsigned byte: it prints 255
+for `H.getc(2)`, for `{S, 8'hff}[2]` and for `int'({S, 8'hff}[2])`, and 0
+for `H.getc(2) < 0`. A cast to `byte` and a `getc` stored in a `byte` of a
+constant function give -1 there, as here. So the seven calls that read
+alike are compared in
+`tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`,
+and for the eight calls whose byte is at or above 0x80 the same test
+records what each prints, side by side: what Verilator prints as measured,
+and what this crate prints as the standard reads it.
+`tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`
+checks both spellings against the standard, at 0x80 and at 0xfe as well.
+Icarus Verilog 13.0 does not read the fixture: it refuses the parameter
+with `The expression '24'd6382335' cannot be implicitly cast to the target type.`,
+reads no method of a string but `len` (`Unknown or unsupport string
+method: getc`), and reads no select after a concatenation (a syntax
+error).
+
+Measured on 2026-12-18.
+
+### The methods of a string that write it
+
+`putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa` give no
+value: each writes the string it is called on (IEEE 1800-2017 §6.16.2,
+§6.16.11 to §6.16.15). This crate reads them as a statement of a constant
+function, `s.putc(i, c);` or `void'(s.itoa(n));`, where the string is a
+variable of the function, an argument it received, or an element or a
+member of one. Read where a value is needed, the call is an error at the
+method, and its type is `void` where none is asked for. The string is the
+function's to assign: a constant of the scope, a hierarchical name or a
+local declared `const` is reported at the receiver as the left-hand side
+of an assignment is, on a branch the call does not run too.
+
+- `putc` takes an `int` and a `byte`, and the byte replaces the character
+  at the index. A character that is 0, a negative index and an index at or
+  past the end of the string leave it unchanged: the clause says nothing
+  of these, and slang (`master` at `93c005b`) and Verilator 5.054 read it
+  so. An index of the receiver's own path that is outside the declared
+  range or has an `x` names no element, as in an assignment, and writes
+  nothing.
+- `itoa`, `hextoa`, `octtoa` and `bintoa` take an `integer`, 32 bits and
+  signed, and write it without leading zeros: `itoa` in decimal with a
+  sign, and the others as the bits of the value, so a negative value is
+  its two's complement, `ffffffff` for -1 in `hextoa` and `37777777770`
+  for -8 in `octtoa`, as slang and Verilator 5.054 write it. An argument
+  takes the conversion to the type of the formal one, as an assignment
+  converts it: a `longint` keeps its low 32 bits, and a real is rounded,
+  away from zero at a half. The standard and both references are silent
+  on a value with an unknown bit; this crate writes `x` for a decimal,
+  and `x` for a digit with such a bit, or `z` where every bit of the
+  digit is `z`.
+- `realtoa` takes a `real`. IEEE 1800-2017 §6.16.15 makes it the inverse
+  of `atoreal`, as slang reads the clause. For a finite input this crate
+  writes the fewest digits that `atoreal` reads back as the same value.
+  Infinity and NaN produce nonnumeric strings, which `atoreal` reads as
+  zero. The clause leaves the notation open. This crate follows the pinned
+  Verilator's notation, exponential below 1e-4 and from one million, with
+  a signed exponent of at least two digits, and decimal in between
+  (`0.0001`, `1.5`, `-0.25`, `100000`, `1e+06`, `1.5e-07`).
+
+Icarus Verilog 13.0 reads none of the six: `s.putc(i, c)` as a statement
+is `Enable of unknown task`, and `s.itoa(n)` in a constant function
+aborts on an assertion. Verilator 5.054 reads all six in a constant
+function, and the 47 calls of
+`tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`
+are compared with it alone. It reports an internal error for a receiver
+behind a select, as `names[1].putc(0, "Q")` or `st.s.itoa(5)`, which this
+crate reads; those are in `tests/typing_sv.rs` alone. It keeps six
+significant digits in `realtoa`, so `realtoa(123456789.0)` gives
+`1.23457e+08` there, which `atoreal` reads as 123457000, where this crate
+writes `123456789`, as §6.16.15 asks; that case is in `tests/typing_sv.rs`
+alone too.
+
+A cast to `void` has the type `void` and gives no value (§6.24):
+`void'(s.itoa(5));` is one statement, and a value of that type initializes
+no parameter of another type, as the call of a function declared `void`
+does not (§13.4).
+
+Measured on 2026-12-18.
+
+### A string as an operand of a concatenation
+
+A concatenation with an operand of the string type is a string (IEEE
+1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
+assignment converts it, a string as it stands and an integral value as its
+bytes without the zero bytes, and the characters are joined in
+order. The width limit applies to the bytes left after conversion. A string
+replication accepts an integral runtime expression as its count. A literal
+such as `"Q"` gives a string in `{n{"Q"}}` when `n` is a variable or a
+nonconstant function call, and a packed value when the count is constant
+(Table 6-9). Zero copies of a string give the empty string. The evaluator
+diagnoses a count containing X or Z. A single index after either expression
+reads a byte starting at index zero and gives zero outside the string: the
+signed `byte` that `getc` returns, as Table 6-9 makes the index equivalent
+to `getc` (see [The sign of a byte read from a string](#the-sign-of-a-byte-read-from-a-string)).
+
+Verilator 5.054 requires a constant result from a function call used as
+the count, including `{copies(){"Q"}}` where `copies` returns `$urandom()`.
+The typing evaluator accepts the call in a runtime expression and
+diagnoses it in a constant initializer.
+
+The result initializes a string, is read by the methods of a string and
+compares as a string, and reaches an integral
+target only by an explicit conversion, as a value of the string type does
+(§6.16, §10.8). A parameter with no written type takes the type of its
+value (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2), which is `string`
+here. A string literal alone is still the unsigned constant it stands for
+(IEEE 1364-2005 §2.6.1): `{"a", "b"}` is a 16-bit vector, and `{S, "c"}`
+of `localparam string S = "ab"` is `"abc"`. A method is not called on the
+concatenation itself, as it is not on the result of a method; a parameter,
+a local or an argument carries the string to it.
+
+| Expression, of `localparam string S = "ab"` and `localparam string E = ""` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `localparam T = {S, "c"};` | a vector of the characters: `$bits(T)` is 24, `%h` prints `616263` and `%s` prints `abc` | a string: `$bits(T)` is 24 and `%0d` prints `abc` | the string `abc`, in a parameter of the type `string` |
+| `localparam string T = {S, "c"};` and `localparam string T = {2{S}};` | aborts: `internal error: I don't know how to elaborate(ivl_type_t) this expression` | `abc`, and `abab` | `abc`, and `abab` |
+| `localparam [23:0] V = {S, "c"};` | refuses the parameter: `The expression '{S, "c"}' cannot be implicitly cast to the target type.` | stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument` | an error at the initializer, as for a value of the string type |
+| `{S, 8'h00}`, `{8'h00, S}` and `{S, 8'h00, S}`, each as a string | aborts as above | `ab`, `ab` and `abab`: a byte that is 0 gives no character | `ab`, `ab` and `abab` |
+| `{32'h41, S}` | aborts as above | `Aab` | `Aab` |
+| `{16'h6100, S}` and `localparam string T = 16'h6100;` | aborts as above; and refuses the assignment: `The expression '16'd24832' cannot be implicitly cast to the target type.` | `aab`, and `a`: a byte that is 0 gives no character, wherever it stands | `aab`, and `a` |
+| `{E, "x"}`, `{S, E}` and `{E}`, each in a parameter with no written type | 16 bits `0078`, 24 bits `616200` and 8 bits `00`: the empty string is one NUL byte | 8 bits `78`, 16 bits `6162` and no bit | the strings `x`, `ab` and the empty string |
+| `{S, "c"}[23:16]` | a syntax error: it reads no select after a concatenation | rejects: `Illegal bit or array select; type does not have a bit range, or bad dimension: data type is 'string'` | an error at the select: `` `string` has no bits to select `` |
+| `{S, 8'hff}[2]` and `int'({S, 8'hff}[2])` | a syntax error: it reads no select after a concatenation | `255` and `255`: an unsigned byte, which a wider type takes extended with zeros | `-1` and `-1`: the signed `byte` of `getc`, extended with its sign bit (§6.16.3, Table 6-9, §6.11.1) |
+| `{0{S}}` in a parameter initializer | refuses: `Concatenation repeat may not be zero in this context.` | the empty string | the empty string |
+| `{S, "c"}` compared with `"abc"` and with `{"a", "bc"}` in a parameter initializer | `1` and `1`, as vectors of one width | `1` and `1`, as strings | `1` and `1` |
+| `int'({S, "c"})` | `6382179` | `6382179` | `6382179`, a cast to an integral type keeping the low bytes (§6.24.1) |
+| `24'({S, "c"})` | refuses it: `Cast base expression must be a vector type.` | stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument` | `24'h616263` |
+| `$bits({S, "c"})` | 24 | 24 | an error, as `$bits` of any value of the string type is: a string has no fixed size |
+| `t = {s, "c"};` and `{s, "c"} == "abc"` in a constant function | aborts: `eval_tree.cc: failed assertion lv.len() == rv.len()` | the string, and `1` | the string, and `1` |
+
+Icarus Verilog 13.0 reads the characters of a string operand as a vector
+in a parameter with no written type, and stops where a string is the
+target, where the operand is in a constant function, or where a comparison
+joins two of its vectors of different widths. So the 18 cases in parameter
+initializers of
+`tests/typing_differential.rs::string_concatenations_match_both_references`
+are compared with both references, each comparison of two sides of as many
+characters, and the 25 calls of constant functions of
+`tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`
+with Verilator 5.054 alone. A size cast of the string and the bound of the
+characters are in
+`tests/typing_sv.rs` alone. Slang (`master` at `2c2de69`) reads the
+conversion as §6.16 asks and drops every byte that is 0, as Verilator 5.054
+and this crate do, and warns that strings and integers cannot be mixed in
+a concatenation (`ConcatWithStringInt`, "use a cast if this is desired"),
+a form both references read. The elaborator's own evaluator reports the
+operand as unavailable in a parameter initializer. A constant function
+reads it as a string. [elaboration-coverage.md](elaboration-coverage.md)
+records both. Measured on 2026-12-18.
+
+### A relational comparison of strings
+
+The relational operators `<`, `<=`, `>` and `>=` take two string
+expressions or a string expression and a string literal (IEEE 1800-2017
+§6.16, Table 6-9, §11.4.4). A string literal beside a string is converted
+to a string, a byte that is 0 giving no character. At the first byte
+where the strings differ the smaller byte is less, and a string that is
+a prefix of the other is less. This is the order whose sign `compare`
+gives (§6.16.6). The result is a two-state `bit`, verified by type
+identity in addition to its width. Ordering a string with an integral
+or real operand is an error at the comparison. An integral value can
+be explicitly converted to a string before ordering. String equality
+with `==` and `!=` retains its integral-operand conversion; the case
+and wildcard equalities take no string. The comparison is read in a
+local parameter, in a parameter with no written type, typed on a
+variable that has no value, and in a constant function: of two
+arguments, of a local and an argument, of an element of an array of
+strings and of a member of a struct, in a loop and in a branch.
+
+The references can disagree when the two sides have different numbers
+of characters, and the standard decides:
+
+| Expression, of `localparam string S = "ab"` and `localparam string E = ""` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `S <= "ab"`, `S < "ho"` and `E < "a"` | 1, 1 and 1 | 1, 1 and 1 | 1, 1 and 1 |
+| `S < "abc"` and `{S, "c"} < "abd"` | 1 and 1 | 1 and 1 | 1 and 1 |
+| `S < "b"` and `"b" > S` | 0 and 0: the characters as vectors of one width, the shorter filled with zeros | 1 and 1 | 1 and 1 |
+| `S < "ab\0"`, `S <= "ab\0"` and `"a\0" < S` | 1, 1 and 1: the literal keeps its byte that is 0 | 0, 1 and 1 | 0, 1 and 1 |
+| `S < 8'h63`, `S > 8'h63` and `8'h63 > S` | 0, 1 and 0 | 1, 0 and 1 (extension) | errors at the comparison (Table 6-9) |
+| `S < 32'h616200` and `32'h616200 > S` | 1 and 1 | 0 and 0 (extension) | errors at the comparison (Table 6-9) |
+| `"ab" < "b"`, two literals and no string of the string type | aborts: `eval_tree.cc: failed assertion lv.len() == rv.len()` | 0, as vectors | 0, as vectors (IEEE 1364-2005 §2.6.1) |
+| `S == 5` | aborts as above | 0 | 0 |
+| `a < b` of two arguments `"ab"` and `"b"`, in a constant function | 0 | 1 | 1 |
+
+In a constant function the reading of Icarus Verilog 13.0 depends on
+where the strings come from: `"ab" < "b"` is 0 through two arguments and 1
+through a local and a literal, and `"" < "ab"` is 0 through two arguments;
+it declines the unpacked struct that the fixture of the calls declares.
+In a process it reads two string variables in the order §6.16 gives, a
+string beside an integral variable as vectors, and it aborts on an
+assertion where a string stands beside a number literal, as `t > 5`. So
+the 29 cases of `string_relations_match_both_references` are cases
+where both references agree (58 comparisons), including strings of
+different lengths. The 35 cases of `string_orders_match_verilator`
+and the 22 calls of `string_orders_in_constant_functions_match_verilator`
+compare legal operands with Verilator 5.054 alone (57 comparisons).
+`tests/typing_sv.rs` checks the rest against the standard. The elaborator's own evaluator reports the
+comparison as not elaborated yet in a parameter initializer, and a
+constant function reads it, as
+[elaboration-coverage.md](elaboration-coverage.md) records. Measured on
+2026-12-18.
+
+### An index of a path in a statement a constant call does not run
+
+IEEE 1800-2017 §13.4.3 has a constant function call evaluated during
+elaboration, by running the function on its constant arguments. This crate
+reads the clause so that a value has to be constant only where that run
+reads it. A statement the run does not reach reads nothing, so an index of
+a path there has no value to be constant, whatever ends the path: a method
+that returns a value, a type query, a member, or nothing after the select.
+The names in the index shall still resolve, and the index needs a constant
+value where the statement runs.
+
+Measured on 2026-12-18 with the pinned builds, `verilator --binary
+-Wno-fatal -Wno-lint -Wno-style` and `iverilog -g2012`, on
+
+    module m;
+      int i;
+      typedef enum { A, B, C } e_t;
+      function automatic int f();
+        <locals>
+        <statement>
+        return 1;
+      endfunction
+      localparam int N = f();
+      initial $display("N=%0d", N);
+    endmodule
+
+for each `<statement>` below, with the locals the row names:
+
+| Statement | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `if (0) return b[i].len();`, and the same with `b[i + 1]`, of `string b[2]` | accepts, `N` is 1 | accepts, `N` is 1 | accepts, `N` is 1 |
+| `if (0) return a[i].num();`, `a[i].num`, `a[i].first()`, `a[i].last()`, `a[i].next()`, `a[i].next` of `e_t a[2]` | accepts | accepts | accepts |
+| `if (0) return c[i];`, `c[i + 1]`, `c[d[i]]` of `int c[2]`, `d[2]`, and `if (0) c[i] = 1;` | accepts | accepts | accepts |
+| `if (0) return b[missing].len();`, `a[missing].next()`, `a[missing].next`, `a[missing].num()` | accepts | rejects: `Can't find definition of variable: 'missing'` | rejects: `` `missing` is not a name this scope knows `` |
+| `return b[i].len();` | aborts: `assert: net_func_eval.cc:1176: failed assertion id != NOT_BUILT_IN` | stops: `Internal Error: ../V3Simulate.h:331: No value found for node.` | rejects at `i`: `` `i` is a variable `` |
+| `return c[i];` | rejects: `` A reference to a non-local net or variable (`i') is not allowed in a constant function. `` | stops with the same internal error | rejects at `i` |
+| `if (0) return i;` | accepts | accepts | rejects at `i` |
+| `return c[$CLOG2(1)];` of `int c[2]` | rejects: `$CLOG2 is not a built-in function, so cannot be used in a constant function.` | rejects: `Unsupported or unknown PLI call: '$CLOG2'` | rejects: `` `$CLOG2` is not a system function; did you mean `$clog2`? `` |
+| `if (0) return c[$CLOG2(1)];` | accepts, `N` is 1 | rejects: `Unsupported or unknown PLI call: '$CLOG2'` | rejects with the same words |
+| `if (0) return c[$random()];` | accepts, `N` is 1 | accepts, `N` is 1 | accepts, `N` is 1 |
+| `if (0) return c[$nosuch()];` | accepts, `N` is 1 | rejects: `Unsupported or unknown PLI call: '$nosuch'` | accepts, `N` is 1 |
+
+Icarus Verilog 13.0 checks none of a branch it does not take, so it
+also accepts the unknown name there. Verilator 5.054 resolves every name
+and accepts each statement it does not run. This crate follows Verilator
+5.054 on the name: an unknown name is an error wherever it is written. It
+still diagnoses a bare read of a module variable in a branch that is not
+run, where both references accept it;
+`tests/elaboration.rs::checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them`
+pins that.
+
+Outside an `if` whose condition is decided, Icarus Verilog 13.0 reads every
+statement of the body: after `return`, in a `case` arm that is not
+selected, in a loop body that is not entered, and in the arm of `?:` or
+the operand of `&&` that it does not read, it rejects `c[i]` as a
+reference to a non-local variable, as it rejects `i`. Verilator 5.054
+accepts each. This crate runs none of those statements either, so it
+checks the index of a path in them for its names alone.
+
+Verilator 5.054 alone reads an element of a local array of unpacked
+structs: it accepts `if (0) return s[i].c.len();` of `s_t s[2]` for
+`typedef struct { string c; } s_t;`. Icarus Verilog 13.0 refuses the struct
+type itself (`sorry: Unpacked structs not supported.`).
+
+A system function name is case-sensitive (IEEE 1800-2017 §5.6.3), so
+`$CLOG2` names nothing, in an index as anywhere else, while a runtime system
+function such as `$random` names one whose value is not constant. Icarus
+Verilog 13.0 reads none of a branch it does not take, so it accepts the
+misspelt name there. Verilator 5.054 rejects the misspelt name in the
+statement it does not run and accepts `$random()` in it. This crate follows
+Verilator 5.054 on both: the misspelt name is reported whether or not the
+statement runs, with the same words at the call, and a runtime system
+function in an index is reported only where the statement runs. A name that
+is no system function of the standard, as `$nosuch`, is reported where the
+statement runs, and accepted where it does not run: this crate has no list
+of every system function of the standard, so it cannot tell such a name
+from one it has not read yet.
+
+`tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`
+checks the accepted statements against the standard,
+`tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`
+and `tests/typing_sv.rs::local_receiver_indices_are_validated_in_untaken_branches`
+the unknown name,
+`tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
+the misspelt system function in both statements,
+`tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`
+the runtime system function, inside a type query too, and
+`tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
+the value that a statement the call runs reads.
+
+### A real converted to an integral value
+
+IEEE 1364-2005 §4.8.2 rounds a real converted to an integer to the nearest
+integer, away from zero at a half, and §5.4.1 writes that integer in the
+target's width in two's complement; a size cast does the same in the cast's
+width (IEEE 1800-2017 §6.24.1). A negative real is extended with ones above
+bit 127 as below it, and a real beyond 128 bits keeps every bit of the
+integer it rounds to. For `localparam real R = -2.5;`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `200'(-2.5)` and `200'(R)` | refuses the size cast: `Cast base expression must be a vector type.` | `fffffffffffffffffffffffffffffffffffffffffffffffffd`, which is -3 |
+| `localparam [199:0] A = -2.5;` | the same bits | the same bits |
+| `200'(2.0**128)` | refuses the size cast | `00000000000000000100000000000000000000000000000000` |
+| `localparam [199:0] D = 2.0**128;` | the same bits | the same bits |
+| `200'(1e40)` | refuses the size cast | `00000000000000001d6329f1c35ca500000000000000000000` |
+| `localparam [199:0] F = 1e40;` | the same bits | the same bits |
+| `localparam [199:0] G = 1.0/0.0;` | `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` | `00000000000000000000000000000000000000000000000000` |
+| `localparam bit [199:0] H = 1.0/0.0;` | `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` | `00000000000000000000000000000000000000000000000000` |
+
+Icarus Verilog 13.0 refuses a size cast whose operand is a real, so a cast
+is compared with Verilator 5.054 alone; for the same real given to a
+parameter of the same width it prints the bits Verilator 5.054 prints, and
+both are compared there. For a NaN or an infinity the two references part
+ways. A NaN and an infinity name no integer to round to, so a four-state
+value is `x`, as Icarus Verilog 13.0 gives it, and a two-state type holds no
+`x` (IEEE 1800-2017 §6.11.2) and takes `0`, as Verilator 5.054 gives it.
+The standard decides, and this crate reads both so. The 88 cases of
+`tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`
+are 82 comparisons with Verilator 5.054 and 41 with Icarus Verilog 13.0,
+and `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`,
+`tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`
+and `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`
+check the same forms against the standard. Measured on 2026-12-18.
+
+The integer a size cast rounds a real to is signed. IEEE 1800-2017 §6.24.1
+casts an integral expression, and a real is none, so it leaves the
+signedness of `N'(x)` of a real `x` open. Icarus Verilog 13.0 refuses the
+cast and Verilator 5.054 reads it signed; this crate reads it as Verilator
+does, in a parameter initializer and in a constant function, in the typing
+layer and in the elaboration evaluator alike. For `localparam real R = -0.5;`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `4'(R)` | refuses the size cast: `Cast base expression must be a vector type.` | -1 |
+| `4'(R) < 0` | refuses the size cast | 1 |
+| `4'(R) / 2` | refuses the size cast | 0 |
+
+The 16 expressions of
+`tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`,
+six of them calls of constant functions, are compared with Verilator alone,
+`tests/typing_sv.rs::casts_convert_to_the_cast_type` reads the same forms
+against the standard, and
+`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`
+reads them in the elaboration evaluator. Measured on 2026-12-18.
+
+### `$rtoi` of a real beyond the range of an `integer`
+
+`$rtoi` truncates a real toward zero into the 32 bits of an `integer`
+(IEEE 1364-2005 §17.4), and §17.4 says nothing of a real beyond the range
+of one. Of `1e10`, `1.5e18` and `1e30` Icarus Verilog 13.0 prints the low
+32 bits of the truncated integer, `1410065408`, `2065039360` and `0`, and
+Verilator 5.054 prints `-2147483648` for each. This crate keeps the low 32
+bits at any magnitude, as elaboration reads the same call, and a NaN or an
+infinity is `x`, as Icarus Verilog 13.0 prints it. An integral argument
+is extended by its signedness or truncated to its low 32 bits directly,
+with `x` and `z` bits reading zero, as in elaboration.
+`tests/typing.rs::conversion_functions` checks it. `$itor` of a real
+argument keeps the real here, where Icarus Verilog 13.0 rounds it to an
+integer first and Verilator 5.054 stops with an internal error; that
+reading was not measured until the elaboration record of
+`elaboration-coverage.md` pinned it. Measured on 2026-12-18.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
 stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
+size cast of a real operand (`Cast base expression must be a vector
+type.`), a
+select after a concatenation or a replication, whose bracket it reports as
+a syntax error, a
 member of a struct parameter in a constant expression, the dimension
 argument of an array query on a variable, a cast to an enum type (it
 aborts), and a power whose two operands are one bit wide or whose exponent
@@ -248,7 +1579,27 @@ is zero-sized, signed or a compound expression (it aborts). It also refuses
 a parameter of an unpacked array type (`sorry: unpacked array parameters
 are not supported yet`) and of an unpacked struct type (`sorry: Unpacked
 structs not supported`), so the constants an assignment pattern writes and
-the elements and members of them are compared with Verilator alone.
+the elements and members of them are compared with Verilator alone. It does
+not parse an assignment pattern with an index key or a `default` at all (a
+positional one it reads, a replication in one it does not), so a keyed
+pattern and the elements it gives values are compared with Verilator alone
+as well. A variable of a packed
+array of an enum, a named vector, a signed vector, an integer atom type or
+a packed union it reads as Verilator 5.054 does, but not a parameter of
+one: it prints the flat bounds and zero values, and for an `int` element it
+aborts on an assertion. The elements and dimensions of such arrays are
+compared with Verilator alone. In a constant function it aborts on an
+element of a multidimensional array that a variable index names, so a
+`foreach` of several dimensions is compared with Verilator alone too. Of
+the methods of a string that write it, it reads none: `s.putc(i, c)` as a
+statement is `Enable of unknown task`, and `s.itoa(n)` in a constant
+function aborts on an assertion, so those calls are compared with
+Verilator alone. A string that a concatenation with an operand of the
+string type gives in a constant function it stops on with an assertion
+too, so those calls are compared with Verilator alone, while a comparison
+of two such concatenations in a parameter initializer it reads as vectors
+of their characters and is compared with both references where the two
+are of as many characters, since otherwise it aborts.
 
 ## How the table is kept true
 
@@ -257,10 +1608,51 @@ the elements and members of them are compared with Verilator alone.
 - A construct a row lists as not done is written in backticks and has a
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
-- On 2026-12-16, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 689 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,304 comparisons with zero mismatches. The command is in
+- On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
+  Across 968 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,611 comparisons with zero mismatches, the 18 calls
+  of `array_element_assignments_match_both_references` 36 more, the 14
+  calls of `struct_member_assignments_match_both_references` 28 more, and
+  the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
+  calls of `foreach_loops_of_several_dimensions_match_verilator` and the 12
+  calls of `size_casts_in_constant_functions_match_verilator` made 28 more
+  with Verilator alone. The 4 calls of `string_lengths_match_both_references`
+  made 8 more with both references, and the 32 calls of
+  `string_and_enum_methods_match_verilator` 32 more with Verilator alone. The
+  17 calls of `clog2_of_a_real_matches_the_references` made 26 more: 9 with
+  both references and 8 with Icarus Verilog alone.
+  `known_expressions_match_both_references` asserts the two totals above
+  against this record, so an added case fails the test until the record is
+  made again. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
+- On 2026-12-18, the 88 cases of `reals_converted_to_wide_values_match_the_references`,
+  a real converted to an integral value, made 123 comparisons with zero
+  mismatches: 82 with Verilator 5.054 and 41 with Icarus Verilog 13.0, which
+  refuses a size cast of a real and prints `x` where a two-state parameter
+  takes `0`.
+- On 2026-12-18, the 55 cases of `type_reference_comparisons_match_verilator`,
+  a comparison of two type references, made 55 comparisons with zero
+  mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 does not parse
+  a type reference.
+- On 2026-12-18, the 47 calls of
+  `string_methods_that_write_their_string_match_verilator`, the methods of
+  a string that write it in a constant function, made 47 comparisons with
+  zero mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 reads
+  none of those methods.
+- On 2026-12-18, the 18 cases of
+  `string_concatenations_match_both_references`, a concatenation with an
+  operand of the string type in a parameter initializer, made 36
+  comparisons with zero mismatches, 18 with each reference, and the 25
+  calls of `string_concatenations_in_constant_functions_match_verilator`
+  25 more with Verilator 5.054 alone.
+- On 2026-12-18, the 29 cases of `string_relations_match_both_references`,
+  comparisons of strings where the references agree, made 58 comparisons
+  with zero mismatches, 29 with each reference. The suite also compares
+  the 35 cases of `string_orders_match_verilator` and the 22 calls of
+  `string_orders_in_constant_functions_match_verilator` with Verilator
+  5.054 alone (57 comparisons). Icarus Verilog 13.0 compares the characters
+  as vectors, which can give a different order for strings of different
+  lengths.
 
 ## Out of the table
 

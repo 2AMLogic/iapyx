@@ -33,6 +33,27 @@ pub enum Value {
 }
 
 impl Value {
+    /// A SystemVerilog string omits zero bytes (IEEE 1800 §6.16).
+    pub(super) fn string_from_bytes(bytes: impl IntoIterator<Item = u8>) -> Self {
+        Self::Str(bytes.into_iter().filter(|&byte| byte != 0).collect())
+    }
+
+    /// Convert known packed character bits to a string (IEEE 1800 §6.16).
+    pub(super) fn string_from_bits(bits: &Vec4) -> Option<Self> {
+        if !bits.is_two_state() {
+            return None;
+        }
+        let mut raw = bits.to_bits();
+        while !raw.len().is_multiple_of(8) {
+            raw.insert(0, Bit::Zero);
+        }
+        let bytes = raw.chunks(8).map(|byte| {
+            byte.iter()
+                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
+        });
+        Some(Self::string_from_bytes(bytes))
+    }
+
     /// An unsigned constant of `width` bits.
     #[cfg(test)]
     pub fn uint(width: u32, value: u128) -> Value {
@@ -47,6 +68,12 @@ impl Value {
             width *= 2;
         }
         Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed)
+    }
+
+    /// An `int` result: 32 signed bits whatever the number, as the array
+    /// query functions give (IEEE 1800-2017 §20.7).
+    pub fn int32(value: i128) -> Value {
+        Value::Int(Vec4::from_u128(32, value as u128), Sign::Signed)
     }
 
     /// The bits of an integral value, when it is one.
@@ -102,16 +129,7 @@ impl Value {
                 if !bits.is_two_state() {
                     return None;
                 }
-                Some(match self.to_i128() {
-                    Some(value) if *sign == Sign::Signed => value as f64,
-                    _ => {
-                        let mut value = 0f64;
-                        for lane in (0..bits.lanes()).rev() {
-                            value = value * 18446744073709551616.0 + bits.one_plane()[lane] as f64;
-                        }
-                        value
-                    }
-                })
+                Some(crate::typing::value::real_of_bits(bits, *sign))
             }
             Value::Real(real) => Some(*real),
             Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,
@@ -132,18 +150,13 @@ impl Value {
     }
 
     /// The value as `$display` writes it with `%0d`: an integer in decimal,
-    /// with its sign, and `x` or `z` for a value that is not two-state
-    /// (IEEE 1364-2005 §17.1.1.2).
+    /// with its sign (IEEE 1364-2005 §17.1.1.2), and, for a value that is
+    /// not two-state, [`unknown_letter`].
     pub fn format_decimal(&self) -> String {
         match self {
             Value::Int(bits, sign) => {
                 if !bits.is_two_state() {
-                    return if bits.to_bits().contains(&Bit::Z) && !bits.to_bits().contains(&Bit::X)
-                    {
-                        "z".to_owned()
-                    } else {
-                        "x".to_owned()
-                    };
+                    return unknown_letter(&bits.to_bits()).to_owned();
                 }
                 let negative = *sign == Sign::Signed
                     && bits.width() > 0
@@ -188,5 +201,26 @@ impl Value {
             }
             Value::Error => "<error>".to_owned(),
         }
+    }
+}
+
+/// The letter `$display` writes with `%0d` for the bits of a value that is
+/// not two-state, as Icarus Verilog 13.0 and Verilator 5.054 write it: `x`
+/// when every bit is `x`, `X` when some are, `z` when every bit is `z` and
+/// `Z` when some are and none is `x`, so that a value with `x` and `z`
+/// prints `X`.
+fn unknown_letter(bits: &[Bit]) -> &'static str {
+    let x_bits = bits.iter().filter(|&&bit| bit == Bit::X).count();
+    let z_bits = bits.iter().filter(|&&bit| bit == Bit::Z).count();
+    if x_bits > 0 {
+        if x_bits == bits.len() {
+            "x"
+        } else {
+            "X"
+        }
+    } else if z_bits == bits.len() {
+        "z"
+    } else {
+        "Z"
     }
 }

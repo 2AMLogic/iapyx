@@ -101,11 +101,17 @@ pub struct Element {
     /// The declaration.
     pub node: SyntaxNode,
     pub file: FileId,
-    /// Every scope nested in the body, the body's own scope first.
+    /// Every scope nested in the body, the body's own scope first, and
+    /// those of a checker declared in the body, whose names are resolved
+    /// from there (IEEE 1800 §17.2).
     pub scopes: Vec<ScopeId>,
     /// Named ports as seen by an instantiation. An explicit external name
     /// belongs to this namespace even when the body uses a different name.
     pub ports: BTreeMap<String, SymbolId>,
+    /// The ports in the order the header lists them, each at the position an
+    /// ordered connection reaches it by (IEEE 1800 §23.3.2.1); `None` where
+    /// the header lists a name that is no port.
+    pub port_order: Vec<Option<SymbolId>>,
     /// The modports, for an interface.
     pub modports: BTreeMap<String, Modport>,
     /// Imported declarations this package makes visible through an export.
@@ -131,6 +137,8 @@ pub enum ScopeKind {
     Package,
     /// The body of a class.
     Class,
+    /// The body of a checker.
+    Checker,
     Function,
     Task,
     /// A sequential or parallel block, or the header of a `for`.
@@ -146,6 +154,13 @@ pub enum ScopeKind {
     Enum,
     /// The aliases declared by a modport.
     Modport,
+    /// The body of a covergroup (IEEE 1800 §19.3): its formal arguments are
+    /// its names, and its coverpoints and crosses are in `coverage`.
+    Covergroup,
+    /// The scope a coverpoint creates for its bins (§19.5).
+    Coverpoint,
+    /// The scope a cross creates for its bins (§19.6).
+    Cross,
 }
 
 impl ScopeKind {
@@ -157,6 +172,7 @@ impl ScopeKind {
             Self::Program => "program",
             Self::Package => "package",
             Self::Class => "class",
+            Self::Checker => "checker",
             Self::Function => "function",
             Self::Task => "task",
             Self::Block => "block",
@@ -165,6 +181,9 @@ impl ScopeKind {
             Self::Struct => "struct",
             Self::Enum => "enum",
             Self::Modport => "modport",
+            Self::Covergroup => "covergroup",
+            Self::Coverpoint => "coverpoint",
+            Self::Cross => "cross",
         }
     }
 }
@@ -199,10 +218,20 @@ pub struct Scope {
     pub symbols: BTreeMap<String, SymbolId>,
     /// The wildcard imports of the scope, in order.
     pub wildcard_imports: Vec<WildcardImport>,
+    /// Where each explicit binding was imported, independently of where its
+    /// original symbol was declared.
+    pub(crate) explicit_import_sites: BTreeMap<String, (FileId, SyntaxNode)>,
+    /// Wildcard names made locally visible by a reference (§26.3).
+    pub(crate) active_wildcards: BTreeMap<String, super::resolve::ActiveWildcard>,
     /// Actual imports by immediate source package, for export declarations.
     pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
     /// The `export` declarations of a package.
     pub exports: Vec<SyntaxNode>,
+    /// The coverage items a covergroup declares, its coverpoints and its
+    /// crosses (IEEE 1800 §19.5, §19.6). They are a name space of their own:
+    /// an identifier refers to a coverpoint in the list of a cross, in a
+    /// hierarchical name after a covergroup variable or after `::` only.
+    pub coverage: BTreeMap<String, SymbolId>,
 }
 
 /// The direction of a port.
@@ -267,6 +296,12 @@ pub enum SymbolKind {
         target: Option<ElementId>,
         gate: bool,
     },
+    /// An instance of a checker (IEEE 1800 §17.3), of the checker `target`.
+    /// It is not in the static instance tree: a hierarchical name does not
+    /// reach into a checker (§23.6).
+    CheckerInstance {
+        target: ElementId,
+    },
     /// A port of an interface (IEEE 1800 §25.3): `bus.slave b`,
     /// `interface b`. `interface` is `None` until the type name resolves,
     /// and for the generic `interface` port, which has no type of its own
@@ -287,7 +322,15 @@ pub enum SymbolKind {
     Label,
     Let,
     Nettype,
+    /// A covergroup type (§19.3); `members` is the scope of its body.
     Covergroup,
+    /// A coverpoint of a covergroup, named by its label or by the variable
+    /// it covers (§19.5); `members` is the scope of its bins.
+    Coverpoint,
+    /// A cross of a covergroup (§19.6); `members` is the scope of its bins.
+    Cross,
+    /// A bin of a coverpoint or of a cross.
+    Bin,
     Property,
     Sequence,
     Constraint,
@@ -332,6 +375,7 @@ impl SymbolKind {
             Self::Task => "a task",
             Self::Instance { gate: true, .. } => "a gate instance",
             Self::Instance { .. } => "an instance",
+            Self::CheckerInstance { .. } => "a checker instance",
             Self::InterfacePort { .. } => "an interface port",
             Self::Scope | Self::ConditionalScope(_) => "a named block",
             Self::Modport => "a modport",
@@ -341,6 +385,9 @@ impl SymbolKind {
             Self::Let => "a let declaration",
             Self::Nettype => "a net type",
             Self::Covergroup => "a covergroup",
+            Self::Coverpoint => "a coverpoint",
+            Self::Cross => "a cross",
+            Self::Bin => "a bins",
             Self::Property => "a property",
             Self::Sequence => "a sequence",
             Self::Constraint => "a constraint",

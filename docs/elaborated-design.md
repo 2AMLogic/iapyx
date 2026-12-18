@@ -23,7 +23,7 @@ syntax, so running one never looks at the text it came from.
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
-| objects | A net, a variable, a parameter, a localparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
+| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | expressions and statements | Trees of indices | see below |
@@ -38,9 +38,10 @@ An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
 its escape sequences decoded, or a time literal); a reference to an
 object; a unary, binary or conditional operator over its operands; a
-concatenation or a replication; a select of a name (a bit, a part, or the
-indexed `+:` and `-:` forms); a call, of a system task or function by the
-name after the `$`, or of a function by name; a `min:typ:max` triple; or
+concatenation or a replication; a select of a name, of a concatenation or of
+a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
+of a system task or function by the name after the `$`, or of a function by
+name; a `min:typ:max` triple; or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
@@ -60,13 +61,15 @@ and delay on the process and its terminals, in order, on the instance.
 The hierarchy pass evaluates parameters and generate conditions before
 lowering each selected scope. A parameter object records its evaluated
 constant, the location of its declared default, and the source and origin
-of its value. Two kinds of constant belong to parameters alone: a type
-parameter's object is of the data type it names and holds that type as its
-value, and an unpacked array parameter's object holds its elements in
-order, from the left bound of its first dimension, while its type names
-the dimensions. In a loop, the implicit localparam records that iteration’s
-genvar value. Declaration bounds use the parameters visible in the
-declaring scope.
+of its value; a specparam object records its value. Parameters and
+specparams are declared as they are written, so a name the scope declares
+twice is reported at its second declaration. Two kinds of constant belong
+to parameters alone: a type parameter's object is of the data type it
+names and holds that type as its value, and an unpacked array parameter's
+object holds its elements in order, from the left bound of its first
+dimension, while its type names the dimensions. In a loop, the implicit
+localparam records that iteration’s genvar value. Declaration bounds use
+the parameters visible in the declaring scope.
 
 What the representation leaves to compilation, the stage after it:
 
@@ -171,6 +174,42 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Expression elaboration also reports a string holding a null character
   written as an octal `\0`; the plan, the typing layer and both references
   accept it.
+- **Selects of a constant.** An out-of-range bit-select or one with an
+  `x` or `z` in its index reads `0` for a two-state constant and `x` for
+  a four-state constant (IEEE 1800-2017 §11.5.1). A genvar is four-state.
+  For a part-select, §11.5.1 specifies `x` for out-of-range bits. iapyx
+  reads those bits as `0` in a two-state result, consistent with §6.11.2.
+  A concatenation joins bits into an unsigned packed vector, and a
+  replication repeats its contents (§11.4.12, §11.4.12.1, §11.8.1). A
+  replication with a count of zero has no bits and is ignored beside an
+  operand of a positive size, leaving the state type of the vector to the
+  operands that remain; alone in its braces or outside them it is reported.
+  §11.3.4 describes the possible result values. iapyx interprets the
+  vector's type as two-state when every operand is two-state and four-state
+  when any operand is four-state. The evaluator reads the type of each
+  operand's expression: a named constant, a select of one, an operator over
+  two-state operands, or a nested concatenation or replication. A cast to
+  a data type has that type's state. A `signed'` or `unsigned'` cast keeps
+  the state its operand would give a concatenation. A call has the state
+  of its result, an `int` for `$bits`, `$clog2`, the bit counts and the
+  array query functions, an `integer` for `$rtoi` and a `time` for
+  `$realtobits`, and a constant function's declared return type. A bare number literal gives
+  four-state behavior (§5.7), including when selected by a min:typ:max
+  expression or kept by a signing cast. An operand is also four-state if its
+  evaluation produces an unknown bit that a later operation may mask, or if
+  the scope reports its call, since its type is then not read. A
+  conditional evaluates the branch its condition selects when the condition
+  is known, so the branch left produces no unknown bit (IEEE 1800 §11.4.11);
+  it is still read for its diagnostics and for the width and the signedness
+  of the result. A parameter with no written type has the state of its
+  value's type (IEEE 1800 §6.20.2), two-state when that type is and the
+  value holds no unknown bit, and four-state otherwise. The typing layer
+  reads the same operands by the same rule, which
+  [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
+  states. Icarus Verilog 13.0 reads `x` for an out-of-range
+  select of a two-state named constant too, and Verilator 5.054 stops with
+  an internal error on a constant unknown index. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
   clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,
   `pmos` and their resistive forms exactly three, `cmos` four, `tran`
@@ -184,11 +223,76 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   override, `#(.T())`, keeps the default. A declaration may name the
   parameter as its data type, `T x;`, and another parameter may be of that
   type, `parameter T P = 1;`. In a constant expression `$bits(T)` gives the
-  bits of an integral type and `T'(x)` casts to the type. An expression that
+  bits of an integral type, as `$bits` of a data type written as its
+  argument does, the array query functions read `T` as a type, and `T'(x)`
+  casts to the type. An expression that
   is not a type given to a type parameter, and a defparam naming one, are
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
   64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Fixed-size queries of nets and variables.** `$bits` of an operand that
+  names a net or a variable reads its declared type and none of its value,
+  in a parameter initializer, a range bound, a generate condition, an
+  instance override and a defparam (IEEE 1800 §11.2.1, §20.6.2), as it does
+  for a specparam: the typing layer types the operand, alone, selected,
+  concatenated or as an unpacked array. The nearest declaration decides how
+  a name is read, so a localparam of a generate block is read by its value
+  where a net of the module is read by its type. A real, a string or a name
+  that declares nothing is an error at the operand, and a net or a variable
+  read by its value still is. A hierarchical name is not read yet. Icarus
+  Verilog 13.0 and Verilator 5.054 agree on the fixed-size operands
+  measured on 2026-12-18: each gives `8` for `$bits(n)` of `wire [7:0] n`
+  and `5` for `$bits(v)` of `logic [4:0] v`. They disagree on the real and
+  the string operand and on a net declared after the query, in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Signedness functions and size casts.** `$signed(x)` and `$unsigned(x)`
+  keep the bits of an integral `x` at the width of `x` and read them with
+  that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7). A size cast
+  `N'(x)` gives the low `N` bits of `x` with the signedness of `x` (IEEE
+  1800 §6.24.1): `x` is read as the right side of an assignment to `N` bits
+  is (IEEE 1364-2005 §5.5.2), so a sum keeps its carry when `N` is the
+  wider and a shift keeps the width of its left operand. A real operand is
+  rounded to the nearest integer, away from zero at a half (IEEE 1364-2005
+  §4.8.2), and a string literal is the unsigned constant it stands for
+  (§2.6.1). The size shall be a positive constant integer and the operand
+  an integral value; each is an error where it is written. Both are read in
+  a parameter initializer, a range bound, a generate condition, an instance
+  override, a defparam value and a probe. A size cast also keeps its
+  operand's signedness inside a constant function. Icarus Verilog
+  13.0 refuses a real operand, which Verilator 5.054 rounds, and
+  elaboration follows Verilator. A `string` parameter given to `$signed`
+  is refused by Icarus Verilog and read as 0 by Verilator, and
+  elaboration refuses it. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Constant system functions.** The mathematical functions give a real of
+  their arguments (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The array
+  query functions `$size`, `$left`, `$right`, `$high`, `$low`,
+  `$increment`, `$dimensions` and `$unpacked_dimensions` give a dimension
+  of the declared type of a parameter, of a data type or of a type
+  parameter, and of the width of another integral value (IEEE 1800-2017
+  §20.7): the unpacked dimensions first and the packed ones after, an
+  integer type's implicit bit range included, and dimension 1 the
+  outermost. A query of a fixed-size function result reads the return
+  shape without executing the function. String dimensions are read from
+  the value, with a minimum of one packed byte for an empty string.
+  `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
+  integer and a real and between a real and its bits (IEEE 1364-2005
+  §17.4; IEEE 1800-2017 §20.4). Each is read in a parameter initializer, a
+  range bound, a generate condition, an instance override, a defparam
+  value and a probe, with the definition the typing layer gives the same
+  call inside a constant function. `$rtoi` of an integral argument extends it by its
+  signedness or keeps the low 32 bits directly. An integral value becomes
+  a real by reading `x` and `z` bits as zero and rounding the whole
+  magnitude once. This applies to real operators, real conditionals and
+  arguments to system functions. The array query functions are of
+  IEEE 1800 alone, the conversions of a `shortreal` are not read, and
+  neither are array queries of a net or a variable outside a constant
+  function. The references disagree on the value of a real beyond
+  the range of an `integer`, on `$itor` of a real argument, on
+  `$dimensions` of a packed vector and on the size of a value without a
+  dimension; elaboration follows the standard and, where the standard
+  leaves room, Icarus Verilog 13.0. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Unpacked array parameters.** A parameter with unpacked dimensions
   (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
   per position, from the left bound of each dimension, or the name of
@@ -196,10 +300,29 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   same positions and are converted to the element type. A pattern with
   another number of elements is an error. In a constant expression,
   `[index]` after the parameter's name selects an element, one select per
-  dimension; an index out of range or not known reads unknown. A keyed, a
-  default or a replicated element of a pattern, and a pattern for a packed
-  parameter, are not read yet. Icarus Verilog 13.0 does not read unpacked
-  array parameters, so Verilator 5.054 is the reference for them.
+  dimension; an index out of range or not known reads the default of the
+  element type, `0` for a two-state element and unknown for a four-state
+  one (IEEE 1800-2017 §11.5.1, Table 6-7). A pattern takes one form
+  throughout (IEEE 1800-2017 §10.9): positional, where a replication
+  `N { ... }` gives the values of its list `N` times over where it
+  stands; or keyed, where an index gives its element a value, counted
+  from the left bound of the range whichever way the range runs, and a
+  `default` gives every other element its value. A default can initialize
+  an entire unpacked row with a pattern or an array value. A scalar default
+  fills the row recursively in the type of each innermost element.
+  Elaboration checks the default even when explicit keys fill every slot.
+  An index outside the range, one given twice and an element left with no
+  `default` are errors. A type key and a pattern of both forms are not read
+  yet. Grouping parentheses preserve the target type of a pattern.
+  A packed vector or an integer atom type takes one value per bit, starting
+  at the declared left bound, with each value converted to one bit of its
+  element type. A scalar `logic` or `bit` declaration cannot take an
+  assignment pattern. An explicit one-bit vector can.
+  Icarus Verilog 13.0 follows the declared left bound for a positional
+  pattern on an ascending packed vector. Verilator 5.054 reverses the
+  bit order for positional and keyed patterns on that range. Verilator
+  5.054 reads unpacked array parameters and keyed and replicated patterns,
+  which Icarus Verilog 13.0 rejects.
 - **String parameters.** A parameter declared `string` keeps a string
   (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
   dropped wherever they stand, leading, embedded or trailing. A string
@@ -207,11 +330,113 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
   Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
   Verilator 5.054 takes its bytes, as elaboration does.
+- **An integral value given to a real parameter.** A real parameter, an
+  element of an array of reals and a cast to `real` read an integral value
+  by its known bits, each `x` and each `z` bit 0 and the others kept with
+  their sign, as a real operator reads it (IEEE 1364-2005 §4.8.2, §5.4.1;
+  IEEE 1800 §6.24.1): `localparam real R = 8'hx1;` is 1.0. A string given
+  to either is the unsigned constant it stands for (§2.6.1), so a cast of
+  the string literal `"AB"` to `real` is 16706.0. Icarus Verilog 13.0 and
+  Verilator 5.054 read an unsigned value the same way; of a signed value
+  with an unknown bit they disagree, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A cast to `real` of a value that is no number is an error at
+  the operand.
+- **A real given to an integer parameter.** The real is rounded to the
+  nearest integer, away from zero at a half, and written in two's
+  complement in the parameter's width (IEEE 1364-2005 §4.8.2, §5.4.1): a
+  negative value is extended with ones above bit 127 as below it, so
+  `localparam signed [199:0] X = -2.5;` is −3, and a value beyond 128
+  bits keeps every bit of the integer it rounds to, as `1e40` does in a
+  parameter of 200 bits. A NaN or an infinity is unknown: `x` in a
+  four-state parameter and `0` in a two-state one (IEEE 1800 §6.11.2).
+  Icarus Verilog 13.0 and Verilator 5.054 give the same values, with the
+  disagreements
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records.
+- **Constant functions.** A function called in a constant expression runs
+  on its arguments, read where the call is written, and the free names of
+  its body are read where the function was declared, each in the instance
+  at hand (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4): a parameter the body
+  reads takes the value the instance gives it, and a cycle through the call
+  is reported. A declaration's packed and unpacked bounds can call a
+  constant function. The nearest declaration supplies the callee or
+  argument name. A named generate or procedural block can hide a function
+  in an enclosing scope. Time literals use the module's effective time scale.
+  A call to a function declared in a generate block is an error
+  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  including through a nested call, is read. When a `defparam` changes the
+  hierarchy, function uses come from the final hierarchy and from resolving
+  the targets and values of the applied overrides. An unused function, a task, and a
+  call of either outside a constant expression are reported as unread.
+  Constant calls require input ports. In `input integer a, b`, both
+  formals are integers. In `input integer a, input b`, `b` is one bit.
+  A timing control, parallel block, nonblocking assignment, hierarchical
+  value reference, or read of a module variable is diagnosed at its source
+  even in an untaken branch. A type query such as `$bits(v)` can use a
+  module variable's declared width. In a statement the call does not run,
+  an index of a path is checked for the names in it alone, and needs a
+  constant value where the statement runs. An untaken branch still has to
+  resolve names and match user-function arguments to their ports. It does
+  not evaluate the arguments or their defaults. A `disable` can exit an
+  enclosing named block. Disabling the function itself is an error.
+  Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
+  the function; Verilator 5.054 and iapyx read it, as they read a
+  parameter declared after the expression that uses it.
+- **Specparams.** A module-body specparam is declared in each instance and
+  evaluated in the instance's scope. It takes its declared range or the
+  type of its initializer. A module-body specparam must precede every
+  reference to it, including a type query. Its initializer can read parameters
+  and earlier specparams, including earlier assignments in the same declaration
+  (IEEE 1364-2005 §3.12 and IEEE 1800 §6.20.5). The names share
+  the module namespace and are reserved when implicit generate blocks
+  receive their names (§27.6).
+  Delays, input terminals and process expressions can read specparams.
+  In processes they can supply bit indices, indexed-select bases, constant
+  part-select bounds and widths, and replication counts (§11.5.1,
+  §11.4.12.1 and A.8.4).
+  A fixed-size `$bits` query reads the type at elaboration time
+  (§11.2.1 and §20.6.2), including in a parameter initializer, a
+  declaration range or a constant function. A replication count or select width
+  inside the query still needs a value, which a subsequent specparam initializer
+  can read. Parameter initializers,
+  overrides, declaration ranges and constant functions reject direct
+  reads of the specparam value. The hierarchy evaluator also rejects
+  direct reads in generate conditions. Assignments, driven connections
+  and parameter overrides cannot change a specparam.
+  A specparam in a generate region belongs to the enclosing module, as a
+  parameter of one does. A specparam inside a generate block is an error at
+  its declaration, reported once with its definition wherever the block is
+  written, in a branch no instance takes too: a specparam is declared in
+  the body of a module or in a specify block, and both references refuse
+  it there.
+  A specparam in an interface or in a program is an error of the design
+  for the same reason (IEEE 1800 §6.20.5, A.1.6 and A.1.7): it is
+  reported at each assignment in the written body, even when no instance
+  reaches it, a program follows its extern declaration, or the program
+  is nested inside a module or interface.
+  `PATHPULSE$` specparams and specparams in specify blocks receive
+  unsupported diagnostics.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
   them (IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2). A precision
   coarser than the unit reads as the unit.
+- **Operator assignments and increments.** An operator assignment `a op= b`
+  lowers to the blocking assignment it stands for, `a = a op b`, and `++a`,
+  `a++`, `--a` and `a--` as statements to `a = a + 1` and `a = a - 1` (IEEE
+  1800 §11.4.1): the left-hand side is read again as the operand, the
+  operation stands where the operator was written, and the same forms in
+  the header of a `for` lower the same way. Neither is of Verilog-2005:
+  read as Verilog-2005, the operator is an error, `` `+=` requires
+  SystemVerilog ``. An increment or a decrement inside an expression,
+  `y = x++`, is not read. Verilator 5.054 prints the same for the two
+  writings; Icarus Verilog 13.0 reads `/=`, `%=` and the shift assignments
+  otherwise than the assignments written out when the right-hand side is
+  wider, or signed and narrower, reads an operator assignment under
+  `-g2005`, and refuses `{a, b}++`, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records.
 
 ## What is reported
 
@@ -224,7 +449,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: a call to the function `f` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: the system function `$shortrealtobits` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```

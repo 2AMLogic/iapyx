@@ -1,11 +1,8 @@
-import hashlib
-import io
 import json
 import os
-import tarfile
 from pathlib import Path
 
-from support import FAKE_OUTPUT, OracleTestCase, fake_archive, fake_pins
+from support import FAKE_OUTPUT, OracleTestCase, fake_archive, fake_pins, tar_gz
 
 IVERILOG = "iverilog"
 VERILATOR = "verilator"
@@ -172,13 +169,9 @@ class EnsureTest(OracleTestCase):
         )
 
     def test_fails_when_the_source_has_no_configure_script(self):
-        archive = self.tmp / "src" / "fake.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
-            data = b"readme\n"
-            info = tarfile.TarInfo("bare/README")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive, digest = tar_gz(
+            self.tmp / "src" / "fake.tar.gz", {"bare/README": "readme\n"}
+        )
         fake_pins(self.pins, {"url": archive.as_uri(), "sha256": digest})
         result = self.oracle("ensure", IVERILOG)
         self.assertEqual(result.returncode, BUILD)

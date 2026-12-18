@@ -12,11 +12,13 @@ use iapyx_value::Bit;
 
 use super::{Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit, UnaryOp,
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
+    Type, UnaryOp,
 };
 use crate::typing::literal::{digits, MAX_WIDTH};
+use crate::typing::system::{string_operand, BitQuery};
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
@@ -99,7 +101,8 @@ impl Elaborator {
                     parts.push(self.written(ctx, &written));
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
-                self.builder.add_expr(Expr { kind, loc })
+                let concat = self.builder.add_expr(Expr { kind, loc });
+                self.selects(ctx, node, concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
@@ -165,6 +168,8 @@ impl Elaborator {
         operands
     }
 
+    // A replication count is a constant expression. Its primary can be a
+    // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
     fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
@@ -179,13 +184,14 @@ impl Elaborator {
         for written in ast::all_exprs(operand.syntax().clone()) {
             parts.push(self.written(ctx, &written));
         }
-        self.builder.add_expr(Expr {
+        let replication = self.builder.add_expr(Expr {
             kind: ExprKind::Replicate {
                 count,
                 parts: parts.into_boxed_slice(),
             },
             loc,
-        })
+        });
+        self.selects(ctx, node, replication, loc)
     }
 
     // ---- names ----------------------------------------------------------
@@ -197,9 +203,9 @@ impl Elaborator {
         let loc = self.loc(node);
         let segments: Vec<String> = path.segments().collect();
         if path.is_system() {
-            let name = segments
-                .first()
-                .map_or_else(String::new, |name| name.trim_start_matches('$').to_owned());
+            let name = segments.first().map_or_else(String::new, |name| {
+                name.strip_prefix('$').unwrap_or(name).to_owned()
+            });
             if path.selects().next().is_some() {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
@@ -225,11 +231,23 @@ impl Elaborator {
             }
             return self.unread_expr(loc);
         };
-        let mut id = self.builder.add_expr(Expr {
+        if !self.check_reference_order(object, loc) {
+            return self.unread_expr(loc);
+        }
+        let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
         });
-        for select in path.selects() {
+        self.selects(ctx, node, base, loc)
+    }
+
+    /// The `[ ... ]` after a name, a concatenation or a replication, each a
+    /// select of what precedes it. The operands of a concatenation or of a
+    /// replication are one unsigned vector (IEEE 1800-2017 Annex A.8.1,
+    /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
+    fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
+        let mut id = base;
+        for select in node.child_nodes(SELECT) {
             let select_loc = self.loc(&select);
             let kind = match self.select(ctx, &select, id) {
                 Some(select) => ExprKind::Select { base: id, select },
@@ -246,7 +264,9 @@ impl Elaborator {
         id
     }
 
-    /// What one `[ ... ]` after a name selects.
+    /// What one `[ ... ]` after a name selects. In a process expression a
+    /// specparam can supply a constant part-select operand or width, or the
+    /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
         let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
         let mut operands = Vec::new();
@@ -296,7 +316,7 @@ impl Elaborator {
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
         let callee = if callee.is_system() {
-            Callee::System(path.trim_start_matches('$').to_owned())
+            Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
         } else {
             self.unsupported(
                 Section::TasksFunctions,
@@ -324,9 +344,36 @@ impl Elaborator {
                 }
             }
         }
+        if let Callee::System(name) = &callee {
+            self.check_bit_query_operand(name, &args);
+        }
         ExprKind::Call {
             callee,
             args: args.into_boxed_slice(),
+        }
+    }
+
+    /// The value operand of a bit-vector query shall be of a fixed-size
+    /// bit-stream type, which `string` is not (IEEE 1800-2017 §20.9). A
+    /// process expression is not typed beyond that: a name of the string
+    /// type standing as the operand is reported as the constant evaluators
+    /// report it, at the operand, instead of elaborating silently.
+    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+        if BitQuery::from_name(name).is_none() && name != "countbits" {
+            return;
+        }
+        let Some(operand) = args.first() else {
+            return;
+        };
+        let expr = self.design().expr(*operand);
+        let ExprKind::Ref(object) = expr.kind else {
+            return;
+        };
+        let string =
+            *self.design().r#type(self.design().object(object).ty) == Type::of(Element::String);
+        if string {
+            let loc = expr.loc;
+            self.error(Code::Parameter, loc, string_operand(name));
         }
     }
 
@@ -382,7 +429,7 @@ impl Elaborator {
                 .find(|token| matches!(token.kind(), INT_NUMBER | REAL_NUMBER));
             let value =
                 number.and_then(|number| number.text().replace('_', "").parse::<f64>().ok());
-            return match (value, time_unit(unit.text())) {
+            return match (value, TimeUnit::parse(unit.text())) {
                 (Some(value), Some(unit)) => Const::Time { value, unit },
                 _ => {
                     self.error(
@@ -493,17 +540,6 @@ impl Elaborator {
     }
 }
 
-/// Whether a node is an expression: an `EXPR`, or one of the nodes the
-/// parser builds for an operator, a literal or a name.
-pub(crate) fn is_expression(node: &SyntaxNode) -> bool {
-    node.kind() == EXPR || ast::expr_kind(node.clone()).is_some()
-}
-
-/// The expression nodes among a node's direct children, in order.
-pub(crate) fn expression_children(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    node.children().filter(is_expression).collect()
-}
-
 /// The simple identifier a node is, when it is one: a name with no select.
 pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
     (node.kind() == PATH_EXPR
@@ -531,7 +567,7 @@ fn unary_op(text: &str) -> Option<UnaryOp> {
 }
 
 /// A binary operator's token.
-fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
+pub(super) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     Some(match kind {
         PLUS => BinaryOp::Add,
         DASH => BinaryOp::Sub,
@@ -561,19 +597,6 @@ fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
         ASHR => BinaryOp::ArithShiftRight,
         ARROW => BinaryOp::Implies,
         EQUIV => BinaryOp::Equiv,
-        _ => return None,
-    })
-}
-
-/// A time unit as a token writes it.
-fn time_unit(text: &str) -> Option<TimeUnit> {
-    Some(match text {
-        "s" => TimeUnit::S,
-        "ms" => TimeUnit::Ms,
-        "us" => TimeUnit::Us,
-        "ns" => TimeUnit::Ns,
-        "ps" => TimeUnit::Ps,
-        "fs" => TimeUnit::Fs,
         _ => return None,
     })
 }

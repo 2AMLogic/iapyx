@@ -470,6 +470,41 @@ fn the_tokens_ieee_1800_adds() {
 }
 
 #[test]
+fn compound_assignment_tokens_name_their_binary_operators() {
+    // IEEE 1800-2017 §11.4.1: each compound assignment `op=` assigns the
+    // result of the binary operator `op`, the four shift assignments
+    // included.
+    for (text, operator) in [
+        ("+=", PLUS),
+        ("-=", DASH),
+        ("*=", STAR),
+        ("/=", SLASH),
+        ("%=", PERCENT),
+        ("&=", AMP),
+        ("|=", PIPE),
+        ("^=", CARET),
+        ("<<=", SHL),
+        (">>=", SHR),
+        ("<<<=", ASHL),
+        (">>>=", ASHR),
+    ] {
+        let [kind] = sv_kinds(text)[..] else {
+            panic!("`{text}` is not one token");
+        };
+        assert_eq!(
+            kind.compound_assignment_operator(),
+            Some(operator),
+            "{text}"
+        );
+    }
+    // A plain assignment, an increment and a decrement name no binary
+    // operator.
+    for kind in [EQ, PLUS2, DASH2] {
+        assert_eq!(kind.compound_assignment_operator(), None, "{kind:?}");
+    }
+}
+
+#[test]
 fn begin_keywords_switches_the_keyword_set() {
     // `begin_keywords "1364-2001"` (§22.14): inside, the words IEEE 1800
     // reserves are identifiers again; `end_keywords` restores the set.
@@ -1487,6 +1522,24 @@ fn assignment_pattern_values_exclude_their_keys() {
         (
             "'{default:10, int:20}",
             [Some("default"), None],
+            ["10", "20"],
+        ),
+        (
+            "'{int'(1):10, byte'(n) + 1:20}",
+            [Some("int'(1)"), Some("byte'(n) + 1")],
+            ["10", "20"],
+        ),
+        // An index is an expression, as a member's name is a name: one that
+        // starts with a name does not end with it (§10.9.1).
+        ("'{n+1:10, n:20}", [Some("n+1"), Some("n")], ["10", "20"]),
+        (
+            "'{a[0]:10, f(n):20}",
+            [Some("a[0]"), Some("f(n)")],
+            ["10", "20"],
+        ),
+        (
+            "'{n ? 1 : 2:10, n == 1:20}",
+            [Some("n ? 1 : 2"), Some("n == 1")],
             ["10", "20"],
         ),
     ] {
@@ -3475,6 +3528,25 @@ fn a_bare_randsequence_block_leaves_the_next_production_intact() {
             .collect();
         assert_eq!(names, ["p", "second"]);
         assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_branch_of_an_if_in_a_production_starts_a_compound_assignment() {
+    // IEEE 1800-2017 §18.17: as the references read it, a branch of an `if`
+    // in a production is a statement when it starts one, and a compound
+    // assignment starts one as a plain assignment does (§11.4.1).
+    for statement in ["x += 1", "x >>>= 2", "x <<= 2", "x = 1"] {
+        let parsed = ok(&format!(
+            "module m;\n  int x;\n  initial randsequence (p)\n    p : if (x) {statement}; else p;\n  endsequence\nendmodule\n"
+        ));
+        let assigns: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter(|inner| inner.kind() == BLOCKING_ASSIGN)
+            .map(|inner| inner.text().to_string())
+            .collect();
+        assert_eq!(assigns, [format!("{statement};")]);
     }
 }
 
@@ -6648,4 +6720,131 @@ fn task_and_function_ports_of_ieee_1800_keep_the_verilog_type_keywords() {
     );
     assert_eq!(task.items().count(), 2);
     assert_eq!(task.statements().count(), 1);
+}
+
+/// Annex A.8.1 lets one select follow a concatenation and a multiple
+/// concatenation, and none follows one that stands as an lvalue (A.8.3).
+/// The select is a child of the node it follows, under another
+/// concatenation too; a second is one diagnostic at its bracket, and is not
+/// read into the tree; a select after an lvalue is left for the assignment
+/// to report at its bracket. Verilator 5.054 reports a second select and a
+/// select after an lvalue at the same brackets.
+#[test]
+fn a_concatenation_takes_one_select_and_an_lvalue_none() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int a, b, c;\n",
+        "  initial begin\n",
+        "    a = {b, c}[9:2];\n",
+        "    a = {2{b, c}}[6:3];\n",
+        "    a = {2{{b, a}[3:0]}};\n",
+        "    a = { {b, c}[3:0], 1'b1 };\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let found = |text: &str, kind: SyntaxKind| -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    };
+    for (text, kind) in [("{b, c}[9:2]", CONCAT), ("{2{b, c}}[6:3]", REPLICATION)] {
+        assert_eq!(found(text, kind).child_nodes(SELECT).count(), 1, "{text}");
+    }
+    let repeated = found("{2{{b, a}[3:0]}}", REPLICATION);
+    let list = repeated.child_node(CONCAT).unwrap();
+    assert!(list.child_node(SELECT).is_none());
+    let operand = found("{b, a}[3:0]", CONCAT);
+    assert!(list.descendants().any(|node| node == operand));
+    assert!(operand.child_node(SELECT).is_some());
+    let outer = found("{ {b, c}[3:0], 1'b1 }", CONCAT);
+    let inner = found("{b, c}[3:0]", CONCAT);
+    assert!(outer.descendants().any(|node| node == inner));
+    assert_eq!(inner.child_nodes(SELECT).count(), 1);
+
+    for (source, second) in [
+        (
+            "module m; int a, b, c; initial a = {b, c}[9:2][3]; endmodule",
+            "[3];",
+        ),
+        (
+            "module m; int a, b; initial a = {2{b}}[6:3][0]; endmodule",
+            "[0];",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        let rendered = parsed.render("test.sv");
+        let diagnostics = parsed.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+        assert_eq!(
+            diagnostics[0].message, "a second select after a concatenation or a replication",
+            "{source}"
+        );
+        let span = parsed.line_index().span(source, diagnostics[0].range.start);
+        assert_eq!(
+            (span.line, span.column),
+            position(source, second),
+            "{source}\n{rendered}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SELECT)
+                .count(),
+            1,
+            "{source}\n{}",
+            dump(&parsed.syntax())
+        );
+    }
+
+    for (source, message) in [
+        (
+            "module m; int a, b, y; assign y = {2{a, b}[3:0]}; endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m; specparam D = 3; localparam N = $bits({2{D, D}[3:0]}); endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m; int a; initial a = '{2{4'hf}[1:0]}; endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m({a, b}[0]); input a, b; endmodule",
+            "expected `)`, found `[`",
+        ),
+        (
+            "module m; int a, b, c; assign {a, b}[3:0] = c; endmodule",
+            "expected `=`, found `[`",
+        ),
+        (
+            "module m; int a, b, c; initial {a, b}[3:0] = c; endmodule",
+            "expected `;`, found `[`",
+        ),
+        (
+            "module m; int a, b; initial {2{a}}[1] <= b; endmodule",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        let rendered = parsed.render("test.sv");
+        let column = position(source, "[").1;
+        assert!(
+            rendered.contains(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SELECT)
+                .count(),
+            0,
+            "{source}\n{}",
+            dump(&parsed.syntax())
+        );
+    }
 }

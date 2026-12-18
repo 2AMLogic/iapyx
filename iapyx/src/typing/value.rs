@@ -126,6 +126,19 @@ impl Value {
         std::str::from_utf8(self.as_bytes()?).ok()
     }
 
+    /// The string payload beyond the bytes per string already counted by
+    /// the caller's width estimate, including strings in aggregate members.
+    pub(crate) fn additional_string_bits(&self, included_bytes: usize) -> u128 {
+        match self {
+            Value::Str(bytes) => bytes.len().saturating_sub(included_bytes) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => parts
+                .iter()
+                .map(|part| part.additional_string_bits(included_bytes))
+                .sum(),
+            Value::Int(_, _) | Value::Real(_) => 0,
+        }
+    }
+
     /// Whether the value is not known: an integral value with an `x` or a
     /// `z`, a real that is NaN, or an aggregate with a part that is not
     /// known.
@@ -206,66 +219,33 @@ impl Value {
 
     /// The value assigned to a variable of type `target` (IEEE 1364-2005
     /// §5.4.1, §5.4.2; IEEE 1800-2017 §6.3.2, §6.12, §11.8.2): an integral
-    /// value is extended by its own signedness and truncated, a real rounds
-    /// half away from zero, an `x` or a `z` becomes `0` in a two-state type,
-    /// a string is its bytes, and an aggregate takes its parts one by one.
-    /// A value that cannot take the type is returned as it is, for the
-    /// caller to report.
+    /// value is extended by its own signedness and truncated, a real is
+    /// rounded half away from zero and written in two's complement in the
+    /// target's width, at every width ([`Vec4::from_real`]), an `x` or a
+    /// `z` becomes `0` in a two-state type, a string is its bytes, and an
+    /// aggregate takes its parts one by one. A value that cannot take the
+    /// type is returned as it is, for the caller to report.
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
             DataType::Vector(vector) => {
-                let width = vector.width();
-                let sign = vector.sign;
-                match self {
-                    Value::Int(bits, own) => {
-                        let mut converted = bits.resized(width, *own);
-                        if vector.element.is_two_state() {
-                            converted = collapse_unknown(&converted);
-                        }
-                        Value::Int(converted, sign)
-                    }
-                    Value::Real(real) => {
-                        Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
-                    }
-                    Value::Str(bytes) => Value::Int(
-                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-                        sign,
-                    ),
-                    Value::Array(_) | Value::Struct(_) => self.clone(),
-                }
+                self.convert_integral(vector.width(), vector.sign, target.is_two_state())
             }
-            DataType::Struct(record) => {
-                if !record.packed {
-                    return match self {
-                        Value::Struct(members) if self.fits(target) => Value::Struct(
-                            members
-                                .iter()
-                                .zip(&record.members)
-                                .map(|(value, member)| value.convert_to(&member.ty))
-                                .collect(),
-                        ),
-                        _ => self.clone(),
-                    };
-                }
-                let (width, sign) = (record.width(), record.sign);
-                match self {
-                    Value::Int(bits, own) => {
-                        let mut converted = bits.resized(width, *own);
-                        if target.is_two_state() && !converted.is_two_state() {
-                            converted = collapse_unknown(&converted);
-                        }
-                        Value::Int(converted, sign)
-                    }
-                    Value::Real(real) => {
-                        Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
-                    }
-                    Value::Str(bytes) => Value::Int(
-                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-                        sign,
-                    ),
-                    Value::Array(_) | Value::Struct(_) => self.clone(),
-                }
+            DataType::PackedArray(array) => {
+                self.convert_integral(array.width(), array.sign, target.is_two_state())
             }
+            DataType::Struct(record) if record.packed => {
+                self.convert_integral(record.width(), record.sign, target.is_two_state())
+            }
+            DataType::Struct(record) => match self {
+                Value::Struct(members) if self.fits(target) => Value::Struct(
+                    members
+                        .iter()
+                        .zip(record.members.iter())
+                        .map(|(value, member)| value.convert_to(&member.ty))
+                        .collect(),
+                ),
+                _ => self.clone(),
+            },
             DataType::Array(array) => match self {
                 Value::Array(elements) if self.fits(target) => {
                     let element = array.element_type();
@@ -300,6 +280,15 @@ impl Value {
             | DataType::Void
             | DataType::Named(_)
             | DataType::Error => self.clone(),
+        }
+    }
+
+    fn convert_integral(&self, width: u32, sign: Sign, two_state: bool) -> Value {
+        match self {
+            Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
+            Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
+            Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
+            Value::Array(_) | Value::Struct(_) => self.clone(),
         }
     }
 
@@ -345,7 +334,7 @@ impl Value {
                         && members.len() == record.members.len()
                         && members
                             .iter()
-                            .zip(&record.members)
+                            .zip(record.members.iter())
                             .all(|(value, member)| value.fits(&member.ty))
                 }
                 _ => false,
@@ -437,8 +426,8 @@ fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
 }
 
 /// Convert a known integer's magnitude to binary64 after taking its sign
-/// in two's complement.
-fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
+/// in two's complement. The caller handles unknown bits.
+pub(crate) fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     if sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
         return -unsigned_real(&bits.neg(bits.width(), sign));
     }
@@ -472,59 +461,58 @@ fn unsigned_real(bits: &Vec4) -> f64 {
     significand as f64 * 2f64.powi(discarded as i32)
 }
 
-/// Every `x` and `z` of a two-state conversion becomes `0` (IEEE 1800-2017
-/// §6.3.2: a two-state type holds no other value).
-fn collapse_unknown(bits: &Vec4) -> Vec4 {
-    let mut converted = Vec4::zero(bits.width());
-    for i in 0..bits.width() {
-        if bits.bit(i) == Bit::One {
-            converted.set_bit(i, Bit::One);
-        }
+/// The bits of an integral value as a type `width` bits wide takes them
+/// (IEEE 1364-2005 §5.4, §5.5.1): extended or truncated as `sign`, the
+/// value's own signedness, says, then with every `x` and `z` made `0` for a
+/// two-state type (IEEE 1800-2017 §6.3.2). The caller attaches the
+/// signedness of the type.
+pub(crate) fn convert_bits(bits: &Vec4, width: u32, sign: Sign, two_state: bool) -> Vec4 {
+    let mut converted = bits.resized(width, sign);
+    if two_state && !converted.is_two_state() {
+        converted = collapse_unknown(&converted);
     }
     converted
 }
 
-/// A real as the bits of an integral type: rounded half away from zero
-/// (IEEE 1364-2005 §5.4.1), then truncated to `width`. NaN is all `x`, or
-/// all `0` in a two-state type; a value too large for the type wraps, as a
-/// real assigned to an integer does.
-fn round_to_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
-    if real.is_nan() {
-        return if two_state {
-            Vec4::zero(width)
-        } else {
-            Vec4::unknown(width)
-        };
-    }
-    let rounded = if real < 0.0 {
-        (real - 0.5).ceil()
-    } else {
-        (real + 0.5).floor()
-    };
-    if rounded.abs() >= 340282366920938463463374607431768211456.0 {
-        return if real < 0.0 {
-            Vec4::ones(width)
-        } else {
-            Vec4::zero(width)
-        };
-    }
-    let integer = rounded as i128;
-    Vec4::from_u128(width, integer as u128)
+/// The bits of a string as a type `width` bits wide takes them (IEEE
+/// 1364-2005 §2.6.1; IEEE 1800-2017 §5.9): its bytes, the ones the width
+/// cannot hold dropped at the left, extended with zeros at the left when
+/// short. The caller attaches the signedness of the type.
+pub(crate) fn convert_string_bits(bytes: &[u8], width: u32) -> Vec4 {
+    let keep = (width as usize).div_ceil(8);
+    let start = bytes.len().saturating_sub(keep);
+    Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
+}
+
+/// Every `x` and `z` becomes a `0`, each known bit kept (IEEE 1800-2017
+/// §6.3.2: a two-state type holds no other value).
+pub(crate) fn collapse_unknown(bits: &Vec4) -> Vec4 {
+    let ones: Vec<u64> = bits
+        .one_plane()
+        .iter()
+        .zip(bits.zero_plane())
+        .map(|(one, zero)| one & !zero)
+        .collect();
+    let zeros: Vec<u64> = ones.iter().map(|one| !one).collect();
+    Vec4::from_planes(bits.width(), &zeros, &ones)
 }
 
 /// The bytes of an integral value, most significant first, without the
-/// leading zero bytes a string does not hold (IEEE 1800-2017 §6.16).
+/// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
+/// is 0 gives no character.
 fn bytes_of(bits: &Vec4) -> Vec<u8> {
-    (0..bits.width())
+    // Bytes are aligned at bit zero, so a short group stands at the high end
+    // and is padded with zeros there.
+    (0..bits.width().div_ceil(8))
         .rev()
-        .step_by(8)
-        .map(|top| {
-            let count = 8.min(top + 1);
-            (0..count).fold(0u8, |byte, offset| {
-                byte << 1 | u8::from(bits.bit(top - offset) == Bit::One)
+        .map(|group| {
+            let low = group * 8;
+            let high = (low + 8).min(bits.width());
+            (low..high).rev().fold(0u8, |byte, index| {
+                byte << 1 | u8::from(bits.bit(index) == Bit::One)
             })
         })
-        .skip_while(|byte| *byte == 0)
+        .filter(|byte| *byte != 0)
         .collect()
 }
 
@@ -556,7 +544,7 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::Value;
+    use super::{collapse_unknown, convert_bits, convert_string_bits, Value};
     use crate::typing::data_type::{DataType, RealType};
     use iapyx_value::{Bit, Sign};
 
@@ -669,6 +657,144 @@ mod tests {
     }
 
     #[test]
+    fn a_string_takes_the_low_bits_of_an_integral_type() {
+        let unsigned = |width: u32| DataType::vector(width, Sign::Unsigned);
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(8)).to_string(),
+            "8'b01100100"
+        );
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(12)).to_string(),
+            "12'b001101100100"
+        );
+        assert_eq!(
+            Value::string("A").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000001000001"
+        );
+        assert_eq!(
+            Value::string("").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000000000000"
+        );
+        assert_eq!(
+            Value::Str(vec![0x80])
+                .convert_to(&DataType::vector(8, Sign::Signed))
+                .to_i128(),
+            Some(-128)
+        );
+        assert_eq!(
+            Value::Str(vec![0x80]).convert_to(&unsigned(8)).to_i128(),
+            Some(128)
+        );
+    }
+
+    #[test]
+    fn converted_bits_follow_the_value_sign_and_the_two_state_rule() {
+        let value = Value::from_bits(iapyx_value::Vec4::parse("1x01").unwrap(), Sign::Signed);
+        let bits = value.bits().unwrap();
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Signed, false).to_string(),
+            "11111x01"
+        );
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Signed, true).to_string(),
+            "11111001"
+        );
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Unsigned, true).to_string(),
+            "00001001"
+        );
+        assert_eq!(convert_bits(bits, 3, Sign::Signed, true).to_string(), "001");
+    }
+
+    #[test]
+    fn collapsed_unknown_bits_keep_the_known_ones_in_every_lane() {
+        let mixed = iapyx_value::Vec4::parse(&format!("xz{}x{}z0", "1".repeat(30), "1".repeat(30)))
+            .unwrap();
+        assert_eq!(mixed.width(), 65);
+        assert_eq!(mixed.lanes(), 2);
+        assert!(!mixed.is_two_state());
+        let collapsed = collapse_unknown(&mixed);
+        assert_eq!(collapsed.width(), 65);
+        assert!(collapsed.is_two_state());
+        assert_eq!(
+            collapsed.to_string(),
+            format!("00{}0{}00", "1".repeat(30), "1".repeat(30))
+        );
+        let ones = (2..=62)
+            .filter(|&i| i != 32)
+            .fold(0u64, |ones, i| ones | (1 << i));
+        assert_eq!(collapsed.one_plane(), [ones, 0].as_slice());
+        assert_eq!(collapsed.zero_plane(), [!ones, 1].as_slice());
+    }
+
+    #[test]
+    fn collapsed_unknown_bits_cover_an_unknown_sign_bit_and_no_bits() {
+        for sign_bit in ["x", "z"] {
+            let unknown_sign = iapyx_value::Vec4::parse(&format!("{sign_bit}1")).unwrap();
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Signed, false).to_string(),
+                format!("{sign_bit}{}1", sign_bit.repeat(6))
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Signed, true).to_string(),
+                "00000001"
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Unsigned, true).to_string(),
+                "00000001"
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 1, Sign::Signed, true).to_string(),
+                "1"
+            );
+        }
+        let empty = collapse_unknown(&iapyx_value::Vec4::zero(0));
+        assert_eq!(empty.width(), 0);
+        assert!(empty.is_two_state());
+        assert_eq!(empty, iapyx_value::Vec4::zero(0));
+        assert_eq!(convert_bits(&empty, 0, Sign::Signed, true), empty);
+    }
+
+    #[test]
+    fn converted_string_bits_keep_the_low_bits_and_extend_with_zeros() {
+        let strings: [&[u8]; 11] = [
+            b"",
+            b"\0",
+            b"\x80",
+            b"\xff",
+            b"A",
+            b"ab",
+            b"abc",
+            b"\0\x01\x80\xff\0",
+            b"0123456789abcdef",
+            b"0123456789abcdefg",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        ];
+        for bytes in strings {
+            for width in 0..=130 {
+                let converted = convert_string_bits(bytes, width);
+                assert_eq!(converted.width(), width, "{bytes:?} in {width} bits");
+                assert_eq!(
+                    converted,
+                    Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
+                    "{bytes:?} in {width} bits"
+                );
+                for i in 0..width {
+                    let expected = match bytes.len().checked_sub(1 + i as usize / 8) {
+                        Some(index) => Bit::from_bool(bytes[index] >> (i % 8) & 1 == 1),
+                        None => Bit::Zero,
+                    };
+                    assert_eq!(
+                        converted.bit(i),
+                        expected,
+                        "{bytes:?} in {width} bits, bit {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn truth_and_strings() {
         assert_eq!(Value::bit(true).truth(), Some(true));
         assert_eq!(Value::int(0, 4, Sign::Signed).truth(), Some(false));
@@ -725,7 +851,7 @@ mod tests {
             packed: false,
             union: false,
             sign: Sign::Unsigned,
-            members: vec![],
+            members: vec![].into(),
         })));
         assert!(!Value::Struct(vec![]).fits(&pair));
         assert_eq!(
@@ -747,7 +873,8 @@ mod tests {
                     ty: DataType::real(),
                     offset: 0,
                 },
-            ],
+            ]
+            .into(),
         });
         let members = Value::Struct(vec![
             Value::int(300, 32, Sign::Signed),

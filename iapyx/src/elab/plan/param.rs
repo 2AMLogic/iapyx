@@ -5,10 +5,10 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Sign, Vec4};
 
 use super::eval::{self, Constants};
-use super::hierarchy::{is_expression, MAX_ELEMENTS};
+use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Dim, Element, Type};
 
@@ -28,10 +28,11 @@ pub enum ParamType {
         two_state: bool,
     },
     /// An integer type keyword: `integer`, `time`, `int`, `logic` and the
-    /// rest of IEEE 1800 §6.3, with the `signed` or `unsigned` that follows
-    /// it, which overrides the keyword's own signing.
+    /// rest of IEEE 1800 §6.3, as the element it names, with the `signed`
+    /// or `unsigned` that follows it, which overrides the element's own
+    /// signing.
     Integer {
-        keyword: &'static str,
+        element: Element,
         sign: Option<Sign>,
     },
     /// Only `signed` or `unsigned`: the value keeps its width and takes this
@@ -117,11 +118,11 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         // a signing is written. Scalar parameters can infer the RHS width.
         let element = match declared {
             ParamType::Inferred => ParamType::Integer {
-                keyword: "logic",
+                element: Element::Logic,
                 sign: None,
             },
             ParamType::Signing(sign) => ParamType::Integer {
-                keyword: "logic",
+                element: Element::Logic,
                 sign: Some(*sign),
             },
             ty => ty.clone(),
@@ -141,6 +142,35 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         decl: assign,
         default: value,
     }
+}
+
+/// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
+/// IEEE 1800 §6.20.5). A range written before the names gives every value
+/// its type; without one a value takes the type of its expression. The
+/// pulse limits of a `PATHPULSE$` specparam are left to be reported where
+/// they stand.
+pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
+    let node = decl.syntax();
+    let ty = if node.child_node(DIMENSION).is_some() {
+        declared_type(node)
+    } else {
+        ParamType::Inferred
+    };
+    decl.assignments()
+        .filter(|assign| assign.pulse_control().is_none())
+        .filter_map(|assign| {
+            // An assignment without a name is a syntax error, already reported.
+            let name = assign.name()?;
+            Some(Declared {
+                name: super::simple_name(name),
+                local: true,
+                header: false,
+                ty: ty.clone(),
+                decl: assign.syntax().clone(),
+                default: assign.value(),
+            })
+        })
+        .collect()
 }
 
 /// Whether a data type is one identifier, with no dimension and no select.
@@ -168,16 +198,14 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
             KW_unsigned => Some(Sign::Unsigned),
             _ => None,
         });
-    let keyword = list
+    // The element the type keyword before the names names. An integer
+    // element gives the parameter its bits, its signing and its state.
+    let element = list
         .children_with_tokens()
         .take_while(|element| element.kind() != PARAM_ASSIGN)
         .filter_map(iapyx_syntax::SyntaxElement::into_token)
-        .find(|token| {
-            token.kind().is_integer_vector_type()
-                || token.kind().is_integer_atom_type()
-                || token.kind().is_non_integer_type()
-                || token.kind() == KW_string
-        });
+        .find_map(|token| crate::elab::element_of(token.kind()));
+    let integer = element.filter(|element| element.bits().is_some());
     let typed = list.child_node(DATA_TYPE);
     // A type that is one name is read when the parameter is resolved: it
     // names a type parameter of the scope, or it is reported as a type this
@@ -218,29 +246,23 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
         return ParamType::Unsupported("a multidimensional packed parameter");
     }
     if let Some(range) = decl.range() {
-        let mut bounds = range.children().filter(is_expression);
+        let mut bounds = iapyx_syntax::ast::exprs(&range);
         if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
             return ParamType::Range {
                 msb,
                 lsb,
                 signed: explicit == Some(Sign::Signed) || decl.is_signed(),
-                two_state: keyword
-                    .as_ref()
-                    .is_some_and(|token| is_two_state(token.kind().name())),
+                two_state: integer.is_some_and(|element| !element.is_four_state()),
             };
         }
     }
-    match keyword {
-        Some(token) if token.kind().is_non_integer_type() => ParamType::Real,
-        Some(token)
-            if token.kind().is_integer_vector_type() || token.kind().is_integer_atom_type() =>
-        {
-            ParamType::Integer {
-                keyword: token.kind().name(),
-                sign: explicit,
-            }
-        }
-        Some(token) if token.kind() == KW_string => ParamType::String,
+    match element {
+        Some(Element::Real | Element::ShortReal | Element::RealTime) => ParamType::Real,
+        Some(Element::String) => ParamType::String,
+        Some(element) if element.bits().is_some() => ParamType::Integer {
+            element,
+            sign: explicit,
+        },
         _ => match explicit {
             Some(sign) => ParamType::Signing(sign),
             None => ParamType::Inferred,
@@ -248,15 +270,18 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
     }
 }
 
-/// An integer type whose bits are 0 or 1 only (IEEE 1800 §6.11.2).
-pub(super) fn is_two_state(keyword: &str) -> bool {
-    matches!(keyword, "bit" | "byte" | "shortint" | "int" | "longint")
-}
-
 /// The type a parameter takes in one scope, once its dimensions are read.
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedType {
-    Inferred,
+    /// The parameter has the type of its final value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). Of an integral value, `two_state`
+    /// says whether that type has a two-state element: it has one when the
+    /// type of the value's expression has one, as the typing layer reads it,
+    /// and the value holds no unknown bit. It is false until the value is
+    /// read.
+    Inferred {
+        two_state: bool,
+    },
     Signing(Sign),
     Real,
     String,
@@ -297,6 +322,86 @@ impl ResolvedType {
             Self::Integral { range, .. } => *range,
             _ => None,
         }
+    }
+
+    /// Whether the parameter's bits are two-state, and its element's for an
+    /// array: a select of it reads `0` where a four-state type reads `x`
+    /// (IEEE 1800-2017 §11.5.1).
+    pub(crate) fn two_state(&self) -> bool {
+        match self {
+            Self::Integral { two_state, .. } | Self::Inferred { two_state } => *two_state,
+            Self::Array { element, .. } => element.two_state(),
+            _ => false,
+        }
+    }
+
+    /// The dimensions the array query functions read of a constant of this
+    /// type (IEEE 1800-2017 §20.7). A parameter whose type comes from its
+    /// value, and a string, are read by the value.
+    pub(crate) fn dimensions(&self, value: &Value) -> eval::Dimensions {
+        match self {
+            Self::Array {
+                left,
+                right,
+                element,
+            } => {
+                let mut dimensions = eval::Dimensions {
+                    ranges: vec![(*left, *right)],
+                    unpacked: 1,
+                };
+                let first = match value {
+                    Value::Array { elements, .. } => elements.first(),
+                    _ => None,
+                };
+                let inner = element.dimensions(first.unwrap_or(value));
+                dimensions.ranges.extend(inner.ranges);
+                dimensions.unpacked += inner.unpacked;
+                dimensions
+            }
+            Self::Integral { width, range, .. } => eval::Dimensions {
+                ranges: match *range {
+                    Some(range) => vec![range],
+                    None => eval::implicit_range(Some(*width)),
+                },
+                unpacked: 0,
+            },
+            Self::Real => eval::Dimensions::default(),
+            Self::Inferred { .. } | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
+                eval::Dimensions::of_value(value)
+            }
+        }
+    }
+
+    /// The type once the parameter's value is read: an untyped parameter
+    /// takes the state of its value's type with the value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). `two_state` is what `evaluate` read
+    /// of the value, `None` for any other parameter.
+    pub(crate) fn with_value(self, two_state: Option<bool>) -> Self {
+        match (self, two_state) {
+            (Self::Inferred { .. }, Some(two_state)) => Self::Inferred { two_state },
+            (ty, _) => ty,
+        }
+    }
+
+    /// The integral type an integer element names: its bits, the signing
+    /// its keyword gives them and its state (IEEE 1800 §6.3, §6.11.2). The
+    /// `signed` or `unsigned` a declaration writes after the keyword
+    /// replaces the element's own signing. An element without bits is not
+    /// an integer type.
+    pub(crate) fn of_integer(element: Element, signing: Option<Sign>) -> Option<Self> {
+        Some(Self::Integral {
+            width: element.bits()?,
+            sign: signing.unwrap_or_else(|| {
+                if element.is_signed_by_default() {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                }
+            }),
+            range: None,
+            two_state: !element.is_four_state(),
+            element,
+        })
     }
 
     /// The type a cast to a data type of the design gives its value: as
@@ -541,7 +646,7 @@ pub(crate) fn resolve_type(
     node: &SyntaxNode,
 ) -> ResolvedType {
     match ty {
-        ParamType::Inferred => ResolvedType::Inferred,
+        ParamType::Inferred => ResolvedType::Inferred { two_state: false },
         ParamType::Unsupported(what) => {
             cx.unsupported_type(node, what);
             ResolvedType::Error
@@ -554,15 +659,9 @@ pub(crate) fn resolve_type(
             Value::Type(base) => ResolvedType::of_type(cx, node, &base),
             _ => ResolvedType::Error,
         },
-        ParamType::Integer { keyword, sign } => {
-            let (width, default) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
-            ResolvedType::Integral {
-                width,
-                sign: sign.unwrap_or(default),
-                range: None,
-                two_state: is_two_state(keyword),
-                element: crate::elab::decl::parameter_element(keyword),
-            }
+        // The element an integer parameter names always has bits.
+        ParamType::Integer { element, sign } => {
+            ResolvedType::of_integer(*element, *sign).unwrap_or(ResolvedType::Error)
         }
         ParamType::Array { element, dims } => {
             let mut ty = resolve_type(cx, element, node);
@@ -639,13 +738,16 @@ fn is_a_name(node: &SyntaxNode) -> bool {
 }
 
 /// The value a default or an instance override gives a parameter, in the
-/// parameter's type.
+/// parameter's type. For a parameter with no written type, the second of
+/// the pair says whether the type it takes from its value is two-state, as
+/// the typing layer reads it (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2,
+/// §6.11.2); it is `None` for any other parameter.
 pub(crate) fn evaluate(
     cx: &mut impl Constants,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, false)
 }
 
@@ -656,7 +758,7 @@ pub(super) fn evaluate_defparam(
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, true)
 }
 
@@ -668,53 +770,49 @@ fn evaluate_value(
     ty: &ResolvedType,
     of: Subject,
     defer_integral_conversion: bool,
-) -> Value {
+) -> (Value, Option<bool>) {
+    let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
-    // The parser wraps an expression in an `EXPR` node; its form is the
-    // node inside.
-    let inner = node.children().next().filter(|_| node.kind() == EXPR);
-    let form = inner.as_ref().map_or(node.kind(), SyntaxNode::kind);
+    let inner = eval::unwrapped(node);
+    let form = inner.kind();
     match ty {
-        ResolvedType::Error => eval::eval(cx, node),
+        ResolvedType::Error => plain(eval::eval(cx, node)),
         ResolvedType::Type => match form {
-            DATA_TYPE => data_type(cx, node),
+            DATA_TYPE => plain(data_type(cx, node)),
             _ => {
                 // The name of another type parameter is the type it names.
                 let found = eval::eval(cx, node);
                 match found {
-                    Value::Type(_) | Value::Error => found,
+                    Value::Type(_) | Value::Error => plain(found),
                     _ if is_a_name(node) => {
                         let report = format!(
                             "`{}` is a value parameter, not a type: {takes_a_type}",
                             written(node)
                         );
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                     _ => {
                         let report = format!("`{}` is not a type: {takes_a_type}", written(node));
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                 }
             }
         },
+        _ if form == ASSIGN_PATTERN => plain(pattern(cx, &inner, ty, of)),
         ResolvedType::Array { .. } => {
-            if form == ASSIGN_PATTERN {
-                pattern(cx, inner.as_ref().unwrap_or(node), ty, of)
-            } else {
-                let value = eval::eval(cx, node);
-                match value {
-                    Value::Array { .. } | Value::Error => convert(cx, value, ty, node),
-                    _ => {
-                        let report = format!(
-                            "the array parameter `{name}` of `{module}` takes an array, not `{}`",
-                            written(node)
-                        );
-                        cx.report(node, report);
-                        Value::Error
-                    }
+            let value = eval::eval(cx, node);
+            match value {
+                Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
+                _ => {
+                    let report = format!(
+                        "the array parameter `{name}` of `{module}` takes an array, not `{}`",
+                        written(node)
+                    );
+                    cx.report(node, report);
+                    plain(Value::Error)
                 }
             }
         }
@@ -725,14 +823,20 @@ fn evaluate_value(
                     written(node)
                 );
                 cx.report(node, report);
-                return Value::Error;
-            }
-            if form == ASSIGN_PATTERN {
-                return pattern(cx, inner.as_ref().unwrap_or(node), ty, of);
+                return (Value::Error, None);
             }
             let width = ty.width();
-            let value = eval::eval_with_width(cx, node, width);
-            match value {
+            // A parameter with no written type takes the type of its value.
+            // The state of that type is read as the typing layer reads it,
+            // and a value with an unknown bit gives it a four-state type,
+            // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
+            let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
+                let (value, state) = eval::eval_with_state(cx, node);
+                (value, Some(state.of_two_state_type()))
+            } else {
+                (eval::eval_with_width(cx, node, width), None)
+            };
+            let value = match value {
                 Value::Type(_) => {
                     let report = if is_a_name(node) {
                         format!("`{}` is a type parameter and is not a value", written(node))
@@ -751,77 +855,371 @@ fn evaluate_value(
                 }
                 value if defer_integral_conversion && width.is_some() => value,
                 value => convert(cx, value, ty, node),
-            }
+            };
+            let known = matches!(&value, Value::Int(bits, _) if bits.is_two_state());
+            (value, of_type.map(|of_type| of_type && known))
         }
     }
 }
 
-/// An assignment pattern that initializes an unpacked array parameter: one
-/// element per item, from the left bound of the dimension (IEEE 1800
-/// §10.9). A keyed, a default or a replicated item is not read yet.
+/// An assignment pattern given to a parameter, read in the parameter's
+/// type (IEEE 1800 §10.9). An unpacked array takes one value per element,
+/// by position, by index key or from a replication `N { ... }`, and a
+/// `default` entry gives every other element its value. A packed
+/// parameter, a vector or an integer atom type, takes one value per bit,
+/// the first at the left bound of its range. Each value is converted to the
+/// type of its element. A parameter of any other type takes no pattern,
+/// and a type key and a pattern of both forms are not read yet.
 fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Subject) -> Value {
-    let ResolvedType::Array {
-        left,
-        right,
-        element,
-    } = ty
-    else {
-        return unsupported_type(
-            cx,
-            node,
-            "an assignment pattern for a parameter that is not an unpacked array",
-        );
+    let (name, module) = of;
+    // The bounds of the dimension, how many elements it holds, and the type
+    // of one element: a bit for a packed parameter.
+    let bit;
+    let (left, right, count, element, packed) = match ty {
+        ResolvedType::Array {
+            left,
+            right,
+            element,
+        } => {
+            let count = left.abs_diff(*right) as usize + 1;
+            (*left, *right, count, element.as_ref(), false)
+        }
+        ResolvedType::Integral {
+            width,
+            range,
+            two_state,
+            element,
+            ..
+        } if range.is_some() || *width > 1 => {
+            let (left, right) = match (*range, *element) {
+                (Some((left, right)), _) => (left, right),
+                (None, Element::Logic | Element::Bit) => {
+                    return unsupported_type(
+                        cx,
+                        node,
+                        "an assignment pattern for a multidimensional packed parameter",
+                    );
+                }
+                (None, _) => (i128::from(*width) - 1, 0),
+            };
+            bit = ResolvedType::Integral {
+                width: 1,
+                sign: Sign::Unsigned,
+                range: None,
+                two_state: *two_state,
+                element: *element,
+            };
+            (left, right, *width as usize, &bit, true)
+        }
+        _ => {
+            cx.report(
+                node,
+                format!(
+                    "the parameter `{name}` of `{module}` takes no assignment pattern: a pattern gives values to the elements of an unpacked array, a packed array, a vector or an integer atom type"
+                ),
+            );
+            return Value::Error;
+        }
     };
-    let (left, right) = (*left, *right);
     let pattern = ast::AssignPattern::from_syntax(node.clone());
     let items: Vec<ast::PatternItem> = pattern.items().collect();
-    let mut values = Vec::with_capacity(items.len());
-    for item in &items {
-        if item.is_default()
+    let keyed = |item: &ast::PatternItem| {
+        item.is_default()
             || item.key().is_some()
             || item
                 .syntax()
                 .children_with_tokens()
                 .any(|part| part.kind() == COLON)
-        {
-            return unsupported_type(
-                cx,
-                item.syntax(),
-                "a default or a keyed element of an assignment pattern",
+    };
+    // The expression that gives each element its value, from the left
+    // bound; `None` where a keyed pattern gives none yet.
+    let mut values: Vec<Option<SyntaxNode>> = vec![None; count];
+    let mut default = None;
+    if items.iter().all(|item| !keyed(item)) {
+        let mut placed = Vec::new();
+        for item in &items {
+            let Some(value) = value_node(item) else {
+                return unsupported_type(
+                    cx,
+                    item.syntax(),
+                    "this element of an assignment pattern",
+                );
+            };
+            // A replicated entry, `N { values }`: the braces of its list
+            // stand directly inside the pattern's braces, where a
+            // replicated concatenation, a value of its own, is wrapped in
+            // braces of its own.
+            let inner = value.children().next().filter(|_| value.kind() == EXPR);
+            let form = inner.as_ref().unwrap_or(&value);
+            let is_replicated = form.kind() == REPLICATION
+                && !form
+                    .children_with_tokens()
+                    .any(|part| part.kind() == LBRACE);
+            if !is_replicated {
+                placed.push(value);
+                continue;
+            }
+            let replication = ast::Replication::from_syntax(inner.unwrap_or(value));
+            let Some(list) = replication.operand() else {
+                return unsupported_type(
+                    cx,
+                    replication.syntax(),
+                    "a replication in an assignment pattern that repeats a replication",
+                );
+            };
+            let repeated: Vec<SyntaxNode> = ast::exprs(list.syntax()).collect();
+            if repeated.is_empty() {
+                cx.report(
+                    list.syntax(),
+                    "the repeated list of a replication in an assignment pattern shall hold at least one value".to_owned(),
+                );
+                return Value::Error;
+            }
+            let Some(times) = replication.count() else {
+                return unsupported_type(
+                    cx,
+                    replication.syntax(),
+                    "a replication in an assignment pattern with no count",
+                );
+            };
+            let times_value = eval::eval(cx, &times);
+            let Some(times) = times_value.to_i128().filter(|times| *times >= 0) else {
+                if !matches!(times_value, Value::Error) {
+                    cx.report(
+                        &times,
+                        "the count of a replication in an assignment pattern shall be a constant nonnegative integer".to_owned(),
+                    );
+                }
+                return Value::Error;
+            };
+            let total = placed.len() as u128;
+            if total.saturating_add((times as u128).saturating_mul(repeated.len() as u128))
+                > count as u128
+            {
+                return arity(
+                    cx,
+                    node,
+                    packed,
+                    count,
+                    usize::try_from(times)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(repeated.len())
+                        .saturating_add(placed.len()),
+                );
+            }
+            for _ in 0..times {
+                placed.extend(repeated.iter().cloned());
+            }
+        }
+        if placed.len() != count {
+            return arity(cx, node, packed, count, placed.len());
+        }
+        values
+            .iter_mut()
+            .zip(placed)
+            .for_each(|(slot, value)| *slot = Some(value));
+    } else {
+        for item in &items {
+            if !keyed(item) {
+                return unsupported_type(
+                    cx,
+                    item.syntax(),
+                    "an assignment pattern that mixes values with no key and entries with a key",
+                );
+            }
+            let Some(value) = value_node(item) else {
+                return unsupported_type(
+                    cx,
+                    item.syntax(),
+                    "this element of an assignment pattern",
+                );
+            };
+            if item.is_default() {
+                if default.replace(value).is_some() {
+                    cx.report(
+                        item.syntax(),
+                        "an assignment pattern has a `default` entry already".to_owned(),
+                    );
+                    return Value::Error;
+                }
+                continue;
+            }
+            // A type that is one keyword, as `int:`, is a token and no
+            // node, like `default`.
+            let Some(key) = item.key() else {
+                return unsupported_type(cx, item.syntax(), "a type key of an assignment pattern");
+            };
+            if !ast::is_expr(&key) {
+                return unsupported_type(cx, &key, "a type key of an assignment pattern");
+            }
+            let index_value = eval::eval(cx, &key);
+            let Some(index) = index_value.to_i128() else {
+                if !matches!(index_value, Value::Error) {
+                    cx.report(
+                        &key,
+                        "the index of an entry of an assignment pattern shall be a constant integer".to_owned(),
+                    );
+                }
+                return Value::Error;
+            };
+            // The offset of the index from the left bound, whichever way the
+            // range runs.
+            let offset = if left <= right {
+                index.checked_sub(left)
+            } else {
+                left.checked_sub(index)
+            };
+            let Some(position) = offset
+                .and_then(|offset| usize::try_from(offset).ok())
+                .filter(|position| *position < count)
+            else {
+                cx.report(
+                    &key,
+                    format!("the index `{index}` of an entry of an assignment pattern is outside the declared range `[{left}:{right}]`"),
+                );
+                return Value::Error;
+            };
+            if values[position].replace(value).is_some() {
+                cx.report(
+                    &key,
+                    format!(
+                        "two entries of the assignment pattern give element `{index}` its value"
+                    ),
+                );
+                return Value::Error;
+            }
+        }
+        if let (None, Some(position)) = (&default, values.iter().position(Option::is_none)) {
+            let index = if left <= right {
+                left + position as i128
+            } else {
+                left - position as i128
+            };
+            cx.report(
+                node,
+                format!("the assignment pattern gives no value to element `{index}` and has no `default`"),
             );
+            return Value::Error;
         }
-        let Some(value) = ast::exprs(item.syntax()).next() else {
-            return unsupported_type(cx, item.syntax(), "this element of an assignment pattern");
+    }
+    // Check the default even if explicit keys fill every slot.
+    let default = default.map(|value| pattern_default(cx, &value, element, of));
+    if matches!(default, Some(Value::Error)) {
+        return Value::Error;
+    }
+    let values = values.into_iter().map(|value| match value {
+        Some(value) => evaluate(cx, &value, element, of).0,
+        None => default
+            .as_ref()
+            .expect("a default for an unfilled slot")
+            .clone(),
+    });
+    if packed {
+        let ResolvedType::Integral { sign, .. } = ty else {
+            unreachable!("a packed parameter")
         };
-        if value.kind() == REPLICATION {
-            return unsupported_type(cx, &value, "a replication in an assignment pattern");
+        let mut bits = Vec::with_capacity(count);
+        for value in values {
+            let Value::Int(value, _) = value else {
+                return Value::Error;
+            };
+            bits.push(value.bit(0));
         }
-        values.push(value);
+        // The declared left bound is the most significant bit in either direction.
+        return Value::Int(Vec4::from_bits(&bits), *sign);
     }
-    let count = left.abs_diff(right) as usize + 1;
-    if values.len() != count {
-        cx.report(
-            node,
-            format!(
-                "an assignment pattern of {} elements for an array parameter of {count}",
-                values.len()
-            ),
-        );
-        return Value::Error;
-    }
-    let elements: Vec<Value> = values
-        .iter()
-        .map(|value| evaluate(cx, value, element, of))
-        .collect();
-    // An element that could not be evaluated leaves the array without a value.
-    if elements.iter().any(|value| matches!(value, Value::Error)) {
-        return Value::Error;
+    let mut elements = Vec::with_capacity(count);
+    for value in values {
+        // An element that could not be evaluated leaves the array without a value.
+        if matches!(value, Value::Error) {
+            return Value::Error;
+        }
+        elements.push(value);
     }
     Value::Array {
         left,
         right,
         elements,
     }
+}
+
+/// A pattern or array value can initialize an entire unpacked row. A scalar
+/// expression reaches the innermost element and uses that element's width.
+fn pattern_default(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    of: Subject,
+) -> Value {
+    if !matches!(ty, ResolvedType::Array { .. }) || eval::unwrapped(node).kind() == ASSIGN_PATTERN {
+        return evaluate(cx, node, ty, of).0;
+    }
+    let mut leaf = ty;
+    while let ResolvedType::Array { element, .. } = leaf {
+        leaf = element;
+    }
+    let value = eval::eval_with_width(cx, node, leaf.width());
+    fill_default(cx, node, ty, value)
+}
+
+fn fill_default(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    value: Value,
+) -> Value {
+    match (ty, &value) {
+        (
+            ResolvedType::Array {
+                left,
+                right,
+                element,
+            },
+            Value::Int(..) | Value::Real(_) | Value::Str(_),
+        ) => {
+            let item = fill_default(cx, node, element, value);
+            if matches!(item, Value::Error) {
+                return Value::Error;
+            }
+            Value::Array {
+                left: *left,
+                right: *right,
+                elements: vec![item; left.abs_diff(*right) as usize + 1],
+            }
+        }
+        _ => convert(cx, value, ty, node),
+    }
+}
+
+/// A pattern with other than `count` values for a parameter of `count`
+/// elements, or bits: an error at the pattern.
+fn arity(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    packed: bool,
+    count: usize,
+    values: usize,
+) -> Value {
+    let of = if packed {
+        format!("a packed parameter of {count} bits")
+    } else {
+        format!("an array parameter of {count}")
+    };
+    cx.report(
+        node,
+        format!(
+            "an assignment pattern of {values} {} for {of}",
+            if packed { "values" } else { "elements" }
+        ),
+    );
+    Value::Error
+}
+
+/// The node the evaluator reads the value of an entry of an assignment
+/// pattern through: the last expression of the entry, after its key, with
+/// the `EXPR` wrapper a string literal stands in.
+fn value_node(item: &ast::PatternItem) -> Option<SyntaxNode> {
+    ast::exprs(item.syntax()).last()
 }
 
 /// An integral value as a string: its bytes, the zero bytes dropped wherever
@@ -842,23 +1240,10 @@ pub(crate) fn to_string(
             value => mismatch(cx, value, node, &format!("{what} given")),
         };
     };
-    if !bits.is_two_state() {
+    Value::string_from_bits(&bits).unwrap_or_else(|| {
         cx.report(node, format!("{what} given a value with x or z bits"));
-        return Value::Error;
-    }
-    let mut raw = bits.to_bits();
-    while raw.len() % 8 != 0 {
-        raw.insert(0, Bit::Zero);
-    }
-    let bytes = raw
-        .chunks(8)
-        .map(|byte| {
-            byte.iter()
-                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
-        })
-        .filter(|&byte| byte != 0)
-        .collect();
-    Value::Str(bytes)
+        Value::Error
+    })
 }
 
 /// The report of a value of another kind given to a parameter of the kind
@@ -884,7 +1269,7 @@ pub(crate) fn convert(
     node: &SyntaxNode,
 ) -> Value {
     match ty {
-        ResolvedType::Inferred => match value {
+        ResolvedType::Inferred { .. } => match value {
             Value::Array { .. } => {
                 cx.report(node, "an untyped parameter given an array".to_owned());
                 Value::Error
@@ -952,42 +1337,11 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match value {
-            Value::Real(_) => value,
-            Value::Int(_, _) | Value::Str(_) => {
-                let real = match &value {
-                    // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
-                    Value::Str(bytes) => Some(
-                        bytes
-                            .iter()
-                            .copied()
-                            .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
-                    ),
-                    _ => value.to_f64(),
-                };
-                match real {
-                    Some(real) => Value::Real(real),
-                    None => {
-                        cx.report(
-                            node,
-                            "a real parameter given a value with x or z bits".to_owned(),
-                        );
-                        Value::Error
-                    }
-                }
-            }
-            value => mismatch(cx, value, node, "a real parameter given"),
+        ResolvedType::Real => match eval::real_of(&value) {
+            Some(real) => Value::Real(real),
+            None => mismatch(cx, value, node, "a real parameter given"),
         },
     }
-}
-
-/// The bits of a string read as an integer: its bytes, the ones the width
-/// cannot hold dropped at the left, extended with zeros at the left when
-/// short (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
-fn string_bits(bytes: &[u8], width: u32) -> Vec4 {
-    let keep = (width as usize).div_ceil(8);
-    let start = bytes.len().saturating_sub(keep);
-    crate::typing::Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
 }
 
 pub(crate) fn to_integer(
@@ -999,29 +1353,15 @@ pub(crate) fn to_integer(
     node: &SyntaxNode,
 ) -> Value {
     match value {
-        // The value is extended as its own signedness says, then read with
-        // the type's (IEEE 1364-2005 §5.4, §5.5.1). A two-state type has no x
-        // or z: they become 0.
-        Value::Int(bits, value_sign) => {
-            let mut bits = bits.resized(width, value_sign);
-            if two_state && !bits.is_two_state() {
-                bits = Vec4::from_bits(
-                    &bits
-                        .to_bits()
-                        .into_iter()
-                        .map(|bit| match bit {
-                            Bit::One => Bit::One,
-                            _ => Bit::Zero,
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            Value::Int(bits, sign)
-        }
-        Value::Real(real) => {
-            Value::Int(Vec4::from_u128(width, eval::round_real(real) as u128), sign)
-        }
-        Value::Str(text) => Value::Int(string_bits(&text, width), sign),
+        Value::Int(bits, value_sign) => Value::Int(
+            crate::typing::value::convert_bits(&bits, width, value_sign, two_state),
+            sign,
+        ),
+        Value::Real(real) => Value::Int(Vec4::from_real(width, real, two_state), sign),
+        Value::Str(text) => Value::Int(
+            crate::typing::value::convert_string_bits(&text, width),
+            sign,
+        ),
         value => mismatch(cx, value, node, "an integer parameter given"),
     }
 }

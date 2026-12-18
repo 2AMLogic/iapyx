@@ -16,15 +16,15 @@ clock, and what waveform dumping adds. The results and their method are in
     cocotb_profile.py report <result.json>...              the tables of the document
 
 `run` reads the designs from corpus/manifest.toml through tools/corpus/corpus
-and runs each the way tools/corpus/cocotb_run.py does: built and tested by
-cocotb_tools.runner with the entry's recipe, never edited. Two subcommands
-run under the venv's Python, one simulator process each: `build` compiles the
-design once and `test` runs one sample with the profiler's variables set.
+and runs each the way tools/corpus/cocotb_run.py does: built through the one
+cocotb build call both take from tools/cocotb_build.py, tested by
+cocotb_tools.runner with the entry's recipe, never edited, and its totals
+read from results.xml through that module too. Two subcommands run under the
+venv's Python, one simulator process each: `build` compiles the design once
+and `test` runs one sample with the profiler's variables set.
 """
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -32,7 +32,6 @@ import statistics
 import subprocess
 import sys
 import time
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +45,12 @@ CLASSES = ("kernel_ns", "calls_in_ns", "callbacks_out_ns", "python_ns")
 SPLITS = (*CLASSES, "python_all_ns", "python_first_ns", "span_ns", "startup_ns", "teardown_ns", "calls_in", "callbacks_out", "into_python")
 EXIT_RUN = 1
 EXIT_USAGE = 2
+
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
 
 
 def note(message):
@@ -76,11 +81,13 @@ def cocotb_lib(python):
 
 def corpus_module():
     """tools/corpus/corpus as a module: the manifest, the fetch and the oracle paths."""
-    loader = importlib.machinery.SourceFileLoader("iapyx_corpus", str(CORPUS))
-    spec = importlib.util.spec_from_loader("iapyx_corpus", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("iapyx_corpus", CORPUS)
+
+
+def cocotb_build_module():
+    """tools/cocotb_build.py as a module: the cocotb build call, and the reading
+    of results.xml, that the profiler and tools/corpus/cocotb_run.py share."""
+    return load_module("cocotb_build", HERE.parent / "cocotb_build.py")
 
 
 # ------------------------------------------------------------------ samples
@@ -119,17 +126,6 @@ def classify(profile):
         "into_python": python["entries"],
         "clocks": profile["sim"]["rising_edges"] or None,
     }
-
-
-def counts(results):
-    try:
-        root = ElementTree.parse(results).getroot()
-    except (OSError, ElementTree.ParseError):
-        return {}
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    if suite is None:
-        return {}
-    return {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors")}
 
 
 def summary(entry):
@@ -179,22 +175,10 @@ def load_recipe(path):
 
 
 def build_design(runner, recipe, always):
-    build = Path.cwd()
-    build_args = list(recipe["build_args"])
-    if recipe["sim"] == "verilator" and "--timing" not in build_args:
-        build_args.append("--timing")
-    runner.build(
-        sources=[Path(s) for s in recipe["sources"]],
-        includes=[Path(i) for i in recipe["includes"]],
-        defines=recipe["defines"],
-        parameters=recipe["parameters"],
-        build_args=build_args,
-        hdl_toplevel=recipe["top"],
-        build_dir=build,
-        always=always,
-        waves=recipe["waves"],
-        log_file=build / "build.log",
-    )
+    """Build the recipe's design into the working directory, through the
+    build call tools/corpus/cocotb_run.py makes too. `always` is the
+    runner's rebuild policy: a sample reuses what `build` compiled."""
+    cocotb_build_module().build(runner, recipe, Path.cwd(), always=always, waves=recipe["waves"])
 
 
 def cmd_build(args):
@@ -238,7 +222,7 @@ def cmd_test(args):
         "process_start_ns": started,
         "process_end_ns": ended,
         "code": code,
-        **counts(results),
+        **cocotb_build_module().counts(results),
         "profile": read_json(profile_path) if profile_path.is_file() else None,
     }
     record["split"] = classify(record["profile"]) if record["profile"] else None

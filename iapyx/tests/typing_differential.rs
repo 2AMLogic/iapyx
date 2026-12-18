@@ -18,18 +18,33 @@
 //! missing simulator fail the test and requires the version `pins.toml`
 //! pins. The simulator versions are printed so a recorded run names them.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
-use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
+use common::read;
+use iapyx::typing::{
+    DataType, Diagnostics, ElementType, Evaluator, MapScope, Sign, Value, VectorType,
+};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 
+#[path = "../../tools/oracle/iverilog.rs"]
+mod oracle_iverilog;
+
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+#[path = "../../tools/oracle/verilator.rs"]
+mod oracle_verilator;
+
+use oracle_pin::have_reference;
+use oracle_scratch::Scratch;
 
 /// A deterministic generator so a failing run can be repeated.
 struct Rng(u64);
@@ -247,6 +262,31 @@ fn systemverilog_cases() -> Vec<Case> {
         "20'('hA5)",
         "8'(u40)",
         "12'(u40)",
+        // A size cast keeps the signedness of its operand (IEEE 1800-2017
+        // §6.24.1): narrowed and widened, of a signed vector, an integer, a
+        // byte and a longint; of an unsigned int, an enum, a `bit` vector, a
+        // bitwise expression with an unsigned operand and a part select; and
+        // as an operand of a comparison, a shift, a division, an equality, a
+        // concatenation, a second size cast and `$bits`.
+        "4'(s8)",
+        "12'(s8)",
+        "20'(s8)",
+        "4'(i)",
+        "4'(b8)",
+        "4'(lg)",
+        "4'(iu)",
+        "4'(e2)",
+        "4'(bit8)",
+        "4'(s8 | u8)",
+        "4'(s8[7:4])",
+        "4'(s8) < 0",
+        "12'(s8) < 0",
+        "4'(s8) >>> 1",
+        "4'(s8) / 2",
+        "4'(s8) == -4",
+        "{4'(s8), 4'(u4)}",
+        "4'(4'(s8))",
+        "$bits(4'(s8))",
         "signed'(8'h80)",
         "unsigned'(8'sh80)",
         "byte'(300)",
@@ -327,9 +367,39 @@ fn systemverilog_cases() -> Vec<Case> {
         "$onehot0(u4)",
         "$onehot0(8'h80)",
         "$isunknown(u8)",
+        "$countbits(u12, '1)",
+        "$countbits(u12, '0, 'x)",
+        "$countbits(u4, 'z, '1, 'x)",
         "$clog2(u12)",
         "$clog2(u40)",
         "$bits(u40)",
+        // A string literal of zero characters is the one NUL character:
+        // alone, in parentheses and in a concatenation (IEEE 1800-2017 §5.9).
+        "$bits(\"\")",
+        "$bits((\"\"))",
+        "$bits({\"\"})",
+        "$clog2(\"\")",
+        "(\"\")",
+        "$bits((\"A\"))",
+        // A select after a concatenation or after a replication reads the
+        // operands as one unsigned vector (IEEE 1800-2017 Annex A.8.1).
+        "{u8, u12}[9:2]",
+        "{2{u8}}[12:5]",
+        "{bit8, bit8}[16]",
+        "{2{bit8}}[16]",
+        "{2{{u8, u4}[3:0]}}",
+        "{u8, u4}[3:0]",
+        "{u8, u12}[9-:8]",
+        "{u12, u4}[11:4]",
+        "{s8, u12}[12+:4]",
+        "{ {u8, u12}[9:2], 1'b1 }",
+        "{ {2{u4}}[3:0], u8 }",
+        "{u8, u12}[9:2] + u8",
+        "{i, u8}[15:8]",
+        "{b8, u8}[15:8]",
+        "{lg, u8}[71:64]",
+        "$bits({u8, u12}[9:2])",
+        "$bits({2{u8}}[12:5])",
         // Cases the review of the first typing increment found wrong.
         "A8[15]",
         "B8[0:3]",
@@ -410,6 +480,252 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGM[1]",
         "AGN[1]",
         "AGO[1]",
+        // Elements of array constants that a keyed assignment pattern gives
+        // their values, and a constant function that initializes a local
+        // array with one.
+        "AGK[0]",
+        "AGK[1]",
+        "AGK[3]",
+        "AGQ[4]",
+        "AGQ[5]",
+        "AGQ[7]",
+        "AGR[7]",
+        "AGR[6]",
+        "AGR[5]",
+        "AGR[4]",
+        "AGJ[1]",
+        "AGJ[0]",
+        "AGJ[3]",
+        "AGW[0]",
+        "AGW[1]",
+        "AGW[3]",
+        "AGV[0]",
+        "AGV[1]",
+        "AGK[1] + AGR[5]",
+        "AGJ[1] * 10 + AGK[1]",
+        "AGF(0)",
+        "AGF(1)",
+        "AGF(2)",
+        "$size(AGK)",
+        "$left(AGQ)",
+        "$right(AGR)",
+        // Members of struct constants that a keyed assignment pattern gives
+        // their values, and a constant function that initializes a local
+        // struct with one.
+        "AGXS.a",
+        "AGXS.b",
+        "AGXS.c",
+        "AGXS.b + AGXS.c",
+        "AGXS.a * 100 + AGXS.b * 10 + AGXS.c",
+        "AGXD.a",
+        "AGXD.b",
+        "AGXD.c",
+        "AGXC.a",
+        "AGXC.b",
+        "AGXC.c",
+        "$bits(AGXS)",
+        "AGXK(0)",
+        "AGXK(1)",
+        // Elements and members of a packed array of packed structs, and the
+        // dimensions of the array.
+        "PSA[1]",
+        "PSA[0][3]",
+        "PSA[0][3].x",
+        "PSA[0][2].y",
+        "PSA[0][3:2]",
+        "PSA[1 +: 1]",
+        "PSA[0][2 +: 2]",
+        "PSA[0][3 -: 2]",
+        "$bits(PSA[0])",
+        "$left(PSA)",
+        "$right(PSA)",
+        "$size(PSA)",
+        "$left(PSA, 2)",
+        "$size(PSA, 2)",
+        "$size(PSA, 3)",
+        "$dimensions(PSA)",
+        "PSB[1]",
+        "PSB[1] < 0",
+        "PS_divide()",
+        "PSB < 0",
+        "$signed(PSB) < 0",
+        "signed'(PSB) < 0",
+        "unsigned'(PSB)",
+        "PSB[1:1] < 0",
+        "PSB[1 +: 1] < 0",
+        "PSB[1 -: 1] < 0",
+        "$size(PSB[1:1])",
+        "$left(PSA[0][3:2])",
+        "$right(PSA[0][3:2])",
+        "PSC[0][3]",
+        "PSC[0][2].y",
+        "$dimensions(PSC)",
+        "PSD[1]",
+        "PSD[1][3]",
+        "PSD[1][3].x",
+        "$size(PSD, 2)",
+        // Members of struct constants that a type-keyed assignment pattern
+        // gives their values, and a constant function that initializes a
+        // local struct with one.
+        "AGXT.a",
+        "AGXT.b",
+        "AGXT.c",
+        "AGXT.a * 100 + AGXT.b * 10 + AGXT.c",
+        "AGXU.a",
+        "AGXU.b",
+        "AGXU.c",
+        "AGXV.a",
+        "AGXV.b",
+        "AGXV.c",
+        "AGXT_LAST.a",
+        "AGXT_REAL.d == 1.5",
+        "AG_DEFAULT.nib == 4'd9",
+        "AG_TYPED.nib == 4'd9",
+        "AG_TYPED.tag",
+        "AGXTK(3)",
+        "AGXTK(0)",
+        // Elements of arrays that a replication in a positional pattern
+        // gives their values, alone, beside other values, in a nested
+        // pattern and in a local of a constant function.
+        "AGRPA[0]",
+        "AGRPA[1]",
+        "AGRPA[3]",
+        "AGRPA[1] + AGRPA[2]",
+        "$size(AGRPA)",
+        "AGRPB[0]",
+        "AGRPB[4]",
+        "AGRPB[2] + AGRPB[3]",
+        "AGRPC[0]",
+        "AGRPC[5]",
+        "AGRPC[4] * 10 + AGRPC[2]",
+        "AGRPD[7]",
+        "AGRPD[3]",
+        "AGRPD[4] + AGRPD[1]",
+        "$size(AGRPD)",
+        "AGRPE[0]",
+        "AGRPE[1]",
+        "AGRPF[1].a",
+        "AGRPF[0].c",
+        "AGRPF[1].b",
+        "AGRPG[1][1]",
+        "AGRPG[0][0] + AGRPG[1][0]",
+        "AGRPH[0]",
+        "AGRPH[1]",
+        "AGRPI[1]",
+        "AGRPI[3]",
+        "AGRJ2[1][1]",
+        "AGRJ2[0][1]",
+        "AGRJ3[1][0]",
+        "AGRK()",
+        "AGRL()",
+        "AGRM()",
+        // Elements of packed arrays of an enum, a named vector, a signed
+        // vector, an integer atom type and a packed union, and the bounds
+        // and dimensions of the arrays.
+        "QAEV[1]",
+        "QAEV[0]",
+        "$left(QAEV)",
+        "$size(QAEV)",
+        "$dimensions(QAEV)",
+        "$left(QAEV, 2)",
+        "$size(QAEV, 2)",
+        "$bits(QAEV)",
+        "QAEV[1:0]",
+        "$left(QAEV[1:0])",
+        "$size(QAEV[1:0])",
+        "$dimensions(QAEV[1:0])",
+        "$bits(QAEV[1:0])",
+        "QATV[3]",
+        "QATV[2]",
+        "QATV[1]",
+        "QATV[0]",
+        "QATV[2:1]",
+        "$left(QATV)",
+        "$size(QATV)",
+        "$dimensions(QATV)",
+        "$left(QATV, 2)",
+        "$size(QATV, 2)",
+        "QASE[1]",
+        "QASE[0]",
+        "QASE[1] < 0",
+        "QASE < 0",
+        "QASE[1] >>> 1",
+        "$left(QASE)",
+        "$size(QASE)",
+        "$dimensions(QASE)",
+        "$size(QASE, 2)",
+        "$left(QASE[1:0])",
+        "$size(QASE[1:0])",
+        "$dimensions(QASE[1:0])",
+        "QASE[1:0] < 0",
+        "QAUV[1]",
+        "QAUV[0]",
+        "$left(QAUV)",
+        "$size(QAUV)",
+        "$left(QAUV, 2)",
+        "$size(QAUV, 2)",
+        "$bits(QAUV)",
+        "QATI[1]",
+        "QATI[0]",
+        "$left(QATI)",
+        "$size(QATI)",
+        "$dimensions(QATI)",
+        "$size(QATI, 2)",
+        // Elements and members that a nested assignment pattern gives their
+        // values, and constant functions that initialize a local with one
+        // (IEEE 1800-2017 §10.9.2).
+        "AGN2[0][1]",
+        "AGN2[1][0]",
+        "AGN2[1][1] + AGN2[0][0]",
+        "AGN3[0].a",
+        "AGN3[0].c",
+        "AGN3[1].b",
+        "AGN3[1].c",
+        "AGN4[0][0]",
+        "AGN4[0][1]",
+        "AGN4[1][0]",
+        "AGN4[1][1]",
+        "AGN5.a",
+        "AGN5.b[0]",
+        "AGN5.b[1]",
+        "AGN6.b[1]",
+        "AGN7.b[0]",
+        "AGN7.b[1]",
+        "AGN8.s.c",
+        "AGN8.x",
+        "AGN9.x",
+        "AGN9.s.a",
+        "AGN9.s.c",
+        "AGNB[0][0]",
+        "AGNB[0][1]",
+        "AGNC[3][5]",
+        "AGNC[4][6]",
+        "AGNF(0)",
+        "AGNF(1)",
+        "AGNG()",
+        "AGNH()",
+        "AGNK(1)",
+        "AGWE(1, 5)",
+        "AGWE(0, 50)",
+        "AGWC()",
+        "AGWL()",
+        "AGW2(1, 0)",
+        "AGW2(0, 1)",
+        "AGWT()",
+        "AGWB(300)",
+        "AGMS(5)",
+        "AGMS(300)",
+        "AGMC()",
+        "AGME(1, 9)",
+        "AGME(0, 300)",
+        "AGMN()",
+        "AGMG()",
+        "AGMW()",
+        "AGMV()",
+        "$size(AGN2, 2)",
+        "$left(AGNC, 2)",
+        "$right(AGNC, 1)",
+        "$bits(AGN8)",
     ];
     texts
         .iter()
@@ -423,10 +739,17 @@ fn systemverilog_cases() -> Vec<Case> {
 
 /// Cases checked against Verilator alone. Icarus Verilog 13.0 rejects
 /// `inside`, streaming concatenations, `<->`, `const'` and array queries
-/// on type keywords. In constant expressions it also rejects members of
-/// struct parameters and explicit dimensions on array variable queries.
-/// It aborts on the enum cast, and refuses a parameter of an unpacked array
-/// or struct type, so every case that reads one is Verilator's alone.
+/// on type keywords, and every select written after a closing brace, which
+/// IEEE 1800 Annex A.8.1 takes. In constant expressions it also rejects
+/// members of struct parameters and explicit dimensions on array variable
+/// queries. It
+/// refuses a parameter of an unpacked array or struct type, it misreads a
+/// parameter of a packed array of packed structs (`P[1]` prints `0001` for
+/// `16'hA55A`), and on a member of an element of one it aborts; it aborts on
+/// the enum cast. It also misreads a parameter of a packed array of an enum,
+/// a named vector, a signed vector or a packed union (the flat bounds and
+/// zero values), and aborts on one of an `int` element. Every case that
+/// reads one of those is Verilator's alone.
 fn verilator_only(case: &Case) -> bool {
     case.text.contains("inside")
         || case.text.contains("{<<")
@@ -439,7 +762,22 @@ fn verilator_only(case: &Case) -> bool {
         || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
+        || case.text.contains("}[")
+        || reads_struct_array(case)
+        || reads_element_array(case)
         || reads_aggregate(case)
+}
+
+/// Whether a case reads a constant of [`STRUCT_ARRAYS`]: their names start
+/// with `PS`, which no other leaf of a case does.
+fn reads_struct_array(case: &Case) -> bool {
+    case.text.contains("PS")
+}
+
+/// Whether a case reads a constant of [`ELEMENT_ARRAYS`]: their names start
+/// with `QA`, which no other leaf of a case does.
+fn reads_element_array(case: &Case) -> bool {
+    case.text.contains("QA")
 }
 
 /// Whether a case reads a constant of [`AGGREGATES`]: its names all start
@@ -448,12 +786,13 @@ fn reads_aggregate(case: &Case) -> bool {
     case.text.contains("AG")
 }
 
-/// Constants of unpacked array and struct types, written with positional
-/// assignment patterns (IEEE 1800-2017 §10.9), and constant functions that
-/// read an element of one. Icarus Verilog 13.0 refuses the declarations
-/// (`sorry: unpacked array parameters are not supported yet`), so they are
-/// written into a module only when a case that Verilator alone checks
-/// reads them.
+/// Constants of unpacked array and struct types, written with positional,
+/// keyed and nested assignment patterns (IEEE 1800-2017 §10.9), and constant
+/// functions that read an element of one, initialize a local aggregate with
+/// a pattern, or assign an element of an array or a member of a struct.
+/// Icarus Verilog 13.0 refuses the declarations (`sorry:
+/// unpacked array parameters are not supported yet`), so they are written
+/// into a module only when a case that Verilator alone checks reads them.
 const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
     localparam int AGA[2] = '{1, 2}; localparam logic [3:0] AGB[3:0] = '{4, 3, 2, 1}; \
     localparam byte AGC[2] = '{300, -1}; localparam int unsigned AGU[2] = '{-1, 8'hFF}; \
@@ -462,11 +801,81 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam int AGL[2] = '{3, 9}; \
     localparam int AGN[2] = 1'b1 ? AGL : AGA; \
     localparam int AGO[2] = 1'b0 ? AGL : AGA; \
+    localparam int AGK[4] = '{int'(1): 21, default: 7}; \
+    localparam int AGQ[4:7] = '{5: 50, default: 7}; localparam int AGR[7:4] = '{5: 50, default: 7}; \
+    localparam byte AGJ[4] = '{1: 300, default: -1}; \
+    localparam int AGW[4] = '{3: 30, 0: 10, default: 7}; localparam int AGV[2] = '{default: 5}; \
     function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
     localparam agg_t AGS = '{5, 6, 7}; \
+    localparam agg_t AGXS = '{c: 8'h12, a: 5, default: 7}; \
+    localparam agg_t AGXD = '{default: 300}; localparam agg_t AGXC = '{a: 300, default: -1}; \
+    function automatic int AGXK(input int i); agg_t L = '{b: i + 9, c: i, default: 4}; \
+    return L.a * 100 + L.b * 10 + L.c; endfunction \
+    typedef struct { realtime d; } agg_real_t; localparam agg_real_t AGXT_REAL = '{real: 1.5, default: 0.0}; \
+    localparam agg_t AGXT_LAST = '{int: 1, int: 2, default: 0}; \
+    localparam agg_t AGXT = '{int: 5, byte: 6, default: 7}; \
+    typedef logic signed agg_sbit_t; typedef agg_sbit_t [3:0] agg_nibble_t; \
+    typedef struct { agg_nibble_t nib; int tag; } agg_row_t; \
+    localparam agg_row_t AG_DEFAULT = '{default: 9}; \
+    localparam agg_row_t AG_TYPED = '{int: 7, default: 9}; \
+    localparam agg_t AGXU = '{int: 1, a: 5, default: 0}; localparam agg_t AGXV = '{default: 0, int: 5, byte: 2}; \
+    function automatic int AGXTK(input int i); agg_t L = '{int: i, byte: i + 1, default: i + 2}; \
+    return L.a * 100 + L.b * 10 + L.c; endfunction \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
-    function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction";
+    function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction \
+    localparam int AG_INDEX = 1; \
+    function automatic int AGF(input int i); int L[3] = '{AG_INDEX: i + 5, default: 1}; return L[i]; endfunction \
+    localparam int AGN2[2][2] = '{'{1, 2}, '{3, 4}}; \
+    localparam agg_t AGN3[2] = '{'{1, 2, 8'hAA}, '{3, 4, 8'hBB}}; \
+    localparam int AGN4[2][2] = '{1: '{3, 4}, 0: '{1, 2}, default: '{9, 8}}; \
+    typedef struct { int a; int b[2]; } agg_q_t; localparam agg_q_t AGN5 = '{1, '{2, 3}}; \
+    localparam agg_q_t AGN6 = '{b: '{2, 3}, a: 1}; localparam agg_q_t AGN7 = '{a: 1, b: '{0: 2, default: 3}}; \
+    typedef struct { agg_t s; int x; } agg_p_t; localparam agg_p_t AGN8 = '{x: 1, default: '{2, 3, 8'h44}}; \
+    localparam agg_p_t AGN9 = '{int: 7, default: '{6, 7, 8'h88}}; \
+    localparam byte AGNB[2][2] = '{'{300, -1}, '{2, 3}}; \
+    localparam int AGNC[3:4][5:6] = '{'{1, 2}, '{3, 4}}; \
+    function automatic int AGNF(input int i); int L[2][2] = '{'{1, 2}, '{3, 4}}; return L[i][i]; endfunction \
+    function automatic int AGNG(); agg_q_t L = '{1, '{2, 3}}; return L.a * 10 + L.b[1]; endfunction \
+    function automatic int AGNH(); int L[2][2]; L = '{'{1, 2}, '{3, 4}}; return L[1][0]; endfunction \
+    function automatic int AGNK(input int i); agg_p_t L = '{x: 9, default: '{i, i + 1, i + 2}}; \
+    return L.s.a * 100 + L.s.b * 10 + L.x; endfunction \
+    function automatic int AGWE(input int i, v); int L[3] = '{7, 8, 9}; L[i] = v; return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWC(); int L[3] = '{7, 8, 9}; L[1] += 3; L[2]++; return L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWL(); int L[4] = '{1, 2, 3, 4}; int s = 0; \
+    for (int i = 0; i < 4; i++) begin L[i] = L[i] * i; s += L[i]; end return s; endfunction \
+    function automatic int AGW2(input int i, j); int L[2][2] = '{'{1, 2}, '{3, 4}}; L[i][j] = 9; \
+    return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+    function automatic int AGWT(); int L[3] = '{7, 8, 9}; int M[3] = '{1, 1, 1}; M[0] = 4; L = M; \
+    return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWB(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+    function automatic int AGMS(input int v); agg_t s = '{1, 2, 3}; s.a = v; s.b = 300; s.c = 8'hA7; \
+    return s.a * 10000 + s.b * 100 + s.c; endfunction \
+    function automatic int AGMC(); agg_t s = '{7, 8, 9}; s.a += 3; s.b++; return s.a * 100 + s.b; endfunction \
+    function automatic int AGME(input int i, v); agg_t a[2] = '{'{1, 2, 3}, '{4, 5, 6}}; a[i].a = v; \
+    return a[0].a * 1000 + a[1].a * 100 + a[1].c * 10 + a[0].c; endfunction \
+    function automatic int AGMN(); agg_p_t L = '{x: 9, default: '{6, 7, 8'h88}}; L.s.a = 1; L.x = 2; \
+    return L.s.a * 1000 + L.s.b * 100 + L.s.c * 10 + L.x; endfunction \
+    function automatic int AGMG(); agg_p_t L = '{x: 1, default: '{2, 3, 8'h44}}; agg_t s = '{7, 8, 9}; L.s = s; \
+    return L.s.a * 1000 + L.s.b * 100 + L.s.c * 10 + L.x; endfunction \
+    function automatic int AGMW(); agg_t s = '{1, 2, 3}; agg_t t = '{9, 9, 9}; s = t; s.a = 5; \
+    return s.a * 100 + s.b * 10 + s.c; endfunction \
+    function automatic int AGMV(); agg_t s = '{1, 2, 3}; s.a = 5; s = '{9, 8, 7}; \
+    return s.a * 100 + s.b * 10 + s.c; endfunction \
+    typedef struct { int a; byte b; int c; byte d; } agg_four_t; \
+    localparam int AGRPA[4] = '{2{1, 2}}; localparam int AGRPB[5] = '{1, 2{3, 4}}; \
+    localparam int AGRPC[6] = '{2{1, 2}, 3, 4}; localparam int AGRPD[8] = '{2{1, 2}, 2{3, 4}}; \
+    localparam byte AGRPE[4] = '{2{300, -1}}; localparam agg_t AGRPF[2] = '{2{'{5, 6, 8'hAA}}}; \
+    localparam int AGRPG[2][2] = '{2{'{7, 8}}}; localparam int AGRPH[2] = '{1'b1 ? 2 : 0{9}}; \
+    localparam logic [3:0] AGRPI[4] = '{2{9, '1}}; \
+    localparam int AGRJ2[2][2] = '{0: '{2{3}}, default: '{2{4}}}; \
+    localparam int AGRJ3[2][2] = '{default: '{2{5}}}; \
+    function automatic int AGRK(); int L[4] = '{2{1, 2}}; \
+    return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+    function automatic int AGRL(); agg_four_t S = '{2{5, 6}}; \
+    return S.a * 1000 + S.b * 100 + S.c * 10 + S.d; endfunction \
+    function automatic int AGRM(); int L[2][2] = '{2{'{3, 4}}}; \
+    return L[0][0] * 1000 + L[0][1] * 100 + L[1][0] * 10 + L[1][1]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
@@ -485,14 +894,50 @@ const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3
 /// into a module only when a case that Verilator alone checks names it.
 const MULTIDIMENSIONAL: &str = " localparam logic [1:0][3:0] M2 = 8'hA5;";
 
+/// Packed arrays of packed structs: directly, through a typedef of the
+/// array's row, and as the element of an unpacked array; and one of a signed
+/// struct. Icarus Verilog 13.0 does not read their parameters, so they are
+/// written into a module only when a case that Verilator alone checks names
+/// them.
+const STRUCT_ARRAYS: &str = "typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+    typedef cell_t [1:0][3:2] grid_t; localparam grid_t PSA = 32'h12345678; \
+    typedef cell_t [3:2] srow_t; typedef srow_t [1:0] snest_t; localparam snest_t PSC = 32'h12345678; \
+    localparam srow_t PSD [2] = '{8'hA5, 8'h5A}; \
+    typedef struct packed signed { logic [3:0] x; } scell_t; typedef scell_t [1:0] srow2_t; \
+    localparam srow2_t PSB = 8'h80; \
+    function automatic logic [7:0] PS_divide(); srow2_t t = 8'hA5; t[1] /= 2.0; return t; endfunction";
+
+/// Packed arrays whose element is an enum, a named vector, a signed vector,
+/// an integer atom type or a packed union. Icarus Verilog 13.0 misreads their
+/// parameters, so they are written into a module only when a case that
+/// Verilator alone checks names them. An indexed slice and `$dimensions(QAUV)`
+/// are not cases: there the references part ways with this crate, as
+/// `docs/typing-coverage.md` records.
+const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } qa_enum_t; \
+    typedef qa_enum_t [1:0] qa_enum_pair_t; localparam qa_enum_pair_t QAEV = 4'b1001; \
+    typedef logic [7:0] qa_byte_t; typedef qa_byte_t [3:0] qa_word_t; localparam qa_word_t QATV = 32'h12345678; \
+    typedef logic signed [3:0] qa_snib_t; typedef qa_snib_t [1:0] qa_signed_t; localparam qa_signed_t QASE = 8'hA5; \
+    typedef union packed { logic [3:0] u; } qa_union_t; typedef qa_union_t [1:0] qa_union_pair_t; \
+    localparam qa_union_pair_t QAUV = 8'hA5; \
+    typedef int qa_int_t; typedef qa_int_t [1:0] qa_int_pair_t; localparam qa_int_pair_t QATI = 64'h123456789;";
+
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
+    source.push('\n');
     if cases.iter().any(|case| case.text.contains("M2")) {
         source.push_str(MULTIDIMENSIONAL);
+    }
+    if cases.iter().any(reads_struct_array) {
+        source.push_str(STRUCT_ARRAYS);
+        source.push('\n');
+    }
+    if cases.iter().any(reads_element_array) {
+        source.push_str(ELEMENT_ARRAYS);
+        source.push('\n');
     }
     if cases.iter().any(reads_aggregate) {
         source.push_str(AGGREGATES);
@@ -717,57 +1162,6 @@ fn compare(
     (mismatches, checked)
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = env::temp_dir().join(format!(
-            "iapyx-typing-differential-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch directory");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
-        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
-/// `true` when the reference simulator `name` is on `PATH`; otherwise the
-/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, and the one found must report the pinned version.
-fn have_reference(name: &str, needs: &str) -> bool {
-    match find_tool(name) {
-        Some(_) => {
-            oracle_pin::require_pin(name);
-            true
-        }
-        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
-            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
-        }
-        None => {
-            eprintln!("SKIP: {name} is not on PATH; {needs}");
-            false
-        }
-    }
-}
-
 fn version(binary: &str, arg: &str) -> String {
     Command::new(binary)
         .arg(arg)
@@ -785,66 +1179,18 @@ fn version(binary: &str, arg: &str) -> String {
 }
 
 fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
-    let file = dir.0.join(format!("{name}.v"));
-    fs::write(&file, source).unwrap();
-    let out = Command::new("iverilog")
-        .args(["-g2012", "-o"])
-        .arg(dir.0.join(format!("{name}.vvp")))
-        .arg(&file)
-        .output()
-        .expect("run iverilog");
-    assert!(
-        out.status.success(),
-        "iverilog failed:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        source.lines().take(400).collect::<Vec<_>>().join("\n")
-    );
-    let out = Command::new("vvp")
-        .arg("-n")
-        .arg(dir.0.join(format!("{name}.vvp")))
-        .output()
-        .expect("run vvp");
-    assert!(
-        out.status.success(),
-        "vvp failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_iverilog::run(dir.path(), name, source, 400)
 }
 
 fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
-    let file = dir.0.join(format!("{name}.sv"));
-    fs::write(&file, source).unwrap();
-    let exe = format!("{name}_sim");
-    let out = Command::new("verilator")
-        .args([
-            "--binary",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--Mdir",
-        ])
-        .arg(dir.0.join(format!("{name}_obj")))
-        .arg("-o")
-        .arg(&exe)
-        .arg(&file)
-        .current_dir(&dir.0)
-        .output()
-        .expect("run verilator");
-    assert!(
-        out.status.success(),
-        "verilator failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = Command::new(dir.0.join(format!("{name}_obj")).join(exe))
-        .output()
-        .expect("run verilator model");
-    assert!(
-        out.status.success(),
-        "verilator model failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_verilator::run(
+        dir.path(),
+        name,
+        "sv",
+        source,
+        &dir.path().join(format!("{name}_obj")),
+        Path::new(&format!("{name}_sim")),
+    )
 }
 
 /// Whether the case has a real value, which the bits both references print
@@ -892,6 +1238,1927 @@ const SV: Fixture = Fixture {
                 function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
 };
 
+/// Constant functions that assign elements of a local array, in the
+/// notation of IEEE 1800 that both references read where a constant is
+/// needed (IEEE 1364-2005 §10.3.5; IEEE 1800-2017 §13.4). The arrays are
+/// filled element by element, because Icarus Verilog 13.0 does not evaluate
+/// an assignment pattern there, and the element of the two-dimensional array
+/// is written through a literal index, because a variable one makes it
+/// abort. The forms that Verilator alone reads are in [`AGGREGATES`].
+const ELEMENT_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef enum { RED, BLUE } color_t;",
+    functions: "function automatic int ew_put(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; return L[i]; endfunction \
+                function automatic int ew_whole(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; \
+                return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+                function automatic int ew_sum(); int L[4]; int s = 0; L[0] = 1; L[1] = 2; L[2] = 3; L[3] = 4; L[2] = 30; \
+                for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+                function automatic int ew_squares(); int L[4]; int s = 0; \
+                for (int i = 0; i < 4; i++) L[i] = i * i; for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+                function automatic int ew_two_d(); int L[2][2]; L[0][0] = 1; L[0][1] = 2; L[1][0] = 3; L[1][1] = 4; L[1][0] = 9; \
+                return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+                function automatic int ew_ranged(input int i); int L[5:7]; L[5] = 1; L[6] = 2; L[7] = 3; L[i] = 9; \
+                return L[5] * 100 + L[6] * 10 + L[7]; endfunction \
+                function automatic int ew_descending(input int i); int M[3:1]; M[3] = 1; M[2] = 2; M[1] = 3; M[i] = 9; \
+                return M[3] * 100 + M[2] * 10 + M[1]; endfunction \
+                function automatic int ew_narrow(input int v); byte unsigned L[2]; L[0] = 1; L[1] = 2; L[1] = v; return L[1]; endfunction \
+                function automatic int ew_logic(input logic [3:0] v); logic [3:0] L[2]; L[0] = 4'h3; L[1] = 4'h5; L[1] = v; \
+                return {L[0], L[1]}; endfunction \
+                function automatic int ew_twice(); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[1] = 5; L[1] = 6; return L[1]; endfunction \
+                function automatic int ew_enum(); color_t L[1]; L[0] = BLUE; return L[0]; endfunction \
+                function automatic int ew_outside(); int L[3]; L[0] = 1; L[1] = 2; L[2] = 3; L[7] = 5; \
+                return L[0] * 100 + L[1] * 10 + L[2]; endfunction",
+};
+
+/// The calls of the constant functions of [`ELEMENT_WRITES`].
+fn element_write_cases() -> Vec<Case> {
+    [
+        "ew_put(1, 5)",
+        "ew_put(0, 50)",
+        "ew_whole(1, 5)",
+        "ew_whole(0, 50)",
+        "ew_whole(2, 300)",
+        "ew_sum()",
+        "ew_squares()",
+        "ew_two_d()",
+        "ew_ranged(6)",
+        "ew_ranged(5)",
+        "ew_descending(2)",
+        "ew_descending(1)",
+        "ew_narrow(300)",
+        "ew_narrow(513)",
+        "ew_logic(8'hFA)",
+        "ew_twice()",
+        "ew_enum()",
+        "ew_outside()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// Constant functions that assign a member of a packed struct, in the
+/// notation both references read where a constant is needed (IEEE 1800-2017
+/// §7.2.1, §13.4). Icarus Verilog 13.0 reads no unpacked struct, nor a
+/// member of a packed struct that is an element of an unpacked array, and
+/// aborts on a member of an element a variable index names; Verilator 5.054
+/// reports `Select LHS isn't simple variable` for the element of an unpacked
+/// array too. The unpacked forms Verilator alone reads are in
+/// [`AGGREGATES`].
+const MEMBER_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] x; logic [3:0] y; } mw_pair_t; \
+                   typedef mw_pair_t [1:0] mw_two_t; \
+                   typedef struct packed { mw_pair_t p; logic [7:0] n; } mw_outer_t;",
+    functions: "function automatic int mw_members(); mw_pair_t p = 8'h12; p.x = 4'hA; p.y = 4'hB; return p; endfunction \
+                function automatic int mw_bit(); mw_pair_t p = 8'h12; p.x = 4'hA; p.y[1] = 1'b1; return p; endfunction \
+                function automatic int mw_part(); mw_pair_t p = 8'h12; p.y[3:2] = 2'b11; return p; endfunction \
+                function automatic int mw_compound(); mw_pair_t p = 8'h12; p.x++; p.x += 2; return p; endfunction \
+                function automatic int mw_element(); mw_two_t q = 16'h1234; q[1].x = 4'hF; return q; endfunction \
+                function automatic int mw_elements(); mw_two_t q = 16'h1234; q[1].x = 4'hF; q[0].y = 4'hE; return q; endfunction \
+                function automatic int mw_element_compound(); mw_two_t q = 16'h1234; q[1].x += 2; q[0].y++; return q; endfunction \
+                function automatic int mw_element_whole(); mw_two_t q = 16'h1234; q[1].x = 4'hF; q[1] = 8'hAB; return q; endfunction \
+                function automatic int mw_whole_between(); mw_pair_t p = 8'h12; p.x = 4'hA; p = 8'h00; p.y = 4'hB; return p; endfunction \
+                function automatic int mw_whole_after(); mw_pair_t p = 8'h12; p.x = 4'hA; p = 8'h34; return p; endfunction \
+                function automatic int mw_narrow(); mw_pair_t p = 8'h12; p.y = -1; return p; endfunction \
+                function automatic int mw_nested(); mw_outer_t o = 16'h1234; o.p.x = 4'hA; o.n = 8'hFF; return o; endfunction \
+                function automatic int mw_nested_bit(); mw_outer_t o = 16'h1234; o.p.y[1] = 1'b1; return o; endfunction \
+                function automatic int mw_nested_whole(); mw_outer_t o = 16'h1234; o.p = 8'hAB; o.p.y++; return o; endfunction",
+};
+
+/// The calls of the constant functions of [`MEMBER_WRITES`].
+fn member_write_cases() -> Vec<Case> {
+    [
+        "mw_members()",
+        "mw_bit()",
+        "mw_part()",
+        "mw_compound()",
+        "mw_element()",
+        "mw_elements()",
+        "mw_element_compound()",
+        "mw_element_whole()",
+        "mw_whole_between()",
+        "mw_whole_after()",
+        "mw_narrow()",
+        "mw_nested()",
+        "mw_nested_bit()",
+        "mw_nested_whole()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// Constant functions with a `foreach` over a one-dimensional fixed-size
+/// array, in the notation both references read where a constant is needed
+/// (IEEE 1800-2017 §12.7.5, §13.4). The arrays are filled element by
+/// element, because Icarus Verilog 13.0 does not evaluate an assignment
+/// pattern there. Icarus Verilog 13.0 aborts on an element of a
+/// multidimensional array that a variable index names, so those forms are
+/// in [`FOREACH_DIMENSIONS`].
+const FOREACH_LOOPS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef enum logic [1:0] { fa, fb } fe_t;",
+    functions: "function automatic int fe_read(); int L[4]; int s = 0; L[0] = 1; L[1] = 2; L[2] = 3; L[3] = 4; \
+                foreach (L[i]) s += L[i]; return s; endfunction \
+                function automatic int fe_fill(); int L[4]; int s = 0; foreach (L[i]) begin L[i] = i * i; s += L[i]; end \
+                return s; endfunction \
+                function automatic int fe_descending(); int L[5:1]; int s = 0; \
+                foreach (L[i]) begin L[i] = i * 10; s = s * 100 + i; end return s; endfunction \
+                function automatic int fe_ascending(); int L[1:5]; foreach (L[i]) L[i] = i * 10; \
+                return L[1] * 1000 + L[5]; endfunction \
+                function automatic int fe_ranged(); int L[5:7]; int s = 0; foreach (L[i]) begin L[i] = i; s = s * 10 + i; end \
+                return s * 10 + L[6]; endfunction \
+                function automatic int fe_negative(); int L[-2:1]; int s = 0; \
+                foreach (L[i]) begin L[i] = -i; s = s * 10 + (i + 3); end return s; endfunction \
+                function automatic int fe_narrow(); byte L[3]; int s = 0; \
+                foreach (L[i]) begin L[i] = i * 100; s = s * 1000 + L[i]; end return s; endfunction \
+                function automatic int fe_twice(); int L[3]; int n = 0; foreach (L[i]) L[i] = i + 1; \
+                foreach (L[i]) n = n * 10 + L[i]; return n; endfunction \
+                function automatic int fe_break(); int L[6]; int s = 0; \
+                foreach (L[i]) begin if (i == 2) continue; if (i == 4) break; L[i] = i; s += i; end return s * 10 + L[3]; endfunction \
+                function automatic int fe_return(); int L[6]; foreach (L[i]) begin L[i] = i; if (i == 3) return L[i] * 10; end \
+                return -1; endfunction \
+                function automatic int fe_shadow(); byte L[3]; int i = 100; int s = 0; \
+                foreach (L[i]) begin L[i] = i + 1; s += i; end return s * 100 + i + L[2]; endfunction \
+                function automatic int fe_modified(); int L[6]; int n = 0; \
+                foreach (L[i]) begin L[i] = i; n = n * 10 + i; i = i + 2; end return n; endfunction \
+                function automatic int fe_packed(); logic [3:0][7:0] v; int s; v = 32'h12345678; s = 0; \
+                foreach (v[i]) s += v[i]; return s; endfunction \
+                function automatic int fe_vector(); logic [3:0] v; int n; n = 0; foreach (v[i]) n = n * 10 + i; return n; endfunction \
+                function automatic int fe_int(); int v; int n; n = 0; foreach (v[i]) n += i; return n; endfunction \
+                function automatic int fe_byte(); byte v; int n; n = 0; foreach (v[i]) n++; return n; endfunction \
+                function automatic int fe_longint(); longint v; int n; n = 0; foreach (v[i]) n++; return n; endfunction \
+                function automatic int fe_enum(); fe_t e; int n; n = 0; foreach (e[i]) n = n * 10 + i; return n; endfunction",
+};
+
+/// The calls of the constant functions of [`FOREACH_LOOPS`].
+fn foreach_loop_cases() -> Vec<Case> {
+    [
+        "fe_read()",
+        "fe_fill()",
+        "fe_descending()",
+        "fe_ascending()",
+        "fe_ranged()",
+        "fe_negative()",
+        "fe_narrow()",
+        "fe_twice()",
+        "fe_break()",
+        "fe_return()",
+        "fe_shadow()",
+        "fe_modified()",
+        "fe_packed()",
+        "fe_vector()",
+        "fe_int()",
+        "fe_byte()",
+        "fe_longint()",
+        "fe_enum()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// Constant functions with a `foreach` over an array of several dimensions,
+/// with an empty loop variable, over an argument, over a constant of the
+/// scope and over an element a path names (IEEE 1800-2017 §12.7.5, §13.4).
+/// Icarus Verilog 13.0 aborts on an element of a multidimensional array
+/// that a variable index names, and refuses an unpacked array parameter, so
+/// only Verilator 5.054 reads these.
+const FOREACH_DIMENSIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam int FC[0:3] = '{3, 5, 7, 9}; localparam int FD[0:1][0:2] = '{'{1, 2, 3}, '{4, 5, 6}}; \
+                   localparam int FA[3] = '{1, 2, 3};",
+    functions: "function automatic int fd_two(); int L[0:1][0:2]; int s = 0; \
+                foreach (L[i, j]) begin L[i][j] = i * 3 + j; s = s * 10 + L[i][j]; end return s; endfunction \
+                function automatic int fd_two_descending(); int L[1:0][2:1]; int n = 0; \
+                foreach (L[i, j]) n = n * 10 + (i * 10 + j); return n; endfunction \
+                function automatic int fd_three(); int L[0:1][1:2][3:3]; int s = 0; \
+                foreach (L[i, j, k]) begin L[i][j][k] = i * 10 + j + k; s = s * 10 + L[i][j][k]; end return s; endfunction \
+                function automatic int fd_skip(); int L[0:1][0:2]; int s = 0; foreach (L[i, j]) L[i][j] = i * 3 + j; \
+                foreach (L[, j]) s = s * 10 + L[1][j]; return s; endfunction \
+                function automatic int fd_skip_middle(); int L[0:1][0:2][0:1]; int s = 0; \
+                foreach (L[i, j, k]) L[i][j][k] = i * 100 + j * 10 + k; \
+                foreach (L[i, , k]) s = s * 10 + L[i][1][k] / 10; return s; endfunction \
+                function automatic int fd_skip_ends(); int L[0:1][0:2][0:1]; int s = 0; \
+                foreach (L[, j, k]) s = s * 10 + (j * 10 + k); return s; endfunction \
+                function automatic int fd_one_of_two(); int L[0:1][0:2]; int s = 0; foreach (L[i]) s = s * 10 + i + 7; return s; endfunction \
+                function automatic int fd_nested(); int L[0:2][0:2]; int s = 0; \
+                foreach (L[i]) begin foreach (L[j]) L[i][j] = i * j; end foreach (L[i, j]) s += L[i][j]; return s; endfunction \
+                function automatic int fd_break(); int L[2][2]; int n = 0; \
+                foreach (L[i]) begin foreach (L[j]) begin if (j == 1) break; n++; end end return n; endfunction \
+                function automatic int fd_continue(); int L[2][2]; int n = 0; \
+                foreach (L[i, j]) begin if (j == 0) continue; n++; end return n; endfunction \
+                function automatic int fd_outer(); int s = 0; foreach (FC[i]) s += FC[i]; return s; endfunction \
+                function automatic int fd_outer_two(); int s = 0; foreach (FD[i, j]) s = s * 10 + FD[i][j]; return s; endfunction \
+                function automatic int fd_argument(input int a[3]); int s = 0; foreach (a[i]) s = s * 10 + a[i]; return s; endfunction \
+                function automatic int fd_element(); int L[0:1][0:2]; int s = 0; L[1][0] = 5; L[1][1] = 6; L[1][2] = 7; \
+                foreach (L[1][j]) s = s * 10 + L[1][j]; return s; endfunction \
+                function automatic int fd_element_bits(); int L[2]; int n = 0; foreach (L[i, j]) n++; return n; endfunction \
+                function automatic int fd_element_rows(); logic [3:0] L[2]; int n = 0; \
+                foreach (L[i, j]) n = n * 10 + i * 10 + j; return n; endfunction",
+};
+
+/// The calls of the constant functions of [`FOREACH_DIMENSIONS`].
+fn foreach_dimension_cases() -> Vec<Case> {
+    [
+        "fd_two()",
+        "fd_two_descending()",
+        "fd_three()",
+        "fd_skip()",
+        "fd_skip_middle()",
+        "fd_skip_ends()",
+        "fd_one_of_two()",
+        "fd_nested()",
+        "fd_break()",
+        "fd_continue()",
+        "fd_outer()",
+        "fd_outer_two()",
+        "fd_argument(FA)",
+        "fd_element()",
+        "fd_element_bits()",
+        "fd_element_rows()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// Constant functions with a size cast of an argument, in the notation both
+/// references read where a constant is needed (IEEE 1800-2017 §6.24.1,
+/// §13.4). A size cast keeps the signedness of its argument. Verilator
+/// 5.054 and this crate read it so wherever the function uses it; Icarus
+/// Verilog 13.0 does too when the function returns the cast or assigns it
+/// to a variable, and reads it as unsigned when the function compares,
+/// divides or shifts it. So only Verilator checks these calls, and
+/// `docs/typing-coverage.md` records the disagreement.
+const SIZE_CAST_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam signed [7:0] sc_signed = -8'sd100; localparam [7:0] sc_unsigned = 8'hFD;",
+    functions: "function automatic integer sc_value(input signed [7:0] v); return 4'(v); endfunction \
+                function automatic integer sc_negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_wide(input signed [7:0] v); return 12'(v); endfunction \
+                function automatic integer sc_wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
+                function automatic integer sc_half(input signed [7:0] v); return 4'(v) / 2; endfunction \
+                function automatic integer sc_shift(input signed [7:0] v); return 4'(v) >>> 1; endfunction \
+                function automatic integer sc_assigned(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
+                function automatic integer sc_compared(input signed [7:0] v); reg r; r = (4'(v) < 0); return r; endfunction \
+                function automatic integer sc_plain(input logic [7:0] v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_plain_value(input logic [7:0] v); return 4'(v); endfunction",
+};
+
+/// The calls of the constant functions of [`SIZE_CAST_FUNCTIONS`].
+fn size_cast_function_cases() -> Vec<Case> {
+    [
+        "sc_value(sc_signed)",
+        "sc_assigned(sc_signed)",
+        "sc_wide(sc_signed)",
+        "sc_negative(sc_signed)",
+        "sc_wide_negative(sc_signed)",
+        "sc_half(sc_signed)",
+        "sc_shift(sc_signed)",
+        "sc_compared(sc_signed)",
+        "sc_value(8'h9C)",
+        "sc_plain_value(sc_unsigned)",
+        "sc_plain(sc_unsigned)",
+        "sc_plain(8'h9C)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+#[test]
+fn array_element_assignments_match_both_references() {
+    let needs_both = "the run compares constant functions that assign an element of an array with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "elements");
+    let cases = element_write_cases();
+    let source = module(&ELEMENT_WRITES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "elements", &source)),
+        ("verilator", run_verilator(&dir, "elements", &source)),
+    ] {
+        let (found, count) = compare(name, &ELEMENT_WRITES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions that assign an array element, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn struct_member_assignments_match_both_references() {
+    let needs_both = "the run compares constant functions that assign a member of a packed struct with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "members");
+    let cases = member_write_cases();
+    let source = module(&MEMBER_WRITES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "members", &source)),
+        ("verilator", run_verilator(&dir, "members", &source)),
+    ] {
+        let (found, count) = compare(name, &MEMBER_WRITES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions that assign a struct member, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn foreach_loops_match_both_references() {
+    let needs_both = "the run compares constant functions with a `foreach` over a one-dimensional array with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "foreach");
+    let cases = foreach_loop_cases();
+    let source = module(&FOREACH_LOOPS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "foreach", &source)),
+        ("verilator", run_verilator(&dir, "foreach", &source)),
+    ] {
+        let (found, count) = compare(name, &FOREACH_LOOPS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a `foreach`, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn foreach_loops_of_several_dimensions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares constant functions with a `foreach` over an array of several dimensions with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "foreachdimensions");
+    let cases = foreach_dimension_cases();
+    let source = module(&FOREACH_DIMENSIONS, &cases);
+    let output = run_verilator(&dir, "foreachdimensions", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &FOREACH_DIMENSIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a `foreach` over an array of several dimensions, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn type_reference_declarations_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse type references",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "bit signed [2:6] sample; logic signed [7:0] offset; int i; typedef type(sample) sample_t; \
+            localparam sample_t P = '1; localparam type(sample + offset) S = 250; \
+            typedef struct packed { logic [4:1] tag; byte v; } rec_t; rec_t data[3:5]; \
+            var type(data) other; var type(data[i].tag) tag_copy; \
+            localparam type T = type(logic signed [6:2]); T t;",
+        functions: "",
+    };
+    let cases: Vec<_> = [
+        "P",
+        "S",
+        "$bits(P)",
+        "$left(P)",
+        "$right(P)",
+        "$left(other)",
+        "$right(other)",
+        "$bits(tag_copy)",
+        "$left(tag_copy)",
+        "$right(tag_copy)",
+        "$left(t)",
+        "$right(t)",
+        "type(sample)'(63)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, &text)| Case {
+        id,
+        text: text.to_owned(),
+    })
+    .collect();
+    let dir = Scratch::new("iapyx-typing-differential", "type-reference");
+    let source = module(&fixture, &cases);
+    let output = run_verilator(&dir, "type_reference", &source);
+    let (mismatches, count) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The declarations the comparison of two type references stands on (IEEE
+/// 1800-2017 §6.23): one `bit`, `1` when the two types match as a type key
+/// of an assignment pattern matches (§6.22.1). Icarus Verilog 13.0 does not
+/// parse it, so Verilator 5.054 alone is compared.
+const TYPE_COMPARISONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "bit signed [2:6] sample; logic signed [7:0] offset; int i; int unsigned iu; \
+        integer n; time tm; bit [31:0] b32; logic [7:0] l8; logic [3:0][7:0] pk; \
+        real r; string s; \
+        typedef struct { int a; byte b; } tc_t; typedef struct { int a; byte b; } tc2_t; typedef tc_t tc3_t; \
+        tc_t x; tc2_t y; tc3_t z; \
+        typedef enum { tc0, tc1 } tce_t; typedef enum { tc2, tc3 } tcf_t; tce_t e; tcf_t f; \
+        typedef logic [7:0] tcb_t; tcb_t v; \
+        int a[2]; int a02[0:1]; int a20[1:0]; int a3[3]; byte b2[2]; int d[]; int e2[]; int q[$]; \
+        int as[string]; int ax[*];",
+    functions: "function automatic int tc_fn(); int k; logic [7:0] m; int r = 0; \
+        if (type(k) == type(int)) r += 1; \
+        if (type(m) != type(int)) r += 10; \
+        if (type(i) == type(integer)) r += 100; \
+        return r; endfunction \
+        function automatic struct packed { bit b; } fs(); return '0; endfunction \
+        function automatic struct packed { bit b; } gs(); return '0; endfunction \
+        function automatic union packed { bit b; } fu(); return '0; endfunction \
+        function automatic enum { E } fe(); return E; endfunction",
+};
+
+#[test]
+fn type_reference_comparisons_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse a comparison of type references",
+    ) {
+        return;
+    }
+    let cases: Vec<_> = [
+        "type(i) == type(int)",
+        "type(i) == type(bit signed [31:0])",
+        "type(i) == type(logic signed [31:0])",
+        "type(i) != type(logic signed [31:0])",
+        "type(i) == type(n)",
+        "type(iu) == type(bit [31:0])",
+        "type(iu) == type(i)",
+        "type(b32) == type(iu)",
+        "type(tm) == type(bit unsigned [63:0])",
+        "type(n) == type(logic [31:0])",
+        "type(sample) == type(offset)",
+        "type(sample) == type(bit signed [2:6])",
+        "type(sample) == type(bit signed [6:2])",
+        "type(offset) == type(logic signed [7:0])",
+        "type(l8) == type(logic [7:0])",
+        "type(l8) == type(bit unsigned [7:0])",
+        "type(pk) == type(logic [3:0][7:0])",
+        "type(pk) == type(logic [31:0])",
+        "type(i[3:0]) == type(bit [3:0])",
+        "type(i[3:0]) == type(logic [3:0])",
+        "type(i + iu) == type(bit unsigned [31:0])",
+        "type(i + iu) == type(int unsigned)",
+        "type(i == 0) == type(bit)",
+        "type(i == 0) == type(logic)",
+        "type(r) == type(realtime)",
+        "type(s) == type(string)",
+        "type(x) == type(z)",
+        "type(x) == type(tc_t)",
+        "type(x) == type(y)",
+        "type(e) == type(tce_t)",
+        "type(e) == type(f)",
+        "type(v) == type(logic [7:0])",
+        "type(v) == type(tcb_t)",
+        "type(a) == type(a02)",
+        "type(a) == type(a20)",
+        "type(a) == type(a3)",
+        "type(a) == type(b2)",
+        "type(d) == type(e2)",
+        "type(a) == type(d)",
+        "type(q) == type(e2)",
+        "type(as) == type(as)",
+        "type(ax) == type(as)",
+        "type(logic signed [6:2]) == type(logic signed [6:2])",
+        "type(logic signed [6:2]) == type(logic [5:0])",
+        "(type(i) == type(n)) ? 5 : 6",
+        "(type(i) == type(int)) ? 5 : 6",
+        "(type(i) == type(n)) + 3",
+        "$bits(type(i) == type(int))",
+        "type(type(i) == type(int)) == type(bit)",
+        "type(type(i) == type(int)) == type(logic)",
+        "type(fs()) == type(fs())",
+        "type(fu()) == type(fu())",
+        "type(fe()) == type(fe())",
+        "type(fs()) == type(gs())",
+        "tc_fn()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, &text)| Case {
+        id,
+        text: text.to_owned(),
+    })
+    .collect();
+    let dir = Scratch::new("iapyx-typing-differential", "type-comparisons");
+    let source = module(&TYPE_COMPARISONS, &cases);
+    let output = run_verilator(&dir, "type_comparisons", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &TYPE_COMPARISONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of type references, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The cases of the texts, numbered in order.
+fn cases_of(texts: &[&str]) -> Vec<Case> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(id, &text)| Case {
+            id,
+            text: text.to_owned(),
+        })
+        .collect()
+}
+
+/// The assignment patterns for a packed value that both references read
+/// (IEEE 1800-2017 §10.9): a positional pattern for a packed struct, one
+/// value per member, and for a vector, one value per bit. Icarus Verilog
+/// 13.0 reads neither a replication nor a keyed pattern, and no member of
+/// a struct parameter in a constant expression.
+const PACKED_POSITIONAL: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] a; logic [3:0] b; } pp_t; \
+        localparam pp_t P = '{4'h1, 4'h2}; localparam pp_t Q = '{4'hF, 4'h0}; \
+        typedef struct packed { bit [7:0] hi; byte lo; } pq_t; localparam pq_t T = '{8'hAB, -1}; \
+        typedef struct packed signed { logic [3:0] a; logic [3:0] b; } pr_t; localparam pr_t R = '{4'hF, 4'hE}; \
+        localparam logic [3:0] V = '{1'b1, 1'b0, 1'b1, 1'b1}; localparam logic [0:3] U = '{1'b1, 1'b0, 1'b1, 1'b1}; \
+        typedef struct packed { pp_t inner; logic [3:0] q; } pn_t; localparam pn_t N = '{'{4'h3, 4'h4}, 4'h5};",
+    functions: "",
+};
+
+#[test]
+fn packed_positional_patterns_match_both_references() {
+    let needs_both = "the run compares positional assignment patterns for packed structs and vectors with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&["P", "Q", "T", "R", "R < 0", "V", "V[3]", "V[2]", "N"]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-positional");
+    let source = module(&PACKED_POSITIONAL, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "packed_positional", &source)),
+        (
+            "verilator",
+            run_verilator(&dir, "packed_positional", &source),
+        ),
+    ] {
+        let (found, count) = compare(name, &PACKED_POSITIONAL, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of positional patterns for packed values, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// A positional pattern for a vector of an ascending range gives the first
+/// value to the left bound, as to the first element of an unpacked array
+/// (IEEE 1800-2017 §10.9, §7.4.1). Icarus Verilog 13.0 reads it so;
+/// Verilator 5.054 gives the first value to the right bound, so its
+/// `1101` for `'{1'b1, 1'b0, 1'b1, 1'b1}` is not compared.
+#[test]
+fn ascending_vector_patterns_match_icarus_verilog() {
+    if !have_reference(
+        "iverilog",
+        "Verilator 5.054 places the values of a pattern for an ascending range from its right bound",
+    ) {
+        return;
+    }
+    let cases = cases_of(&["U", "U[0]", "U[1]", "U[3]"]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-ascending");
+    let source = module(&PACKED_POSITIONAL, &cases);
+    let output = run_iverilog(&dir, "packed_ascending", &source);
+    let (mismatches, count) = compare(
+        "iverilog",
+        &PACKED_POSITIONAL,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of patterns for a vector of an ascending range, {} mismatches",
+        mismatches.len()
+    );
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The assignment patterns for a packed value that Verilator 5.054 alone
+/// reads (IEEE 1800-2017 §10.9): a replication, a name key, a `default` and
+/// an index key, a packed array, an integer atom type, and a pattern for a
+/// packed member or element inside a pattern for an unpacked aggregate or
+/// in a local of a constant function. Icarus Verilog 13.0 parses no keyed
+/// pattern and no replication, and refuses an unpacked array parameter.
+const PACKED_KEYED: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] a; logic [3:0] b; } pk_t; \
+        localparam pk_t A = '{b: 4'h2, a: 4'h1}; localparam pk_t B = '{default: 4'h7}; \
+        localparam pk_t C = '{a: 4'h3, default: 4'h1}; localparam pk_t D = '{2{4'h6}}; \
+        localparam logic [3:0] V = '{3: 1'b1, default: 1'b0}; localparam logic [3:0] X = '{default: 1'b1}; \
+        localparam bit [7:0] Y = '{2: 1'b1, 5: 1'b1, default: 1'b0}; localparam logic [7:0] Z = '{2{1'b1, 1'b0, 1'b0, 1'b1}}; \
+        localparam int I = '{32{1'b1}}; localparam byte Z8 = '{8{1'b0}}; localparam shortint S = '{16{1'b1}}; \
+        localparam longint L = '{64{1'b0}}; localparam integer G = '{32{1'b0}}; localparam time T = '{64{1'b1}}; \
+        localparam logic [1:0][3:0] M = '{4'h1, 4'h2}; localparam int J = '{0: 1'b1, default: 1'b0}; \
+        localparam int unsigned K = '{8{1'b1, 1'b0, 1'b1, 1'b0}}; \
+        typedef struct packed { pk_t inner; logic [3:0] q; } pn_t; localparam pn_t N = '{'{4'h1, 4'h2}, 4'h3}; \
+        localparam pk_t R[2] = '{'{4'h3, 4'h4}, '{4'h5, 4'h6}}; \
+        typedef struct { pk_t p; int q; } po_t; localparam po_t O = '{'{4'h9, 4'hA}, 7}; \
+        localparam logic [3:0] VV[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}}; \
+        localparam pk_t RS[2] = '{2{'{4'h1, 4'h2}}}; localparam pk_t RD[4] = '{2{8'h11, 8'h22}}; \
+        localparam pk_t E[2] = '{default: '{4'h7, 4'h8}}; \
+        typedef struct packed { logic [3:0] x; logic [3:0] y; } pc_t; \
+        localparam pc_t RC[1:0] = '{'{4'h1, 4'h2}, '{4'h3, 4'h4}}; \
+        typedef enum logic [1:0] { PE0, PE1 } pe_t; \
+        typedef struct packed { pe_t c; logic [3:0] v; } pe_u_t; localparam pe_u_t F = '{PE1, 4'hA};",
+    functions: "function automatic int pk_fn(); pk_t L = '{4'h5, 4'h6}; return L; endfunction \
+        function automatic int pk_rep(); int K = '{32{1'b1}}; return K; endfunction \
+        function automatic int pk_whole(); pk_t L; L = '{4'hB, 4'hC}; return L; endfunction",
+};
+
+#[test]
+fn keyed_and_replicated_patterns_of_packed_values_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 parses no keyed pattern and no replication",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "A",
+        "B",
+        "C",
+        "D",
+        "V",
+        "X",
+        "Y",
+        "Z",
+        "I",
+        "Z8",
+        "S",
+        "L",
+        "G",
+        "T",
+        "M",
+        "J",
+        "K",
+        "N",
+        "N.inner.a",
+        "R[0]",
+        "R[1]",
+        "R[1].a",
+        "O.p",
+        "O.p.b",
+        "O.q",
+        "RS[0]",
+        "RS[1]",
+        "RD[0]",
+        "RD[3]",
+        "E[1]",
+        "RC[0]",
+        "RC[1].x",
+        "F",
+        "F.c",
+        "VV[0]",
+        "VV[1]",
+        "pk_fn()",
+        "pk_rep()",
+        "pk_whole()",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-keyed");
+    let source = module(&PACKED_KEYED, &cases);
+    let output = run_verilator(&dir, "packed_keyed", &source);
+    let (mismatches, count) = compare("verilator", &PACKED_KEYED, &cases, &source, &output, true);
+    eprintln!(
+        "{count} comparisons of keyed and replicated patterns for packed values, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn size_casts_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares constant functions with a size cast of an argument with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "sizecasts");
+    let cases = size_cast_function_cases();
+    let source = module(&SIZE_CAST_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "sizecasts", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &SIZE_CAST_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a size cast, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// A size cast of a real operand, alone, compared and divided, in a
+/// parameter initializer and in a constant function. IEEE 1800-2017 §6.24.1
+/// casts an integral expression, and a real is none: Icarus Verilog 13.0
+/// refuses the cast, `Cast base expression must be a vector type.`, and
+/// Verilator 5.054 rounds the real to the nearest integer (IEEE 1364-2005
+/// §4.8.2) and reads that integer signed. So only Verilator checks these
+/// expressions, and `docs/typing-coverage.md` records the disagreement.
+const SIZE_CASTS_OF_REALS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam real sr_negative = -0.5; localparam real sr_positive = 3.7;",
+    functions: "function automatic integer sc_real_value(input real v); return 4'(v); endfunction \
+                function automatic integer sc_real_negative(input real v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_real_half(input real v); return 4'(v) / 2; endfunction",
+};
+
+/// The size casts of a real of [`SIZE_CASTS_OF_REALS`].
+fn size_cast_of_real_cases() -> Vec<Case> {
+    [
+        "4'(sr_negative)",
+        "4'(sr_negative) < 0",
+        "4'(sr_negative) / 2",
+        "12'(sr_negative) < 0",
+        "12'(sr_negative) / 2",
+        "4'(sr_positive)",
+        "4'(sr_positive) < 0",
+        "4'(sr_positive) / 2",
+        "4'(-0.5) < 0",
+        "4'(0.5) / 2",
+        "sc_real_value(sr_negative)",
+        "sc_real_negative(sr_negative)",
+        "sc_real_half(sr_negative)",
+        "sc_real_value(sr_positive)",
+        "sc_real_negative(sr_positive)",
+        "sc_real_half(sr_positive)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+#[test]
+fn size_casts_of_a_real_operand_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares a size cast of a real operand with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "sizecasts-reals");
+    let cases = size_cast_of_real_cases();
+    let source = module(&SIZE_CASTS_OF_REALS, &cases);
+    let output = run_verilator(&dir, "sizecastsreals", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &SIZE_CASTS_OF_REALS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of a size cast of a real operand, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// The methods of a string and of an enum value in constant expressions
+/// (IEEE 1800-2017 §6.16.3 to §6.16.12, §6.19.4). Icarus Verilog 13.0 reads
+/// `len` alone of them, so the rest is compared with Verilator 5.054 alone.
+/// Verilator 5.054 does not read `first`, `last`, `next` and `prev` in a
+/// parameter initializer, so they are read in constant functions here.
+const STRING_METHODS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ms = \"Hello, World\"; localparam string mt = \"hello, world\"; \
+        localparam string mp = \"Hello\"; localparam string me = \"\"; localparam string mn = \"  -12ab\"; \
+        localparam string mh = \"0x1A\"; localparam string mo = \"17\"; localparam string mb = \"101\"; \
+        localparam string mrr = \"-2.5e1\"; \
+        localparam string mu = ms.toupper(); localparam string ml = ms.tolower(); localparam string mx = ms.substr(7, 11); \
+        localparam int mul = mu.len(); localparam int mll = ml.len(); localparam int mxl = mx.len(); localparam int mug = mu.getc(1); \
+        localparam int mi = int'(mrr.atoreal()); \
+        typedef enum { ma, mbb, mc, md } m_e_t; localparam m_e_t mv = mbb;",
+    functions: "function automatic m_e_t m_next(input m_e_t v); return v.next; endfunction \
+        function automatic m_e_t m_next2(input m_e_t v); return v.next(2); endfunction \
+        function automatic m_e_t m_prev(input m_e_t v); return v.prev; endfunction \
+        function automatic m_e_t m_first(input m_e_t v); return v.first; endfunction \
+        function automatic m_e_t m_last(input m_e_t v); return v.last; endfunction \
+        function automatic int m_num(input m_e_t v); return v.num; endfunction \
+        function automatic int m_is_b(input m_e_t v); return v.name == \"mbb\"; endfunction \
+        function automatic int m_len(input string s); return s.len(); endfunction",
+};
+
+/// `len` of strings that are not empty, which both references read. Icarus
+/// Verilog 13.0 gives an empty string literal four NUL characters, against
+/// IEEE 1364-2005 §2.6.1, and aborts on a sum of two `len` calls assigned
+/// to a sized `localparam`, so neither is a case.
+const STRING_LENGTHS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ls = \"Hello, World\"; localparam string lt = \"ab\"; \
+        localparam string lu = \"A\"; localparam string lv = \"The quick brown fox\";",
+    functions: "",
+};
+
+/// The calls of the methods of [`STRING_METHODS`].
+fn string_method_cases() -> Vec<Case> {
+    [
+        "ms.len()",
+        "m_len(ms)",
+        "mul",
+        "mll",
+        "mxl",
+        "mug",
+        "ms.getc(0)",
+        "ms.getc(11)",
+        "ms.getc(12)",
+        "ms.getc(-1)",
+        "me.getc(0)",
+        "ms.compare(mp)",
+        "ms.compare(mt)",
+        "mt.compare(ms)",
+        "ms.icompare(mt)",
+        "ms.icompare(mp)",
+        "ms.compare(me)",
+        "me.compare(ms)",
+        "me.atoi()",
+        "ms.len",
+        "mo.atooct()",
+        "mb.atobin()",
+        "mi",
+        "mv.num",
+        "m_num(mv)",
+        "m_next(mv)",
+        "m_next2(mv)",
+        "m_prev(mv)",
+        "m_first(mv)",
+        "m_last(mv)",
+        "m_next(m_last(mv))",
+        "m_is_b(mv)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// The calls of `len` of [`STRING_LENGTHS`].
+fn string_length_cases() -> Vec<Case> {
+    ["ls.len()", "lt.len()", "lu.len()", "lv.len()"]
+        .iter()
+        .enumerate()
+        .map(|(id, text)| Case {
+            id,
+            text: text.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn string_lengths_match_both_references() {
+    let needs_both = "the run compares `len` of a string with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringlengths");
+    let cases = string_length_cases();
+    let source = module(&STRING_LENGTHS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringlengths", &source)),
+        ("verilator", run_verilator(&dir, "stringlengths", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_LENGTHS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of `len` of a string, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn string_and_enum_methods_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads `len` alone of the methods of a string, and no method of an enum",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringmethods");
+    let cases = string_method_cases();
+    let source = module(&STRING_METHODS, &cases);
+    let output = run_verilator(&dir, "stringmethods", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_METHODS, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the methods of strings and enums, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that call a method of a string that writes the string
+/// it is called on, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` or
+/// `realtoa`, in the notation the pinned Verilator reads where a constant
+/// is needed (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Each returns
+/// what its string holds: its length and its first character. Icarus
+/// Verilog 13.0 reads none of the six, so Verilator 5.054 alone is the
+/// reference. A receiver behind a select, an element of an array or a
+/// member of a struct, and a `realtoa` of more than six significant
+/// digits, where Verilator 5.054 parts ways with the standard, are in
+/// `tests/typing_sv.rs` alone.
+const STRING_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int sw_putc(); string s = \"abc\"; s.putc(1, \"X\"); return s.len() * 10 + (s == \"aXc\"); endfunction \
+                function automatic int sw_putc_end(); string s = \"abc\"; s.putc(3, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_past(); string s = \"abc\"; s.putc(9, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_negative(); string s = \"abc\"; s.putc(-1, \"d\"); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_nul(); string s = \"abc\"; s.putc(1, 0); return s.len() * 10 + (s == \"abc\"); endfunction \
+                function automatic int sw_putc_wrap(); string s = \"abc\"; s.putc(1, 321); return s.getc(1); endfunction \
+                function automatic int sw_putc_byte(); string s = \"abc\"; byte b = 67; s.putc(0, b); return s.getc(0); endfunction \
+                function automatic int sw_putc_real(); string s = \"abc\"; real r = 66.5; s.putc(0, r); return s.getc(0); endfunction \
+                function automatic int sw_putc_input(input string a, input int i); a.putc(i, \"G\"); return a.len() * 10 + (a == \"Gello\"); endfunction \
+                function automatic int sw_putc_arg(input string a); a.putc(1, \"Z\"); return a.len() * 10 + (a == \"hZllo\"); endfunction \
+                function automatic int sw_putc_twice(); string s = \"abc\"; s.putc(0, \"X\"); s.putc(2, \"Z\"); return (s == \"XbZ\") * 10 + s.len(); endfunction \
+                function automatic int sw_putc_empty(); string s; s.putc(0, \"X\"); return s.len() * 10 + (s == \"\"); endfunction \
+                function automatic int sw_putc_loop(); string s = \"    \"; int i; for (i = 0; i < 4; i++) s.putc(i, \"a\" + i); \
+                return (s == \"abcd\") * 10 + s.len(); endfunction \
+                function automatic int sw_void_itoa(); string s = \"keep\"; void'(s.itoa(7)); return s.len() * 10 + (s == \"7\"); endfunction \
+                function automatic int sw_itoa(); string s = \"keep\"; s.itoa(42); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_negative(); string s; s.itoa(-42); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_zero(); string s = \"keep\"; s.itoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_min(); string s; s.itoa(-2147483648); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_max(); string s; s.itoa(2147483647); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_long(); string s; longint n = 64'h1_0000_0005; s.itoa(n); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_real(); string s; s.itoa(2.5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_itoa_input(input int v); string s; s.itoa(v); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa(); string s; s.hextoa(255); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_zero(); string s = \"keep\"; s.hextoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_negative(); string s; s.hextoa(-1); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_hextoa_wide(); string s; s.hextoa(65535); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa(); string s; s.octtoa(8); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa_zero(); string s = \"keep\"; s.octtoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_octtoa_negative(); string s; s.octtoa(-8); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa(); string s; s.bintoa(5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa_zero(); string s = \"keep\"; s.bintoa(0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_bintoa_negative(); string s; s.bintoa(-2); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa(); string s; s.realtoa(3.5); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_neg(); string s; s.realtoa(-0.25); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_tenth(); string s; s.realtoa(0.1); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_zero(); string s = \"keep\"; s.realtoa(0.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_one(); string s = \"keep\"; s.realtoa(1.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_big(); string s; s.realtoa(1.0e10); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_small(); string s; s.realtoa(-1.5e-7); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_million(); string s; s.realtoa(1000000.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_lakh(); string s; s.realtoa(100000.0); return s.len() * 100 + s.getc(0); endfunction \
+                function automatic int sw_realtoa_real(input real r); string s; s.realtoa(r); return s.len() * 100 + s.getc(0); endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_WRITES`].
+fn string_write_cases() -> Vec<Case> {
+    [
+        "sw_putc()",
+        "sw_putc_end()",
+        "sw_putc_past()",
+        "sw_putc_negative()",
+        "sw_putc_nul()",
+        "sw_putc_wrap()",
+        "sw_putc_byte()",
+        "sw_putc_real()",
+        "sw_putc_input(\"hello\", 0)",
+        "sw_putc_input(\"hello\", 4)",
+        "sw_putc_input(\"hello\", 5)",
+        "sw_putc_arg(\"hello\")",
+        "sw_putc_twice()",
+        "sw_putc_empty()",
+        "sw_putc_loop()",
+        "sw_void_itoa()",
+        "sw_itoa()",
+        "sw_itoa_negative()",
+        "sw_itoa_zero()",
+        "sw_itoa_min()",
+        "sw_itoa_max()",
+        "sw_itoa_long()",
+        "sw_itoa_real()",
+        "sw_itoa_input(1000)",
+        "sw_itoa_input(-7)",
+        "sw_hextoa()",
+        "sw_hextoa_zero()",
+        "sw_hextoa_negative()",
+        "sw_hextoa_wide()",
+        "sw_octtoa()",
+        "sw_octtoa_zero()",
+        "sw_octtoa_negative()",
+        "sw_bintoa()",
+        "sw_bintoa_zero()",
+        "sw_bintoa_negative()",
+        "sw_realtoa()",
+        "sw_realtoa_neg()",
+        "sw_realtoa_tenth()",
+        "sw_realtoa_zero()",
+        "sw_realtoa_one()",
+        "sw_realtoa_big()",
+        "sw_realtoa_small()",
+        "sw_realtoa_million()",
+        "sw_realtoa_lakh()",
+        "sw_realtoa_real(0.5)",
+        "sw_realtoa_real(2.25)",
+        "sw_realtoa_real(-12.5)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// The methods of a string that write it give the string it is called on
+/// the text the standard gives (IEEE 1800-2017 §6.16.2, §6.16.11 to
+/// §6.16.15). Icarus Verilog 13.0 reads none of them, so the calls of
+/// [`STRING_WRITES`] are compared with Verilator 5.054 alone.
+#[test]
+fn string_methods_that_write_their_string_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads none of the methods of a string that write it",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringwrites");
+    let cases = string_write_cases();
+    let source = module(&STRING_WRITES, &cases);
+    let output = run_verilator(&dir, "stringwrites", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_WRITES, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the methods of a string that write it, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers that compare a concatenation with an operand of
+/// the string type (IEEE 1800-2017 §6.16, §11.4.12), written by both
+/// references: Icarus Verilog 13.0 reads the characters as a vector, and
+/// Verilator 5.054 as a string. A string that the concatenation gives is
+/// read in constant functions, where Icarus Verilog 13.0 stops on it.
+const STRING_CONCATENATIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string sl = \"The quick brown fox\";",
+    functions: "",
+};
+
+/// The comparisons of a concatenation with a string operand, and its cast
+/// to a named integral type: each comparison with two sides of as many
+/// characters, since Icarus Verilog 13.0 stops on an assertion where a
+/// comparison joins vectors of different widths.
+fn string_concatenation_cases() -> Vec<Case> {
+    cases_of(&[
+        "int'({sa, \"c\"})",
+        "({sa, \"c\"} == \"abc\")",
+        "({sa, \"c\"} != \"abc\")",
+        "({sa} == sa)",
+        "({sa, 8'h41} == \"abA\")",
+        "({\"A\", sa} == \"Aab\")",
+        "({\"a\", sa} != \"aab\")",
+        "({2{sa}} == \"abab\")",
+        "({3{sa}} == \"ababab\")",
+        "({sa, \"c\"} == {\"a\", \"bc\"})",
+        "({sa, \"c\"} != {\"a\", \"bc\"})",
+        "({sa, \"c\"} == {sa, \"c\"})",
+        "({\"x\", sa, \"y\"} == \"xaby\")",
+        "({sa, \"-\", sl} == \"ab-The quick brown fox\")",
+        "({sa, sl, sa} == \"abThe quick brown foxab\")",
+        "({sa, sl} == \"abThe quick brown fox\")",
+        "({2{sa, \"c\"}} == \"abcabc\")",
+        "({\"ab\", \"c\", sl} == {sa, \"c\", sl})",
+    ])
+}
+
+#[test]
+fn string_concatenations_match_both_references() {
+    let needs_both = "the run compares a concatenation with a string operand with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringconcat");
+    let cases = string_concatenation_cases();
+    let source = module(&STRING_CONCATENATIONS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringconcat", &source)),
+        ("verilator", run_verilator(&dir, "stringconcat", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_CONCATENATIONS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of a concatenation with a string operand, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that read a string a concatenation with an operand
+/// of the string type gives, of a local, of an argument, and of a local
+/// that grows by it in a loop (IEEE 1800-2017 §6.16, §11.4.12, §13.4). Each
+/// returns what its string holds: its length and its characters. A byte of
+/// an integral operand that is 0 gives no character, as an assignment of an
+/// integral value to a string drops it. Icarus
+/// Verilog 13.0 stops on an assertion where a constant function compares
+/// or assigns such a string, so Verilator 5.054 alone is the reference. A
+/// size cast of the string, which Verilator 5.054 does not read, is in
+/// `tests/typing_sv.rs` alone.
+const STRING_CONCATENATION_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string sl = \"The quick brown fox\"; \
+        localparam string se = \"\";",
+    functions: "function automatic int sf_joined(input string a, input string b); string t; t = {a, b}; \
+        return t.len() * 1000 + t.getc(0); endfunction \
+        function automatic int sf_last(input string a, input string b); string t; t = {a, b}; \
+        return t.getc(t.len() - 1); endfunction \
+        function automatic int sf_literal(input string a); string t; t = {a, \"c\"}; return t.len() * 100 + t.getc(1); endfunction \
+        function automatic int sf_first(input string a); string t; t = {\"x\", a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_byte(input string a); byte c = \"C\"; string t; t = {a, c, \"d\"}; \
+        return t.len() * 100 + t.getc(1); endfunction \
+        function automatic int sf_leading(input string a); string t; t = {32'h41, a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_nul(input string a); string t; t = {a, 8'h00}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_grow(input string a); string s; s = a; s = {s, s}; s = {s, s}; return s.len(); endfunction \
+        function automatic int sf_loop(input int n); string s; int i; for (i = 0; i < n; i++) s = {s, \"ab\"}; \
+        return s.len(); endfunction \
+        function automatic int sf_replicated(input string a); string t; t = {3{a}}; return t.len() * 100 + t.getc(2); endfunction \
+        function automatic int sf_whole(input string a); string t; t = {a, \"cd\"}; t = {t}; \
+        return t.len() * 10 + (t == \"abcd\"); endfunction \
+        function automatic int sf_argument(input string a); return {a, \"c\"} == \"abc\"; endfunction \
+        function automatic int sf_cast(input string a); return int'({a, \"c\"}); endfunction \
+        function automatic int sf_inner_nul(input string a); string t; t = {16'h6100, a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_assigned(); string t; t = 16'h6100; return t.len(); endfunction \
+        function automatic int sf_method(); string t; t = {sa.toupper(), \"x\"}; return (t == \"ABx\") * 10 + t.len(); endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_CONCATENATION_FUNCTIONS`].
+fn string_concatenation_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "sf_joined(sa, sl)",
+        "sf_joined(se, sl)",
+        "sf_joined(sa, se)",
+        "sf_last(sa, sl)",
+        "sf_last(sl, sa)",
+        "sf_literal(sa)",
+        "sf_literal(se)",
+        "sf_first(sa)",
+        "sf_first(se)",
+        "sf_byte(sa)",
+        "sf_leading(sa)",
+        "sf_nul(sa)",
+        "sf_grow(sa)",
+        "sf_grow(se)",
+        "sf_loop(5)",
+        "sf_loop(0)",
+        "sf_replicated(sa)",
+        "sf_replicated(se)",
+        "sf_whole(sa)",
+        "sf_argument(sa)",
+        "sf_argument(se)",
+        "sf_cast(sa)",
+        "sf_inner_nul(sa)",
+        "sf_assigned()",
+        "sf_method()",
+    ])
+}
+
+#[test]
+fn string_concatenations_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 stops on a concatenation with a string operand in a constant function",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringconcatfn");
+    let cases = string_concatenation_function_cases();
+    let source = module(&STRING_CONCATENATION_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringconcatfn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_CONCATENATION_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of a string a concatenation gives in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers that compare two strings with `<`, `<=`, `>` and
+/// `>=` (IEEE 1800-2017 §6.16, §11.4.4), written by both references. Icarus
+/// Verilog 13.0 compares the characters as vectors of one width. These
+/// cases are ones where that comparison agrees with lexicographic order,
+/// including some strings of different lengths.
+const STRING_RELATIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ra = \"ab\"; localparam string rb = \"B\"; \
+         localparam string rc = \"ho\"; localparam string re = \"\";",
+    functions: "",
+};
+
+/// The comparisons of strings of [`STRING_RELATIONS`] on which both
+/// references agree.
+fn string_relation_cases() -> Vec<Case> {
+    cases_of(&[
+        "ra <= \"ab\"",
+        "ra >= \"ab\"",
+        "ra < \"ab\"",
+        "ra > \"ab\"",
+        "ra < \"ho\"",
+        "ra <= \"ho\"",
+        "ra > \"ho\"",
+        "ra >= \"ho\"",
+        "\"ho\" > ra",
+        "\"ho\" <= ra",
+        "ra < rc",
+        "rc > ra",
+        "rc <= ra",
+        "rb < ra",
+        "rb <= ra",
+        "ra > rb",
+        "ra >= rb",
+        "re < ra",
+        "re <= ra",
+        "ra > re",
+        "ra >= re",
+        "re < rb",
+        "rb > re",
+        "ra == \"ab\"",
+        "ra != \"ho\"",
+        "{ra, \"c\"} < \"abd\"",
+        "{ra, \"c\"} >= \"abc\"",
+        "{ra, \"c\"} > \"abb\"",
+        "{ra, \"c\"} <= \"abc\"",
+    ])
+}
+
+#[test]
+fn string_relations_match_both_references() {
+    let needs_both = "the run compares a relation of two strings with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringrelations");
+    let cases = string_relation_cases();
+    let source = module(&STRING_RELATIONS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringrelations", &source)),
+        ("verilator", run_verilator(&dir, "stringrelations", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_RELATIONS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of a relation of two strings, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers that compare strings in the order IEEE 1800-2017
+/// §6.16 gives them (§11.4.4): a prefix is less, the empty string is less
+/// than any other, and a byte that is 0 gives no character. Numeric
+/// values are explicitly converted to strings before ordering (Table
+/// 6-9). Icarus Verilog 13.0 compares the characters as vectors of one
+/// width, which can differ from lexicographic order; Verilator 5.054
+/// alone is the reference.
+const STRING_ORDERS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations:
+        "localparam string oa = \"ab\"; localparam string ob = \"\"; localparam int on = 99;",
+    functions: "",
+};
+
+/// The comparisons of strings of [`STRING_ORDERS`].
+fn string_order_cases() -> Vec<Case> {
+    cases_of(&[
+        "oa < \"b\"",
+        "\"b\" > oa",
+        "oa < \"abc\"",
+        "\"abc\" <= oa",
+        "\"abc\" < oa",
+        "oa > \"abc\"",
+        "oa <= \"abc\"",
+        "oa > \"a\"",
+        "oa >= \"abd\"",
+        "oa < \"ab \"",
+        "\"ab \" > oa",
+        "ob < \"a\"",
+        "ob <= \"\"",
+        "ob >= \"\"",
+        "ob > \"a\"",
+        "oa <= \"ab\\0\"",
+        "oa < \"ab\\0\"",
+        "\"a\\0\" < oa",
+        "oa < \"b\\0\"",
+        "oa < string'(8'h63)",
+        "oa > string'(8'h63)",
+        "oa < string'(on)",
+        "oa < string'(16'h6200)",
+        "oa <= string'(32'h616200)",
+        "oa > string'(32'h616200)",
+        "ob < string'(8'h63)",
+        "ob <= string'(8'h00)",
+        "oa > string'(32'sd1)",
+        "oa < string'(65)",
+        "oa > string'(65)",
+        "type(oa < ob) == type(bit)",
+        "type(oa <= ob) == type(bit)",
+        "type(oa > ob) == type(bit)",
+        "type(oa >= ob) == type(bit)",
+        "type(oa < ob) == type(logic)",
+    ])
+}
+
+#[test]
+fn string_orders_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 compares the characters of a string as vectors, not in the order §6.16 gives",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringorders");
+    let cases = string_order_cases();
+    let source = module(&STRING_ORDERS, &cases);
+    let output = run_verilator(&dir, "stringorders", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_ORDERS, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the order of two strings, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that compare strings (IEEE 1800-2017 §6.16, §13.4):
+/// two arguments, a local and an argument, an element of an array of
+/// strings and a member of a struct, a loop that counts the strings less
+/// than one, and a branch that keeps the least of three. Icarus Verilog
+/// 13.0 declines the unpacked struct of the fixture, and where it reads a
+/// constant function it compares the characters as vectors, so Verilator
+/// 5.054 alone is the reference.
+const STRING_ORDER_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string se = \"\"; \
+         typedef struct { string name; int n; } so_item_t;",
+    functions: "function automatic int so_less(input string a, input string b); return a < b; endfunction \
+         function automatic int so_prefix(input string a); return a < \"abc\"; endfunction \
+         function automatic int so_local(input string a); string t = \"b\"; return t > a; endfunction \
+         function automatic int so_least(input string a, input string b, input string c); \
+         string m = a; if (b < m) m = b; if (m > c) m = c; return m.len(); endfunction \
+         function automatic int so_loop(); string names[3] = '{\"pear\", \"fig\", \"apple\"}; int i; int n = 0; \
+         for (i = 0; i < 3; i++) if (names[i] < \"grape\") n++; return n; endfunction \
+         function automatic int so_member(); so_item_t it; it.name = \"b\"; return it.name >= \"b\"; endfunction \
+         function automatic int so_element(); string names[2]; names[0] = \"ab\"; names[1] = \"abc\"; \
+         return names[0] < names[1]; endfunction \
+         function automatic int so_converted(input string a); return a < string'(8'h63); endfunction \
+         function automatic int so_order(input string a, input string b); \
+         return (a < b) * 100 + (a <= b) * 10 + (a > b); endfunction \
+         function automatic int so_grow(input string a); string s; s = a; s = {s, \"c\"}; \
+         return s >= \"abc\"; endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_ORDER_FUNCTIONS`].
+fn string_order_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "so_less(sa, \"b\")",
+        "so_less(\"b\", sa)",
+        "so_less(se, sa)",
+        "so_less(sa, sa)",
+        "so_less(sa, \"abc\")",
+        "so_prefix(sa)",
+        "so_prefix(se)",
+        "so_local(\"a\")",
+        "so_local(\"b\")",
+        "so_local(\"c\")",
+        "so_least(\"pear\", \"fig\", \"apple\")",
+        "so_least(\"b\", \"b\", \"b\")",
+        "so_least(se, \"a\", \"b\")",
+        "so_loop()",
+        "so_member()",
+        "so_element()",
+        "so_converted(sa)",
+        "so_order(sa, sa)",
+        "so_order(sa, \"abc\")",
+        "so_order(\"abc\", sa)",
+        "so_grow(sa)",
+        "so_grow(se)",
+    ])
+}
+
+#[test]
+fn string_orders_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not read the unpacked struct of the fixture, and compares the characters of a string as vectors in a constant function",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringorderfn");
+    let cases = string_order_function_cases();
+    let source = module(&STRING_ORDER_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringorderfn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_ORDER_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of the order of two strings in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// A byte of a string at or above 0x80, read through both spellings,
+/// `getc` (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
+/// replication (§6.16, Table 6-9). The standard gives `getc` as
+/// `function byte getc(int i)`, the index as returning a byte, and `byte`
+/// as signed (§6.11.1), so this crate reads `0xff` as -1, extended with
+/// ones where a wider type takes it (§6.11.2). Verilator 5.054 reads both
+/// spellings as unsigned, 255, so a call that gives such a byte is not
+/// compared for equality: what each prints for it is recorded. A byte below
+/// 0x80, an index outside the string, the byte cast to `byte` and a `getc`
+/// a constant function stores in a `byte` read the same in both, and are
+/// compared. Icarus Verilog 13.0 does not read the fixture: it refuses the
+/// integral initializer of a string parameter (`The expression '24'd6382335'
+/// cannot be implicitly cast to the target type.`), reads no method of a
+/// string but `len` (`Unknown or unsupport string method: getc`), and
+/// reads no select after a concatenation (a syntax error).
+const STRING_BYTES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string bs = \"ab\"; localparam string bh = 24'h6162ff;",
+    functions: "function automatic int sb_byte(input string s, input int i); byte c; c = s.getc(i); return c; endfunction",
+};
+
+/// The calls of [`STRING_BYTES`]: those Verilator 5.054 reads as this crate
+/// does, and those whose byte is at or above 0x80 as the call gives it,
+/// each with what Verilator 5.054 prints for it and what this crate prints:
+/// `$bits(R)`, `R < 0` and `R` of the call in the type it gives, then `C`
+/// and `S` as a 12-bit unsigned and a 20-bit signed target take it.
+/// Verilator extends the byte with zeros, this crate, as `byte` is signed,
+/// with its sign bit.
+fn string_byte_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) {
+    let mut id = 0;
+    let mut case = |text: &str| {
+        let case = Case {
+            id,
+            text: text.to_string(),
+        };
+        id += 1;
+        case
+    };
+    let unsigned = "8 0 11111111 12 000011111111 20 00000000000011111111";
+    let signed = "8 1 11111111 12 111111111111 20 11111111111111111111";
+    let wide_unsigned =
+        "32 0 00000000000000000000000011111111 12 000011111111 20 00000000000011111111";
+    let wide_signed =
+        "32 1 11111111111111111111111111111111 12 111111111111 20 11111111111111111111";
+    let alike = [
+        "bh.getc(0)",
+        "{bs, 8'hff}[1]",
+        "bh.getc(3)",
+        "{bs, 8'hff}[3]",
+        "byte'(bh.getc(2))",
+        "byte'({bs, 8'hff}[2])",
+        "sb_byte(bh, 2)",
+    ]
+    .into_iter()
+    .map(&mut case)
+    .collect();
+    let recorded = [
+        ("bh.getc(2)", unsigned, signed),
+        ("{bs, 8'hff}[2]", unsigned, signed),
+        ("{2{bh}}[5]", unsigned, signed),
+        (
+            "{bs, 8'h80}[2]",
+            "8 0 10000000 12 000010000000 20 00000000000010000000",
+            "8 1 10000000 12 111110000000 20 11111111111110000000",
+        ),
+        ("int'(bh.getc(2))", wide_unsigned, wide_signed),
+        ("int'({bs, 8'hff}[2])", wide_unsigned, wide_signed),
+        (
+            "bh.getc(2) < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+        (
+            "{bs, 8'hff}[2] < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+    ]
+    .into_iter()
+    .map(|(text, verilator, here)| (case(text), verilator, here))
+    .collect();
+    (alike, recorded)
+}
+
+/// A byte of a string at or above 0x80 is a signed `byte` in this crate
+/// and an unsigned one in Verilator 5.054 (IEEE 1800-2017 §6.16.3, §6.16
+/// Table 6-9, §6.11.1). The calls Verilator reads alike are compared with
+/// it; for each of the others what Verilator prints is asserted as
+/// measured, and what this crate prints as the standard reads it, so the
+/// disagreement is recorded and a change on either side is seen.
+#[test]
+fn a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not read a byte of a string: it has no `getc` and no \
+         select after a concatenation, so Verilator alone is the reference",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringbytes");
+    let (alike, recorded) = string_byte_cases();
+    let mut cases = alike.clone();
+    cases.extend(recorded.iter().map(|(case, _, _)| case.clone()));
+    let source = module(&STRING_BYTES, &cases);
+    let output = run_verilator(&dir, "stringbytes", &source);
+    let (mut problems, comparisons) =
+        compare("verilator", &STRING_BYTES, &alike, &source, &output, true);
+    let (scope, expressions, _) = read_module(&source, STRING_BYTES.language);
+    let seen = parse_output(&output);
+    for (case, verilator, here) in &recorded {
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut Diagnostics::new()),
+            &expressions,
+            case,
+        );
+        if own.as_deref() != Some(*here) {
+            problems.push(format!(
+                "case {} `{}`: this crate prints {own:?}, not `{here}` as the standard reads it",
+                case.id, case.text
+            ));
+        }
+        let printed = seen.get(&case.id);
+        if printed.map(String::as_str) != Some(*verilator) {
+            problems.push(format!(
+                "case {} `{}`: Verilator prints {printed:?}, not `{verilator}` as measured on 5.054",
+                case.id, case.text
+            ));
+        }
+    }
+    eprintln!(
+        "{comparisons} comparisons of a byte of a string read alike, {} recorded where Verilator \
+         reads it unsigned, {} problems",
+        recorded.len(),
+        problems.len()
+    );
+    for problem in problems.iter().take(25) {
+        eprintln!("{problem}");
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems against Verilator: {problems:?}",
+        problems.len()
+    );
+}
+
+/// The declarations the calls of `$clog2` with a real operand stand on.
+const REAL_CLOG2: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam real R = 1e40;",
+    functions: "",
+};
+
+/// The calls of `$clog2` with a real operand: those both references read
+/// alike, an operand that rounds to an integer below 2^32; and those of a
+/// larger operand, of a NaN and of an infinity, which only Icarus Verilog
+/// 13.0 reads as this crate does. The ids differ between the two.
+fn clog2_real_cases() -> (Vec<Case>, Vec<Case>) {
+    fn cases(texts: &[&str], first: usize) -> Vec<Case> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(offset, &text)| Case {
+                id: first + offset,
+                text: text.to_owned(),
+            })
+            .collect()
+    }
+    let both = [
+        "$clog2(0.0)",
+        "$clog2(0.5)",
+        "$clog2(1.5)",
+        "$clog2(2.5)",
+        "$clog2(3.5)",
+        "$clog2(7.0)",
+        "$clog2(9.0)",
+        "$clog2(2.0**31)",
+        "$clog2(2.0**31 + 2.0**30)",
+    ];
+    let icarus = [
+        "$clog2(2.0**32)",
+        "$clog2(2.0**65)",
+        "$clog2(2.0**127)",
+        "$clog2(1e40)",
+        "$clog2(R)",
+        "$clog2(1e308)",
+        "$clog2(1.0/0.0)",
+        "$clog2(0.0/0.0)",
+    ];
+    (cases(&both, 0), cases(&icarus, both.len()))
+}
+
+/// `$clog2` of a real is rounded to the nearest integer, away from zero at
+/// a half, and the bits of that integer are counted at any magnitude (IEEE
+/// 1364-2005 §17.11, §4.8.2). Icarus Verilog 13.0 reads it so, and prints
+/// `x` for a NaN or an infinity. Verilator 5.054 agrees below 2^32 and
+/// parts ways from there on, with `0` for a NaN or an infinity: those
+/// calls are compared with Icarus Verilog alone, and
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn clog2_of_a_real_matches_the_references() {
+    let needs_both = "the run compares `$clog2` of a real with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "clog2real");
+    let (both, icarus_alone) = clog2_real_cases();
+    let both_source = module(&REAL_CLOG2, &both);
+    let icarus_alone_source = module(&REAL_CLOG2, &icarus_alone);
+    let icarus_both = run_iverilog(&dir, "clog2real", &both_source);
+    let verilator_both = run_verilator(&dir, "clog2real", &both_source);
+    let icarus_alone_output = run_iverilog(&dir, "clog2realicarus", &icarus_alone_source);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, cases, source, output) in [
+        ("iverilog", &both, &both_source, &icarus_both),
+        ("verilator", &both, &both_source, &verilator_both),
+        (
+            "iverilog",
+            &icarus_alone,
+            &icarus_alone_source,
+            &icarus_alone_output,
+        ),
+    ] {
+        let (found, count) = compare(name, &REAL_CLOG2, cases, source, output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    let (icarus_seen, verilator_seen) = (parse_output(&icarus_both), parse_output(&verilator_both));
+    let disagreements: Vec<String> = both
+        .iter()
+        .filter(|case| icarus_seen.get(&case.id) != verilator_seen.get(&case.id))
+        .map(|case| {
+            format!(
+                "case {} `{}`: iverilog {:?}, verilator {:?}",
+                case.id,
+                case.text,
+                icarus_seen.get(&case.id),
+                verilator_seen.get(&case.id)
+            )
+        })
+        .collect();
+    eprintln!(
+        "{comparisons} comparisons of `$clog2` of a real, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
 #[test]
 fn constant_expressions_match_icarus_verilog() {
     if !have_reference(
@@ -901,7 +3168,7 @@ fn constant_expressions_match_icarus_verilog() {
         return;
     }
     let cases = comparable(&generate(600, 2, false, 0x5eed_0001));
-    let dir = Scratch::new("iverilog");
+    let dir = Scratch::new("iapyx-typing-differential", "iverilog");
     let source = module(&VERILOG, &cases);
     let output = run_iverilog(&dir, "four", &source);
     let (mismatches, checked) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
@@ -930,7 +3197,7 @@ fn known_expressions_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("known");
+    let dir = Scratch::new("iapyx-typing-differential", "known");
     eprintln!("iverilog: {}", version("iverilog", "-V"));
     eprintln!("verilator: {}", version("verilator", "--version"));
     let mut mismatches = Vec::new();
@@ -1027,6 +3294,368 @@ fn known_expressions_match_both_references() {
     assert!(
         mismatches.is_empty(),
         "{} mismatches against the known-value references",
+        mismatches.len()
+    );
+    let doc = "docs/typing-coverage.md";
+    let document = read(doc).replace('\n', " ");
+    let recorded = |what: &str| -> usize {
+        let at = document
+            .find(what)
+            .unwrap_or_else(|| panic!("{doc} does not say `{what}`"));
+        document[..at]
+            .trim_end()
+            .chars()
+            .rev()
+            .take_while(|character| character.is_ascii_digit() || *character == ',')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .filter(|character| *character != ',')
+            .collect::<String>()
+            .parse()
+            .expect("a number")
+    };
+    assert_eq!(
+        (distinct, comparisons),
+        (
+            recorded(" distinct known-value expressions"),
+            recorded(" comparisons with zero mismatches"),
+        ),
+        "{doc} records the distinct known-value expressions and the comparisons \
+         otherwise than this run makes them; make the record again"
+    );
+}
+
+/// A real converted to an integral value: the expression, the parameter it
+/// is given to (four-state, of `width` bits, or the two-state `longint`),
+/// and whether it is written as a cast.
+#[derive(Clone)]
+struct WideReal {
+    id: usize,
+    text: &'static str,
+    width: u32,
+    two_state: bool,
+    cast: bool,
+    /// Icarus Verilog 13.0 reads it: an initializer of a parameter whose
+    /// value it prints in four states. It refuses a cast of a real, `Cast
+    /// base expression must be a vector type.`, and prints `x` where a
+    /// two-state parameter takes `0`.
+    icarus: bool,
+    /// Verilator 5.054 reads it: everything but a four-state parameter given
+    /// a NaN or an infinity, which it prints as zeros where the four-state
+    /// value is `x`.
+    verilator: bool,
+}
+
+/// The reals each given to a parameter of 200 bits, as a size cast and as
+/// the initializer of the parameter; some of them to narrower parameters,
+/// where a cast keeps the low bits; and to a two-state parameter. The last
+/// two flags say which reference reads the initializer.
+fn wide_real_cases() -> Vec<WideReal> {
+    let finite = [
+        "-2.5",
+        "R",
+        "2.5",
+        "-0.5",
+        "0.5",
+        "-1.5",
+        "1.5",
+        "-3.0",
+        "1.5e-5",
+        "4503599627370497.0",
+        "2.0**127",
+        "-(2.0**127)",
+        "2.0**128",
+        "-(2.0**128)",
+        "1e40",
+        "-1e40",
+        "2.0**200 + 2.0**150",
+        "-(2.0**200 + 2.0**150)",
+        "1e300",
+        "1.7976931348623157e308",
+        "2.0**1000",
+    ];
+    let mut cases = Vec::new();
+    for (text, width, two_state, icarus, verilator) in finite
+        .iter()
+        .map(|&text| (text, 200, false, true, true))
+        .chain(
+            [
+                ("1e40", 130),
+                ("1e40", 100),
+                ("-(2.0**128)", 129),
+                ("2.0**127", 128),
+                ("-(2.0**127)", 128),
+                ("2.0**200 + 2.0**150", 160),
+                ("2.0**128 + 2.0**80", 101),
+                ("-2.5", 65),
+                ("-2.5", 9),
+                ("4503599627370497.0", 53),
+                ("4503599627370497.0", 52),
+            ]
+            .map(|(text, width)| (text, width, false, true, true)),
+        )
+        .chain(
+            finite
+                .iter()
+                .take(6)
+                .map(|&text| (text, 64, true, true, true)),
+        )
+        .chain(["1.0/0.0", "-1.0/0.0", "0.0/0.0"].iter().flat_map(|&text| {
+            [
+                (text, 200, false, true, false),
+                (text, 64, true, false, true),
+            ]
+        }))
+    {
+        for cast in [false, true] {
+            cases.push(WideReal {
+                id: cases.len(),
+                text,
+                width,
+                two_state,
+                cast,
+                icarus: icarus && !cast,
+                verilator,
+            });
+        }
+    }
+    cases
+}
+
+/// The module of the wide real cases: each parameter prints its value with
+/// `%h`, as the references print it for a value of its width.
+fn wide_real_module(cases: &[WideReal]) -> String {
+    let mut source = String::from("module top;\nlocalparam real R = -2.5;\n");
+    for case in cases {
+        let target = if case.two_state {
+            "longint".to_owned()
+        } else {
+            format!("[{}:0]", case.width - 1)
+        };
+        let initializer = if case.cast {
+            let cast = if case.two_state {
+                "longint".to_owned()
+            } else {
+                case.width.to_string()
+            };
+            format!("{cast}'({})", case.text)
+        } else {
+            case.text.to_owned()
+        };
+        source.push_str(&format!(
+            "localparam {target} P{} = {initializer};\n",
+            case.id
+        ));
+    }
+    source.push_str("initial begin\n");
+    for case in cases {
+        source.push_str(&format!(
+            "$display(\"%0d %h\", {}, P{});\n",
+            case.id, case.id
+        ));
+    }
+    source.push_str("$finish;\nend\nendmodule\n");
+    source
+}
+
+/// The bits of an integral value as `%h` prints them inside their width: a
+/// digit for each four bits, zero padded, and `x` for a digit with an
+/// unknown bit.
+fn printed_hex(value: &Value) -> Option<String> {
+    let Value::Int(bits, _) = value else {
+        return None;
+    };
+    let text = bits.to_string();
+    let pad = (4 - text.len() % 4) % 4;
+    let padded = format!("{}{text}", "0".repeat(pad));
+    Some(
+        padded
+            .as_bytes()
+            .chunks(4)
+            .map(|nibble| {
+                match u8::from_str_radix(std::str::from_utf8(nibble).expect("ascii"), 2) {
+                    Ok(digit) => format!("{digit:x}"),
+                    Err(_) => "x".to_owned(),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Compares a reference's output with this crate's: each parameter's value
+/// in its own type. Returns the mismatches and the cases compared.
+fn compare_wide_reals(
+    name: &str,
+    cases: &[WideReal],
+    source: &str,
+    output: &str,
+) -> (Vec<String>, usize) {
+    let parse: Parse = Language::SystemVerilog.parse(source);
+    assert!(
+        parse.is_ok(),
+        "the generated module does not parse:\n{}\n{}",
+        parse.render("top.v"),
+        source.lines().take(6).collect::<Vec<_>>().join("\n")
+    );
+    let module = ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration");
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    let mut expressions = BTreeMap::new();
+    let mut reported = Vec::new();
+    for item in module.items() {
+        if let ast::Item::Param(decl) = &item {
+            for assign in decl.assignments() {
+                let id = assign
+                    .name()
+                    .unwrap_or_default()
+                    .strip_prefix('P')
+                    .and_then(|rest| rest.parse::<usize>().ok());
+                if let (Some(id), Some(value)) = (id, assign.value()) {
+                    expressions.insert(id, value);
+                }
+            }
+        }
+        scope.add_item(&item, &mut diagnostics);
+        reported.extend(diagnostics.messages());
+        diagnostics = Diagnostics::new();
+    }
+    let longint = DataType::Vector(VectorType::scalar(ElementType::Longint));
+    let seen = parse_output(output);
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let ty = if case.two_state {
+            longint.clone()
+        } else {
+            DataType::vector(case.width, Sign::Unsigned)
+        };
+        let what = format!(
+            "case {} `{}` {} a {}-bit {} parameter",
+            case.id,
+            case.text,
+            if case.cast { "cast to" } else { "given to" },
+            case.width,
+            if case.two_state {
+                "two-state"
+            } else {
+                "four-state"
+            }
+        );
+        let Some(expression) = expressions.get(&case.id) else {
+            mismatches.push(format!("{what}: no parameter in the module"));
+            continue;
+        };
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(expression, Some(&ty));
+        let Some(value) = value else {
+            mismatches.push(format!(
+                "{what}: no value here, {:?}",
+                diagnostics.messages()
+            ));
+            continue;
+        };
+        let Some(expected) = printed_hex(&value) else {
+            mismatches.push(format!("{what}: not an integral value here"));
+            continue;
+        };
+        match seen.get(&case.id) {
+            Some(found) if *found == expected => {}
+            _ => mismatches.push(format!(
+                "{name}: {what}: this crate prints {expected}, {name} {:?}",
+                seen.get(&case.id)
+            )),
+        }
+    }
+    if !reported.is_empty() {
+        mismatches.push(format!(
+            "{name}: this crate reported diagnostics on the generated module: {reported:?}"
+        ));
+    }
+    (mismatches, cases.len())
+}
+
+/// A real converted to an integral value is rounded to the nearest integer,
+/// away from zero at a half, and written in two's complement in the
+/// target's width (IEEE 1364-2005 §4.8.2, §5.4.1; IEEE 1800-2017 §6.24.1
+/// for a cast), beyond 128 bits as below them, and a NaN or an infinity
+/// names no integer. Icarus Verilog 13.0 refuses a size cast whose operand
+/// is a real, so the casts are compared with Verilator 5.054 alone. For a
+/// NaN or an infinity Icarus Verilog 13.0 prints `x` where Verilator 5.054
+/// prints `0`: a four-state parameter is compared with Icarus Verilog 13.0
+/// and a two-state one with Verilator 5.054 (IEEE 1800-2017 §6.11.2).
+#[test]
+fn reals_converted_to_wide_values_match_the_references() {
+    let needs_both = "the run compares a real converted to an integral value with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "widereals");
+    let cases = wide_real_cases();
+    let read_by = |flag: fn(&WideReal) -> bool| -> Vec<WideReal> {
+        cases.iter().filter(|case| flag(case)).cloned().collect()
+    };
+    let verilator_cases = read_by(|case| case.verilator);
+    let icarus_cases = read_by(|case| case.icarus);
+    let verilator_source = wide_real_module(&verilator_cases);
+    let icarus_source = wide_real_module(&icarus_cases);
+    let verilator_output = run_verilator(&dir, "widereals", &verilator_source);
+    let icarus_output = run_iverilog(&dir, "widerealsicarus", &icarus_source);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, cases, source, output) in [
+        (
+            "verilator",
+            &verilator_cases,
+            &verilator_source,
+            &verilator_output,
+        ),
+        ("iverilog", &icarus_cases, &icarus_source, &icarus_output),
+    ] {
+        let (found, count) = compare_wide_reals(name, cases, source, output);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    // The references are compared with each other on the cases both ran.
+    let (icarus_seen, verilator_seen) = (
+        parse_output(&icarus_output),
+        parse_output(&verilator_output),
+    );
+    let disagreements: Vec<String> = icarus_cases
+        .iter()
+        .filter(|case| case.verilator)
+        .filter(|case| icarus_seen.get(&case.id) != verilator_seen.get(&case.id))
+        .map(|case| {
+            format!(
+                "`{}` in {} bits: iverilog {:?}, verilator {:?}",
+                case.text,
+                case.width,
+                icarus_seen.get(&case.id),
+                verilator_seen.get(&case.id)
+            )
+        })
+        .collect();
+    eprintln!(
+        "{comparisons} comparisons of a real converted to an integral value, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
         mismatches.len()
     );
 }

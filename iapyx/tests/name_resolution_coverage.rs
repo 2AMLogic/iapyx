@@ -6,8 +6,11 @@
 //! and says nothing is left, a row that is not done says what is, and the
 //! totals under the table agree with its rows.
 
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use common::{
+    coverage_table, crate_dir, defines_function, read, rust_files_under, tables, ScanDepth,
+};
 
 const DOC: &str = "docs/name-resolution-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -21,59 +24,11 @@ const COLUMNS: [&str; 6] = [
 ];
 const TEST_FILE: &str = "tests/name_resolution.rs";
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn document() -> String {
-    fs::read_to_string(crate_dir().parent().unwrap().join(DOC)).expect(DOC)
-}
-
-/// The rows of the table under its heading: the cells of each row, without
-/// their backticks.
-fn rows(document: &str) -> Vec<Vec<String>> {
-    let lines: Vec<&str> = document.lines().collect();
-    let start = lines
-        .iter()
-        .position(|line| line.trim() == "## The table")
-        .expect("the table has its heading");
-    lines[start + 1..]
-        .iter()
-        .skip_while(|line| line.trim().is_empty())
-        .take_while(|line| !line.trim().is_empty())
-        .skip(2)
-        .map(|line| {
-            line.trim()
-                .trim_start_matches('|')
-                .trim_end_matches('|')
-                .split('|')
-                .map(|cell| cell.trim().replace('`', ""))
-                .collect()
-        })
-        .collect()
-}
-
 /// Whether a function of this name is defined in the files of a directory.
 fn function_defined(directory: &str, function: &str) -> bool {
-    let Ok(entries) = fs::read_dir(crate_dir().join(directory)) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "rs")
-        })
-        .any(|entry| {
-            fs::read_to_string(entry.path())
-                .map(|text| {
-                    text.lines()
-                        .any(|line| line.contains(&format!("fn {function}(")))
-                })
-                .unwrap_or(false)
-        })
+    rust_files_under(&crate_dir().join(directory), ScanDepth::Direct)
+        .iter()
+        .any(|path| defines_function(path, function))
 }
 
 /// The names a cell lists, split at its commas.
@@ -85,23 +40,26 @@ fn names(cell: &str) -> Vec<&str> {
 }
 
 #[test]
+fn a_nested_helper_cannot_satisfy_a_name_resolution_row() {
+    assert!(function_defined("tests/typing_common", "scope_of_sv"));
+    assert!(!function_defined("tests", "scope_of_sv"));
+}
+
+#[test]
+#[should_panic(expected = "no matching coverage table under `## The table`")]
+fn a_table_moved_to_the_archive_is_rejected() {
+    let document = "## The table\n\n## Archive\n\n| Section |\n| --- |\n| Names |\n";
+    coverage_table(document, &["Section"], tables);
+}
+
+#[test]
 fn every_row_names_a_status_a_test_and_its_reader() {
-    let document = document();
-    let header: Vec<String> = document
-        .lines()
-        .find(|line| line.trim_start().starts_with("| Section |"))
-        .expect("the table has its header")
-        .trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect();
-    assert_eq!(header, COLUMNS, "the table's columns");
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, tables);
 
     let mut problems = Vec::new();
     let mut counts = [0usize; 3];
-    for row in rows(&document) {
+    for row in &table.rows {
         if row.len() != COLUMNS.len() {
             problems.push(format!(
                 "row {row:?}: {} cells, expected {}",
@@ -161,7 +119,7 @@ fn every_row_names_a_status_a_test_and_its_reader() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert_eq!(counts, [11, 10, 3], "update the totals under the table");
+    assert_eq!(counts, [13, 13, 1], "update the totals under the table");
 
     let totals = format!(
         "{} rows: {} done, {} partial, {} not started.",

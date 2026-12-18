@@ -14,6 +14,11 @@ use iapyx_syntax::Diagnostic;
 /// The diagnostics of one elaboration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
+    /// A budget stopped evaluation, even if its diagnostic was already emitted.
+    /// An optional constant fold must propagate this failure to its caller.
+    pub(crate) evaluation_limited: bool,
+    /// Errors caused solely by requesting the value of a runtime expression.
+    runtime_value_errors: usize,
     errors: Vec<Diagnostic>,
     unsupported: Vec<Diagnostic>,
 }
@@ -28,6 +33,19 @@ impl Diagnostics {
         self.errors.push(Diagnostic::error(range, message));
     }
 
+    pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
+        self.error(range, message);
+        self.runtime_value_errors += 1;
+    }
+
+    /// An optional constant fold may fall back to type checking when its
+    /// only errors came from reading runtime values.
+    pub(super) fn failed_constant_probe(&self) -> bool {
+        self.evaluation_limited
+            || !self.unsupported.is_empty()
+            || self.errors.len() != self.runtime_value_errors
+    }
+
     /// Reports a construct iapyx does not read yet, in the words a reader
     /// finds it: ``unsupported(range, "a streaming concatenation")``.
     pub fn unsupported(&mut self, range: TextRange, construct: impl Into<String>) {
@@ -39,6 +57,11 @@ impl Diagnostics {
 
     pub fn has_errors(&self) -> bool {
         !(self.errors.is_empty() && self.unsupported.is_empty())
+    }
+
+    /// How many diagnostics of either kind are held.
+    pub(crate) fn error_count(&self) -> usize {
+        self.errors.len() + self.unsupported.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -85,6 +108,8 @@ impl Diagnostics {
 
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
+        self.evaluation_limited |= other.evaluation_limited;
+        self.runtime_value_errors += other.runtime_value_errors;
         self.errors.append(&mut other.errors);
         self.unsupported.append(&mut other.unsupported);
     }
