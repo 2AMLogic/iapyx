@@ -1420,39 +1420,35 @@ impl Builder {
                     in_specparam: false,
                 };
                 let selector = eval::eval(&mut cx, &selector_node);
-                match selector {
-                    Value::Error => return Err(selector_node.text_range()),
-                    Value::Real(_) => {
-                        self.unsupported(
-                            &selector_node,
-                            file,
-                            Section::Generate,
-                            "not supported yet: a real generate case selector",
-                        );
-                        return Err(selector_node.text_range());
-                    }
-                    _ => {}
+                if matches!(selector, Value::Error) {
+                    return Err(selector_node.text_range());
                 }
+                let any_real = matches!(selector, Value::Real(_))
+                    || const_fn::has_real_case_item(&mut cx, &generate);
                 let mut chosen = None;
                 let mut default = None;
-                for arm in generate.arms() {
+                'arms: for arm in generate.arms() {
                     if arm.kind() == CASE_DEFAULT {
                         default = arm.child_node(GENERATE_ITEM);
                         continue;
                     }
-                    if chosen.is_some() {
-                        continue;
-                    }
                     for pattern in ast::CaseItem::from_syntax(arm.clone()).patterns() {
-                        let mut cx = Context {
-                            builder: self,
-                            design,
-                            scope,
-                            in_specparam: false,
-                        };
-                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
                         let item = eval::eval(&mut cx, &pattern);
+                        if matches!(item, Value::Error) {
+                            return Err(pattern.text_range());
+                        }
+                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
                         let matches = match (&selector, &item) {
+                            // With a real among the operands every comparison is of
+                            // reals, an integral operand read by its own sign with
+                            // an x or z bit as 0.
+                            (Value::Int(..) | Value::Real(_), Value::Int(..) | Value::Real(_))
+                                if any_real =>
+                            {
+                                eval::real_of(&selector)
+                                    .zip(eval::real_of(&item))
+                                    .is_some_and(|(a, b)| a == b)
+                            }
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
                                 a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
@@ -1463,7 +1459,6 @@ impl Builder {
                             | (Value::Int(bits, _), string @ Value::Str(_)) => {
                                 Value::string_from_bits(bits).as_ref() == Some(string)
                             }
-                            (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
                                 return Err(pattern.text_range());
@@ -1471,7 +1466,7 @@ impl Builder {
                         };
                         if matches {
                             chosen = arm.child_node(GENERATE_ITEM);
-                            break;
+                            break 'arms;
                         }
                     }
                 }
@@ -1501,7 +1496,7 @@ impl Builder {
         let file = self.file(scope);
         let generate = ast::GenerateFor::from_syntax(node.clone());
         let spec = generate.spec().ok_or(node.text_range())?;
-        let mut parts = spec.children();
+        let mut parts = spec.children().filter(|part| part.kind() != ERROR);
         let (Some(init), Some(condition), Some(step)) = (parts.next(), parts.next(), parts.next())
         else {
             self.report(
@@ -1539,11 +1534,12 @@ impl Builder {
             return Err(spec.text_range());
         }
         if parts.next().is_some() {
-            self.unsupported(
-                node,
+            self.report(
+                &spec,
                 file,
-                Section::Generate,
-                "not supported yet: multiple assignments in a loop generate header",
+                "a loop generate construct takes one assignment in its initialization and one in \
+                 its step (IEEE 1364-2005 §12.4.1; IEEE 1800 §27.4)"
+                    .to_owned(),
             );
             return Err(spec.text_range());
         }

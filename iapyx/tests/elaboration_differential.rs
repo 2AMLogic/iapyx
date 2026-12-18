@@ -1320,6 +1320,30 @@ endmodule"#,
         ),
         "Icarus Verilog 13.0 reports a syntax error at a keyed pattern and at a replication, and does not read unpacked array parameters (`sorry: unpacked array parameters are not supported yet.`); Verilator 5.054 reads each pattern (IEEE 1800 §10.9)",
     ),
+    (
+        "generate case selectors and items of a real type",
+        concat!(
+            "module top;\n",
+            "  localparam real R = 2.5, N = -1.5, Z = -0.0, M = -3.0;\n",
+            "  localparam T = 3;\n",
+            "  localparam [7:0] X = 8'hx5;\n",
+            "  localparam signed [7:0] S = -8'sd3;\n",
+            "  case (R) 2: begin : int_item initial $display(\"a %m\"); end 2.5: begin : equal initial $display(\"b %m\"); end default: begin : fell_back initial $display(\"c %m\"); end endcase\n",
+            "  case (R) 2.0: begin : other initial $display(\"d %m\"); end default: begin : other_fallback initial $display(\"e %m\"); end endcase\n",
+            "  case (N) -1.5: begin : negative initial $display(\"f %m\"); end default: begin : negative_fallback initial $display(\"g %m\"); end endcase\n",
+            "  case (T) 2.5: begin : real_item initial $display(\"h %m\"); end 3.0: begin : whole initial $display(\"i %m\"); end default: begin : whole_fallback initial $display(\"j %m\"); end endcase\n",
+            "  case (Z) 0: begin : signed_zero initial $display(\"k %m\"); end default: begin : signed_zero_fallback initial $display(\"l %m\"); end endcase\n",
+            "  case (R) R: begin : itself initial $display(\"m %m\"); end endcase\n",
+            "  case (1.0 / 0.0) 1.0 / 0.0: begin : infinite initial $display(\"n %m\"); end default: begin : infinite_fallback initial $display(\"o %m\"); end endcase\n",
+            "  case (0.0 / 0.0) 0.0 / 0.0: begin : nan initial $display(\"p %m\"); end default: begin : nan_fallback initial $display(\"q %m\"); end endcase\n",
+            "  case (R) X: begin : unknown initial $display(\"r %m\"); end default: begin : unknown_fallback initial $display(\"s %m\"); end endcase\n",
+            "  case (M) S: begin : signed_item initial $display(\"t %m\"); end default: begin : signed_fallback initial $display(\"u %m\"); end endcase\n",
+            "  case (S) -3.0: begin : signed_selector initial $display(\"v %m\"); end default: begin : signed_selector_fallback initial $display(\"w %m\"); end endcase\n",
+            "  case (R) 5 / 2: begin : quotient initial $display(\"x %m\"); end default: begin : quotient_fallback initial $display(\"y %m\"); end endcase\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 rejects this program at its real selectors and reached real items. Verilator 5.054 compares them by value (IEEE 1364-2005 §12.4.3; IEEE 1800 §27.5).",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
@@ -3316,4 +3340,357 @@ fn an_operator_assignment_requires_systemverilog() {
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
+}
+
+#[test]
+fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-later-real");
+    let source = work.path().join("top.sv");
+    for (later, expected) in [
+        ("", "top.first"),
+        (
+            r#"0.5: begin : half initial $display("%m"); end"#,
+            "top.fallback",
+        ),
+    ] {
+        let program = format!(
+            r#"module top;
+            localparam signed [7:0] NEG = -1;
+            case (NEG)
+                8'hff: begin : first initial $display("%m"); end
+                {later}
+                default: begin : fallback initial $display("%m"); end
+            endcase
+        endmodule"#
+        );
+        fs::write(&source, &program).unwrap();
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            [expected]
+        );
+        for (simulator, _, _) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog(&source, work.path(), 0).unwrap();
+                assert_eq!(lines(&output), ["top.first"], "{program}");
+            } else {
+                let output = run_verilator(&source, work.path(), 0).unwrap();
+                assert_eq!(lines(&output), [expected], "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-real-unknown");
+    let source = work.path().join("top.sv");
+    for literal in ["8'hx5", "8'hz5"] {
+        for (declaration, operand) in [
+            (String::new(), literal),
+            (format!("localparam [7:0] P = {literal};"), "P"),
+        ] {
+            for (selector, item) in [("5.0", operand), (operand, "5.0")] {
+                let program = format!(
+                    r#"module top;
+                    {declaration}
+                    case ({selector})
+                        {item}: begin : matched initial $display("%m"); end
+                        default: begin : fallback initial $display("%m"); end
+                    endcase
+                endmodule"#
+                );
+                fs::write(&source, &program).unwrap();
+                assert_eq!(
+                    ours(&program, Language::SystemVerilog, false).unwrap(),
+                    ["top.matched"],
+                    "{program}"
+                );
+                for (simulator, _, _) in &references {
+                    if *simulator == "iverilog" {
+                        let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+                        let expected = if selector == "5.0" {
+                            "Cannot evaluate genvar case expression"
+                        } else {
+                            "Cannot evaluate  genvar case item expression"
+                        };
+                        assert!(error.contains(expected), "{program}: {error}");
+                    } else {
+                        let result = run_verilator(&source, work.path(), 0);
+                        if operand == literal {
+                            let error = result.unwrap_err();
+                            assert!(
+                                error.contains("Use of x/? constant in generate case statement"),
+                                "{program}: {error}"
+                            );
+                        } else {
+                            assert_eq!(lines(&result.unwrap()), ["top.matched"], "{program}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check a generate syntax fixture in its declared language on either reference.
+fn generate_syntax_check(simulator: &str, language: Language, model: &Path) -> Command {
+    let (icarus, verilator) = match language {
+        Language::Verilog2005 => ("-g2005", "1364-2005"),
+        Language::SystemVerilog => ("-g2012", "1800-2017"),
+    };
+    let mut command = Command::new(simulator);
+    if simulator == "iverilog" {
+        command.args([icarus, "-s", "top", "-o"]).arg(model);
+    } else {
+        command.args([
+            "--language",
+            verilator,
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "--top-module",
+            "top",
+        ]);
+    }
+    command
+}
+
+/// A loop generate construct takes one assignment in its initialization
+/// and one in its step (IEEE 1364-2005 §12.4.1 and A.4.2
+/// `genvar_assignment`; IEEE 1800 §27.4 and A.4.2 `genvar_initialization`,
+/// `genvar_iteration`). Icarus Verilog 13.0 and Verilator 5.054 each refuse
+/// a second assignment with a syntax error at its comma, in IEEE 1800 and
+/// in a Verilog-2005 generate region, and the parser refuses it there too.
+#[test]
+fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-header-list");
+    let mut failures = Vec::new();
+    // Each program with `@` before the comma of the second assignment, the
+    // language it is read as, and the clause of the header the list is in.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i, j;\n",
+                "  for (i = 0,@j = 0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "the initialization",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0,@j = 0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "the initialization",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "the step",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1,@i = i + 1) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "the step",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0,@j = 0; i < 2; i = i + 1) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "the initialization",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1,@j = j + 1) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "the step",
+        ),
+    ];
+    for (index, (marked, language, clause)) in programs.into_iter().enumerate() {
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let program = marked.replace('@', "");
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error)
+                if error.contains(&format!(
+                "top.sv:{line}:{column}: error: {clause} of a loop generate construct takes one \
+                 assignment, found `,`"
+            )) => {}
+            Err(error) => failures.push(format!(
+                "generate header case {index}: iapyx reports otherwise: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "generate header case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let expected = if *simulator == "iverilog" {
+                "syntax error"
+            } else {
+                "syntax error, unexpected ',', expecting"
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let ran = generate_syntax_check(simulator, language, &model)
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() || !printed.contains(expected) {
+                failures.push(format!(
+                    "generate header case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects \
+                     `{expected}`; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A case generate construct takes `case` alone (IEEE 1364-2005 §12.4.3
+/// and Annex A.4.2; IEEE 1800 §27.5 and Annex A.4.2); `casez` and `casex`
+/// belong to the `case` statement. Icarus Verilog 13.0 and Verilator 5.054
+/// each refuse them in a generate construct with a syntax error, in IEEE
+/// 1800 and in a Verilog-2005 generate region, and the parser refuses them
+/// at the keyword.
+#[test]
+fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-case-keyword");
+    let mut failures = Vec::new();
+    // Each program with `@` before the keyword of the case construct, the
+    // language it is read as, and the keyword.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  @casez (1) 1: wire w; default: wire v;\n",
+                "  endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "casez",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  @casex (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "casex",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  generate\n",
+                "    @casez (1) 1: wire w; endcase\n",
+                "  endgenerate\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "casez",
+        ),
+    ];
+    for (index, (marked, language, keyword)) in programs.into_iter().enumerate() {
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let program = marked.replace('@', "");
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error)
+                if error.contains(&format!(
+                    "top.sv:{line}:{column}: error: expected `case`, found `{keyword}`"
+                )) => {}
+            Err(error) => failures.push(format!(
+                "generate case keyword case {index}: iapyx reports otherwise: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "generate case keyword case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let expected = if *simulator == "iverilog" {
+                "syntax error"
+            } else {
+                &format!("syntax error, unexpected {keyword}")
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let ran = generate_syntax_check(simulator, language, &model)
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() || !printed.contains(expected) {
+                failures.push(format!(
+                    "generate case keyword case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects \
+                     `{expected}`; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
