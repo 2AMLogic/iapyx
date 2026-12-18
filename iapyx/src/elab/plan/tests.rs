@@ -1220,6 +1220,36 @@ fn a_name_declared_twice_is_reported_and_not_elaborated_twice() {
 }
 
 #[test]
+fn a_scope_a_diagnostic_names_is_its_path_from_the_root() {
+    let design = design(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  for (genvar i = 0; i < 2; i++) begin : blk\n",
+        "    leaf u(); leaf u();\n",
+        "    defparam ghost.A = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    for (line, column, message, scope) in [
+        (4, 20, "`u` is declared twice", "top.blk[0]"),
+        (4, 20, "`u` is declared twice", "top.blk[1]"),
+        (5, 14, "no instance named `ghost.A`", "top.blk[0]"),
+        (5, 14, "no instance named `ghost.A`", "top.blk[1]"),
+    ] {
+        let expected = format!("top.sv:{line}:{column}: error: {message} in the scope `{scope}`");
+        assert!(
+            rendered.contains(&expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    assert_eq!(rendered.lines().count(), 4, "{rendered}");
+    for scope in ["top.blk[0]", "top.blk[1]"] {
+        assert_eq!(design.path(design.find(scope).unwrap()), scope);
+    }
+}
+
+#[test]
 fn bind_clocking_and_config_report_where_they_stand() {
     let design = design(concat!(
         "module leaf; endmodule\n",
