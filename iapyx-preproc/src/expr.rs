@@ -105,18 +105,18 @@ fn number(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, String> {
     while matches!(bytes.get(*pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
         *pos += 1;
     }
-    let width = if *pos > start {
-        Some(
-            text[start..*pos]
-                .replace('_', "")
-                .parse::<u32>()
-                .map_err(|_| "a literal is too wide".to_string())?,
-        )
-    } else {
-        None
-    };
     let literal = |end: usize| format!("`{}`", &text[start..end]);
     if bytes.get(*pos) == Some(&b'\'') {
+        let width = if *pos > start {
+            Some(
+                text[start..*pos]
+                    .replace('_', "")
+                    .parse::<u32>()
+                    .map_err(|_| "a literal is too wide".to_string())?,
+            )
+        } else {
+            None
+        };
         *pos += 1;
         let signed = matches!(bytes.get(*pos), Some(b's') | Some(b'S'));
         if signed {
