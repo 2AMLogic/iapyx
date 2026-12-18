@@ -13,7 +13,8 @@
 mod common;
 
 use common::{
-    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, scope_of_sv, typed_sv, typed_sv_diags,
+    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of_sv, typed_sv,
+    typed_sv_diags,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -664,6 +665,174 @@ fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
     assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
     assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
+}
+
+/// A size cast of a real rounds the real to the nearest integer, away from
+/// zero at a half, and writes that integer in two's complement in the
+/// cast's width (IEEE 1364-2005 §4.8.2, §5.4.1; IEEE 1800-2017 §6.24.1),
+/// so a negative real is extended with ones above bit 127 as below it.
+/// The bits are what Verilator 5.054 prints with `%h` for the same casts
+/// and what Icarus Verilog 13.0 prints for the same reals given to a
+/// parameter of 200 bits; Icarus Verilog 13.0 refuses a size cast whose
+/// operand is a real, `Cast base expression must be a vector type.`
+#[test]
+fn a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits() {
+    let scope = scope_of_sv("localparam real R = -2.5; localparam real H = -0.5;");
+    assert_eq!(
+        typed_sv(&scope, "200'(R)"),
+        DataType::vector(200, Sign::Unsigned)
+    );
+    let hex_of = |text: &str| hex(&eval_sv(&scope, text));
+    // All ones above the low bits of -3, of -2 and of -1.
+    let extended = |low: &str| format!("200'h{}{low}", "f".repeat(50 - low.len()));
+    assert_eq!(hex_of("200'(-2.5)"), extended("fd"));
+    assert_eq!(hex_of("200'(R)"), extended("fd"));
+    assert_eq!(hex_of("200'(-1.5)"), extended("fe"));
+    assert_eq!(hex_of("200'(-0.5)"), extended("ff"));
+    assert_eq!(hex_of("200'(H)"), extended("ff"));
+    assert_eq!(hex_of("200'(2.5)"), format!("200'h{}3", "0".repeat(49)));
+    assert_eq!(eval_sv(&scope, "$signed(200'(R)) == -3"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$signed(200'(H)) == -1"), bit_value(true));
+    // A width up to 128 bits holds the same integer.
+    assert_eq!(hex_of("128'(-2.5)"), format!("128'h{}fd", "f".repeat(30)));
+    assert_eq!(
+        eval_sv(&scope, "65'(-2.5)").to_string(),
+        format!("65'b{}01", "1".repeat(63))
+    );
+    assert_eq!(hex_of("8'(-2.5)"), "8'hfd");
+}
+
+/// A real whose integer does not fit in 128 bits keeps every bit of it in
+/// a wider cast, and a narrower cast keeps the low bits: the integer is
+/// taken from the real's significand, so it is exact at every width. The
+/// bits are what Icarus Verilog 13.0 and Verilator 5.054 print with `%h`
+/// for the same reals, as a size cast in Verilator 5.054 and given to a
+/// parameter of the same width in both.
+#[test]
+fn a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits() {
+    let scope =
+        scope_of_sv("localparam real BIG = 2.0**128; localparam real ODD = 4503599627370497.0;");
+    let hex_of = |text: &str| hex(&eval_sv(&scope, text));
+    let power = format!("200'h{}1{}", "0".repeat(17), "0".repeat(32));
+    let negative = format!("200'h{}{}", "f".repeat(18), "0".repeat(32));
+    assert_eq!(hex_of("200'(2.0**128)"), power);
+    assert_eq!(hex_of("200'(BIG)"), power);
+    assert_eq!(hex_of("200'(-(2.0**128))"), negative);
+    assert_eq!(hex_of("200'(-BIG)"), negative);
+    assert_eq!(
+        hex_of("200'(1e40)"),
+        format!("200'h{}1d6329f1c35ca5{}", "0".repeat(16), "0".repeat(20))
+    );
+    assert_eq!(
+        hex_of("200'(-1e40)"),
+        "200'hffffffffffffffffe29cd60e3ca35b00000000000000000000"
+    );
+    assert_eq!(
+        hex_of("200'(ODD)"),
+        format!("200'h{}1{}1", "0".repeat(36), "0".repeat(12))
+    );
+    // A cast narrower than the integer keeps its low bits.
+    assert_eq!(hex_of("64'(BIG)"), "64'h0000000000000000");
+    assert_eq!(hex_of("64'(-BIG)"), "64'h0000000000000000");
+    assert_eq!(
+        eval_sv(&scope, "129'(BIG)").to_string(),
+        format!("129'b1{}", "0".repeat(128))
+    );
+}
+
+/// A real that is a NaN or an infinity names no integer to round to: a
+/// four-state cast is all `x`, as Icarus Verilog 13.0 prints the same real
+/// given to a parameter of 200 bits, and a two-state cast all `0` (IEEE
+/// 1800-2017 §6.11.2: a two-state type holds no `x`). Verilator 5.054
+/// prints `0` for the four-state cast too, and Icarus Verilog 13.0 refuses
+/// the size cast.
+#[test]
+fn a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast() {
+    let scope = scope_of_sv(
+        "typedef bit [199:0] word_t; localparam real INF = 1.0/0.0; localparam real NAN = 0.0/0.0;",
+    );
+    let unknown = format!("200'b{}", "x".repeat(200));
+    for text in [
+        "200'(1.0/0.0)",
+        "200'(-1.0/0.0)",
+        "200'(0.0/0.0)",
+        "200'(INF)",
+        "200'(NAN)",
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_string(), unknown, "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "9'(INF)").to_string(), "9'bxxxxxxxxx");
+    assert_eq!(
+        eval_sv(&scope, "word_t'(INF)").to_string(),
+        format!("200'b{}", "0".repeat(200))
+    );
+    assert_eq!(eval_sv(&scope, "longint'(INF)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "int'(NAN)").to_i128(), Some(0));
+}
+
+/// A real that initializes an integral value takes the conversion of an
+/// assignment, the one a cast to the target's width makes (IEEE 1364-2005
+/// §5.4.1; IEEE 1800-2017 §10.8): rounded half away from zero and written
+/// in two's complement in the target's width, beyond 128 bits too. The
+/// bits are what Icarus Verilog 13.0 and Verilator 5.054 print with `%h`
+/// for the same declarations, except `G`, where Verilator 5.054 prints
+/// zeros, and `H`, where Icarus Verilog 13.0 prints `x`.
+#[test]
+fn a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it() {
+    let scope = scope_of_sv(
+        "localparam real R = -2.5; localparam [199:0] A = -2.5; localparam [199:0] B = R; \
+         localparam signed [199:0] C = -2.5; localparam [199:0] D = 2.0**128; \
+         localparam [199:0] E = -(2.0**128); localparam [199:0] F = 1e40; \
+         localparam [199:0] G = 1.0/0.0; localparam bit [199:0] H = 1.0/0.0; \
+         localparam longint unsigned I = 2.0**128; \
+         function automatic logic [199:0] from_real(input real v); return v; endfunction",
+    );
+    let bits = |text: &str| eval_sv(&scope, text).to_string();
+    for (name, cast) in [
+        ("A", "200'(-2.5)"),
+        ("B", "200'(R)"),
+        ("C", "200'(-2.5)"),
+        ("D", "200'(2.0**128)"),
+        ("E", "200'(-(2.0**128))"),
+        ("F", "200'(1e40)"),
+        ("G", "200'(1.0/0.0)"),
+        ("from_real(R)", "200'(R)"),
+        ("from_real(1e40)", "200'(1e40)"),
+    ] {
+        assert_eq!(bits(name), bits(cast), "{name}");
+    }
+    // The bits themselves, as both references print them with `%h`.
+    assert_eq!(eval_sv(&scope, "$signed(A) == -3"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "C == -3"), bit_value(true));
+    for (name, printed) in [
+        (
+            "D",
+            "200'h00000000000000000100000000000000000000000000000000",
+        ),
+        (
+            "E",
+            "200'hffffffffffffffffff00000000000000000000000000000000",
+        ),
+        (
+            "F",
+            "200'h00000000000000001d6329f1c35ca500000000000000000000",
+        ),
+    ] {
+        assert_eq!(hex(&eval_sv(&scope, name)), printed, "{name}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "H").to_string(),
+        format!("200'b{}", "0".repeat(200))
+    );
+    assert_eq!(eval_sv(&scope, "I").to_u128(), Some(0));
+    assert_eq!(
+        eval_in_sv(&scope, "-2.5", "logic [199:0] v").to_string(),
+        bits("200'(-2.5)")
+    );
+    assert_eq!(
+        eval_in_sv(&scope, "1e40", "bit [199:0] v").to_string(),
+        bits("200'(1e40)")
+    );
 }
 
 fn real_value(real: f64) -> iapyx::typing::Value {
