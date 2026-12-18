@@ -152,6 +152,363 @@ fn a_type_reference_distinguishes_scope_resolution_from_hierarchy() {
     assert!(diagnostics.errors()[0].message.contains("hierarchical"));
 }
 
+/// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
+/// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
+/// match as a type key of an assignment pattern matches a slot, and `0`
+/// when they do not.
+#[test]
+fn type_references_compare_by_the_matching_rules() {
+    let scope = scope_of_sv(
+        "int i; int unsigned u; integer n; time t; longint l; bit [7:0] bw; \
+         bit signed [31:0] sb; bit [31:0] b; logic signed [31:0] ls; logic [7:0] l8; \
+         logic [3:0][7:0] p; logic [31:0] p32; \
+         real r; realtime rt; shortreal sr; string s; chandle ch; \
+         typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; typedef s_t s3_t; \
+         s_t x; s2_t y; s3_t z; \
+         typedef enum { A, B } e_t; typedef enum { C, D } f_t; typedef e_t g_t; e_t e; f_t fh; g_t gg; \
+         typedef logic [7:0] t1_t; typedef logic [7:0] t2_t; typedef t1_t t3_t; t1_t v1; t2_t v2; t3_t v3; \
+         int a2[2]; int a02[0:1]; int a20[1:0]; int a3[3]; byte b2[2]; int a23[2][3]; int a32[3][2]; \
+         typedef int row_t[3]; row_t ra[2]; int ad[]; int bd[]; int q[$]; int rq[$:4]; \
+         int aa[string]; int ab[string]; int ax[*];",
+    );
+    let same = |text: &str| eval_sv(&scope, text).to_i128();
+    for text in [
+        "type(i) == type(int)",
+        "type(i) == type(sb)",
+        "type(u) == type(b)",
+        "type(b) == type(u)",
+        "type(b) == type(bit [31:0])",
+        "type(l8) == type(logic [7:0])",
+        "type(p) == type(logic [3:0][7:0])",
+        "type(r) == type(realtime)",
+        "type(s) == type(string)",
+        "type(x) == type(z)",
+        "type(x) == type(s_t)",
+        "type(e) == type(gg)",
+        "type(e) == type(e_t)",
+        "type(v1) == type(v2)",
+        "type(v1) == type(v3)",
+        "type(a2) == type(a02)",
+        "type(ra) == type(a23)",
+        "type(ad) == type(bd)",
+        "type(q) == type(rq)",
+        "type(aa) == type(ab)",
+        "type(ch) == type(chandle)",
+        "type(l) == type(bit signed [63:0])",
+        "type(t) == type(time)",
+        "type(logic signed [6:2]) == type(logic signed [6:2])",
+    ] {
+        assert_eq!(same(text), Some(1), "`{text}`");
+    }
+    for text in [
+        "type(i) == type(n)",
+        "type(i) == type(ls)",
+        "type(sb) == type(bit signed [0:31])",
+        "type(b) == type(i)",
+        "type(t) == type(bit unsigned [63:0])",
+        "type(p) == type(p32)",
+        "type(l8) == type(logic signed [7:0])",
+        "type(r) == type(sr)",
+        "type(r) == type(i)",
+        "type(x) == type(y)",
+        "type(e) == type(fh)",
+        "type(x) == type(e)",
+        "type(a2) == type(a20)",
+        "type(a2) == type(a3)",
+        "type(a2) == type(b2)",
+        "type(a23) == type(a32)",
+        "type(a2) == type(ad)",
+        "type(q) == type(ad)",
+        "type(aa) == type(ax)",
+        "type(ch) == type(i)",
+        "type(logic signed [6:2]) == type(logic [5:0])",
+    ] {
+        assert_eq!(same(text), Some(0), "`{text}`");
+    }
+    // `!=` is the other way round, and the result is one `bit`.
+    assert_eq!(same("type(i) != type(n)"), Some(1));
+    assert_eq!(same("type(i) != type(int)"), Some(0));
+    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "type(i) != type(int)"), DataType::bit());
+    assert_eq!(same("type(type(i) == type(int)) == type(bit)"), Some(1));
+    assert_eq!(same("type(type(i) == type(int)) == type(logic)"), Some(0));
+    assert_eq!(same("type(type(i) != type(int)) == type(bit)"), Some(1));
+    // Grouping parentheses change nothing.
+    assert_eq!(same("(type(i)) == (type(int))"), Some(1));
+    assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    // A number literal is of a four-state type whatever its digits (§5.7),
+    // so a sum with one is four-state where Verilator 5.054 gives `bit`.
+    assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
+    assert_eq!(same("type(bw + 8'd0) == type(bit [7:0])"), Some(0));
+    assert_eq!(same("type(bw + bw) == type(bit [7:0])"), Some(1));
+}
+
+#[test]
+fn type_comparisons_preserve_function_return_declarations() {
+    let scope = scope_of_sv(
+        "function automatic struct packed { bit b; } f(); return '0; endfunction \
+         function automatic struct packed { bit b; } g(); return '0; endfunction \
+         function automatic union packed { bit b; } u(); return '0; endfunction \
+         function automatic enum { E } e(); return E; endfunction \
+         typedef type(f()) result_t;",
+    );
+    for (expr, expected) in [
+        ("type(f()) == type(f())", 1),
+        ("type(u()) == type(u())", 1),
+        ("type(e()) == type(e())", 1),
+        ("type(f()) == type(g())", 0),
+        ("type(result_t) == type(f())", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn type_comparisons_count_grouping_towards_expression_depth() {
+    let scope = scope_of_sv("int i;");
+    for (expr, needed) in [
+        ("(((type(int)))) == type(int)", 5),
+        ("type(int) != ((type(bit)))", 4),
+        ("(type(i)) == type(int)", 4),
+    ] {
+        let node = expr_sv(expr);
+        for limit in [2, needed - 1, needed] {
+            let options = Options {
+                max_depth: limit,
+                ..Options::default()
+            };
+            let mut diagnostics = Diagnostics::new();
+            let value =
+                Evaluator::with_options(&scope, &mut diagnostics, options).evaluate(&node, None);
+            if limit == needed {
+                assert_eq!(value.and_then(|v| v.to_i128()), Some(1), "{expr}");
+                assert!(diagnostics.messages().is_empty());
+            } else {
+                assert_eq!(value, None, "{expr} at depth {limit}");
+                assert_eq!(
+                    diagnostics.messages(),
+                    [format!("the expression nests deeper than {limit} levels")]
+                );
+            }
+        }
+    }
+}
+
+/// A type comparison takes the type of each operand and reads no value: a
+/// variable, a call that is not made and a data type stand as its operand,
+/// here and in a constant function. It stands in a constant expression as
+/// one `bit` does (IEEE 1800-2017 §6.23).
+#[test]
+fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
+    let scope = scope_of_sv(
+        "int i; int j; typedef logic [7:0] byte_t; \
+         function automatic int reads(); return i; endfunction \
+         function automatic int f(input int n); int k; logic [7:0] m; \
+         if (type(k) == type(int)) k += 1; \
+         if (type(m) != type(int)) k += 2; \
+         return (type(i) == type(int)) ? k + 10 : k + 20; endfunction \
+         localparam A = type(i) == type(j); \
+         localparam B = (type(i) != type(byte_t)) ? 5 : 6; \
+         localparam C = (type(i) == type(int)) + 3; \
+         localparam [7:0] D = type(i) == type(int); \
+         localparam E = f(0); \
+         localparam F = $bits(type(i) == type(int)); \
+         int V = type(i) == type(int);",
+    );
+    let value = |name: &str| eval_sv(&scope, name).to_i128();
+    assert_eq!(value("A"), Some(1));
+    assert_eq!(value("B"), Some(5));
+    assert_eq!(value("C"), Some(4));
+    assert_eq!(value("D"), Some(1));
+    assert_eq!(value("E"), Some(13));
+    assert_eq!(value("F"), Some(1));
+    // A call in the operand gives its return type and is not made: `reads`
+    // would report reading the variable `i`.
+    for text in [
+        "type(reads()) == type(int)",
+        "type(i[3:0]) == type(bit [3:0])",
+        "type(i + j) == type(int)",
+        "type(i == j) == type(bit)",
+        "type(i + j) != type(logic [31:0])",
+        "type(i[3:0]) != type(logic [3:0])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let compared = eval_sv_diags(&scope, text, &mut diagnostics);
+        assert_eq!(
+            compared.map(|value| value.to_i128()),
+            Some(Some(1)),
+            "{text}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{text}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
+    assert_eq!(*scope.get("V").unwrap().ty().unwrap(), DataType::int());
+}
+
+/// A type reference is compared with another by `==` or `!=` (IEEE 1800-2017
+/// §6.23): beside another operator it is an error at the type references,
+/// beside an operand that is not a type reference an error at that operand,
+/// and anywhere else in an expression an error at itself. An operand that
+/// breaks a rule of §6.23 is reported there, once.
+#[test]
+fn a_type_reference_is_compared_with_another_by_equality_alone() {
+    for (declarations, place, message) in [
+        (
+            "localparam P = type(i) == 3;",
+            "3",
+            "`3` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+        ),
+        (
+            "localparam P = 3 == type(int);",
+            "3",
+            "`3` is not a type reference",
+        ),
+        (
+            "localparam P = i == type(int);",
+            "i",
+            "`i` is not a type reference",
+        ),
+        (
+            "localparam P = (type(i)) == (3);",
+            "(3)",
+            "`(3)` is not a type reference",
+        ),
+        (
+            "localparam P = type(i) === type(int);",
+            "type(i) === type(int)",
+            "a type reference is compared with another by `==` or `!=`, not with `===`",
+        ),
+        (
+            "localparam P = type(i) ==? type(int);",
+            "type(i) ==? type(int)",
+            "not with `==?`",
+        ),
+        (
+            "localparam P = type(i) < type(int);",
+            "type(i) < type(int)",
+            "not with `<`",
+        ),
+        (
+            "localparam P = type(i) && type(int);",
+            "type(i) && type(int)",
+            "not with `&&`",
+        ),
+        (
+            "localparam P = type(i) + 1;",
+            "type(i)",
+            "not with `+`",
+        ),
+        (
+            "localparam P = 1 + type(i);",
+            "type(i)",
+            "not with `+`",
+        ),
+        (
+            "localparam P = !type(i);",
+            "type(i)",
+            "`type ( expression )` is a type, not a value",
+        ),
+        (
+            "localparam P = type(i) ? 1 : 0;",
+            "type(i)",
+            "is a type, not a value",
+        ),
+        (
+            "localparam P = type(i);",
+            "type(i)",
+            "is a type, not a value",
+        ),
+        (
+            "localparam P = type(missing) == type(int);",
+            "missing",
+            "`missing` is not a name this scope knows",
+        ),
+        (
+            "localparam P = type(i) == type(missing);",
+            "missing",
+            "`missing` is not a name this scope knows",
+        ),
+        (
+            "typedef int T; localparam P = type(T[2]) == type(int);",
+            "[2]",
+            "range",
+        ),
+    ] {
+        let source = format!("module m;\nint i;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{declarations}");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let range = errors[0].range;
+        assert_eq!(
+            &source[range.start.as_usize()..range.end.as_usize()],
+            place,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold.
+    for (function, place, message) in [
+        (
+            "function automatic int f(); int k; return type(k) === type(int); endfunction",
+            "type(k) === type(int)",
+            "not with `===`",
+        ),
+        (
+            "function automatic int f(); int k; return type(k) == 1; endfunction",
+            "1",
+            "is not a type reference",
+        ),
+    ] {
+        let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{function}");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{function}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{function}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{function}"
+        );
+        let range = errors[0].range;
+        assert_eq!(
+            &source[range.start.as_usize()..range.end.as_usize()],
+            place,
+            "{function}"
+        );
+    }
+}
+
 #[test]
 fn type_reference_errors_point_to_the_invalid_operand_or_declaration() {
     for (declarations, place, message) in [
@@ -10049,6 +10406,121 @@ fn local_receiver_indices_are_validated_in_untaken_branches() {
             "{call}: {diagnostics:?}"
         );
     }
+}
+
+/// An index of a path in a statement a constant call does not run is
+/// checked for the names in it alone, whatever ends the path (IEEE 1800-2017
+/// §13.4.3). Verilator 5.054 accepts each of these. Icarus Verilog 13.0
+/// accepts those of a branch it does not take, and refuses the struct.
+#[test]
+fn an_index_in_an_untaken_branch_is_checked_for_names_alone() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; typedef struct { string text; } s_t; int i; \
+         function automatic int len(); string b[2]; if (0) return b[i].len(); \
+           if (0) return b[i + 1].len(); return 1; endfunction \
+         function automatic int next(); e_t a[2]; if (0) return a[i].next(); return 1; endfunction \
+         function automatic int bare(); e_t a[2]; if (0) return a[i].next; return 1; endfunction \
+         function automatic int member(); s_t s[2]; if (0) return s[i].text != \"\"; return 1; endfunction \
+         function automatic int query(); e_t a[2]; if (0) return a[i].num(); \
+           if (0) return a[i].num; return 1; endfunction \
+         function automatic int ends(); e_t a[2]; if (0) return a[i].first(); \
+           if (0) return a[i].last(); return 1; endfunction \
+         function automatic int element(); int c[2]; int d[2]; if (0) return c[i]; \
+           if (0) return c[i + 1]; if (0) return c[d[i]]; return 1; endfunction \
+         function automatic int store(); int c[2]; if (0) c[i] = 1; return 1; endfunction \
+         function automatic int after(); int c[2]; return 1; return c[i]; endfunction",
+    );
+    for call in [
+        "len()",
+        "next()",
+        "bare()",
+        "member()",
+        "query()",
+        "ends()",
+        "element()",
+        "store()",
+        "after()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(1),
+            "{call}"
+        );
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+    }
+}
+
+/// A name the scope does not know is an error in an index of a branch that
+/// is not run, whatever ends the path.
+#[test]
+fn an_unknown_name_in_an_index_is_reported_whatever_ends_the_path() {
+    for expression in [
+        "b[missing].len()",
+        "a[missing].next",
+        "s[missing].text",
+        "c[missing]",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B, C }} e_t; typedef struct {{ string text; }} s_t; \
+             function automatic int bad(); string b[2]; e_t a[2]; s_t s[2]; int c[2]; \
+             if (0) return {expression}; return 1; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "bad()", &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("missing")),
+            "{expression}: {diagnostics:?}"
+        );
+    }
+}
+
+/// Where the statement runs, the evaluator reads the index, and a module
+/// variable there is reported as a bare read of it is. A type query reads
+/// the declared type alone.
+#[test]
+fn an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; typedef struct { string text; } s_t; int i; \
+         function automatic int len(); string b[2]; return b[i].len(); endfunction \
+         function automatic int next(); e_t a[2]; return a[i].next(); endfunction \
+         function automatic int bare(); e_t a[2]; return a[i].next; endfunction \
+         function automatic int member(); s_t s[2]; return s[i].text != \"\"; endfunction \
+         function automatic int element(); int c[2]; return c[i + 1]; endfunction \
+         function automatic int store(); int c[2]; c[i] = 1; return 1; endfunction \
+         function automatic int query(); e_t a[2]; return a[i].num(); endfunction",
+    );
+    for call in [
+        "len()",
+        "next()",
+        "bare()",
+        "member()",
+        "element()",
+        "store()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("`i` is a variable")),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    assert_eq!(eval_sv(&scope, "query()").to_i128(), Some(3));
 }
 
 #[test]
