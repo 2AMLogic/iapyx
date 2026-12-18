@@ -18,6 +18,11 @@ from collections import namedtuple
 
 Result = namedtuple("Result", "returncode timed_out seconds output")
 
+# How long the output is read after the group is killed. A process that left
+# the group (and so the kill) can still hold the pipe open; the runner stops
+# waiting for its end and keeps what was read.
+DRAIN_SECONDS = 1.0
+
 
 def kill_group(proc):
     """SIGKILL to the process group `proc` leads, else to `proc` alone."""
@@ -25,6 +30,33 @@ def kill_group(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except (AttributeError, OSError):
         proc.kill()
+
+
+def drain(proc):
+    """What is left of `proc`'s output once its group is killed, in at most
+    `DRAIN_SECONDS`; the direct child is reaped either way and the pipe is
+    closed, so a process still holding its far end is left behind."""
+    try:
+        output, _ = proc.communicate(timeout=DRAIN_SECONDS)
+    except subprocess.TimeoutExpired as expired:
+        output = expired.output or ""
+        if isinstance(output, bytes):
+            output = output.decode(proc.stdout.encoding, "replace")
+            output = output.replace("\r\n", "\n").replace("\r", "\n")
+        proc.stdout.close()
+        proc.wait()
+    return output
+
+
+def abandon(proc):
+    """Kill the group `proc` leads, close its pipe and reap `proc`, for an
+    exception on its way out of `run`."""
+    kill_group(proc)
+    try:
+        proc.stdout.close()
+        proc.wait(timeout=DRAIN_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def run(command, cwd, timeout, *, env=None, stdin=None):
@@ -40,8 +72,11 @@ def run(command, cwd, timeout, *, env=None, stdin=None):
     The child leads a session and a process group of its own, and the
     processes it starts stay in that group until they start one of their
     own. At the time limit the group is killed and what is left of the
-    output is read; a process that moved to a group of its own outlives the
-    limit. `env` and `stdin` reach `Popen` as they are: neither named, the
+    output is read for at most `DRAIN_SECONDS` more; a process that moved to
+    a group of its own outlives the limit, and one that still holds the
+    output open then costs the output it writes later, not the wait. An
+    exception on its way out of `run`, `KeyboardInterrupt` among them,
+    kills the group and reaps the child first. `env` and `stdin` reach `Popen` as they are: neither named, the
     child has the runner's. A command that cannot start raises the error
     `Popen` raises.
     """
@@ -59,9 +94,13 @@ def run(command, cwd, timeout, *, env=None, stdin=None):
     )
     timed_out = False
     try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_group(proc)
-        output, _ = proc.communicate()
-        timed_out = True
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            timed_out = True
+            output = drain(proc)
+    except BaseException:
+        abandon(proc)
+        raise
     return Result(proc.returncode, timed_out, time.monotonic() - started, output or "")

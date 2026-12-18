@@ -13,6 +13,7 @@ write it."""
 import locale
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,38 @@ import time
 child = "import sys, time; time.sleep(float(sys.argv[2])); open(sys.argv[1], 'w').write('late')"
 subprocess.Popen([sys.executable, "-c", child, sys.argv[1], sys.argv[2]])
 print("started", flush=True)
+if len(sys.argv) > 3:
+    open(sys.argv[3], "w").write("ready")
 time.sleep(60)
+"""
+HOLDER = """\
+import subprocess
+import sys
+import time
+
+child = "import time; time.sleep(60)"
+holder = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+open(sys.argv[1], "w").write(str(holder.pid))
+print("started", flush=True)
+time.sleep(60)
+"""
+INTERRUPTED = """\
+import os
+import signal
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import timed_process
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+try:
+    timed_process.run(sys.argv[2:], os.getcwd(), 60)
+except KeyboardInterrupt:
+    print("interrupted", flush=True)
+try:
+    os.waitpid(-1, os.WNOHANG)
+except ChildProcessError:
+    print("reaped", flush=True)
 """
 CHILD_DELAY = 2
 MARGIN = 0.3
@@ -77,8 +109,16 @@ class Stub:
 
 
 class ProcessCase(unittest.TestCase):
+    @property
+    def process(self):
+        """The helper, loaded by the first test that uses it, so a test that
+        does not need it can run where the helper is missing."""
+        if self._process is None:
+            self._process = load_process()
+        return self._process
+
     def setUp(self):
-        self.process = load_process()
+        self._process = None
         self.tmp = Path(tempfile.mkdtemp(prefix="iapyx-timed-process-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.marker = self.tmp / "marker"
@@ -93,6 +133,13 @@ class ProcessCase(unittest.TestCase):
     def stub(self, **result):
         return Stub(self.process.Result(**result))
 
+    @staticmethod
+    def kill_holder(pidfile):
+        try:
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
     def let_the_child_write(self, launched):
         """Wait until a child started at `launched` or later has had its delay."""
         time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
@@ -102,12 +149,18 @@ class ProcessCase(unittest.TestCase):
         read, write = os.pipe()
         os.write(write, text.encode("utf-8"))
         os.close(write)
-        try:
-            saved = os.dup(0)
-        except OSError:
+        if read == 0:
+            # fd 0 was closed, so the pipe took it: it is already the stdin,
+            # once the child may inherit it as `dup2` would have made it.
             saved = None
-        os.dup2(read, 0)
-        os.close(read)
+            os.set_inheritable(0, True)
+        else:
+            try:
+                saved = os.dup(0)
+            except OSError:
+                saved = None
+            os.dup2(read, 0)
+            os.close(read)
         try:
             return run()
         finally:
@@ -176,6 +229,42 @@ class RunTest(ProcessCase):
         self.assertEqual((result.returncode, result.timed_out, result.output), (-9, True, "started\n"))
         self.assertGreaterEqual(result.seconds, TIMEOUT)
         self.assertLess(result.seconds, TIMEOUT + CHILD_DELAY)
+        self.assertFalse(self.marker.exists())
+
+    def test_a_process_holding_the_output_open_does_not_keep_the_runner_waiting(self):
+        self.process.DRAIN_SECONDS = 0.2
+        pidfile = self.tmp / "holder.pid"
+        holder = self.tmp / "holder.py"
+        holder.write_text(HOLDER, encoding="utf-8")
+        self.addCleanup(self.kill_holder, pidfile)
+        result = self.process.run([sys.executable, str(holder), str(pidfile)], self.tmp, 0.3)
+        pid = int(pidfile.read_text())
+        os.kill(pid, 0)  # still alive, so the runner did not wait for it
+        self.assertEqual((result.returncode, result.timed_out, result.output), (-9, True, "started\n"))
+        self.assertLess(result.seconds, 3)
+
+    def test_an_interrupted_runner_kills_the_group_and_reaps_the_child(self):
+        driver = self.tmp / "driver.py"
+        driver.write_text(INTERRUPTED, encoding="utf-8")
+        ready = self.tmp / "ready"
+        runner = subprocess.Popen(
+            [sys.executable, str(driver), str(TOOLS), *self.spawner, str(ready)],
+            cwd=str(self.tmp),
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(runner.stdout.close)
+        self.addCleanup(runner.kill)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists(), "the simulator never started")
+        launched = time.monotonic()
+        os.killpg(runner.pid, signal.SIGINT)
+        output, _ = runner.communicate(timeout=10)
+        self.assertEqual((runner.returncode, output), (0, "interrupted\nreaped\n"))
+        self.let_the_child_write(launched)
         self.assertFalse(self.marker.exists())
 
     def test_a_command_that_cannot_start_raises_the_error_of_popen(self):
