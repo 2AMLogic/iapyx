@@ -101,7 +101,9 @@ pub struct Element {
     /// The declaration.
     pub node: SyntaxNode,
     pub file: FileId,
-    /// Every scope nested in the body, the body's own scope first.
+    /// Every scope nested in the body, the body's own scope first, and
+    /// those of a checker declared in the body, whose names are resolved
+    /// from there (IEEE 1800 §17.2).
     pub scopes: Vec<ScopeId>,
     /// Named ports as seen by an instantiation. An explicit external name
     /// belongs to this namespace even when the body uses a different name.
@@ -135,6 +137,8 @@ pub enum ScopeKind {
     Package,
     /// The body of a class.
     Class,
+    /// The body of a checker.
+    Checker,
     Function,
     Task,
     /// A sequential or parallel block, or the header of a `for`.
@@ -161,6 +165,7 @@ impl ScopeKind {
             Self::Program => "program",
             Self::Package => "package",
             Self::Class => "class",
+            Self::Checker => "checker",
             Self::Function => "function",
             Self::Task => "task",
             Self::Block => "block",
@@ -276,6 +281,12 @@ pub enum SymbolKind {
         target: Option<ElementId>,
         gate: bool,
     },
+    /// An instance of a checker (IEEE 1800 §17.3), of the checker `target`.
+    /// It is not in the static instance tree: a hierarchical name does not
+    /// reach into a checker (§23.6).
+    CheckerInstance {
+        target: ElementId,
+    },
     /// A port of an interface (IEEE 1800 §25.3): `bus.slave b`,
     /// `interface b`. `interface` is `None` until the type name resolves,
     /// and for the generic `interface` port, which has no type of its own
@@ -341,6 +352,7 @@ impl SymbolKind {
             Self::Task => "a task",
             Self::Instance { gate: true, .. } => "a gate instance",
             Self::Instance { .. } => "an instance",
+            Self::CheckerInstance { .. } => "a checker instance",
             Self::InterfacePort { .. } => "an interface port",
             Self::Scope | Self::ConditionalScope(_) => "a named block",
             Self::Modport => "a modport",

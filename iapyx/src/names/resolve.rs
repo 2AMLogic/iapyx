@@ -2116,7 +2116,8 @@ impl Builder {
         }
     }
 
-    /// The module, interface or program each instantiation instantiates.
+    /// The module, interface or program each instantiation instantiates, or
+    /// the checker a checker instantiation names (IEEE 1800 §17.3).
     fn resolve_targets(&mut self) {
         let targets = std::mem::take(&mut self.targets);
         for pending in targets {
@@ -2132,10 +2133,21 @@ impl Builder {
                 if self.elements[element].kind.is_instantiated()
                     || self.elements[element].kind == ElementKind::Primitive
                 {
-                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
-                        target: Some(element),
-                        gate: false,
-                    };
+                    if self.written_in_a_checker(pending.scope) {
+                        let what = self.elements[element].kind.with_article();
+                        self.error(
+                            file,
+                            node.text_range(),
+                            format!(
+                                "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
+                            ),
+                        );
+                    } else {
+                        self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                            target: Some(element),
+                            gate: false,
+                        };
+                    }
                     self.references.push(Reference {
                         node: pending.node,
                         scope: pending.scope,
@@ -2152,6 +2164,22 @@ impl Builder {
                         format!("`{name}` is {what} and cannot be instantiated"),
                     );
                 }
+            } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
+                // A checker is named where the instance is written, as any
+                // other name is (§17.3), and its instance is not in the
+                // static instance tree (§23.6).
+                let SymbolKind::Element(target) = self.symbols[declared].kind else {
+                    unreachable!("checker_named returns a design element")
+                };
+                self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
+                self.references.push(Reference {
+                    node: pending.node,
+                    scope: pending.scope,
+                    file,
+                    target: Some(Target::Symbol(declared)),
+                    instance: None,
+                    sites: Vec::new(),
+                });
             } else {
                 self.error(
                     file,
@@ -2161,6 +2189,48 @@ impl Builder {
             }
             self.typed.push(node);
         }
+    }
+
+    /// The design element, by its symbol, that a checker instantiation
+    /// names, when it names a checker: `[package_scope] checker_identifier`
+    /// (IEEE 1800 §17.3) is read where the instantiation is written, simply
+    /// or through a package or a class, and is not in the definitions
+    /// namespace a module name is.
+    fn checker_named(&self, scope: ScopeId, node: &SyntaxNode) -> Option<SymbolId> {
+        let parsed = path::parse(node);
+        if parsed.links.iter().any(|link| *link != Link::Scope)
+            || parsed
+                .segments
+                .iter()
+                .any(|segment| !segment.selects.is_empty())
+        {
+            return None;
+        }
+        let tables = self.tables();
+        let (first, rest) = parsed.segments.split_first()?;
+        let mut found = lookup(&tables, scope, &first.text, None).ok()?.0;
+        for segment in rest {
+            let SymbolKind::Element(owner) = self.symbols[found].kind else {
+                return None;
+            };
+            found = match self.elements[owner].kind {
+                ElementKind::Package => exported(&tables, owner, &segment.text)?,
+                ElementKind::Class => tables.class_member(owner, &segment.text)?,
+                _ => return None,
+            };
+        }
+        match self.symbols[found].kind {
+            SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Checker => {
+                Some(found)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `scope` is the body of a checker or a scope nested in one.
+    fn written_in_a_checker(&self, scope: ScopeId) -> bool {
+        self.element_of(scope)
+            .is_some_and(|element| self.elements[element].kind == ElementKind::Checker)
     }
 
     /// An element that contains itself, through the instantiations of the
@@ -2333,17 +2403,10 @@ impl Builder {
         }
         if let Some(element) = self.scopes[scope].element {
             let kind = self.elements[element].kind;
-            if kind == ElementKind::Checker {
-                if self.wildcard_uses.is_none() {
-                    self.error(
-                        file,
-                        self.elements[element].node.text_range(),
-                        "a checker is not resolved by name resolution yet".to_owned(),
-                    );
-                }
-                return;
-            }
-            if !kind.is_instantiated() && kind != ElementKind::Package && kind != ElementKind::Class
+            if !kind.is_instantiated()
+                && kind != ElementKind::Package
+                && kind != ElementKind::Class
+                && kind != ElementKind::Checker
             {
                 return;
             }
@@ -2584,8 +2647,9 @@ impl Builder {
     }
 
     /// Checks the connections of an instantiation against the element it
-    /// instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
-    /// the element does not declare is an error, positional and named port
+    /// instantiates (IEEE 1800 §23.3.2, §23.10), a checker instance against
+    /// the formals of its checker (§17.3): a named port or parameter the
+    /// element does not declare is an error, positional and named port
     /// connections are not mixed in one instantiation, `.*` binds each port
     /// the instantiation does not name to the same name in the instantiating
     /// scope, and an ordered connection reaches the port at its position in
@@ -2596,16 +2660,29 @@ impl Builder {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
         };
-        let Some(type_name) = path::identifier(&type_node) else {
-            return;
+        let type_name = path::parse(&type_node).text();
+        // A module is named in the definitions namespace; a checker where
+        // the instance is written (§17.3).
+        let element = match path::identifier(&type_node)
+            .and_then(|name| self.definitions.get(&name).copied())
+            .map(|symbol| match self.symbols[symbol].kind {
+                SymbolKind::Element(element) => element,
+                _ => unreachable!("a definition is a design element"),
+            })
+            .filter(|&element| self.elements[element].kind.is_instantiated())
+        {
+            Some(element) => element,
+            None => match self.checker_named(scope, &type_node) {
+                Some(declared) => match self.symbols[declared].kind {
+                    SymbolKind::Element(element) => element,
+                    _ => unreachable!("checker_named returns a design element"),
+                },
+                None => return,
+            },
         };
-        let Some(&definition) = self.definitions.get(&type_name) else {
-            return;
-        };
-        let SymbolKind::Element(element) = self.symbols[definition].kind else {
-            return;
-        };
-        if !self.elements[element].kind.is_instantiated() {
+        if !self.elements[element].kind.is_instantiated()
+            && self.elements[element].kind != ElementKind::Checker
+        {
             return;
         }
         if let Some(uses) = &mut self.wildcard_uses {
@@ -4326,6 +4403,16 @@ impl Builder {
             {
                 self.sites(scope)
             }
+            // A checker's names are resolved from the scope it is declared
+            // in (§17.2): an upward name is searched from each instance of
+            // the element that declares it.
+            Some(element)
+                if !self.sites_of.is_empty()
+                    && self.elements[element].kind == ElementKind::Checker
+                    && !self.sites(scope).is_empty() =>
+            {
+                self.sites(scope)
+            }
             _ => &[ROOT][..],
         }
     }
@@ -5513,6 +5600,22 @@ impl Builder {
         is_call: bool,
     ) -> Option<Cursor> {
         match cursor {
+            // Hierarchical references into checkers are not permitted
+            // (IEEE 1800 §23.6): neither through an instance of one, which
+            // is refused below, nor through the checker itself.
+            Cursor::Scope(at, _)
+                if self.scopes[at]
+                    .element
+                    .is_some_and(|element| self.elements[element].kind == ElementKind::Checker) =>
+            {
+                let checker = &self.elements[self.scopes[at].element.unwrap()].name;
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`{checker}` is a checker; a hierarchical name does not reach into a checker ({text})"),
+                );
+                None
+            }
             Cursor::Scope(scope, instance) => self
                 .scope_member(scope, segment, file, text)
                 .and_then(|symbol| self.cursor_of(symbol, instance)),
@@ -5651,6 +5754,29 @@ impl Builder {
                     file,
                     segment.node.text_range(),
                     format!("`{name}` is a package; its names are read with `::` ({text})"),
+                );
+                None
+            }
+            // Hierarchical references into checkers are not permitted
+            // (IEEE 1800 §23.6).
+            Cursor::Symbol(symbol)
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::CheckerInstance { .. }
+                ) =>
+            {
+                let instance = &self.symbols[symbol];
+                let SymbolKind::CheckerInstance { target } = instance.kind else {
+                    unreachable!("matched above")
+                };
+                let checker = &self.elements[target].name;
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{}` is an instance of checker `{checker}`; a hierarchical name does not reach into a checker ({text})",
+                        instance.name
+                    ),
                 );
                 None
             }
