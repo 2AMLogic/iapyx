@@ -3,11 +3,8 @@ reader of the pin file that names the archive, the download, the digest check,
 and the unpacking that refuses what could write outside its destination.
 Nothing here needs the network: every URL is a file:// one."""
 
-import hashlib
-import io
 import shutil
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +14,7 @@ PINNED = TOOLS / "pinned.py"
 
 sys.path.insert(0, str(TOOLS))
 
-from testsupport import load_module  # noqa: E402
+from testsupport import load_module, tar_gz  # noqa: E402
 
 
 def load_pinned():
@@ -26,17 +23,10 @@ def load_pinned():
 
 def tar_of(directory, members):
     """A .tar.gz of `members` (member name to text) and its digest."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "archive.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        for name, text in members.items():
-            data = text.encode("utf-8")
-            directory = name.endswith("/")
-            info = tarfile.TarInfo(name)
-            info.type = tarfile.DIRTYPE if directory else tarfile.REGTYPE
-            info.size = 0 if directory else len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+    return tar_gz(
+        directory / "archive.tar.gz",
+        {name: None if name.endswith("/") else text for name, text in members.items()},
+    )
 
 
 class PinnedCase(unittest.TestCase):
