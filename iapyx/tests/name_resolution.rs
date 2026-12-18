@@ -6737,6 +6737,112 @@ fn a_cell_override_reads_generate_blocks_only_of_instances_below_the_design() {
 }
 
 #[test]
+fn a_cell_override_reports_unknown_generate_activity_after_rebinding() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); empty m(); endmodule\n",
+        "module empty; endmodule\n",
+        "module mid; if (1) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; RULE cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    for rule in ["instance top.m use mid;", "cell empty use mid;"] {
+        let selected = program.replace("RULE", rule);
+        an_error_at(
+            &selected,
+            5,
+            "SIZE",
+            &[
+                "cannot determine generate activity",
+                "generate block `g`",
+                "`leaf`",
+            ],
+        );
+        clean(&resolve(
+            &selected.replace("logic SIZE; leaf b();", "logic SIZE;"),
+        ));
+    }
+
+    // An override can change which branches are active without rebinding.
+    let parameterized = program
+        .replace("empty m();", "mid m();")
+        .replace(
+            "module mid; if (1)",
+            "module mid #(parameter EN=0) (); if (EN)",
+        )
+        .replace("RULE", "instance top.m use .EN(1);");
+    an_error_at(
+        &parameterized,
+        5,
+        "SIZE",
+        &[
+            "cannot determine generate activity",
+            "generate block `g`",
+            "`leaf`",
+        ],
+    );
+    clean(&resolve(
+        &parameterized.replace("instance top.m use .EN(1);", ""),
+    ));
+}
+
+#[test]
+fn a_configured_top_uses_its_default_parameters_for_generate_activity() {
+    let program = concat!(
+        "module top #(parameter EN=0) (); parameter SIZE=1; leaf a(); if (EN) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module unrelated; top #(.EN(1)) t(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+    // The configured top's own default wins in both directions.
+    an_error_at(
+        &program.replace("EN=0", "EN=1").replace(".EN(1)", ".EN(0)"),
+        4,
+        "SIZE",
+        &["is a variable", "generate block `g`"],
+    );
+}
+
+#[test]
+fn a_hierarchical_override_uses_the_effective_instance_binding() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module empty; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell sized use empty; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+    );
+    for value in ["s.SIZE", "top.s.SIZE", "$root.top.s.SIZE"] {
+        let selected = program.replace("W(s.SIZE)", &format!("W({value})"));
+        clean(&resolve(&selected));
+        clean(&resolve(&selected.replace(
+            "instance top.s use sized;",
+            "instance top.s liblist work;",
+        )));
+        an_error_at(
+            &selected.replace("instance top.s use sized;", ""),
+            5,
+            value,
+            &["passes through the instance `s`"],
+        );
+    }
+
+    // A rule for one occurrence of a parent does not affect the other.
+    let repeated = program
+        .replace("sized s(); leaf a();", "mid m(); mid n();")
+        .replace(
+            "module sized;",
+            "module mid; sized s(); leaf a(); endmodule\nmodule sized;",
+        )
+        .replace("instance top.s use sized;", "instance top.m.s use sized;");
+    an_error_at(&repeated, 6, "s.SIZE", &["passes through the instance `s`"]);
+    clean(&resolve(&repeated.replace(
+        "cell leaf use",
+        "instance top.n.s use sized; cell leaf use",
+    )));
+}
+
+#[test]
 fn an_instance_clause_that_keeps_the_declared_definition_binds_nothing() {
     let program = concat!(
         "module top; sized s(); leaf a(); endmodule\n",
