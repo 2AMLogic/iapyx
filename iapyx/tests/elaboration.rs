@@ -3896,6 +3896,53 @@ fn fixed_size_queries_use_the_declared_types_of_nets_and_variables() {
     param(&found, "top.b.BY_VALUE", 32);
 }
 
+#[test]
+fn signal_width_queries_use_the_module_time_unit_in_bounds() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  timeunit 1us/1ns;\n",
+        "  function int width(); return int'(8us); endfunction\n",
+        "  wire [width()-1:0] n;\n",
+        "  localparam W = $bits(n);\n",
+        "  wire [W-1:0] copy;\n",
+        "  wire [$bits(n)-1:0] direct;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(8, 32, true)));
+    for name in ["top.n", "top.copy", "top.direct"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+}
+
+#[test]
+fn signal_width_queries_resolve_bound_functions_in_their_declaring_scope() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 8;\n",
+        "  function int width(input int extra); return P + extra; endfunction\n",
+        "  if (1) begin : g\n",
+        "    localparam P = 4, EXTRA = 0;\n",
+        "    wire [width(EXTRA)-1:0] n;\n",
+        "    wire [$bits(n)-1:0] copy;\n",
+        "    if ($bits(n) == 8) begin : taken wire yes; end\n",
+        "    else begin : skipped wire no; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["top.g.n", "top.g.copy"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+    assert!(matches!(
+        found.design.find("top.g.taken"),
+        Some(Found::Scope(_))
+    ));
+    assert!(found.design.find("top.g.skipped").is_none());
+}
+
 /// A `$bits` operand that names nothing, or one of a type that is not a
 /// fixed-size bit-stream type, is reported at the operand, and a net or a
 /// variable read by its value in a constant expression still is (IEEE

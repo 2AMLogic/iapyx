@@ -303,6 +303,55 @@ impl Scopes<'_, '_> {
         }
     }
 
+    /// Functions visible to this resolver in a constant expression belong
+    /// to the enclosing module instance. Their arguments and type-query
+    /// operands can also read names local to a generate block at the site.
+    fn with_evaluator<T>(
+        self,
+        id: ScopeId,
+        evaluation: &Evaluation,
+        diagnostics: &mut Diagnostics,
+        evaluate: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let mut module = id;
+        while let Some(parent) = self.with_scope(module, Scope::lexical_parent) {
+            module = parent;
+        }
+        let time_scale = self.with_scope(module, |scope| {
+            definition(self.plan, scope)
+                .and_then(|definition| self.plan.definitions[definition].time_scale)
+                .map(|scale| {
+                    let measure = |scale: crate::design::Scale| Measure {
+                        magnitude: u32::from(scale.magnitude),
+                        unit: TimeUnit::from_design(scale.unit),
+                    };
+                    TimeScale {
+                        unit: measure(scale.unit),
+                        precision: measure(scale.precision),
+                    }
+                })
+                .unwrap_or(TimeScale::DEFAULT)
+        });
+        let declared = ScopeView {
+            scopes: Self {
+                in_specparam: false,
+                ..self
+            },
+            id: module,
+            file: self.with_scope(module, |scope| scope.file),
+            time_scale,
+            evaluation,
+            declared_in: None,
+        };
+        let site = ScopeView {
+            scopes: self,
+            id,
+            declared_in: Some(&declared),
+            ..declared
+        };
+        evaluate(&mut Evaluator::new(&site, diagnostics))
+    }
+
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
         if let Some(builder) = self.building {
             builder.borrow().declaration(self.plan, id, name)
@@ -732,17 +781,10 @@ fn bits(
     }) {
         return None;
     }
-    let evaluation = Evaluation::default();
-    let view = ScopeView {
-        scopes,
-        id,
-        file: scopes.with_scope(id, |scope| scope.file),
-        time_scale: TimeScale::DEFAULT,
-        evaluation: &evaluation,
-        declared_in: None,
-    };
     let mut diagnostics = Diagnostics::new();
-    let ty = Evaluator::new(&view, &mut diagnostics).type_of(node);
+    let ty = scopes.with_evaluator(id, &Evaluation::default(), &mut diagnostics, |evaluator| {
+        evaluator.type_of(node)
+    });
     if let Some(error) = diagnostics.errors().first() {
         return Some(Err(error.clone()));
     }
@@ -829,14 +871,14 @@ fn run(
         diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
         ran: HashSet::new(),
     };
-    let (declared_in, function) = match scopes.declaration(id, &name) {
+    let function = match scopes.declaration(id, &name) {
         Some((
-            id,
+            _,
             Declaration::Function {
                 function,
                 in_generate: false,
             },
-        )) => (id, function),
+        )) => function,
         Some((
             _,
             Declaration::Function {
@@ -856,46 +898,15 @@ fn run(
             ))
         }
     };
-    let time_scale = scopes.with_scope(declared_in, |scope| {
-        definition(scopes.plan, scope)
-            .and_then(|definition| scopes.plan.definitions[definition].time_scale)
-            .map(|scale| {
-                let measure = |scale: crate::design::Scale| Measure {
-                    magnitude: u32::from(scale.magnitude),
-                    unit: TimeUnit::from_design(scale.unit),
-                };
-                TimeScale {
-                    unit: measure(scale.unit),
-                    precision: measure(scale.precision),
-                }
-            })
-            .unwrap_or(TimeScale::DEFAULT)
-    });
     let evaluation = Evaluation::default();
-    let declared = ScopeView {
-        scopes: Scopes {
-            in_specparam: false,
-            ..scopes
-        },
-        id: declared_in,
-        file,
-        time_scale,
-        evaluation: &evaluation,
-        declared_in: None,
-    };
-    let site = ScopeView {
-        scopes,
-        id,
-        declared_in: Some(&declared),
-        ..declared
-    };
     let mut diagnostics = Diagnostics::new();
-    let mut evaluator = Evaluator::new(&site, &mut diagnostics);
-    let evaluated = if want_value {
-        evaluator.call_function(call, &function, true)
-    } else {
-        evaluator.constant_call_type(call, &function)
-    };
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        if want_value {
+            evaluator.call_function(call, &function, true)
+        } else {
+            evaluator.constant_call_type(call, &function)
+        }
+    });
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
