@@ -438,11 +438,8 @@ impl Constants for Context<'_> {
             .is_some_and(|(_, declaration)| declaration.is_value_name())
     }
 
-    fn specparam_bits(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        const_fn::specparam_bits(self, node)
+    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        const_fn::operand_bits(self, node)
     }
 
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {

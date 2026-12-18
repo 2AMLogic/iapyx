@@ -213,6 +213,21 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
   64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Fixed-size queries of nets and variables.** `$bits` of an operand that
+  names a net or a variable reads its declared type and none of its value,
+  in a parameter initializer, a range bound, a generate condition, an
+  instance override and a defparam (IEEE 1800 §11.2.1, §20.6.2), as it does
+  for a specparam: the typing layer types the operand, alone, selected,
+  concatenated or as an unpacked array. The nearest declaration decides how
+  a name is read, so a localparam of a generate block is read by its value
+  where a net of the module is read by its type. A real, a string or a name
+  that declares nothing is an error at the operand, and a net or a variable
+  read by its value still is. A hierarchical name is not read yet. Icarus
+  Verilog 13.0 and Verilator 5.054 agree on the fixed-size operands
+  measured on 2026-12-18: each gives `8` for `$bits(n)` of `wire [7:0] n`
+  and `5` for `$bits(v)` of `logic [4:0] v`. They disagree on the real and
+  the string operand and on a net declared after the query, in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Signedness functions and size casts.** `$signed(x)` and `$unsigned(x)`
   keep the bits of an integral `x` at the width of `x` and read them with
   that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7). A size cast
@@ -254,8 +269,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   magnitude once. This applies to real operators, real conditionals and
   arguments to system functions. The array query functions are of
   IEEE 1800 alone, the conversions of a `shortreal` are not read, and
-  neither are `$bits` or an array query of a net or a variable outside a
-  constant function. The references disagree on the value of a real beyond
+  neither are array queries of a net or a variable outside a constant
+  function. The references disagree on the value of a real beyond
   the range of an `integer`, on `$itor` of a real argument, on
   `$dimensions` of a packed vector and on the size of a value without a
   dimension; elaboration follows the standard and, where the standard

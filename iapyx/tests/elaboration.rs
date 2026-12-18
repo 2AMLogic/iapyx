@@ -3792,6 +3792,240 @@ fn fixed_size_queries_use_specparam_types_without_reading_their_values() {
     }
 }
 
+/// `$bits` of a net or a variable is the width of its declared type: a
+/// fixed-size bit-stream operand is typed and not evaluated, in a parameter
+/// initializer, a declaration range, a generate condition, an instance
+/// override and a defparam (IEEE 1800-2017 §11.2.1, §20.6.2).
+#[test]
+fn fixed_size_queries_use_the_declared_types_of_nets_and_variables() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  wire [7:0] n;\n",
+        "  logic [4:0] v;\n",
+        "  localparam int N = $bits(n);\n",
+        "  localparam int V = $bits(v);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let param = |found: &Elaborated, name: &str, expected: u64| {
+        let object = found.design.object(object(found, name));
+        assert!(
+            matches!(
+                &object.kind,
+                ObjKind::Param { value: Some(value), .. }
+                    if value == &Const::int(expected, 32, true)
+            ),
+            "{name}: {:?}",
+            object.kind
+        );
+    };
+    param(&found, "top.N", 8);
+    param(&found, "top.V", 5);
+
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 1); endmodule\n",
+        "module mid #(parameter W = 8)(input logic [9:0] port);\n",
+        "  wire [7:0] n;\n",
+        "  logic [4:0] v;\n",
+        "  wire [W-1:0] wide;\n",
+        "  wire [3:0] a [0:2];\n",
+        "  int i;\n",
+        "  localparam int N = $bits(n), V = $bits(v);\n",
+        "  localparam SEL = $bits(n[3:1]), CAT = $bits({n, v}), ARR = $bits(a), ONE = $bits(a[1]);\n",
+        "  localparam WIDE = $bits(wide), PORT_BITS = $bits(port), INT = $bits(i), TWICE = $bits(n) * 2;\n",
+        "  localparam LATE = $bits(late_net);\n",
+        "  wire [$bits(n)-1:0] sized;\n",
+        "  wire [$bits(a)-1:0] arrayed;\n",
+        "  wire [5:0] late_net;\n",
+        "  if ($bits(v) == 5) begin : taken\n",
+        "    localparam N = $bits(n);\n",
+        "  end else begin : skipped\n",
+        "    localparam N = 0;\n",
+        "  end\n",
+        "  leaf #(.W($bits(v))) by_override();\n",
+        "  leaf by_defparam();\n",
+        "  defparam by_defparam.W = $bits(v);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  mid a();\n",
+        "  mid #(12) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for unit in ["a", "b"] {
+        assert!(
+            matches!(
+                found.design.find(&format!("top.{unit}.taken")),
+                Some(Found::Scope(_))
+            ),
+            "{unit}: {:?}",
+            found.design.find(&format!("top.{unit}.taken"))
+        );
+        assert!(
+            found.design.find(&format!("top.{unit}.skipped")).is_none(),
+            "{unit}: {:?}",
+            found.design.find(&format!("top.{unit}.skipped"))
+        );
+    }
+    let width = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+            .width()
+    };
+    for (unit, wide) in [("a", 8), ("b", 12)] {
+        for (name, bits) in [
+            ("N", 8),
+            ("V", 5),
+            ("SEL", 3),
+            ("CAT", 13),
+            ("ARR", 12),
+            ("ONE", 4),
+            ("WIDE", wide),
+            ("PORT_BITS", 10),
+            ("INT", 32),
+            ("TWICE", 16),
+            ("LATE", 6),
+            ("taken.N", 8),
+            ("by_override.W", 5),
+            ("by_defparam.W", 5),
+        ] {
+            param(&found, &format!("top.{unit}.{name}"), bits);
+        }
+        assert_eq!(width(&format!("top.{unit}.sized")), Some(8));
+        assert_eq!(width(&format!("top.{unit}.arrayed")), Some(12));
+    }
+
+    // The nearest declaration decides how a name is read.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  wire [7:0] n;\n",
+        "  if (1) begin : b\n",
+        "    wire [5:0] P;\n",
+        "    localparam n = 3;\n",
+        "    localparam BY_TYPE = $bits(P), BY_VALUE = $bits(n);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    param(&found, "top.b.BY_TYPE", 6);
+    param(&found, "top.b.BY_VALUE", 32);
+}
+
+#[test]
+fn signal_width_queries_use_the_module_time_unit_in_bounds() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  timeunit 1us/1ns;\n",
+        "  function int width(); return int'(8us); endfunction\n",
+        "  wire [width()-1:0] n;\n",
+        "  localparam W = $bits(n);\n",
+        "  wire [W-1:0] copy;\n",
+        "  wire [$bits(n)-1:0] direct;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(8, 32, true)));
+    for name in ["top.n", "top.copy", "top.direct"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+}
+
+#[test]
+fn signal_width_queries_resolve_bound_functions_in_their_declaring_scope() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 8;\n",
+        "  function int width(input int extra); return P + extra; endfunction\n",
+        "  if (1) begin : g\n",
+        "    localparam P = 4, EXTRA = 0;\n",
+        "    wire [width(EXTRA)-1:0] n;\n",
+        "    wire [$bits(n)-1:0] copy;\n",
+        "    if ($bits(n) == 8) begin : taken wire yes; end\n",
+        "    else begin : skipped wire no; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["top.g.n", "top.g.copy"] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(8), "{name}");
+    }
+    assert!(matches!(
+        found.design.find("top.g.taken"),
+        Some(Found::Scope(_))
+    ));
+    assert!(found.design.find("top.g.skipped").is_none());
+}
+
+/// A `$bits` operand that names nothing, or one of a type that is not a
+/// fixed-size bit-stream type, is reported at the operand, and a net or a
+/// variable read by its value in a constant expression still is (IEEE
+/// 1800-2017 §11.2.1, §20.6.2, §6.24.3).
+#[test]
+fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
+    for (program, error) in [
+        (
+            "module top; localparam int B = $bits(nope); endmodule\n",
+            "top.sv:1:38: `nope` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "module top; wire [$bits(nope)-1:0] w; endmodule\n",
+            "top.sv:1:25: `nope` does not name a constant in this scope",
+        ),
+        (
+            "module top; real r; localparam int B = $bits(r); endmodule\n",
+            "top.sv:1:46: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; real r; wire [$bits(r)-1:0] w; endmodule\n",
+            "top.sv:1:33: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; shortreal r; localparam int B = $bits(r); endmodule\n",
+            "top.sv:1:51: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; string s; localparam int B = $bits(s); endmodule\n",
+            "top.sv:1:48: `$bits` requires a fixed-size bit-stream type at elaboration",
+        ),
+        (
+            "module top; logic [4:0] v; localparam int BAD = v; endmodule\n",
+            "top.sv:1:49: `v` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "module top; logic [4:0] v; wire [v:0] w; endmodule\n",
+            "top.sv:1:34: `v` does not name a constant in this scope",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [error],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    // A declaration whose bounds read the parameter its type sizes is a cycle.
+    for program in [
+        "module top; parameter W = $bits(n); wire [W-1:0] n; endmodule\n",
+        "module top; localparam N = $bits(sized); wire [N-1:0] sized; endmodule\n",
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("is used in its own definition")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
 #[test]
 fn specparams_cannot_be_written_through_assignment_or_driver_targets() {
     for statement in [

@@ -183,8 +183,10 @@ pub trait Constants {
     /// is handled first. A width's constancy is checked at the use site.
     fn has_value_name(&self, name: &str) -> bool;
 
-    /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
-    fn specparam_bits(
+    /// The width of the type of the operand of `$bits`, read without its
+    /// value, when the operand names a specparam, a net or a variable (IEEE
+    /// 1800 §20.6.2). `None` for any other operand.
+    fn operand_bits(
         &mut self,
         _node: &SyntaxNode,
     ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
@@ -2575,7 +2577,7 @@ fn system_call(
     let (argument, value) = match argument.node() {
         Some(argument) => {
             if name == "$bits" {
-                if let Some(bits) = cx.scope.specparam_bits(argument) {
+                if let Some(bits) = cx.scope.operand_bits(argument) {
                     return match bits {
                         Ok(width) => Value::integer(i128::from(width)),
                         Err(diagnostic) => {
