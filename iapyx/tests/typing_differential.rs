@@ -2354,12 +2354,9 @@ const ICARUS_STRING_INDEXES: [(&str, &str); 3] = [
     ("ns[-1]", "1 x x 12 00000000000x 20 0000000000000000000x"),
 ];
 
-/// The calls of [`STRING_INDEXES`]: those Verilator 5.054 reads as this crate
-/// does, and those whose byte is at or above 0x80, each with what Verilator
-/// 5.054 prints for it and what this crate prints. Verilator reads the byte
-/// unsigned; this crate reads the signed `byte` that `getc` returns
-/// (§6.16.3, §6.11.1), which a wider type takes extended with its sign bit
-/// (§6.11.2).
+/// The calls of [`STRING_INDEXES`] that agree with Verilator 5.054, followed
+/// by the measured output of each evaluator for calls that differ in the
+/// sign of the byte (§6.16.3, §6.11.1) or the width of a unary index.
 fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) {
     let mut id = 0;
     let mut case = |text: &str| {
@@ -2376,6 +2373,9 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
         "32 0 00000000000000000000000011111111 12 000011111111 20 00000000000011111111";
     let wide_signed =
         "32 1 11111111111111111111111111111111 12 111111111111 20 11111111111111111111";
+    let byte_a = "8 0 01100001 12 000001100001 20 00000000000001100001";
+    let byte_b = "8 0 01100010 12 000001100010 20 00000000000001100010";
+    let out_of_range = "8 0 00000000 12 000000000000 20 00000000000000000000";
     let alike = [
         "ns[0]",
         "ns[1]",
@@ -2400,13 +2400,15 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
         "ns.getc(64'hxxxx_xxxx_0000_0001)",
         "ns['1]",
         "ns.getc('1)",
-        // Grouping and a unary `+` or `-` keep the `int` width of `'1`.
+        // For these unary expressions both evaluators select the same byte.
         "ns[('1)]",
         "ns.getc(('1))",
         "ns[+'1]",
         "ns.getc(+'1)",
         "ns[-'1]",
+        "ns.getc(-'1)",
         "ns[~'1]",
+        "ns.getc(~'1)",
         "ns[8'hff + 8'd2]",
         "ns[1 ? '1 : '1]",
         "si_local()",
@@ -2428,6 +2430,13 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
         ),
         ("int'(nh[2])", wide_unsigned, wide_signed),
         ("si_wide(nh, 2)", wide_unsigned, wide_signed),
+        // Verilator selects byte 0 or 1 of "ab". At the 32-bit index width
+        // these expressions give -1 or -2, both outside the string.
+        ("ns[~('0)]", byte_b, out_of_range),
+        ("ns[~'0]", byte_b, out_of_range),
+        ("ns[-(-'1)]", byte_b, out_of_range),
+        ("ns[~(~'1)]", byte_b, out_of_range),
+        ("ns[~-'1]", byte_a, out_of_range),
     ]
     .into_iter()
     .map(|(text, verilator, here)| (case(text), verilator, here))
@@ -2436,11 +2445,9 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
 }
 
 /// An index of a string reads the byte `getc` returns (IEEE 1800-2017 §6.16,
-/// Table 6-9). The calls Verilator 5.054 reads alike are compared with it;
-/// for each call whose byte is at or above 0x80 what Verilator prints is
-/// asserted as measured, and what this crate prints as the standard reads it,
-/// so the disagreement is recorded and a change on either side is seen. What
-/// Icarus Verilog 13.0 prints for a plain index is asserted as measured too.
+/// Table 6-9). Compare matching calls with Verilator 5.054 and check each
+/// side's recorded output where byte signedness or index width changes the
+/// result. Also check what Icarus Verilog 13.0 prints for a plain index.
 #[test]
 fn an_index_of_a_string_matches_verilator() {
     let needs_both = "the run compares an index of a string with Verilator, and records \
@@ -2493,8 +2500,8 @@ fn an_index_of_a_string_matches_verilator() {
         }
     }
     eprintln!(
-        "{comparisons} comparisons of an index of a string read alike, {} recorded where Verilator \
-         reads it unsigned, {} recorded for Icarus Verilog, {} problems",
+        "{comparisons} matching string-index comparisons, {} recorded Verilator disagreements, \
+         {} recorded Icarus Verilog results, {} problems",
         recorded.len(),
         ICARUS_STRING_INDEXES.len(),
         problems.len()

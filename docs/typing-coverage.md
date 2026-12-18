@@ -1408,26 +1408,38 @@ ASCII code at the given index", 0 for an index out of range, "semantically
 equivalent to `Str.getc(index)`" (§6.16.3). So an index of a string value,
 `S[1]` of `localparam string S = "ab"` or `v[n]` of `string v`, has the
 type `byte`, signed (§6.11.1), and the value `getc` gives: 98 for `S[1]`,
-and 0 for `S[2]` and for `S[-1]`. The index is converted to an `int` as the
-argument of `getc` is (§6.16.3): it is cut to its low 32 bits as a signed
-number, an unbased literal (`'1`) is that wide and so is -1, also when it
-is grouped or under a unary `+`, `-` or `~` (`S[('1)]`, `S[+'1]`: 0, and
-`S[-'1]`: 98, as Verilator 5.054 reads them), and any other index is
-self-determined (`S[1 ? '1 : '1]` is 98). One measured disagreement
-remains: `S[~('0)]` is 0 here, where the unary `~` passes the 32-bit context
-to its operand (Table 5-22, §11.4.6), and 98 in Verilator 5.054, which
-reads the operand at one bit. Unknown bits above the 32nd are dropped, so
-`S[64'hxxxx_xxxx_0000_0001]` is 98; an index with an `x` among the 32 kept
-bits reads 0. `S[8'hff + 8'd2]` reads index 1, as Verilator 5.054 reads it,
+and 0 for `S[2]` and for `S[-1]`. The index is converted to a signed 32-bit
+`int`, the argument type of `getc` (§6.16.3). Unknown bits above the 32nd
+are dropped, so `S[64'hxxxx_xxxx_0000_0001]` is 98. An index with an `x`
+among the 32 kept bits reads 0.
+
+An unbased literal takes the 32-bit index width in this crate. Parentheses
+and the unary operators `+`, `-` and `~` pass that width to the literal
+(Table 5-22, §11.4.6). Other index expressions are self-determined
+(`S[1 ? '1 : '1]` is 98). Both this crate and Verilator 5.054 return 0 for
+`S[('1)]` and `S[+'1]`, 98 for `S[-'1]` and 97 for `S[~'1]`.
+For the five expressions below, Verilator's results correspond to applying
+the unary operators at one bit. That selects byte 0 or 1 of `"ab"`. The
+32-bit results are negative, so each index reads 0 here.
+
+| Expression | Index in this crate | Byte in this crate | Byte in Verilator 5.054 |
+|---|---:|---:|---:|
+| `S[~('0)]` | -1 | 0 | 98 |
+| `S[~'0]` | -1 | 0 | 98 |
+| `S[-(-'1)]` | -1 | 0 | 98 |
+| `S[~(~'1)]` | -1 | 0 | 98 |
+| `S[~-'1]` | -2 | 0 | 97 |
+
+`S[8'hff + 8'd2]` reads index 1, as Verilator 5.054 reads it,
 while the same expression as the argument of `getc` is context-determined
 (§11.6, §6.16.3) and reads index 257: the two spellings differ there by the
-width the standard gives the argument, and Verilator reads both as 1. The
-value is
-read where the string is a constant, a parameter, or a local, an argument,
-an element of an array or a member of a struct of a constant function; a
-variable has the type alone. A wider type takes the byte extended with its
-sign bit (§6.11.2), a second select reads a bit of it, and a type reference
-reads its type. The select after a concatenation or a replication with an
+width the standard gives the argument, and Verilator reads both as 1.
+
+This crate reads the byte's value from a constant string, including a
+parameter or a constant function's local, argument, array element or struct
+member. A variable has the type alone. A wider type sign-extends the byte
+(§6.11.2), a second select reads a bit of it, and a type reference reads
+its type. The select after a concatenation or a replication with an
 operand of the string type is read by the same path (see
 [A string as an operand of a concatenation](#a-string-as-an-operand-of-a-concatenation)).
 A string has no other select: a range or a part select is an error at the
@@ -1437,7 +1449,7 @@ A write through an index of a string, `s[i] = c;`, which §6.16.11 makes the
 equivalent of `s.putc(i, c)`, is not read in a constant function: it is
 reported as unsupported at the select.
 
-Verilator 5.054 reads the index as this crate does in the 32 calls of
+Verilator 5.054 reads the index as this crate does in 34 calls of
 `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`:
 the byte of a string parameter, of the empty string and of an index outside
 the string, of a local, of an argument and of a local a loop indexes, in
@@ -1445,9 +1457,9 @@ constant functions too, and the byte cast to `byte` and to `int`. It reads
 the byte unsigned, as it reads `getc` (see
 [The sign of a byte read from a string](#the-sign-of-a-byte-read-from-a-string)):
 for `nh[2]` of `localparam string nh = 24'h6162ff` it gives 255, where this
-crate, reading the signed `byte` of the standard, gives -1. The four calls
-whose byte is at or above 0x80 are not compared: what each side prints for
-them is recorded in the same test.
+crate, reading the signed `byte` of the standard, gives -1. The same test
+checks each side's output for four calls affected by byte signedness and
+the five unary indexes in the table above.
 
 Icarus Verilog 13.0 reads `S[1]` in a parameter initializer as one bit of
 the vector of the characters, `16'h6162`: `$bits` is 1 and `S[1]` is 1,
@@ -1719,12 +1731,10 @@ compared with Verilator alone.
   5.054 alone (57 comparisons). Icarus Verilog 13.0 compares the characters
   as vectors, which can give a different order for strings of different
   lengths.
-- On 2026-12-18, the 32 calls of `an_index_of_a_string_matches_verilator`
-  that Verilator 5.054 reads as this crate does, an index of a string, made
-  32 comparisons with zero mismatches, with Verilator alone. The 4 calls
-  whose byte is at or above 0x80 are recorded with what Verilator prints and
-  what this crate prints, and 3 plain indexes with what Icarus Verilog 13.0
-  prints.
+- On 2026-12-18, `an_index_of_a_string_matches_verilator` matched Verilator
+  5.054 on 34 calls. It also checked both outputs for nine disagreements
+  (four on byte signedness and five on unary index width), and the output
+  of Icarus Verilog 13.0 for three plain indexes.
 
 ## Out of the table
 
