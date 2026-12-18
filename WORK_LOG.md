@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #438**: feat(names): resolve the names inside a configuration
+- **PR #430**: feat(elab): read keyed and replicated assignment patterns
 - **PR #435**: fix(names): accept a comment inside the parentheses of binsof
 - **PR #434**: fix(preproc): read an elsif literal's size only in a based literal
 - **PR #433**: refactor(preproc): share one number-literal span scanner
