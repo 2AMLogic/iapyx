@@ -8042,10 +8042,12 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
 /// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter,
 /// in a declaration range, in a generate condition, as an override and in
 /// a defparam. A real is rounded to the nearest integer, away from zero at
-/// a half (IEEE 1364-2005 §4.8.2), and a string literal is the unsigned
-/// constant it stands for (IEEE 1364-2005 §2.6.1). The values are those
-/// Icarus Verilog 13.0 and Verilator 5.054 give, except for a real operand,
-/// which Icarus Verilog rejects.
+/// a half (IEEE 1364-2005 §4.8.2), and that integer is signed, as the
+/// typing layer reads the same cast in
+/// `tests/typing_sv.rs::casts_convert_to_the_cast_type`; a string literal
+/// is the unsigned constant it stands for (IEEE 1364-2005 §2.6.1). The
+/// values are those Icarus Verilog 13.0 and Verilator 5.054 give, except for
+/// a real operand, which Icarus Verilog rejects.
 #[test]
 fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
     let found = systemverilog(concat!(
@@ -8059,6 +8061,8 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
         "  localparam TEXT = 16'(\"AB\"), TEXT_LOW = 8'(\"ABC\"), CONCAT = 4'({A[7:4], S[7:4]});\n",
         "  localparam REAL = 8'(1.5), REAL_NEGATIVE = 8'(-1.9), HALF = 4'(0.5), NEGATIVE_HALF = 4'(-0.5);\n",
+        "  localparam real REAL_PARAMETER = -0.5;\n",
+        "  localparam FROM_REAL = 4'(REAL_PARAMETER), REAL_LESS = 4'(REAL_PARAMETER) < 0, REAL_HALF = 4'(REAL_PARAMETER) / 2;\n",
         "  wire [4'(A)-1:0] w;\n",
         "  inner #(4'(A)) u();\n",
         "  inner #(.V(16'(\"AB\"))) named();\n",
@@ -8087,6 +8091,9 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         ("REAL_NEGATIVE", Const::int(0xFE, 8, true)),
         ("HALF", Const::int(1, 4, true)),
         ("NEGATIVE_HALF", Const::int(0xF, 4, true)),
+        ("FROM_REAL", Const::int(0xF, 4, true)),
+        ("REAL_LESS", Const::int(1, 1, false)),
+        ("REAL_HALF", Const::int(0, 32, true)),
     ] {
         assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
     }
