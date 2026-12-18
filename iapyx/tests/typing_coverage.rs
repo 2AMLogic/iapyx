@@ -76,7 +76,7 @@ const PROBES: [Probe; 27] = [
         source: "localparam string S = \"ab\"; localparam T = {S};",
     },
     Probe {
-        section: "§20.6.2, §20.9",
+        section: "§5.6.3, §20.6.2, §20.9",
         construct: "unpacked operand of a bit-vector query",
         source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
     },

@@ -8607,6 +8607,68 @@ fn countbits_typing_matches_the_name_as_written() {
     }
 }
 
+/// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
+/// constant system function is matched as written, in every family, and a
+/// name in another case is an error at the call that keeps the spelling.
+#[test]
+fn constant_system_functions_typing_match_the_name_as_written() {
+    let scope = scope_of_sv("localparam logic [7:0] v = 8'h42;");
+    for (expression, written, meant) in [
+        ("$COUNTONES(v)", "$COUNTONES", "$countones"),
+        ("$BITS(v)", "$BITS", "$bits"),
+        ("$CLOG2(8)", "$CLOG2", "$clog2"),
+        ("$SIZE(v)", "$SIZE", "$size"),
+        ("$RTOI(1.2)", "$RTOI", "$rtoi"),
+        ("$SIGNED(v)", "$SIGNED", "$signed"),
+        ("$LN(1)", "$LN", "$ln"),
+        ("$CountOnes(v)", "$CountOnes", "$countones"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("`{written}` is not a system function; did you mean `{meant}`?"),
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}"
+        );
+        // The whole call: `module m;\nwire w = ` is the 19 characters before.
+        let start = iapyx_syntax::TextSize::of(19);
+        assert_eq!(
+            error.range,
+            iapyx_syntax::TextRange::new(
+                start,
+                start + iapyx_syntax::TextSize::of(expression.len())
+            ),
+            "{expression}"
+        );
+    }
+    for (expression, value) in [
+        ("$countones(v)", 2),
+        ("$bits(v)", 8),
+        ("$clog2(8)", 3),
+        ("$size(v)", 8),
+        ("$rtoi(1.2)", 1),
+        ("$signed(v)", 66),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(value),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$ln(1)"), Value::Real(0.0));
+}
+
 /// An unpacked operand of `$countbits` is a deferred feature, reported at
 /// the operand and not as an invalid design.
 #[test]
