@@ -127,38 +127,7 @@ impl Value {
                 if !bits.is_two_state() {
                     return None;
                 }
-                Some(match self.to_i128() {
-                    Some(value) if *sign == Sign::Signed => value as f64,
-                    _ => {
-                        let width = bits.width() as usize;
-                        let mut lanes: Vec<u64> = bits.one_plane().to_vec();
-                        let negative = *sign == Sign::Signed
-                            && width > 0
-                            && lanes[(width - 1) / 64] >> ((width - 1) % 64) & 1 == 1;
-                        if negative {
-                            // Two's complement magnitude at the value's width.
-                            let mut carry = true;
-                            for lane in lanes.iter_mut() {
-                                let (sum, overflow) = (!*lane).overflowing_add(carry as u64);
-                                *lane = sum;
-                                carry = overflow;
-                            }
-                            if !width.is_multiple_of(64) {
-                                let last = lanes.len() - 1;
-                                lanes[last] &= (1u64 << (width % 64)) - 1;
-                            }
-                        }
-                        let mut value = 0f64;
-                        for lane in lanes.iter().rev() {
-                            value = value * 18446744073709551616.0 + *lane as f64;
-                        }
-                        if negative {
-                            -value
-                        } else {
-                            value
-                        }
-                    }
-                })
+                Some(crate::typing::value::real_of_bits(bits, *sign))
             }
             Value::Real(real) => Some(*real),
             Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,

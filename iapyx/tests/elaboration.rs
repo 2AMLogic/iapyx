@@ -8969,6 +8969,8 @@ fn malformed_constant_system_function_calls_are_rejected() {
             "requires a bare system function identifier",
         ),
         ("$bits(int,)", "$bits"),
+        ("$bits(int, 8'hff)", "takes one argument"),
+        ("$bits(8'hff, int)", "takes one argument"),
         (
             "$bits.extra(int)",
             "requires a bare system function identifier",
@@ -9127,6 +9129,159 @@ fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() 
         assert_eq!(
             top_parameter(&found, "R"),
             Some(Const::int(expected, 32, true))
+        );
+    }
+}
+
+#[test]
+fn rtoi_preserves_wide_integer_bits_inside_and_outside_constant_functions() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic integer truncate(input logic [63:0] v);
+        return $rtoi(v);
+      endfunction
+      localparam logic [63:0] W = 64'h0020_0000_0000_0001;
+      localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
+      wire [DIRECT:0] a;
+      wire [INDIRECT:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["DIRECT", "INDIRECT"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(1, 0)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn wide_integer_real_conversion_rounds_the_whole_magnitude_once() {
+    let found = systemverilog(
+        r#"module top;
+      localparam logic [127:0] U = 128'h0020000000000001_0000000000000001;
+      localparam logic signed [127:0] S = U;
+      localparam logic [128:0] W = U;
+      localparam logic signed [128:0] N = -129'sh0020000000000001_0000000000000001;
+      localparam real RU = $itor(U), RS = $itor(S), RW = $itor(W), RN = $itor(N);
+      localparam logic [63:0] BU = $realtobits(U), BS = $realtobits(S);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let expected = f64::from_bits(0x4740_0000_0000_0001);
+    for name in ["RU", "RS", "RW"] {
+        assert_eq!(real_parameter(&found, name), expected, "{name}");
+    }
+    assert_eq!(real_parameter(&found, "RN"), -expected);
+    for name in ["BU", "BS"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected.to_bits(), 64, false)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn array_queries_read_fixed_function_return_shapes_without_running_them() {
+    let found = systemverilog(
+        r#"module top;
+      function automatic logic [31:0] tally(input integer n);
+        if (n == 0) return 0;
+        return 1 + tally(n - 1);
+      endfunction
+      localparam int S = $size(tally(70)), L = $left(tally(70)), D = $dimensions(tally(70));
+      localparam int R = $right(tally(70)), H = $high(tally(70)), LO = $low(tally(70));
+      localparam int I = $increment(tally(70)), U = $unpacked_dimensions(tally(70));
+      wire [$size(tally(70))-1:0] w;
+      localparam string T[0:1] = '{"a", "abcd"};
+      localparam int SELECTED = $size(T[tally(1)]);
+      localparam int CHOSEN = $size(tally(1) ? T[1] : T[0]);
+      localparam string A[1:2][1:2] = '{'{"a", "b"}, '{"c", "abcd"}};
+      localparam int NESTED = $size(A[tally(2)][tally(2)]);
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("S", 32),
+        ("L", 31),
+        ("D", 1),
+        ("R", 0),
+        ("H", 31),
+        ("LO", 0),
+        ("I", 1),
+        ("U", 0),
+        ("SELECTED", 32),
+        ("CHOSEN", 32),
+        ("NESTED", 32),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(31, 0)]
+    );
+    let invalid = systemverilog(
+        r#"module top;
+      function automatic int f(input int n); return n; endfunction
+      localparam Q = $size(f(1, 2));
+    endmodule"#,
+    );
+    assert!(
+        problems(&invalid, Severity::Error)
+            .iter()
+            .any(|error| error.contains("takes at most 1 argument")),
+        "{}",
+        invalid.render()
+    );
+}
+
+#[test]
+fn array_queries_of_empty_strings_use_the_packed_string_width() {
+    let found = systemverilog(
+        r#"module top;
+      localparam string S = "";
+      localparam int N = $size(S), L = $size(""), G = $size(("")), B = $bits("");
+      localparam string T[0:1] = '{"a", ""};
+      localparam int E = $size(T[1]);
+      wire [$size(S)-1:0] a;
+      wire [$size("")-1:0] b;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["N", "L", "G", "B", "E"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(8, 32, true)),
+            "{name}"
+        );
+    }
+    for name in ["top.a", "top.b"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, name)).ty)
+                .packed,
+            vec![Dim::new(7, 0)],
+            "{name}"
         );
     }
 }

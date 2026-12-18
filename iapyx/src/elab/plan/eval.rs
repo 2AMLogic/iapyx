@@ -44,8 +44,8 @@ use crate::typing::data_type::Range;
 use crate::typing::literal::digits;
 use crate::typing::system::{
     array_query as query_dimensions, bitstoreal, clog2_of, control_bit, count_matching_bits,
-    is_array_query, math_arguments, math_value, rtoi, string_operand, ArrayQuery, BitQuery,
-    Dimension, COUNTBITS_ARGUMENTS,
+    is_array_query, math_arguments, math_value, rtoi, rtoi_integral, string_operand, ArrayQuery,
+    BitQuery, Dimension, COUNTBITS_ARGUMENTS,
 };
 
 /// The constant a name denotes in a scope, with what a select of it reads
@@ -94,8 +94,8 @@ impl Dimensions {
     /// The dimensions of a value whose declared type is not read here: an
     /// integral value has the implicit bit range of its width, an array its
     /// bounds and its element's dimensions after them, a data type its own,
-    /// and a string the bytes of it as an unsigned constant (IEEE 1364-2005
-    /// §2.6.1).
+    /// and a string the bytes of it as an unsigned constant, with one zero
+    /// byte for an empty string (IEEE 1364-2005 §2.6.1).
     pub(crate) fn of_value(value: &Value) -> Self {
         match value {
             Value::Int(bits, _) => Self {
@@ -103,7 +103,7 @@ impl Dimensions {
                 unpacked: 0,
             },
             Value::Str(bytes) => Self {
-                ranges: implicit_range(Some(8 * bytes.len() as u32)),
+                ranges: implicit_range(Some(8 * bytes.len().max(1) as u32)),
                 unpacked: 0,
             },
             Value::Array {
@@ -962,7 +962,10 @@ fn element_select(
                 .ok()
                 .filter(|&offset| offset < elements.len())
         });
-        let Some(offset) = inside else {
+        // A type-only read needs an element of the declared shape even
+        // when the index's value is not available yet.
+        let Some(offset) = inside.or_else(|| (!cx.want_value && !elements.is_empty()).then_some(0))
+        else {
             return default_element(cx.scope, select, elements.first(), two_state);
         };
         current = &elements[offset];
@@ -1579,7 +1582,7 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         None => arms,
     };
     (
-        conditional_branches(cx.scope, node, truth, then, otherwise),
+        conditional_branches(cx.scope, node, truth, then, otherwise, cx.want_value),
         State {
             known: condition.known && selected.known,
             ..condition.both(arms).of_operands()
@@ -1593,14 +1596,15 @@ fn conditional_branches(
     truth: Option<bool>,
     then: Prepared,
     otherwise: Prepared,
+    want_value: bool,
 ) -> Prepared {
     // A string arm sets the result type (IEEE 1800 §6.16). Convert the
     // other arm only if it can contribute to the value of the conditional.
     let (then, otherwise) = match (then, otherwise) {
-        (s @ Prepared::Value(Value::Str(_)), other) if truth != Some(true) => {
+        (s @ Prepared::Value(Value::Str(_)), other) if want_value && truth != Some(true) => {
             (s, string_arm(cx, node, other))
         }
-        (other, s @ Prepared::Value(Value::Str(_))) if truth != Some(false) => {
+        (other, s @ Prepared::Value(Value::Str(_))) if want_value && truth != Some(false) => {
             (string_arm(cx, node, other), s)
         }
         arms => arms,
@@ -1640,6 +1644,12 @@ fn conditional_branches(
                 ));
             }
             let real = matches!(then, Value::Real(_)) || matches!(otherwise, Value::Real(_));
+            if !want_value
+                && !real
+                && (matches!(then, Value::Str(_)) || matches!(otherwise, Value::Str(_)))
+            {
+                return Prepared::Value(Value::Str(Vec::new()));
+            }
             let selected = match truth {
                 Some(true) => then,
                 Some(false) => otherwise,
@@ -2527,9 +2537,16 @@ fn system_call(
     if matches!(bare, "itor" | "rtoi" | "bitstoreal" | "realtobits") {
         return conversion(cx, call, name);
     }
+    let arguments = match arguments_of(cx.scope, call, name, 1) {
+        Ok(arguments) => arguments,
+        Err(value) => return value,
+    };
+    let [argument] = arguments.as_slice() else {
+        unreachable!("one argument")
+    };
     // A data type written as the one argument gives `$bits` the bits of
     // the type (IEEE 1800 §20.6.2).
-    if let Some(written) = data_type_argument(call) {
+    if let Some(written) = argument.syntax().child_node(DATA_TYPE) {
         if let Err(diagnostic) = BitQuery::validate_bare(callee, Some(call), name) {
             cx.scope.report_range(diagnostic.range, diagnostic.message);
             return Value::Error;
@@ -2540,21 +2557,13 @@ fn system_call(
             _ => unsupported(cx.scope, node, &format!("`{name}` of a data type")),
         };
     }
-    let arguments: Vec<_> = call
-        .args()
-        .map(|args| args.args().filter_map(|arg| arg.expr()).collect())
-        .unwrap_or_default();
-    let [argument] = arguments.as_slice() else {
-        return unsupported(
-            cx.scope,
-            node,
-            &format!("`{name}` with another number of arguments than one"),
-        );
+    let Some(argument) = argument.expr() else {
+        return unsupported(cx.scope, node, &format!("`{name}` needs an expression"));
     };
     // The argument's node, where an error in its value is reported, and its
     // value. A node is evaluated as before. A string literal is a lone
     // token, the string it writes; any other lone token is reported.
-    let literal = string_literal(argument);
+    let literal = string_literal(&argument);
     let (argument, value) = match argument.node() {
         Some(argument) => {
             if name == "$bits" {
@@ -2639,23 +2648,6 @@ fn bits_of_type(cx: &mut impl Constants, at: &SyntaxNode, ty: &crate::design::Ty
             Value::Error
         }
     }
-}
-
-/// The data type the one argument of a call writes, when it writes one
-/// (IEEE 1800-2017 §20.6.2, §20.7).
-fn data_type_argument(call: &iapyx_syntax::ast::Call) -> Option<SyntaxNode> {
-    let list = call.args()?;
-    let arguments: Vec<Arg> = list.args().collect();
-    let [argument] = arguments.as_slice() else {
-        return None;
-    };
-    if list.has_trailing_comma() {
-        return None;
-    }
-    argument
-        .syntax()
-        .children()
-        .find(|child| child.kind() == DATA_TYPE)
 }
 
 /// What an argument is when a system function needs a number, in the words
@@ -2855,7 +2847,7 @@ fn conversion(
         },
         Value::Int(bits, sign) => match bare {
             "itor" => Value::Real(real_of_bits(&bits, sign)),
-            "rtoi" => Value::Int(known_bits(&bits).resized(32, sign), Sign::Signed),
+            "rtoi" => Value::Int(rtoi_integral(&bits, sign), Sign::Signed),
             "realtobits" => bits_of(real_of_bits(&bits, sign)),
             _ => Value::Real(bitstoreal(&bits)),
         },
@@ -2863,7 +2855,7 @@ fn conversion(
             let constant = packed_string(&bytes);
             match bare {
                 "itor" => Value::Real(real_of_bits(&constant, Sign::Unsigned)),
-                "rtoi" => Value::Int(constant.resized(32, Sign::Unsigned), Sign::Signed),
+                "rtoi" => Value::Int(rtoi_integral(&constant, Sign::Unsigned), Sign::Signed),
                 "realtobits" => bits_of(real_of_bits(&constant, Sign::Unsigned)),
                 _ => Value::Real(bitstoreal(&constant)),
             }
@@ -2922,7 +2914,9 @@ fn array_query(
             &format!("`{name}` takes one argument, no dimension number"),
         );
     }
-    let found = queried_dimensions(cx, value);
+    let Some(found) = queried_dimensions(cx, value) else {
+        return Value::Error;
+    };
     let dimensions: Vec<Dimension> = found
         .ranges
         .iter()
@@ -2980,37 +2974,47 @@ fn array_query(
 }
 
 /// The dimensions an array query reads of its first argument (IEEE
-/// 1800-2017 §20.7): a data type's own, a name's declared type, and any
-/// other value's.
-fn queried_dimensions(cx: &mut Preparation<'_, impl Constants>, argument: &Arg) -> Dimensions {
-    if let Some(written) = argument
-        .syntax()
-        .children()
-        .find(|child| child.kind() == DATA_TYPE)
-    {
+/// 1800-2017 §20.7): a data type's own, a name's declared type, and the
+/// shape of another expression. A string's dimensions depend on its
+/// value; fixed-size function results need only their return type.
+fn queried_dimensions(
+    cx: &mut Preparation<'_, impl Constants>,
+    argument: &Arg,
+) -> Option<Dimensions> {
+    if let Some(written) = argument.syntax().child_node(DATA_TYPE) {
         return match param::data_type(cx.scope, &written) {
-            Value::Type(ty) => Dimensions::of_type(&ty),
-            _ => Dimensions::default(),
+            Value::Type(ty) => Some(Dimensions::of_type(&ty)),
+            _ => None,
         };
     }
-    let Some((node, value)) = argument_value(cx, argument) else {
-        return Dimensions::default();
-    };
-    match declared_dimensions(cx.scope, &node) {
+    if let Some(literal) = argument.expr().as_ref().and_then(string_literal) {
+        return Some(Dimensions::of_value(&string_constant(unescape(
+            literal.text(),
+        ))));
+    }
+    let (node, mut value) = argument_value(&mut cx.arm(false), argument)?;
+    if cx.want_value && string_leaf(&value).is_some() {
+        value = cx.operand(&node);
+    }
+    if matches!(value, Value::Error) {
+        return None;
+    }
+    let dimensions = match declared_dimensions(cx.scope, &node) {
         Some(mut dimensions) => {
             // A select of an array of strings reads the width of the
             // string it selects, not that of the first one the array
             // holds; the declared bounds of a fixed-size element stay.
-            if let Some(Value::Str(bytes)) = string_leaf(&value) {
+            if let Some(string) = string_leaf(&value) {
                 dimensions.ranges.truncate(dimensions.unpacked);
                 dimensions
                     .ranges
-                    .extend(implicit_range(Some(8 * bytes.len() as u32)));
+                    .extend(Dimensions::of_value(string).ranges);
             }
             dimensions
         }
         None => Dimensions::of_value(&value),
-    }
+    };
+    Some(dimensions)
 }
 
 /// The string a value holds, through the first elements of its arrays.

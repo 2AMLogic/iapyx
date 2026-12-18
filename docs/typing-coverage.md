@@ -1117,7 +1117,9 @@ of one. Of `1e10`, `1.5e18` and `1e30` Icarus Verilog 13.0 prints the low
 32 bits of the truncated integer, `1410065408`, `2065039360` and `0`, and
 Verilator 5.054 prints `-2147483648` for each. This crate keeps the low 32
 bits at any magnitude, as elaboration reads the same call, and a NaN or an
-infinity is `x`, as Icarus Verilog 13.0 prints it.
+infinity is `x`, as Icarus Verilog 13.0 prints it. An integral argument
+is extended by its signedness or truncated to its low 32 bits directly,
+with `x` and `z` bits reading zero, as in elaboration.
 `tests/typing.rs::conversion_functions` checks it. `$itor` of a real
 argument keeps the real here, where Icarus Verilog 13.0 rounds it to an
 integer first and Verilator 5.054 stops with an internal error; that

@@ -240,16 +240,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   parameter, and of the width of another integral value (IEEE 1800-2017
   §20.7): the unpacked dimensions first and the packed ones after, an
   integer type's implicit bit range included, and dimension 1 the
-  outermost. `$itor`,
-  `$rtoi`, `$realtobits` and `$bitstoreal` convert between an integer and a
-  real and between a real and its bits (IEEE 1364-2005 §17.4; IEEE 1800-2017
-  §20.4). Each is read in a parameter initializer, a range bound, a
-  generate condition, an instance override, a defparam value and a probe,
-  with the definition the typing layer gives the same call inside a
-  constant function. An integral value becomes a real by its bits, an `x`
-  or a `z` bit reading 0 and the others kept, wherever a constant
-  expression makes it one: in a real operator, in a real conditional and
-  as the argument of a system function. The array query functions are of
+  outermost. A query of a fixed-size function result reads the return
+  shape without executing the function. String dimensions are read from
+  the value, with a minimum of one packed byte for an empty string.
+  `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
+  integer and a real and between a real and its bits (IEEE 1364-2005
+  §17.4; IEEE 1800-2017 §20.4). Each is read in a parameter initializer, a
+  range bound, a generate condition, an instance override, a defparam
+  value and a probe, with the definition the typing layer gives the same
+  call inside a constant function. `$rtoi` of an integral argument extends it by its
+  signedness or keeps the low 32 bits directly. An integral value becomes
+  a real by reading `x` and `z` bits as zero and rounding the whole
+  magnitude once. This applies to real operators, real conditionals and
+  arguments to system functions. The array query functions are of
   IEEE 1800 alone, the conversions of a `shortreal` are not read, and
   neither are `$bits` or an array query of a net or a variable outside a
   constant function. The references disagree on the value of a real beyond

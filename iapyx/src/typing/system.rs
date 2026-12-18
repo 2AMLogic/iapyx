@@ -16,7 +16,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::value::Value;
+use crate::typing::value::{convert_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
 fn int(number: i128) -> Evaluated {
@@ -103,6 +103,13 @@ pub(crate) fn math_value(name: &str, first: f64, second: f64) -> f64 {
 /// NaN or an infinity is no integer: every bit is `x`.
 pub(crate) fn rtoi(real: f64) -> Vec4 {
     Vec4::from_real(32, real.trunc(), false)
+}
+
+/// The `integer` `$rtoi` gives of an integral operand: keep the low 32
+/// bits, extending a narrow value by its own signedness. Unknown bits
+/// read as zero, as in the elaboration evaluator.
+pub(crate) fn rtoi_integral(bits: &Vec4, sign: Sign) -> Vec4 {
+    convert_bits(bits, 32, sign, true)
 }
 
 /// The real `$bitstoreal` gives of the bits of one (IEEE 1364-2005 §17.4;
@@ -891,13 +898,10 @@ impl Evaluator<'_> {
             "rtoi" if numeric => Evaluated::new(
                 DataType::integer(),
                 Some(Value::Int(
-                    rtoi(
-                        evaluated
-                            .value
-                            .as_ref()
-                            .and_then(real_of)
-                            .unwrap_or(f64::NAN),
-                    ),
+                    match evaluated.value.as_ref() {
+                        Some(Value::Int(bits, sign)) => rtoi_integral(bits, *sign),
+                        value => rtoi(value.and_then(real_of).unwrap_or(f64::NAN)),
+                    },
                     Sign::Signed,
                 )),
             ),

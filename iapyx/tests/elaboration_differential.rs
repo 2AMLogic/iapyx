@@ -703,6 +703,10 @@ endmodule"#,
             "  localparam signed [128:0] N129 = -1;\n",
             "  localparam real WA = $floor(N128) * 10.0, WB = $floor(N129) * 10.0, WC = $itor(N129) * 10.0;\n",
             "  initial $display(\"%m wide=%0d %0d %0d\", WA, WB, WC);\n",
+            "  localparam logic [127:0] PU = 128'h0020000000000001_0000000000000001;\n",
+            "  localparam logic signed [127:0] PS = PU;\n",
+            "  localparam real RU = $itor(PU), RS = $itor(PS);\n",
+            "  initial $display(\"%m same_real=%0d\", RU == RS);\n",
             "endmodule\n",
         ),
         Language::SystemVerilog,
@@ -712,6 +716,28 @@ endmodule"#,
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
 /// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "wide integral rtoi inside and outside a constant function",
+        r#"module top;
+  function automatic integer truncate(input logic [63:0] v);
+    return $rtoi(v);
+  endfunction
+  localparam logic [63:0] W = 64'h0020_0000_0000_0001;
+  localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
+  initial $display("%m direct=%0d function=%0d", DIRECT, INDIRECT);
+endmodule"#,
+        "Icarus Verilog 13.0 preserves the low 32 bits (1 in both calls); Verilator 5.054 prints -2147483648 in both calls. IEEE 1364-2005 §17.4.",
+    ),
+    (
+        "array query of an empty string parameter",
+        r#"module top;
+  localparam string S = "";
+  localparam N = $size(S);
+  wire [N-1:0] w;
+  initial $display("%m size=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 8; Verilator 5.054 prints 0. Elaboration uses the packed string rule (IEEE 1364-2005 §2.6.1).",
+    ),
     (
         "bit-vector queries of a four-state parameter",
         r#"module top;
@@ -916,6 +942,28 @@ endmodule"#,
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
 /// program or produces a different value.
 const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "array query of a fixed-size recursive function return",
+        r#"module top;
+  function automatic logic [31:0] tally(input integer n);
+    if (n == 0) return 0;
+    return 1 + tally(n - 1);
+  endfunction
+  localparam int N = $size(tally(70));
+  wire [N-1:0] w;
+  initial $display("%m size=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 0; Verilator 5.054 gives the fixed width of 32 (IEEE 1800-2017 §20.7).",
+    ),
+    (
+        "array query of an empty string literal",
+        r#"module top;
+  localparam N = $size(""), B = $bits("");
+  wire [N-1:0] w;
+  initial $display("%m size=%0d bits=%0d", N, B);
+endmodule"#,
+        "Icarus Verilog 13.0 prints x for $size and 8 for $bits; Verilator 5.054 prints 8 for each (IEEE 1364-2005 §2.6.1).",
+    ),
     (
         "a string literal given to $countones",
         r#"module top;
