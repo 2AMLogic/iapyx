@@ -665,7 +665,9 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
-pub(super) fn specparam_bits(
+/// The width of the type of the operand of `$bits` in the scopes being
+/// built, when the operand names a specparam, a net or a variable.
+pub(super) fn operand_bits(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
@@ -681,7 +683,8 @@ pub(super) fn specparam_bits(
     )
 }
 
-pub(in crate::elab) fn specparam_bits_resolved(
+/// [`operand_bits`] in a finished plan.
+pub(in crate::elab) fn operand_bits_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
@@ -697,13 +700,17 @@ pub(in crate::elab) fn specparam_bits_resolved(
     )
 }
 
+/// The width of the type of a `$bits` operand that names a declaration
+/// whose value a constant expression does not read and whose type the
+/// typing layer resolves: a specparam, a net or a variable (IEEE 1800-2017
+/// §11.2.1, §20.6.2). `None` for an operand that names none of them, which
+/// the constant evaluator reads by value.
 fn bits(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
     node: &SyntaxNode,
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-    // Expressions without specparams keep the existing evaluator's behavior.
-    let mentions_specparam = std::iter::once(node.clone())
+    let mut names = std::iter::once(node.clone())
         .chain(node.descendants())
         .filter(|path| path.kind() == PATH_EXPR)
         .filter_map(|path| {
@@ -714,14 +721,15 @@ fn bits(
                 .is_none()
                 .then(|| name.first_token_text().map(simple_name))
                 .flatten()
-        })
-        .any(|name| {
-            matches!(
-                scopes.declaration(id, &name),
-                Some((_, Declaration::Specparam { .. }))
-            )
         });
-    if !mentions_specparam {
+    if !names.any(|name| {
+        scopes.declaration(id, &name).is_some_and(|(_, declared)| {
+            matches!(
+                declared,
+                Declaration::Specparam { .. } | Declaration::Object { .. }
+            )
+        })
+    }) {
         return None;
     }
     let evaluation = Evaluation::default();
