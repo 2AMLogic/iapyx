@@ -1058,16 +1058,25 @@ impl Elaborator<'_> {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
                 // A value that takes its type from its expression is a
-                // vector as wide as the value.
+                // vector as wide as the value, and keeps the state the
+                // expression's type had, so a select past its end reads
+                // as the parameter evaluator read it (IEEE 1800 §11.5.1).
                 let ty = match ty {
                     ResolvedType::Integral { .. } => ty.clone(),
-                    _ => ResolvedType::Integral {
-                        width: bits.width(),
-                        sign: *sign,
-                        range: None,
-                        two_state: false,
-                        element: Element::Logic,
-                    },
+                    _ => {
+                        let two_state = ty.two_state();
+                        ResolvedType::Integral {
+                            width: bits.width(),
+                            sign: *sign,
+                            range: None,
+                            two_state,
+                            element: if two_state {
+                                Element::Bit
+                            } else {
+                                Element::Logic
+                            },
+                        }
+                    }
                 };
                 let mut ty = self.parameter_type(&ty, loc);
                 ty.signed = signed;

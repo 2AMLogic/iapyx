@@ -59,6 +59,11 @@ impl Diagnostics {
         !(self.errors.is_empty() && self.unsupported.is_empty())
     }
 
+    /// How many diagnostics of either kind are held.
+    pub(crate) fn error_count(&self) -> usize {
+        self.errors.len() + self.unsupported.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.has_errors()
     }

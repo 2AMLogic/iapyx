@@ -79,7 +79,10 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
 /// Check the calls in an untaken expression, including their transitively
 /// referenced bodies and any defaults they use, without running a body.
 /// Each function is visited once, even through mutual recursion.
-pub(super) fn call_tree(call: &ast::Call, site: &dyn Resolver) -> Result<(), BodyError> {
+pub(super) fn call_tree(
+    call: &ast::Call,
+    site: &dyn Resolver,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
     let mut calls = Vec::new();
     walk(
@@ -90,6 +93,7 @@ pub(super) fn call_tree(call: &ast::Call, site: &dyn Resolver) -> Result<(), Bod
     )?;
     let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
     let mut checked = Vec::new();
+    let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
     while let Some((call, scope)) = pending.pop() {
         let mut callees = Vec::new();
@@ -98,6 +102,7 @@ pub(super) fn call_tree(call: &ast::Call, site: &dyn Resolver) -> Result<(), Bod
                 .enter_constant_function(&call.function)
                 .map_err(|message| BodyError::Invalid(call.range, message.into()))?;
             checked.push(call.function.syntax().clone());
+            functions.push(call.function.clone());
             ports(&call.function)?;
             function_body(&call.function, declaring_scope, Some(&mut callees))?;
         }
@@ -115,7 +120,7 @@ pub(super) fn call_tree(call: &ast::Call, site: &dyn Resolver) -> Result<(), Bod
         }
         pending.extend(callees.into_iter().map(|callee| (callee, declaring_scope)));
     }
-    Ok(())
+    Ok(functions)
 }
 
 fn function_body(
@@ -314,6 +319,70 @@ fn walk(
         pending[start..].reverse();
     }
     Ok(disable_targets)
+}
+
+/// The names a function declares in a scope nested in its body: a block, a
+/// loop or a `foreach`. A name there can shadow one of the function's own.
+pub(super) fn nested_names(function: &ast::FunctionDecl) -> Vec<String> {
+    let mut names = Vec::new();
+    for scope in function
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), SEQ_BLOCK | FOR_STMT | FOREACH_STMT))
+    {
+        for node in scope.descendants() {
+            if matches!(
+                node.kind(),
+                DECL_ITEM | PARAM_ASSIGN | TYPEDEF_DECL | ENUM_NAME
+            ) {
+                if let Some(name) = node.child_text(NAME) {
+                    names.push(identifier_key(name).to_owned());
+                }
+            }
+        }
+        if scope.kind() == FOREACH_STMT {
+            names.extend(
+                super::loop_variable_slots(&scope)
+                    .into_iter()
+                    .flatten()
+                    .map(|variable| identifier_key(variable.text()).to_owned()),
+            );
+        }
+    }
+    names
+}
+
+/// The outermost expressions of a body that a type-only read can check: those
+/// that name nothing declared in a nested scope and hold no assignment
+/// pattern or type, whose type the context decides.
+pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) -> Vec<SyntaxNode> {
+    let mut roots = Vec::new();
+    let mut pending: Vec<SyntaxNode> = function
+        .syntax()
+        .children()
+        .filter(|n| matches!(n.kind(), BLOCK_ITEM | STMT))
+        .collect();
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL) {
+            continue;
+        }
+        if ast::is_expr(&node) {
+            let held = node.descendants().any(|inner| {
+                matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
+                    || (inner.kind() == PATH_EXPR
+                        && inner
+                            .child_text(PATH_NAME)
+                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
+            });
+            if !held {
+                roots.push(node);
+            }
+            continue;
+        }
+        pending.extend(node.children());
+    }
+    roots.reverse();
+    roots
 }
 
 /// Resolve the first name lexically. Any remaining names must descend

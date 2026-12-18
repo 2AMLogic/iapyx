@@ -8234,3 +8234,70 @@ fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
         assert!(written.value.is_none(), "top.{name} lowers no expression");
     }
 }
+
+/// An untyped parameter keeps the state of its value's type, so a select
+/// past its end reads `0` for a two-state value in a parameter and in a
+/// declaration range alike (IEEE 1800-2017 §6.20.2, §11.5.1).
+#[test]
+fn an_inferred_parameter_has_one_state_in_a_parameter_and_a_declaration_range() {
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           localparam P = A + B;
+           localparam Q = (P[9] === 1'b0) ? 7 : 3;
+           wire [((P[9] === 1'b0) ? 7 : 3):0] direct;
+           wire [Q:0] indirect;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["direct", "indirect"] {
+        assert_eq!(
+            found
+                .design
+                .r#type(
+                    found
+                        .design
+                        .object(object(&found, &format!("top.{name}")))
+                        .ty
+                )
+                .packed,
+            vec![Dim::new(7, 0)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() {
+    for (body, message) in [
+        ("return $clog2(8, 2);", "clog2"),
+        ("return 1.5 & 1;", "integral"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(); {body} endfunction
+               localparam Q = 1 ? 42 : f();
+             endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{body}: {}",
+            found.render()
+        );
+    }
+    // A valid body, recursive and with locals, still elaborates.
+    let found = systemverilog(
+        "module top;
+           function automatic int f(input int n);
+             int k = n + 1;
+             if (n == 0) return $clog2(8);
+             return k + f(n - 1);
+           endfunction
+           localparam Q = 1 ? 42 : f(3);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(42, 32, true)));
+}
