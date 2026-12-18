@@ -988,6 +988,7 @@ impl RangeConstants<'_, '_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
+            dimensions: result.dimensions,
         }
     }
 
@@ -1009,9 +1010,32 @@ impl RangeConstants<'_, '_> {
                     .first()
                     .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
                 two_state: !ty.element.is_four_state(),
+                dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
             })
         })
     }
+}
+
+/// The dimensions the array queries read of a parameter's type: the type's
+/// own, and for a string, the bytes of its value after them.
+fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
+    let mut dimensions = eval::Dimensions::of_type(ty);
+    if ty.element == Element::String {
+        let mut current = value;
+        for _ in 0..ty.unpacked.len() {
+            match current {
+                Value::Array { elements, .. } => match elements.first() {
+                    Some(first) => current = first,
+                    None => return dimensions,
+                },
+                _ => return dimensions,
+            }
+        }
+        dimensions
+            .ranges
+            .extend(eval::Dimensions::of_value(current).ranges);
+    }
+    dimensions
 }
 
 impl eval::Constants for RangeConstants<'_, '_> {

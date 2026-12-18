@@ -335,6 +335,43 @@ impl ResolvedType {
         }
     }
 
+    /// The dimensions the array query functions read of a constant of this
+    /// type (IEEE 1800-2017 §20.7). A parameter whose type comes from its
+    /// value, and a string, are read by the value.
+    pub(crate) fn dimensions(&self, value: &Value) -> eval::Dimensions {
+        match self {
+            Self::Array {
+                left,
+                right,
+                element,
+            } => {
+                let mut dimensions = eval::Dimensions {
+                    ranges: vec![(*left, *right)],
+                    unpacked: 1,
+                };
+                let first = match value {
+                    Value::Array { elements, .. } => elements.first(),
+                    _ => None,
+                };
+                let inner = element.dimensions(first.unwrap_or(value));
+                dimensions.ranges.extend(inner.ranges);
+                dimensions.unpacked += inner.unpacked;
+                dimensions
+            }
+            Self::Integral { width, range, .. } => eval::Dimensions {
+                ranges: match *range {
+                    Some(range) => vec![range],
+                    None => eval::implicit_range(Some(*width)),
+                },
+                unpacked: 0,
+            },
+            Self::Real => eval::Dimensions::default(),
+            Self::Inferred { .. } | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
+                eval::Dimensions::of_value(value)
+            }
+        }
+    }
+
     /// The type once the parameter's value is read: an untyped parameter
     /// takes the state of its value's type with the value (IEEE 1364-2005
     /// §3.11; IEEE 1800-2017 §6.20.2). `two_state` is what `evaluate` read

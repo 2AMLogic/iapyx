@@ -377,8 +377,10 @@ impl Context<'_> {
                 self.builder.resolve(self.design, id, index, at);
                 let param = &self.builder.scopes[id].params[index];
                 let ty = &param.ty;
+                let value = param.resolved.clone()?;
                 return Some(Constant {
-                    value: param.resolved.clone()?,
+                    dimensions: ty.dimensions(&value),
+                    value,
                     range: ty.range(),
                     two_state: ty.two_state(),
                 });
@@ -396,8 +398,10 @@ impl Context<'_> {
                         .resolve_specparam(self.design, id, index, Some(at));
                     let specparam = &self.builder.scopes[id].specparams[index];
                     let ty = specparam.ty.as_ref()?;
+                    let value = specparam.resolved.clone()?;
                     return Some(Constant {
-                        value: specparam.resolved.clone()?,
+                        dimensions: ty.dimensions(&value),
+                        value,
                         range: ty.range(),
                         two_state: ty.two_state(),
                     });

@@ -68,6 +68,12 @@ impl Value {
         Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed)
     }
 
+    /// An `int` result: 32 signed bits whatever the number, as the array
+    /// query functions give (IEEE 1800-2017 §20.7).
+    pub fn int32(value: i128) -> Value {
+        Value::Int(Vec4::from_u128(32, value as u128), Sign::Signed)
+    }
+
     /// The bits of an integral value, when it is one.
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
@@ -121,16 +127,7 @@ impl Value {
                 if !bits.is_two_state() {
                     return None;
                 }
-                Some(match self.to_i128() {
-                    Some(value) if *sign == Sign::Signed => value as f64,
-                    _ => {
-                        let mut value = 0f64;
-                        for lane in (0..bits.lanes()).rev() {
-                            value = value * 18446744073709551616.0 + bits.one_plane()[lane] as f64;
-                        }
-                        value
-                    }
-                })
+                Some(crate::typing::value::real_of_bits(bits, *sign))
             }
             Value::Real(real) => Some(*real),
             Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,
