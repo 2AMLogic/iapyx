@@ -236,8 +236,8 @@ class Counts(CorpusCase):
 
         self.runner = cocotb_run
 
-    def write(self, text):
-        path = self.tmp / "results.xml"
+    def write(self, text, name="results.xml"):
+        path = self.tmp / name
         path.write_text(text, encoding="utf-8")
         return path
 
@@ -249,9 +249,9 @@ class Counts(CorpusCase):
 
     def test_a_missing_or_malformed_file_gives_no_totals(self):
         cases = {
-            "missing": self.tmp / "results.xml",
-            "truncated": self.write('<testsuite tests="4" fail'),
-            "no suite": self.write("<testsuites/>"),
+            "missing": self.tmp / "missing.xml",
+            "truncated": self.write('<testsuite tests="4" fail', "truncated.xml"),
+            "no suite": self.write("<testsuites/>", "no-suite.xml"),
         }
         for case, path in cases.items():
             with self.subTest(case):
