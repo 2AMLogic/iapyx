@@ -1335,6 +1335,36 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[test]
+fn an_earlier_specparam_supplies_a_cast_width() {
+    let references = references();
+    let work = scratch_directory("specparam-cast-width");
+    let source = work.join("top.sv");
+    for width in ["W", "(W)"] {
+        let program = format!(
+            "module top;\n  specparam W = 4;\n  specparam X = {width}'(8'hAB);\n  \
+             initial $display(\"%m X=%0d\", X);\nendmodule\n"
+        );
+        fs::write(&source, &program).expect("the source");
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            ["top X=11"],
+            "{width}"
+        );
+        for (simulator, _, version) in &references {
+            match *simulator {
+                "iverilog" => assert_eq!(
+                    lines(&run_iverilog(&source, &work, 0).unwrap()),
+                    ["top X=11"],
+                    "{simulator} {version}, {width}"
+                ),
+                _ => lint("verilator", &source).expect("Verilator rejects the specparam width"),
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
 /// A specparam gives a delay or a timing check its value, and a parameter
 /// does not take its value from it (IEEE 1800 §6.20.2, §6.20.5). Verilator
 /// 5.054 rejects the read and Icarus Verilog 13.0 compiles the program with

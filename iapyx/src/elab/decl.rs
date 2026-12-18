@@ -994,6 +994,15 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.parameter(name).map(|constant| constant.value)
     }
 
+    fn has_constant(&self, name: &str) -> bool {
+        self.elaborator.lookup(self.ctx, name).is_some_and(|id| {
+            matches!(
+                self.elaborator.design().object(id).kind,
+                ObjKind::Param { .. } | ObjKind::Specparam { .. }
+            )
+        })
+    }
+
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
         let constant = self.parameter(name);
         if constant.is_none() {

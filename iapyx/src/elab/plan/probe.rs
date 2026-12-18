@@ -236,6 +236,10 @@ impl Constants for Reader<'_> {
         }
     }
 
+    fn has_constant(&self, name: &str) -> bool {
+        named(self.design, self.scope, name).is_some()
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -291,6 +295,10 @@ impl Constants for Probe<'_> {
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.find(name, None).map(|constant| constant.value)
+    }
+
+    fn has_constant(&self, name: &str) -> bool {
+        named(self.design, self.scope, name).is_some()
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

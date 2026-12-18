@@ -3010,6 +3010,36 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
 }
 
 #[test]
+fn a_specparam_cast_width_is_checked_at_the_name() {
+    for width in ["@W", "(@W)"] {
+        let cast = format!("{width}'(8'hAB)");
+        for (statement, error) in [
+            (
+                format!("specparam W=4; localparam X={cast};"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam W=4; wire [{cast}:0] w;"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam X={cast}; specparam W=4;"),
+                "`W` is used before its specparam declaration",
+            ),
+        ] {
+            let column = statement.find('@').unwrap() + 1;
+            let source = format!("module top;\n{}\nendmodule", statement.replace('@', ""));
+            let found = systemverilog(&source);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("top.sv:2:{column}: {error}")],
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn module_body_specparams_must_precede_their_uses() {
     // Mark the use so the assertion also checks the diagnostic's column.
     for statement in [

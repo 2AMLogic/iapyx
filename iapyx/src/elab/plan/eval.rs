@@ -69,6 +69,10 @@ pub trait Constants {
         None
     }
 
+    /// Whether the canonical name denotes a parameter, specparam or loop index.
+    /// A specparam's value is checked separately at the use site.
+    fn has_constant(&self, name: &str) -> bool;
+
     /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
     fn specparam_bits(
         &mut self,
@@ -1656,7 +1660,7 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
 /// The size a cast writes before its apostrophe, `N'(x)` (IEEE 1800
 /// §6.24.1): the one expression that stands there when it names a value
 /// and not a type.
-fn cast_size(cx: &mut impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
+fn cast_size(cx: &impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
     let before: Vec<SyntaxElement> = node
         .children_with_tokens()
         .take_while(|element| element.kind() != APOSTROPHE)
@@ -1669,7 +1673,7 @@ fn cast_size(cx: &mut impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
         return None;
     }
     // A lone name that is no value of the scope names a type.
-    if single_name(size).is_some_and(|name| cx.lookup(&name).is_none()) {
+    if single_name(size).is_some_and(|name| !cx.has_constant(&name)) {
         return None;
     }
     Some(size.clone())
@@ -2150,6 +2154,10 @@ mod tests {
     impl Constants for Reports {
         fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
             None
+        }
+
+        fn has_constant(&self, _name: &str) -> bool {
+            false
         }
 
         fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
