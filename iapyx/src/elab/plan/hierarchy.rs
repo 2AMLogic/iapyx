@@ -454,6 +454,10 @@ impl Constants for Context<'_> {
         const_fn::call(self, node, call, name, true)
     }
 
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        const_fn::conditional(self, node, read)
+    }
+
     fn constant_function_type(
         &mut self,
         node: &SyntaxNode,

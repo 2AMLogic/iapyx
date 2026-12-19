@@ -2142,8 +2142,9 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         // The arm a known condition leaves is typed and not run (IEEE
         // 1800-2017 §11.4.11), so an unknown bit that only its evaluation
         // would produce, in an operator, in a nested concatenation or in a
-        // call, is not seen. The elaborator reads the same rows, in
-        // `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`.
+        // call, is not seen. Elaboration reads the conditional through this
+        // evaluator, and holds these rows in
+        // `tests/elaboration.rs::a_conditional_evaluates_the_arm_a_known_condition_selects_and_not_the_other`.
         ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
         ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
         ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),
@@ -3154,6 +3155,69 @@ fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
         DataType::Error
     );
     assert_eq!(diagnostics.errors().len(), 1);
+}
+
+/// A branch of the string type makes `?:` a string (IEEE 1800-2017 §6.16,
+/// §11.4.11), as an operand of the string type makes a concatenation one:
+/// the other branch is read as a string as an assignment reads it (§6.16.3).
+/// Verilator 5.054 reads `P ? S : 66` and `P ? 66 : S` so, `abc` and `B`;
+/// Icarus Verilog 13.0 reads a 32-bit integral. A string literal is the
+/// packed constant of its characters (§5.9), so a literal beside an
+/// integral value stays integral, as both references read it.
+#[test]
+fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
+    let scope = scope_of_sv(
+        "localparam bit P = 1, N = 0; localparam string S = \"abc\"; localparam [7:0] V = 8'hA5;",
+    );
+    assert_eq!(typed_sv(&scope, "P ? S : 66"), DataType::String);
+    assert_eq!(typed_sv(&scope, "P ? V : S"), DataType::String);
+    assert_eq!(eval_sv(&scope, "P ? S : 66"), Value::string("abc"));
+    assert_eq!(eval_sv(&scope, "P ? 66 : S"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : 66"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : V"), Value::Str(vec![0xA5]));
+
+    assert_eq!(
+        typed_sv(&scope, "P ? \"abc\" : 66"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "P ? \"abc\" : 66").to_string(),
+        "32'b00000000011000010110001001100011"
+    );
+
+    // An `x` or a `z` bit names no character, and a real is no string.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "N ? S : 8'hx1", &mut diagnostics),
+        None
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "P ? S : 0.5", &mut diagnostics), None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("the branches of `?:` are `string` and `real`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A real that is no number is no zero either: it takes the branch a
+/// nonzero real takes (IEEE 1800-2017 §11.4.11), as Icarus Verilog 13.0 and
+/// Verilator 5.054 read `NAN ? 1 : 2`, printing 1. An integral branch
+/// beside a real one reads as a real by its known bits, an `x` or a `z` bit
+/// reading 0 (IEEE 1364-2005 §4.8.2), as both references read
+/// `1 ? 8'hx1 : 2.0`: 1.0.
+#[test]
+fn a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes() {
+    let scope =
+        scope_of_sv("localparam real NAN = 0.0 / 0.0; localparam [7:0] U = 8'hx1, V = 8'hxz;");
+    assert_eq!(eval_sv(&scope, "NAN ? 1 : 2").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "NAN ? 1.5 : 2.5"), Value::Real(1.5));
+    assert_eq!(eval_sv(&scope, "1 ? U : 2.0"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : U"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : V"), Value::Real(0.0));
 }
 
 #[test]

@@ -631,7 +631,7 @@ impl Evaluator<'_> {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
-            name if is_array_query(name) => self.array_query(name, args, range),
+            name if is_array_query(name) => self.array_query(name, args, range, want),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
             mathematical => self.math_function(mathematical, args, range, want),
@@ -706,6 +706,19 @@ impl Evaluator<'_> {
                 _ => self.argument(arg, SELF, false),
             },
         }
+    }
+
+    /// Whether an argument holds a call of a function the scope declares, at
+    /// any depth below a system function.
+    fn calls_a_function(arg: &ast::Arg) -> bool {
+        std::iter::once(arg.syntax().clone())
+            .chain(arg.syntax().descendants())
+            .any(|inner| {
+                inner.kind() == SyntaxKind::CALL
+                    && ast::Call::from_syntax(inner)
+                        .callee()
+                        .is_some_and(|callee| !callee.is_system())
+            })
     }
 
     /// The data type an argument writes, when it is a built-in type keyword:
@@ -819,7 +832,13 @@ impl Evaluator<'_> {
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
     /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
     /// dimension asked for shall be a positive constant within the type's.
-    fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
+    fn array_query(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
@@ -834,27 +853,36 @@ impl Evaluator<'_> {
         let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
         let number = match rest {
             [] => None,
-            [arg] => match self
-                .argument(arg, SELF, true)
-                .value
-                .and_then(|value| value.to_i128())
-            {
-                Some(number) if number >= 1 => match usize::try_from(number) {
-                    Ok(number) => Some(number),
-                    Err(_) => {
+            // An arm a known condition leaves is typed and not run (IEEE
+            // 1800-2017 §11.4.11). Where no value is asked for, a dimension
+            // that calls a function is read as the shape of the call's
+            // result: the query has one type for every dimension, and any
+            // other dimension is checked as it is when the value is read.
+            [arg] => {
+                let runs = want || !Self::calls_a_function(arg);
+                let dimension = self.argument(arg, SELF, runs);
+                if dimension.ty == DataType::Error {
+                    return Evaluated::error();
+                }
+                match dimension.value.and_then(|value| value.to_i128()) {
+                    Some(number) if number >= 1 => match usize::try_from(number) {
+                        Ok(number) => Some(number),
+                        Err(_) => {
+                            return self.error(
+                                arg.syntax().text_range(),
+                                "the dimension shall be a positive constant",
+                            )
+                        }
+                    },
+                    _ if !runs && dimension.ty.is_integral() => None,
+                    _ => {
                         return self.error(
                             arg.syntax().text_range(),
                             "the dimension shall be a positive constant",
                         )
                     }
-                },
-                _ => {
-                    return self.error(
-                        arg.syntax().text_range(),
-                        "the dimension shall be a positive constant",
-                    )
                 }
-            },
+            }
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
         match array_query(name, &dimensions, unpacked, number) {

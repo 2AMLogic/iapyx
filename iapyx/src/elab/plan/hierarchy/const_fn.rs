@@ -18,6 +18,7 @@ use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
+use super::eval::{Conditional, ConditionalRead};
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
@@ -29,7 +30,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, Evaluator, Value as Typed};
+use crate::typing::{Diagnostics, EvaluationContext, Evaluator, Value as Typed, SELF};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -797,7 +798,7 @@ fn binding(value: &Value, ty: &ResolvedType) -> Option<Binding> {
 }
 
 /// A value typing computed as elaboration holds it.
-fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
+pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     match value {
         Typed::Int(bits, sign) => Ok(Value::Int(bits, sign)),
         Typed::Real(real) => Ok(Value::Real(real)),
@@ -957,6 +958,154 @@ fn bits(
     }))
 }
 
+/// A conditional expression read through the typing layer's evaluator, with
+/// any diagnostics and the declarations it checked.
+pub(in crate::elab) struct ConditionalResult {
+    pub read: Conditional,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+/// [`read_conditional`] in the scopes being built, its diagnostics and the
+/// declarations it checked recorded in the builder.
+pub(super) fn conditional(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+) -> Conditional {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        in_specparam: cx.in_specparam,
+    };
+    let result = read_conditional(scopes, cx.scope, node, read);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    result.read
+}
+
+/// [`read_conditional`] in a finished plan.
+pub(in crate::elab) fn conditional_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+) -> ConditionalResult {
+    read_conditional(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam: false,
+        },
+        scope,
+        node,
+        read,
+    )
+}
+
+/// `c ? a : b`, read through the typing layer's evaluator with the resolver
+/// over the elaboration scope (IEEE 1364-2005 §5.1.9; IEEE 1800-2017
+/// §11.4.11): its type, with each arm typed and none run, or its value in
+/// the context asked for.
+fn read_conditional(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+) -> ConditionalResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated =
+        scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| match read {
+            ConditionalRead::Type => evaluator.eval(node, SELF, false),
+            ConditionalRead::Value { width, sign } => evaluator.eval(
+                node,
+                EvaluationContext {
+                    width,
+                    sign,
+                    zero_replication: false,
+                },
+                true,
+            ),
+        });
+    let mut reported = reported(file, &diagnostics, &evaluation);
+    let operand_two_state = evaluated.operand_two_state();
+    let (ty, value) = (evaluated.ty, evaluated.value);
+    // A value beside a report stands for nothing: its diagnostic says why.
+    let value = if diagnostics.has_errors() {
+        None
+    } else {
+        value.map(|value| {
+            value_of(&ty, value).unwrap_or_else(|what| {
+                reported.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        location,
+                        format!("not supported yet in a constant expression: {what}"),
+                    )
+                    .in_section(Section::Typing),
+                );
+                Value::Error
+            })
+        })
+    };
+    ConditionalResult {
+        read: Conditional {
+            ty,
+            value,
+            operand_two_state,
+        },
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// What one read through the typing layer's evaluator reported, in the words
+/// elaboration reports it: an error of a parameter, an undefined escape of a
+/// string literal, and a construct of a later stage under the typing section.
+fn reported(file: usize, diagnostics: &Diagnostics, evaluation: &Evaluation) -> Vec<Diagnostic> {
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    reported
+}
+
 /// The value of a call, with any diagnostics and the declarations it checked,
 /// and whether the function's return type is two-state when the call read
 /// it.
@@ -1077,35 +1226,7 @@ fn run(
             evaluator.constant_call_type(call, &function)
         }
     });
-    let mut reported: Vec<_> = diagnostics
-        .errors()
-        .iter()
-        .map(|diagnostic| {
-            Diagnostic::error(
-                Code::Parameter,
-                loc(file, diagnostic.range),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect();
-    reported.extend(evaluation.take_literal_diagnostics());
-    reported.extend(
-        diagnostics
-            .unsupported_constructs()
-            .iter()
-            .map(|diagnostic| {
-                let what = diagnostic
-                    .message
-                    .strip_suffix(" is not supported yet")
-                    .unwrap_or(&diagnostic.message);
-                Diagnostic::error(
-                    Code::Unsupported,
-                    loc(file, diagnostic.range),
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing)
-            }),
-    );
+    let mut reported = reported(file, &diagnostics, &evaluation);
     // Preparation needs the return shape for an untaken arm. Its default
     // supplies that shape without executing the body or its arguments.
     let value = if want_value || diagnostics.has_errors() {

@@ -230,6 +230,40 @@ impl Probe<'_> {
         crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
     }
 
+    /// The declaration `name` in the blocks around the call, as the typing
+    /// layer's resolver reads it: a parameter of a block from the elaborated
+    /// design, and anything else a name that is no value.
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        match self.local(name) {
+            Some(Local::Block) => Some(Declaration::Other),
+            Some(Local::Object { block, decl, .. }) if decl.kind() == PARAM_DECL => Some(
+                self.lowered_declaration(block, name)
+                    .unwrap_or(Declaration::Other),
+            ),
+            Some(Local::Object { .. }) => Some(Declaration::Other),
+            None => None,
+        }
+    }
+
+    /// The type and the value of a parameter a block around the call
+    /// declares, from the elaborated design that lowered the block once per
+    /// instance (IEEE 1364-2005 §9.8.1).
+    fn lowered_declaration(&self, block: TextRange, name: &str) -> Option<Declaration> {
+        let (elaborated, blocks) = self
+            .lowered
+            .get_or_init(|| super::super::lower(self.design));
+        if elaborated.has_errors() {
+            return None;
+        }
+        let scope = blocks.get(&(self.scope, block))?.scope?;
+        let design = &elaborated.design;
+        let id = design.lookup(scope, name)?;
+        Some(Declaration::LoweredConstant {
+            ty: super::data_type(design.r#type(design.object(id).ty)),
+            value: crate::elab::decl::constant_of(design, id)?.value,
+        })
+    }
+
     /// The width of a `$bits` operand that names a variable of a block
     /// around the call, from its declaration.
     fn local_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
@@ -487,6 +521,10 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        super::conditional_resolved(self.design, self.scope, node, read, None, &|_| None).read
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -581,6 +619,24 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        let result = super::conditional_resolved(
+            self.design,
+            self.scope,
+            node,
+            read,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.message),
+        );
+        result.read
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

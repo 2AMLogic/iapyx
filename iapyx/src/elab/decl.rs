@@ -1253,6 +1253,22 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        let result = super::plan::conditional_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            read,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+        );
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        result.read
+    }
+
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
             .error(self.code, self.elaborator.range(range), message);

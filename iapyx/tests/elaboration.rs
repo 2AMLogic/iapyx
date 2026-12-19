@@ -3126,49 +3126,27 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
     assert!(found.design.find("top.skipped").is_none());
 }
 
-/// `c ? a : b` evaluates the arm its condition selects and not the other
-/// (IEEE 1800-2017 §11.4.11), so where a select after a concatenation reads
-/// the state type of each operand (§11.4.12, §11.5.1, §6.11.2), an unknown
-/// bit that only the evaluation of the arm left would produce is not seen.
-/// The arm left is still read for its diagnostics, and the width and the
-/// signedness of both arms are the conditional's. An unknown bit in the arm
+/// `c ? a : b` is read through the typing layer's evaluator (IEEE 1364-2005
+/// §5.1.9; IEEE 1800-2017 §11.4.11): the arm a known condition selects is
+/// evaluated and the other is typed and not run, so a name of a net or a
+/// variable in the arm left is no error, as Verilator 5.054 reads it; Icarus
+/// Verilog 13.0 rejects a variable anywhere in a constant expression. An
+/// unknown bit that only the evaluation of the arm left would produce is not
+/// seen, where a select after a concatenation reads the state type of each
+/// operand (§11.4.12, §11.5.1, §6.11.2), and an unknown bit in the arm
 /// selected, or an arm of a four-state type, is read as before. The typing
-/// layer reads these rows the same way in
+/// layer reads the same rows in
 /// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`.
 #[test]
-fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects() {
+fn a_conditional_evaluates_the_arm_a_known_condition_selects_and_not_the_other() {
     for (expression, expected) in [
         ("{YES ? A : (A / ZERO), B}[9+:8]", "00101101"),
-        ("{YES ? A : {A / ZERO}, B}[9+:8]", "00101101"),
         ("{NO ? (A / ZERO) : A, B}[9+:8]", "00101101"),
-        ("{NO ? {A / ZERO} : A, B}[9+:8]", "00101101"),
         ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
         ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "0"),
-        ("{YES ? A : (A / ZERO) & ZERO, B}[9+:8]", "00101101"),
-        ("{YES ? A : {A, A / ZERO}, B}[17:9]", "000101101"),
-        ("{YES ? A : ((A / ZERO) == A), B}[8+:2]", "10"),
         ("{YES ? A : $clog2(X), B}[40+:8]", "00000000"),
-        ("{YES ? A : $signed($clog2(X)), B}[40+:8]", "00000000"),
-        ("{NO ? $unsigned($clog2(X)) : A, B}[40+:8]", "00000000"),
-        ("{NO ? $clog2(X) : A, B}[40+:8]", "00000000"),
-        ("{YES ? A : B, B}[9+:8]", "00101101"),
-        ("{NO ? A : B, B}[9+:8]", "01010010"),
-        // The bits of the arm selected, inside the vector.
-        ("{YES ? A : (A / ZERO), B}[9:2]", "10101001"),
-        ("{NO ? (A / ZERO) : A, B}[9:2]", "10101001"),
-        // An unknown bit in the arm selected, and an arm of a four-state
-        // type, selected or left.
-        ("{YES ? (A / ZERO) : A, B}[9:2]", "xx101001"),
-        ("{YES ? (A / ZERO) : A, B}[9+:8]", "xxxxxxxx"),
-        ("{NO ? A : (A / ZERO), B}[9+:8]", "xxxxxxxx"),
         ("{YES ? A : C, B}[9+:8]", "x0101101"),
-        ("{NO ? C : A, B}[9+:8]", "x0101101"),
         ("{YES ? A : 8'hx0, B}[9+:8]", "x0101101"),
-        // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
-        (
-            "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
-            "0000000000101101",
-        ),
     ] {
         let found = systemverilog(&format!(
             "module top;
@@ -3188,79 +3166,159 @@ fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects()
         };
         assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
     }
-    // The arm left is still read: a name it does not declare, a construct
-    // elaboration does not read and a branch of another kind are reported
-    // there.
-    for (expression, reason) in [
-        (
-            "{YES ? A : missing, B}[9+:8]",
-            "`missing` does not name a parameter",
-        ),
-        (
-            "{NO ? missing : A, B}[9+:8]",
-            "`missing` does not name a parameter",
-        ),
-        (
-            "{YES ? A : (A inside {B}), B}[9+:8]",
-            "an `inside` expression",
-        ),
-        (
-            "{NO ? 1.5 : A, B}[9+:8]",
-            "a real operand in a concatenation",
-        ),
-    ] {
-        let found = systemverilog(&format!(
-            "module top;
-                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-                localparam bit YES = 1, NO = 0;
-                localparam Q = {expression};
-              endmodule"
-        ));
-        assert!(
-            problems(&found, Severity::Error)
-                .iter()
-                .any(|problem| problem.contains(reason)),
-            "{expression}: {:?}",
-            problems(&found, Severity::Error)
-        );
-    }
-    // The width and the signedness of both arms are the conditional's.
+    // A net or a variable in the arm left is not evaluated (§11.4.11), and
+    // a name that no scope declares is still reported where the arm is
+    // typed.
     let found = systemverilog(
         "module top;
-           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-           localparam bit YES = 1, NO = 0;
-           localparam W = YES ? A : 16'h0000;
-           localparam S = YES ? 8'sh5A : (signed'(A) / signed'(ZERO));
-           localparam U = YES ? A : (A / ZERO);
-           localparam R0 = YES ? A : (A / ZERO), R1 = NO ? (A / ZERO) : A;
+           localparam bit [7:0] A = 8'h5a;
+           localparam bit Y = 1, N = 0;
+           wire [7:0] w = 8'h77;
+           int v;
+           localparam T = Y ? 1 : w, U = N ? w : 1;
+           localparam [7:0] W = Y ? A : w[3:0];
+           localparam V = Y ? 1 : v;
          endmodule",
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, width, signed) in [("W", 16, false), ("S", 8, true), ("U", 8, false)] {
+    // The signedness of both arms is the conditional's: the net is unsigned
+    // and the variable `int` is signed.
+    for (name, signed) in [("T", false), ("U", false), ("V", true)] {
+        assert_eq!(top_parameter(&found, name), Some(Const::int(1, 32, signed)));
+    }
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(0x5a, 8, false)));
+    let found = systemverilog(
+        "module top;
+           localparam bit Y = 1;
+           localparam T = Y ? 1 : missing;
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|problem| problem.contains("`missing`")),
+        "{}",
+        found.render()
+    );
+    // The width and the signedness of both arms are the conditional's, and
+    // its arms are its context-determined operands: in a 16-bit expression
+    // the sum in the arm selected is 16 bits wide, `10e` and not `0e`, as
+    // Icarus Verilog 13.0 and Verilator 5.054 read it (IEEE 1800-2017
+    // §11.8.2, Table 11-21).
+    let found = systemverilog(
+        "module top;
+            localparam bit [7:0] A = 8'h5a, ZERO = 0;
+            localparam bit YES = 1;
+            localparam W = YES ? A : 16'h0000;
+            localparam S = YES ? 8'sh5A : (signed'(A) / signed'(ZERO));
+            localparam U = YES ? A : (A / ZERO);
+            localparam D = (YES ? (A + A + A) : ZERO) + 16'd0;
+          endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width, is_signed) in [("W", 16, false), ("S", 8, true), ("U", 8, false)] {
         match &found
             .design
             .object(object(&found, &format!("top.{name}")))
             .kind
         {
             ObjKind::Param {
-                value:
-                    Some(Const::Int {
-                        value,
-                        signed: found,
-                    }),
+                value: Some(Const::Int { value, signed }),
                 ..
             } => {
                 assert_eq!(value.width(), width, "{name}");
-                assert_eq!(*found, signed, "{name}");
+                assert_eq!(*signed, is_signed, "{name}");
             }
             other => panic!("`{name}` is {other:?}"),
         }
     }
-    for name in ["R0", "R1"] {
-        let Some(Const::Int { value, .. }) = top_parameter(&found, name) else {
-            panic!("`{name}` is not an integral parameter")
+    assert_eq!(top_parameter(&found, "U"), Some(Const::int(0x5a, 8, false)));
+    assert_eq!(
+        top_parameter(&found, "D"),
+        Some(Const::int(0x10e, 16, false))
+    );
+}
+
+/// `c ? a : b` gives one value where the initializer of a parameter reads
+/// it and where the body of a constant function does (IEEE 1364-2005
+/// §5.1.9; IEEE 1800-2017 §11.4.11): both are read by the typing layer's
+/// evaluator, the first over the scope of the instance and the second in
+/// the frame of the function. Each function returns whether the expression
+/// in its body is the value the parameter beside it took.
+#[test]
+fn a_conditional_gives_one_value_in_a_parameter_and_in_a_constant_function() {
+    for (declarations, expression, comparison) in [
+        ("", "X ? 8'h0F : 8'hF0", "==="),
+        ("", "1 ? 1 : 1 / 0", "==="),
+        ("", "P ? V : 8'h0F", "==="),
+        ("", "P ? \"a\" : \"bcd\"", "==="),
+        ("", "X ? 1 : 2 / 0", "==="),
+        ("", "P ? S : 66", "=="),
+        ("", "P ? 66 : S", "=="),
+        ("localparam real NAN = 0.0 / 0.0;", "NAN ? 1 : 2", "==="),
+        ("localparam real NAN = 0.0 / 0.0;", "NAN ? 1.5 : 2.5", "=="),
+        ("", "P ? R : 0.5", "=="),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {EVALUATOR_PROBE_DECLARATIONS}{declarations}\n  \
+             localparam PROBE = {expression};\n  function automatic bit same();\n    \
+             return ({expression}) {comparison} PROBE;\n  endfunction\n  \
+             localparam SAME = same();\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "SAME"),
+            Some(Const::int(1, 1, false)),
+            "{expression}"
+        );
+    }
+}
+
+/// The branches of a conditional may be of one aggregate type, and the
+/// conditional is then that array (IEEE 1800-2017 §11.4.11): a parameter
+/// declared with the array type takes it, whichever arm the condition
+/// selects. Verilator 5.054 reads this and refuses the conditional as the
+/// value of a parameter with no written type; Icarus Verilog 13.0 does not
+/// read an unpacked array parameter. A parameter with no written type
+/// refuses the array here, as it refuses the array parameter by name.
+#[test]
+fn a_conditional_of_two_array_arms_is_the_array() {
+    for condition in ["P", "!P"] {
+        let found = systemverilog(&format!(
+            "module top;
+               parameter P = 8;
+               localparam int A[4] = '{{1, 2, 3, 4}};
+               localparam int AR[4] = {condition} ? A : A;
+               localparam E0 = AR[0], E3 = AR[3];
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let Some(Const::Array(elements)) = top_parameter(&found, "AR") else {
+            panic!("`AR` is not an array: {:?}", top_parameter(&found, "AR"));
         };
-        assert_eq!(value, Vec4::parse("01011010").unwrap(), "{name}");
+        assert_eq!(elements.len(), 4);
+        assert_eq!(top_parameter(&found, "E0"), Some(Const::int(1, 32, true)));
+        assert_eq!(top_parameter(&found, "E3"), Some(Const::int(4, 32, true)));
+    }
+    for value in ["P ? A : A", "A"] {
+        let found = systemverilog(&format!(
+            "module top;
+               parameter P = 8;
+               localparam int A[4] = '{{1, 2, 3, 4}};
+               localparam AR = {value};
+             endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|problem| problem.contains("takes an expression, not an array")),
+            "{value}: {:?}",
+            problems(&found, Severity::Error)
+        );
     }
 }
 
@@ -3514,59 +3572,72 @@ fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
     }
 }
 
+/// An arm a known condition leaves is typed and not evaluated (IEEE 1800-2017
+/// §11.4.11): a call in it is typed, its arguments need no constant value,
+/// and the bodies it references are checked without being run. Verilator
+/// 5.054 reads `1 ? 42 : id(runtime_signal)` so; Icarus Verilog 13.0 rejects
+/// a variable anywhere in a constant expression. The system function a
+/// referenced body calls is still checked as the call that runs it checks
+/// it (§5.6.3).
 #[test]
-fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
+fn an_untaken_constant_call_is_typed_and_its_arguments_need_no_value() {
     const DECLARATIONS: &str = "int runtime_signal;
         function automatic int id(input int a); return a; endfunction";
     for expression in [
-        "1 ? 42 : id(runtime_signal)",
-        "0 ? id(runtime_signal) : 42",
-        "1 ? 42 : id(id(runtime_signal))",
-        "1 ? 42 : id(runtime_signal + 1)",
-        "1 ? 42 : id(.a(runtime_signal))",
+        "id(runtime_signal)",
+        "id(id(runtime_signal))",
+        "id(runtime_signal + 1)",
+        "id(.a(runtime_signal))",
+        "id($random())",
+        "id($time)",
+        "id(with_default())",
     ] {
+        let with_default = expression.contains("with_default");
         let found = systemverilog(&format!(
-            "module top; {DECLARATIONS} localparam P = {expression}; endmodule"
+            "module top; {DECLARATIONS}{} localparam P = 1 ? 42 : {expression}; endmodule",
+            if with_default {
+                " function automatic int with_default(input int a = runtime_signal); return \
+                 a; endfunction"
+            } else {
+                ""
+            }
         ));
         assert!(
-            problems(&found, Severity::Error)
-                .iter()
-                .any(|error| error.contains("`runtime_signal` is a variable")),
+            found.diagnostics.is_empty(),
             "{expression}: {}",
             found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(42, 32, true)),
+            "{expression}"
         );
     }
 
-    for (expression, message) in [
-        (
-            "id($random())",
-            "`$random` is not a constant system function",
+    // A call whose default argument reads a variable.
+    let found = systemverilog(
+        "module top; int runtime_signal;
+           function automatic int with_default(input int a = runtime_signal); return a; \
+           endfunction
+           localparam P = 1 ? 42 : with_default();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+           function automatic int with_bad_system(); return $CLOG2(8); endfunction
+           localparam P = 1 ? 42 : with_bad_system();
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error).iter().any(
+            |error| error.contains("`$CLOG2` is not a system function; did you mean `$clog2`?")
         ),
-        ("id($time)", "`$time` is not a constant system function"),
-        (
-            "with_bad_system()",
-            "`$CLOG2` is not a system function; did you mean `$clog2`?",
-        ),
-        ("with_default()", "`runtime_signal` is a variable"),
-        ("id(with_default())", "`runtime_signal` is a variable"),
-    ] {
-        let found = systemverilog(&format!(
-            "module top; {DECLARATIONS}
-               function automatic int with_default(input int a = runtime_signal);
-                 return a;
-               endfunction
-               function automatic int with_bad_system(); return $CLOG2(8); endfunction
-               localparam P = 1 ? 42 : {expression};
-             endmodule"
-        ));
-        assert!(
-            problems(&found, Severity::Error)
-                .iter()
-                .any(|error| error.contains(message)),
-            "{expression}: {}",
-            found.render()
-        );
-    }
+        "{}",
+        found.render()
+    );
 
     let found = systemverilog(&format!(
         "module top; {DECLARATIONS}
@@ -14538,6 +14609,9 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "P ? V : 8'h0F",
                 "P ? \"a\" : \"bcd\"",
                 "X ? 1 : 2 / 0",
+                "P ? S : 66",
+                "P ? 66 : S",
+                "(P ? (V + V + V) : 8'd0) + 16'd0",
             ],
         ),
         (

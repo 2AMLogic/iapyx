@@ -37,9 +37,12 @@ width and signedness, the same real, or the same bytes, and neither layer
 reports; it **both rejects** when each gives no value; otherwise it
 **differs** (the values differ, or only one layer reads a value). A probe
 that both reject still differs in its words unless the table says
-otherwise: of 206 such probes, 35 carry the same message.
+otherwise: of the 206 such probes read, 35 carry the same message.
 
-1381 probes in 19 families were read on 2026-12-19. Every probe that
+1381 probes in 19 families were read on 2026-12-19. The conditional
+expression has moved since
+([#518](https://github.com/2AMLogic/iapyx/issues/518)), and its row with
+it, so the table counts 1301 probes in 18 families. Every probe that
 differs was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
@@ -88,7 +91,6 @@ issue deletes the row once the family has moved.
 | The index of a string, `S[i]` | `string_index`, through `crate::typing::getc_index` | 37 | 32 | 5 | 0 |  | agree (#516); prior context #472 | [#516](https://github.com/2AMLogic/iapyx/issues/516) |
 | Unary operators | `unary`, `unary_value` | 60 | 46 | 8 | 6 | t 6 | differ (#517): `!` of a real; a string literal as the operand | [#517](https://github.com/2AMLogic/iapyx/issues/517) |
 | Binary operators over integral and real operands | `binary_expr`, `binary_operands`, `binary_value`, `integral_binary`, `compound_assignment` | 216 | 195 | 12 | 9 | t 1 | differ (#517): an unknown bit in a real operand, a NaN in a comparison, a string literal operand | [#517](https://github.com/2AMLogic/iapyx/issues/517) |
-| The conditional expression | `conditional`, `conditional_branches`, `string_arm` | 80 | 65 | 8 | 7 | t 4, e 3 | differ (#518): string with integral branches, aggregate branches, a NaN condition, the untaken arm | [#518](https://github.com/2AMLogic/iapyx/issues/518) |
 | Concatenation and replication, with the select after them | `operands`, `concat`, `replication`, `selected` | 112 | 87 | 24 | 1 | t 1 | differ (#519): a string parameter in braces | [#519](https://github.com/2AMLogic/iapyx/issues/519) |
 | Casts: size, signing, integer type, named type, `real`, `string` | `cast`, `cast_size`, `cast_width`, `size_cast` | 155 | 109 | 22 | 24 | t 15, e 2 | differ (#520): most differences of the table | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | `$signed` and `$unsigned` | `sign_function`, `sign_value`, `string_literal` | 37 | 24 | 11 | 2 | t 2 | differ (#520): a named argument and a scoped system name | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
@@ -101,10 +103,10 @@ issue deletes the row once the family has moved.
 | String methods | `call`, which reports a name of more than one segment | 19 | 7 | 2 | 10 | t 10 | differ (#525): every method of a string parameter | [#525](https://github.com/2AMLogic/iapyx/issues/525) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **19 families** | | **1381** | **1063** | **206** | **112** | t 73, e 11 | 3 families agree, 15 differ, and names agree in value only | |
+| **18 families** | | **1301** | **998** | **198** | **105** | t 69, e 8 | 3 families agree, 14 differ, and names agree in value only | |
 
-Of the 112 probes that differ, 73 are read by the typing evaluator
-alone, 11 by elaboration alone, and 28 give two values. The seven agreeing probes of the string methods are
+Of the 105 probes that differ, 69 are read by the typing evaluator
+alone, 8 by elaboration alone, and 28 give two values. The seven agreeing probes of the string methods are
 `"abc".len()` and its like, which the parser reports as a syntax error:
 both evaluators then read the literal alone, and agree on it. They are
 not a reading of a method.
@@ -119,7 +121,7 @@ each layer already pins against its reference:
 | Names | `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block` |
 | Selects | `tests/elaboration.rs::a_select_of_a_two_state_constant_past_its_range_reads_zero`, `tests/elaboration.rs::an_indexed_part_select_of_a_constant_is_read_from_its_base`, `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_read` |
 | The index of a string | `tests/elaboration.rs::elaboration_and_typing_agree_on_the_index_of_a_string`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`, `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns` |
-| Unary and binary operators, the conditional expression | `elab::plan::tests::an_unknown_bit_propagates_through_a_constant_expression`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`, `tests/typing_sv.rs::implication_and_equivalence`, `tests/typing_sv.rs::signed_wide_values_convert_to_real_before_mixed_arithmetic`, `tests/typing_sv.rs::ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values` |
+| Unary and binary operators | `elab::plan::tests::an_unknown_bit_propagates_through_a_constant_expression`, `tests/typing_sv.rs::implication_and_equivalence`, `tests/typing_sv.rs::signed_wide_values_convert_to_real_before_mixed_arithmetic`, `tests/typing_sv.rs::ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values` |
 | Concatenation and replication | `tests/elaboration.rs::a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand`, `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it` |
 | Casts, `$signed` and `$unsigned` | `tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`, `tests/elaboration.rs::a_size_cast_reads_its_operand_as_an_assignment_to_its_size`, `tests/elaboration.rs::sign_functions_keep_the_bits_and_set_the_signedness`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function` |
 | Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
@@ -174,9 +176,8 @@ moves with it, and the test
 `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
 loses those constructs.
 
-Three typings-side readings are silent, with no diagnostic: `NAN ? 1 : 2`
-returns no value and reports nothing (elaboration and Verilator give 1);
-a named argument to a system function (`$signed(.x(1))`, `$countones(.x(V))`,
+Two typings-side readings are silent, with no diagnostic: a named argument
+to a system function (`$signed(.x(1))`, `$countones(.x(V))`,
 `$clog2(.x(1))`, `$bits(.x(1))`, `$ln(.x(1.0))`, `$size(.x(A))`, `$itor(.x(1))`)
 and a scoped system name (`$signed.with(1)`) are accepted, where
 elaboration and Verilator reject them (IEEE 1800-2017 Annex A.8.2); and a
@@ -216,12 +217,8 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `8'hx1 + 0.5`, `X + 0.0`, `$ln(8'hx1)`, `$ln(X)`, `$itor(8'hx1)`, `$itor(X)`, `$realtobits(X)`, `real'(8'hx1)`, `real'(X)` | the unknown bit reads 0: 1.5, 2.0, 0.0, 0.693, 1.0, 2.0 | NaN or all `x` | as elaboration | IEEE 1364-2005 §4.8.2 rounds the integral value to a real; an unknown bit has no real, and both references read 0 | typing |
 | `!R`, `!NAN`, `!INF` | `Value::Error`: "this operator on a real operand" | 0, `x`, 0 | 0, 0 (Verilator holds no `x`) | IEEE 1364-2005 Table 5-22 lists a real operand of `!` | elaboration |
 | `NAN == NAN`, `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0` | 0, 1, 0, 0 | `x` | 0, 1, 0, 0 | IEEE 1800-2017 §11.4.4, §11.4.5 with the IEEE 754 order of reals | typing |
-| `NAN ? 1 : 2` | 1 | no value, no report | 1 | IEEE 1800-2017 §11.4.11 | typing |
 | `-"abc"`, `!"abc"`, `"a" + 1`, `"a" ? 1 : 2`, `"" ? 1 : 2` | `Value::Error`: "an incomplete binary expression", "an incomplete conditional expression" or "this operator on a string" | `0x9E9D9D` in 24 bits, 0, 98, 1, 2 | as typing | IEEE 1800-2017 §5.9: a string literal is the packed constant of its characters | elaboration |
 | `!S` | `Value::Error`: "this operator on a string" | 0 | compiles, with a width warning | IEEE 1800-2017 §11.4.9, Table 11-21 | elaboration |
-| `P ? S : 66`, `P ? 66 : S` | the string of both arms | no value: "the branches of `?:` are `string` and ..." | compiles; printed with `%s` (the `%b` of the first probe run is a format error on a string, not a verdict), `abc` and `B`: the taken arm, the integral arm read as a byte | IEEE 1800-2017 §11.4.11 does not say what the result type of a `string` arm beside an integral one is, and §6.16.3 names the assignment conversion only | neither is settled by the clause: elaboration and Verilator agree, typing alone rejects; decide with a differential test before moving the family |
-| `P ? A : A` | `Value::Error`: "an array or a type parameter as a branch" | the array | rejects | IEEE 1800-2017 §11.4.11 leaves aggregates open | neither pinned; record the reference first |
-| `P ? 1 : w` | `Value::Error` at `w` in the untaken arm | 1 | 1 | IEEE 1800-2017 §11.4.11 evaluates the selected branch | elaboration |
 | `{S}` | `Value::Error`: "a string operand in a concatenation" | the string | the string | IEEE 1800-2017 §11.4.12 with §6.16 | elaboration |
 | `(4)'(1)`, `(P)'(1)`, `(P+1)'(1)`, `(2+2)'(1)` | the cast: 4, 8, 9, 4 bits | the size alone: 4, 8, 9, 4 in 32 bits | as elaboration | IEEE 1800-2017 §6.24.1, Annex A.8.5: the size is a constant expression | typing |
 | `(X)'(1)`, `(1.5)'(1)`, `(R)'(1)` | `Value::Error` at the size | `X`, 1.5, 2.5 | `(1.5)'(1)` and `(R)'(1)`: rejects ("Value too wide"); `(X)'(1)`: inconclusive, an internal error of Verilator 5.054 | IEEE 1800-2017 §6.24.1: a positive constant integer | typing |
@@ -249,9 +246,10 @@ By the table, and by what each family needs first:
 3. **Names** (#514): the values agree; only the words of a rejected name
    differ, and they have to keep the design incomplete.
 4. **Operators** (#517): the typing evaluator's integral-to-real
-   conversion, its NaN comparison and its condition fix four other
-   families (mathematical functions and conversions, casts, the
-   conditional expression).
+   conversion, its NaN comparison and its condition fix three other
+   families (mathematical functions and conversions, casts). The
+   conditional expression no longer needs it: #518 moved the family and
+   settled its four differences there.
 5. **The literal decision** (#513): the unsized decimal past 32 bits
    moves `$clog2` and `$ln` with it.
 6. **Parentheses, min:typ:max, attribute instances and the entry points**
@@ -268,7 +266,7 @@ By the table, and by what each family needs first:
   and of `EVALUATOR_PROBE_FUNCTIONS`. Those declarations reproduce the
   agreeing probes, but not every differing row: the rows written over
   `NAN`, `INF`, `EMPTY` and a variable `v` (`!NAN`, `!INF`, `NAN == NAN`,
-  `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0`, `NAN ? 1 : 2`, `EMPTY.len()`,
+  `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0`, `EMPTY.len()`,
   `$size(v)`, `$size(v[0])` and `v` as a value) read names the committed
   declarations do not declare. Run as committed, each is rejected for an
   undeclared name, which looks like "both reject". The declarations the
