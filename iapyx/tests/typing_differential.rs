@@ -4919,3 +4919,420 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// The functions that give a dynamic array its elements with `new` and
+/// then read them, which Icarus Verilog 13.0 runs at run time: integral and
+/// real elements, and a copy from a dynamic array.
+const NEW_BOTH: &str = r#"function automatic int new_plain();
+                        int d[];
+                        d = new[3];
+                        return d.size() * 1000 + d[0] * 100 + d[2] * 10 + d[5];
+                      endfunction
+                      function automatic int new_zero();
+                        int d[] = '{1};
+                        d = new[0];
+                        return 100 * d.size() + (d.size() ? d[0] : 77);
+                      endfunction
+                      function automatic int new_sized(input int n);
+                        int d[];
+                        d = new[n];
+                        return 100 * d.size() + d[0];
+                      endfunction
+                      function automatic int new_computed();
+                        int d[];
+                        d = new[2 * 3 + 1];
+                        return d.size();
+                      endfunction
+                      function automatic int new_many();
+                        int d[];
+                        d = new[1000];
+                        return d.size();
+                      endfunction
+                      function automatic int new_declared();
+                        int d[] = new[3];
+                        d[2] = 9;
+                        return 1000 * d.size() + 100 * d[0] + d[2];
+                      endfunction
+                      function automatic int new_twice();
+                        int d[] = new[2];
+                        d[0] = 5;
+                        d = new[4];
+                        return 1000 * d.size() + 10 * d[0] + d[1];
+                      endfunction
+                      function automatic int new_bit();
+                        bit [7:0] d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_byte();
+                        byte d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_real();
+                        real d[];
+                        d = new[2];
+                        return 10 * d.size() + int'(d[1]);
+                      endfunction
+                      function automatic int new_then_write();
+                        int d[];
+                        d = new[2];
+                        d[1] = 4;
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_from_dynamic();
+                        int a[] = '{1, 2, 3};
+                        int d[];
+                        d = new[5](a);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_dynamic_short();
+                        int a[] = '{1, 2, 3, 4};
+                        int d[];
+                        d = new[2](a);
+                        return 1000 * d.size() + 100 * d[0] + 10 * d[1] + d[2];
+                      endfunction
+                      function automatic int new_from_self();
+                        int d[] = '{1, 2, 3};
+                        d = new[5](d);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_self_short();
+                        int d[] = '{1, 2, 3};
+                        d = new[2](d);
+                        return 1000 * d.size() + 100 * d[0] + 10 * d[1] + d[2];
+                      endfunction
+                      function automatic int new_copy_independent();
+                        int a[] = '{1, 2};
+                        int d[];
+                        d = new[2](a);
+                        d[0] = 9;
+                        return 10 * a[0] + d[0];
+                      endfunction
+                      function automatic int new_after_delete();
+                        int d[] = '{1, 2};
+                        d.delete();
+                        d = new[1];
+                        return 10 * d.size() + d[0];
+                      endfunction"#;
+
+const NEW_BOTH_CASES: [&str; 18] = [
+    "new_plain()",
+    "new_zero()",
+    "new_sized(1)",
+    "new_sized(7)",
+    "new_computed()",
+    "new_many()",
+    "new_declared()",
+    "new_twice()",
+    "new_bit()",
+    "new_byte()",
+    "new_real()",
+    "new_then_write()",
+    "new_from_dynamic()",
+    "new_from_dynamic_short()",
+    "new_from_self()",
+    "new_from_self_short()",
+    "new_copy_independent()",
+    "new_after_delete()",
+];
+
+/// `new` with a size in a constant function, for integral and real
+/// elements and a copy from a dynamic array (IEEE 1800-2017 §7.5.1, §7.6):
+/// a dynamic array gets as many elements as `new` gives it, each the
+/// default value of the element type, or the elements of the array the
+/// value in parentheses names, in order. Both references run the same
+/// function bodies at run time. Icarus Verilog 13.0 reads none of it in a
+/// parameter initializer, where it aborts on an assertion, and does not
+/// compile `new` with a fixed-size array as the source. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime() {
+    if !have_reference("iverilog", "compare `new` with a size")
+        || !have_reference("verilator", "compare `new` with a size")
+    {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: NEW_BOTH,
+    };
+    let cases = cases_of(&NEW_BOTH_CASES);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "new-both");
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "new_both", &runtime)),
+        ("verilator", run_verilator(&dir, "new_both", &runtime)),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        eprintln!(
+            "{comparisons} calls of `new` with a size, {} mismatches against {name}",
+            mismatches.len()
+        );
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
+/// The size of `new` is read in the context of a `longint` (IEEE 1800-2017
+/// §7.5.1), so `new[4'd15 + 4'd1]` gives sixteen elements, not the none a
+/// four-bit sum that wrapped would give. Icarus Verilog 13.0 gives sixteen;
+/// Verilator 5.054 wraps the sum to 0, which the standard does not say, so
+/// this crate follows Icarus Verilog here and the standard decides.
+#[test]
+fn the_size_of_new_is_read_in_a_wide_context_as_icarus_verilog_does_at_runtime() {
+    if !have_reference("iverilog", "compare the size of `new`") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int new_wide_size();
+                      int d[];
+                      d = new[4'd15 + 4'd1];
+                      return d.size();
+                    endfunction",
+    };
+    let cases = cases_of(&["new_wide_size()"]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "new-wide-size");
+    let output = run_iverilog(&dir, "new_wide_size", &runtime);
+    let (mismatches, comparisons) = compare("iverilog", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The last element of a queue through `$`, and `new` for elements and
+/// sources Icarus Verilog 13.0 does not read (IEEE 1800-2017 §7.5.1, §7.6,
+/// §7.10.1, §7.10.2): `q[$]` reads and writes the last element a queue
+/// holds, and on the left-hand side of an assignment it is read after the
+/// right-hand side, where a pop may remove the element it named. Verilator
+/// 5.054 runs the same function bodies at run time; it does not compile
+/// `new` with a value in parentheses that is not an array, and reads 0
+/// where this crate reads the default value of a four-state element. Icarus
+/// Verilog 13.0 aborts on an assertion where it runs a queue, where it
+/// elaborates a write through `$`, and where it elaborates `new` from a
+/// fixed-size array. All self-determined results in this fixture have the
+/// return type `int`.
+#[test]
+fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the last element of a queue and the other forms of `new`",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int q[$]; int z; } holder_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 100000 + n;
+                      endfunction
+                      function automatic int last_read();
+                        int q[$] = '{3, 7, 9};
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_grown();
+                        int q[$];
+                        q[0] = 1; q[1] = 2; q.push_back(3);
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_shrunk();
+                        int q[$] = '{1, 2, 3};
+                        int x = q.pop_back();
+                        return 1000 * x + 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_after_delete();
+                        int q[$] = '{1, 2, 3, 4};
+                        q.delete(3); q.delete(0);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_written();
+                        int q[$] = '{3, 7, 9};
+                        q[$] = 5;
+                        return fold(q);
+                      endfunction
+                      function automatic int last_compound();
+                        int q[$] = '{3, 7, 9};
+                        q[$] += 5; q[$]++;
+                        return 100 * q.size() + q[2];
+                      endfunction
+                      function automatic int last_part_written();
+                        bit [7:0] q[$] = '{8'h12, 8'h34};
+                        q[$][3:0] = 4'd5;
+                        return 10 * q.size() + int'(q[1]);
+                      endfunction
+                      function automatic int last_member_written();
+                        holder_t s;
+                        s.q = '{4, 5, 6};
+                        s.q[$] = 7;
+                        return 10 * s.q.size() + s.q[2];
+                      endfunction
+                      function automatic int last_argument(input int q[$]);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_argument_call();
+                        int q[$] = '{2, 3};
+                        return last_argument(q);
+                      endfunction
+                      function automatic int last_nested();
+                        int qq[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        return 100 * qq[$].size() + 10 * qq[$][$] + qq[0][$];
+                      endfunction
+                      function automatic int last_nested_written();
+                        int qq[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        qq[$][$] = 9; qq[0][$] = 7;
+                        return 10 * qq[1][2] + qq[0][1];
+                      endfunction
+                      function automatic int last_string();
+                        string q[$] = '{"ab", "cde"};
+                        return 10 * q.size() + q[$].len();
+                      endfunction
+                      function automatic int last_struct();
+                        rec_t q[$];
+                        q = '{'{1, 2}, '{3, 4}};
+                        return 10 * q.size() + q[$].y;
+                      endfunction
+                      function automatic int last_bounded();
+                        int q[$:1] = '{1, 2};
+                        q[$] = 3;
+                        return 10 * q.size() + q[1];
+                      endfunction
+                      function automatic int last_pop_back_right();
+                        int q[$] = '{1, 2, 3};
+                        q[$] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_pop_front_right();
+                        int q[$] = '{1, 2, 3};
+                        q[$] = q.pop_front();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_compound_pop();
+                        int q[$] = '{1, 2, 3};
+                        q[$] += q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_bounded_pop_right();
+                        int q[$:1] = '{1, 2};
+                        q[$] = q.pop_back();
+                        return 10 * q.size() + q[0];
+                      endfunction
+                      function automatic int last_empty_read();
+                        int q[$];
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_empty_written();
+                        int q[$];
+                        q[$] = 5;
+                        return 10 * q.size() + q.size();
+                      endfunction
+                      function automatic int last_empty_compound();
+                        int q[$];
+                        q[$] += 5; q[$]++;
+                        return q.size();
+                      endfunction
+                      function automatic int last_after_push();
+                        int q[$] = '{1, 2};
+                        q[$] = 3; q.push_back(4);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int new_string();
+                        string d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1].len();
+                      endfunction
+                      function automatic int new_struct();
+                        rec_t d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1].y;
+                      endfunction
+                      function automatic int new_nested();
+                        int d[][];
+                        d = new[2];
+                        return 100 * d.size() + 10 * d[0].size() + d[1].size();
+                      endfunction
+                      function automatic int new_from_fixed();
+                        int a[3] = '{7, 8, 9};
+                        int d[];
+                        d = new[5](a);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_queue();
+                        int q[$] = '{1, 2};
+                        int d[];
+                        d = new[2](q);
+                        return 100 * d.size() + 10 * d[0] + d[1];
+                      endfunction
+                      function automatic int new_from_fixed_empty();
+                        int a[3] = '{7, 8, 9};
+                        int d[];
+                        d = new[0](a);
+                        return 100 * d.size() + (d.size() ? d[0] : 77);
+                      endfunction
+                      function automatic int new_then_queue_last();
+                        int d[];
+                        int q[$];
+                        d = new[2];
+                        d[1] = 6;
+                        q = d;
+                        return 10 * q.size() + q[$];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "last_read()",
+        "last_grown()",
+        "last_shrunk()",
+        "last_after_delete()",
+        "last_written()",
+        "last_compound()",
+        "last_part_written()",
+        "last_member_written()",
+        "last_argument_call()",
+        "last_nested()",
+        "last_nested_written()",
+        "last_string()",
+        "last_struct()",
+        "last_bounded()",
+        "last_pop_back_right()",
+        "last_pop_front_right()",
+        "last_compound_pop()",
+        "last_bounded_pop_right()",
+        "last_empty_read()",
+        "last_empty_written()",
+        "last_empty_compound()",
+        "last_after_push()",
+        "new_string()",
+        "new_struct()",
+        "new_nested()",
+        "new_from_fixed()",
+        "new_from_queue()",
+        "new_from_fixed_empty()",
+        "new_then_queue_last()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "last-element");
+    let output = run_verilator(&dir, "last_element", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of the last element of a queue and of the other forms of `new`, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

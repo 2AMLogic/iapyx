@@ -133,7 +133,8 @@ const PROBES: [Probe; 26] = [
     Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "new",
-        source: "int d[] = new[3];",
+        source: "function automatic int f(); int x = 1; int d[]; x = 1 + new[3]; return x; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
@@ -155,8 +156,8 @@ const PROBES: [Probe; 26] = [
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "$",
-        source: "function automatic int f(); int q[$] = '{3, 7}; return q[$]; endfunction \
+        construct: "a slice",
+        source: "function automatic int f(); int q[$] = '{3, 7, 9}; int b[$]; b = q[0:1]; return 1; endfunction \
                  localparam P = f();",
     },
     Probe {

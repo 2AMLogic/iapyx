@@ -3402,6 +3402,118 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
     );
 }
 
+/// A `new` in a body a call does not run is typed against the left-hand side
+/// it is assigned to (IEEE 1800-2017 §7.5.1), as it is when the call runs.
+#[test]
+fn an_untaken_constant_call_types_a_new_against_its_target() {
+    use iapyx::typing::{Binding, Diagnostics, MapScope, Value};
+
+    let target = "`new` gives a dynamic array its elements";
+    let size = "`real` is not an integer";
+    for (body, error) in [
+        ("int x; x = new[2];", Some(target)),
+        ("int x[]; begin int x; x = new[2]; end", Some(target)),
+        ("begin int x = new[2]; end", Some(target)),
+        ("int d[]; begin real n; d = new[n]; end", Some(size)),
+        (
+            "int d[]; for (real n = 0; n < 1; n++) d = new[n];",
+            Some(size),
+        ),
+        ("int x; begin int x[] = new[2]; x = (new[3]); end", None),
+        ("real n; int d[]; begin int n; d = new[n]; end", None),
+        (
+            "real n; int d[]; begin int n; d = new[n]; end d = new[n];",
+            Some(size),
+        ),
+        ("real i; int d[], a[2]; foreach (a[i]) d = new[i];", None),
+        ("int d[]; while (1) d = new[40000000];", None),
+    ] {
+        let source = format!(
+            "module top; function automatic int f(); {body} return 5; endfunction
+             localparam int P = 0 ? f() : 7; endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let value = scope
+            .get("P")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        let found = systemverilog(&source);
+        if let Some(error) = error {
+            assert_eq!(value, None, "{body}");
+            assert!(
+                diagnostics.messages().iter().any(|m| m.contains(error)),
+                "{body}: {diagnostics:?}"
+            );
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|m| m.contains(error)),
+                "{body}: {}",
+                found.render()
+            );
+        } else {
+            assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+            assert_eq!(value, Some(7), "{body}");
+            assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+            assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+        }
+    }
+}
+
+/// A `new` in a body that an `if` statement skips is typed against its
+/// target, as it is in the operand a `?:` skips (IEEE 1800-2017 §7.5.1),
+/// and the skipped function does not run.
+#[test]
+fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
+    use iapyx::typing::{Binding, Diagnostics, MapScope, Value};
+
+    let target = "`new` gives a dynamic array its elements";
+    for (statements, error) in [
+        ("if (take) return f(); return 7;", true),
+        ("if (take) return 3; else return f();", true),
+        ("return take ? f() : 7;", true),
+        // A valid body that would never finish if it ran.
+        ("if (take) return g(); return 7;", false),
+    ] {
+        let source = format!(
+            "module top;
+               function automatic int f(); int x; x = new[2]; return 5; endfunction
+               function automatic int g(); while (1) ; return 5; endfunction
+               function automatic int choose(input int take); {statements} endfunction
+               localparam int R = choose({argument});
+             endmodule",
+            argument = if statements.contains("else") { 1 } else { 0 }
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let value = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        if error {
+            assert_eq!(value, None, "{statements}");
+            assert!(
+                diagnostics.messages().iter().any(|m| m.contains(target)),
+                "{statements}: {diagnostics:?}"
+            );
+        } else {
+            assert_eq!(value, Some(7), "{statements}");
+            assert!(diagnostics.is_empty(), "{statements}: {diagnostics:?}");
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;
