@@ -62,57 +62,70 @@ impl Elaborator<'_> {
     /// (docs/specs/scheduling.md §S4).
     pub(crate) fn declaration_assignments(&mut self, ctx: Ctx, node: &SyntaxNode, variable: bool) {
         for item in node.child_nodes(DECL_ITEM) {
-            let Some(value) = ast::exprs(&item).next() else {
-                continue;
-            };
-            let Some(name) = item.child_node(NAME) else {
-                continue;
-            };
-            let loc = self.loc(&item);
-            let Some(object) = name
-                .first_token_text()
-                .and_then(|name| self.lookup(ctx, name))
-            else {
-                continue;
-            };
-            let target = self.builder.add_expr(Expr {
-                kind: ExprKind::Ref(object),
-                loc: self.loc(&name),
-            });
-            let rhs = self.lower_expr(ctx, &value);
-            let kind = if variable {
-                let body = self.builder.add_stmt(crate::design::Stmt {
-                    kind: crate::design::StmtKind::Assign {
-                        blocking: true,
-                        lhs: target,
-                        rhs,
-                        control: None,
-                    },
-                    loc,
-                });
-                ProcessKind::Procedural {
-                    construct: Construct::VariableInit,
-                    body,
-                }
-            } else {
-                ProcessKind::Continuous {
-                    assigns: vec![Assign {
-                        lhs: target,
-                        rhs,
-                        loc,
-                    }]
-                    .into_boxed_slice(),
-                    drive: None,
-                    delay: None,
-                }
-            };
-            self.builder.add_process(Process {
-                kind,
-                instance: ctx.instance,
-                scope: ctx.scope,
+            if let Some(value) = ast::exprs(&item).next() {
+                self.declaration_assignment(ctx, &item, &value, variable);
+            }
+        }
+    }
+
+    /// The assignment one declared name carries, `wire w = a`, `reg r = 0`
+    /// or the default of an input port: a variable takes a blocking
+    /// assignment of a process that runs before the others, a net a
+    /// continuous assignment.
+    pub(super) fn declaration_assignment(
+        &mut self,
+        ctx: Ctx,
+        item: &SyntaxNode,
+        value: &SyntaxNode,
+        variable: bool,
+    ) {
+        let Some(name) = item.child_node(NAME) else {
+            return;
+        };
+        let loc = self.loc(item);
+        let Some(object) = name
+            .first_token_text()
+            .and_then(|name| self.lookup(ctx, name))
+        else {
+            return;
+        };
+        let target = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc: self.loc(&name),
+        });
+        let rhs = self.lower_expr(ctx, value);
+        let kind = if variable {
+            let body = self.builder.add_stmt(crate::design::Stmt {
+                kind: crate::design::StmtKind::Assign {
+                    blocking: true,
+                    lhs: target,
+                    rhs,
+                    control: None,
+                },
                 loc,
             });
-        }
+            ProcessKind::Procedural {
+                construct: Construct::VariableInit,
+                body,
+            }
+        } else {
+            ProcessKind::Continuous {
+                assigns: vec![Assign {
+                    lhs: target,
+                    rhs,
+                    loc,
+                }]
+                .into_boxed_slice(),
+                drive: None,
+                delay: None,
+            }
+        };
+        self.builder.add_process(Process {
+            kind,
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
     }
 
     /// The blocking assignment the initializer of a `for` header's

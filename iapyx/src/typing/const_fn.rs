@@ -178,7 +178,7 @@ impl Evaluator<'_> {
         call: &ast::Call,
         function: &ast::FunctionDecl,
     ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+        if !self.check_constant_expression(call.syntax(), true) {
             return Self::poison();
         }
         self.call_function(call, function, false)
@@ -190,12 +190,25 @@ impl Evaluator<'_> {
     /// branches of a conditional this evaluator reads are.
     pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
         let ty = self.type_of(operand);
-        if ty == DataType::Error
-            || !self.check_untaken_expression(&SyntaxElement::Node(operand.clone()))
-        {
+        if ty != DataType::Error && !self.check_constant_expression(operand, true) {
             return DataType::Error;
         }
         ty
+    }
+
+    /// Check value reads, including those in skipped branches, while
+    /// permitting type-query operands to name variables. A skipped call's
+    /// body is checked without executing it.
+    pub(crate) fn check_constant_expression(
+        &mut self,
+        node: &SyntaxNode,
+        check_bodies: bool,
+    ) -> bool {
+        self.check_call_bodies(validate::constant_expression(
+            node,
+            self.scope,
+            check_bodies,
+        ))
     }
 
     /// The conditional has already typed both operands. Check the skipped
@@ -205,7 +218,7 @@ impl Evaluator<'_> {
             return true;
         };
         let bodies = if self.in_elaboration_constant {
-            validate::constant_expression_calls(node, self.scope)
+            validate::constant_expression(node, self.scope, true)
         } else {
             validate::typed_call_tree(node, self.scope)
         };
