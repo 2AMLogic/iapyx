@@ -9893,13 +9893,18 @@ fn array_query_functions_read_the_dimensions() {
             "{expression}"
         );
     }
+    // A dimension without bounds has no size where a constant is needed, an
+    // error at the argument, and the type alone where none is, as `size` has.
     for expression in ["$size(q)", "$size(d)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
+            DataType::int(),
             "{expression}"
         );
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, expression, &mut diagnostics).is_none());
         assert!(
             diagnostics.messages()[0].contains("not constant"),
             "{expression}: {:?}",
@@ -17028,4 +17033,338 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     };
     let (start, end) = first.range.as_usize();
     assert_eq!(&source[start..end], "1'bx");
+}
+
+/// The arrays the array query functions read by the elements they hold, and
+/// the constant functions that query arrays of their own.
+const QUERIED: &str = r#"localparam int D[] = '{10, 20, 30};
+           localparam int Q[$] = '{3, 7, 9, 11};
+           localparam int E[] = '{};
+           localparam int F[$] = '{};
+           localparam int O[] = '{42};
+           localparam int B[$:1] = '{4, 5, 6};
+           localparam int G[0:2] = '{1, 2, 3};
+           localparam int M[][2] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+           localparam int N[2][] = '{'{5}, '{6, 7}};
+           localparam string S[$] = '{"a", "bc"};
+           typedef struct packed { logic [3:0] a; logic [1:0] b; } ps_t;
+           localparam ps_t P[] = '{'{4'h1, 2'h2}, '{4'h3, 2'h0}};
+           int v[]; int w[$];
+           int runtime = $size(v) + $right(w) + $high(v) + $low(w) + $increment(v);
+           typedef struct { int q[$]; int z; } query_holder_t;
+           function automatic int own();
+             int d[] = '{10, 20, 30};
+             int q[$] = '{3, 7, 9};
+             return 100000 * $size(d) + 10000 * $left(d) + 1000 * $right(d)
+                  + 100 * $high(q) + 10 * $low(q) + ($increment(d) == -1);
+           endfunction
+           function automatic int grown();
+             int q[$] = '{3};
+             int n = $size(q);
+             q.push_back(4);
+             q.push_back(5);
+             return 100 * n + 10 * $size(q) + $right(q);
+           endfunction
+           function automatic int shrunk();
+             int q[$] = '{3, 7, 9};
+             int d[] = '{1, 2};
+             int x = q.pop_back();
+             d.delete();
+             return 1000 * $size(q) + 100 * $right(q) + 10 * $size(d) + ($high(d) == -1) + x;
+           endfunction
+           function automatic int renewed();
+             int d[];
+             int n;
+             d = new[7];
+             n = $right(d);
+             d = new[0];
+             return 100 * n + $size(d);
+           endfunction
+           function automatic int argument(input int a[]);
+             return 100 * $size(a) + 10 * $left(a) + ($low(a) == 0);
+           endfunction
+           function automatic int passed();
+             int a[] = '{5, 6};
+             return argument(a);
+           endfunction
+           function automatic int queue_argument(input int a[$]);
+             return 10 * $size(a) + $high(a);
+           endfunction
+           function automatic int queue_passed();
+             int a[$] = '{1, 2, 3};
+             return queue_argument(a);
+           endfunction
+           function automatic int member();
+             query_holder_t s;
+             s.q = '{4, 5, 6, 7};
+             return 100 * $size(s.q) + 10 * $right(s.q) + $low(s.q);
+           endfunction
+           function automatic int element();
+             int m[2][];
+             m[0] = '{1};
+             m[1] = '{2, 3, 4};
+             return 100 * $size(m[1]) + 10 * $size(m[0]) + $high(m[0]);
+           endfunction
+           function automatic int sliced();
+             int q[$] = '{3, 7, 9, 11};
+             int b[$];
+             b = q[1:$];
+             return 100 * $size(b) + 10 * $left(b) + $high(b);
+           endfunction
+           function automatic int bounded();
+             int b[$:1] = '{4, 5, 6};
+             return 10 * $size(b) + $right(b);
+           endfunction
+           function automatic int looped();
+             int d[] = '{5, 6, 7};
+             int n = 0;
+             for (int i = $low(d); i <= $high(d); i++) n = n * 10 + d[i];
+             return 1000 * n + $size(d);
+           endfunction
+           function automatic int emptied();
+             int q[$] = '{1, 2};
+             int b[$:1] = '{1, 2, 3};
+             q.delete();
+             b.delete(0);
+             return 100 * ($size(q) + 1) + 10 * ($high(q) + 2) + ($right(b) + 1);
+           endfunction
+           function automatic int conditional();
+             int d[] = '{1, 2, 3};
+             if ($size(d) == 3 && $right(d) == 2) return 10 * $low(d) + 1;
+             return 0;
+           endfunction
+           function automatic int written();
+             int d[] = '{1, 2};
+             int q[$] = '{3, 7, 9};
+             int x = q.pop_back();
+             return 100 * $size(q) + 10 * $size(d) + $right(q);
+           endfunction
+           function automatic int rows();
+             int m[][];
+             m = new[3];
+             m[0] = '{1};
+             m[1] = '{2, 3};
+             m[2] = '{4, 5, 6};
+             return 10000 * $size(m) + 1000 * $right(m) + 100 * $size(m[2]) + 10 * $right(m[1]) + $size(m[0]);
+           endfunction
+           function automatic int untaken(input int s);
+             int d[] = '{1, 2};
+             int q[$];
+             if (s) return 1;
+             return $size(d) + $left(q) + $right(d) + $high(q) + $low(d) + $increment(q);
+           endfunction
+           localparam int UNTAKEN = untaken(1);"#;
+
+/// The array query functions read the outermost dimension of a dynamic
+/// array and of a queue from the elements it holds (IEEE 1800-2017 §20.7,
+/// §7.5.1, §7.10.1): the dimension is `[0:size-1]`, so `$size` gives the
+/// number of elements, `$left` and `$low` give 0, `$right` and `$high` the
+/// index of the last element, and `$increment` the order of that dimension.
+/// An array that holds none gives 0, 0, -1, -1 and 0. The elements are those
+/// of a constant of the scope and, in a constant function, of a local, an
+/// argument, a member of a struct, an element of an array and a slice,
+/// after the methods that write the array and after a `new`; a bounded queue
+/// reads by what it kept. A fixed dimension after it, and a fixed-size
+/// array, read as before. Where no value is read, as in the initializer of
+/// a variable of the module and in a branch a constant function does not
+/// take, `$size` of an array with no value is typed alone, as `size` is, and
+/// where one is, it is one error at the argument. Verilator 5.054 reads the
+/// same at run time, except `$increment` of an array of fewer than two
+/// elements, which it reads as -1, where the order of `[0:0]` and of
+/// `[0:-1]` gives 1.
+#[test]
+fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
+    let scope = scope_of_sv(QUERIED);
+    for (text, expected) in [
+        ("$size(D)", 3),
+        ("$size(D, 1)", 3),
+        ("$left(D)", 0),
+        ("$right(D)", 2),
+        ("$high(D)", 2),
+        ("$low(D)", 0),
+        ("$increment(D)", -1),
+        ("$dimensions(D)", 2),
+        ("$unpacked_dimensions(D)", 1),
+        ("$size(D, 2)", 32),
+        ("$left(D, 2)", 31),
+        ("$size(Q)", 4),
+        ("$left(Q)", 0),
+        ("$right(Q)", 3),
+        ("$high(Q)", 3),
+        ("$low(Q)", 0),
+        ("$increment(Q)", -1),
+        ("$size(Q, 2)", 32),
+        ("$size(E)", 0),
+        ("$left(E)", 0),
+        ("$right(E)", -1),
+        ("$high(E)", -1),
+        ("$low(E)", 0),
+        ("$increment(E)", 1),
+        ("$size(F)", 0),
+        ("$right(F)", -1),
+        ("$high(F)", -1),
+        ("$increment(F)", 1),
+        ("$size(O)", 1),
+        ("$left(O)", 0),
+        ("$right(O)", 0),
+        ("$high(O)", 0),
+        ("$low(O)", 0),
+        ("$increment(O)", 1),
+        ("$size(B)", 2),
+        ("$left(B)", 0),
+        ("$right(B)", 1),
+        ("$high(B)", 1),
+        ("$size(G)", 3),
+        ("$left(G)", 0),
+        ("$right(G)", 2),
+        ("$increment(G)", -1),
+        ("$size(M)", 3),
+        ("$right(M)", 2),
+        ("$size(M, 2)", 2),
+        ("$left(M, 2)", 0),
+        ("$right(M, 2)", 1),
+        ("$size(N)", 2),
+        ("$size(N[1])", 2),
+        ("$right(N[1])", 1),
+        ("$size(N[0])", 1),
+        ("$left(N[0])", 0),
+        ("$right(N[0])", 0),
+        ("$size(S)", 2),
+        ("$size(P)", 2),
+        ("$size(Q[1:$])", 3),
+        ("$left(Q[1:$])", 0),
+        ("$right(Q[1:$])", 2),
+        ("$high(Q[1:$])", 2),
+        ("$low(Q[1:$])", 0),
+        ("$size(D) == D.size()", 1),
+        ("$size(Q[2:2])", 1),
+        ("$right(Q[2:2])", 0),
+        ("$size(Q[3:2])", 0),
+        ("$right(Q[3:2])", -1),
+        ("$high(Q[3:2])", -1),
+        ("$low(Q[3:2])", 0),
+        (
+            "1000 * $size(D) + 100 * $high(Q) + 10 * $right(D) + $low(F)",
+            3320,
+        ),
+        ("own()", 302201),
+        ("grown()", 132),
+        ("shrunk()", 2110),
+        ("renewed()", 600),
+        ("passed()", 201),
+        ("queue_passed()", 32),
+        ("member()", 430),
+        ("element()", 310),
+        ("sliced()", 302),
+        ("bounded()", 21),
+        ("looped()", 567003),
+        ("emptied()", 111),
+        ("conditional()", 1),
+        ("written()", 221),
+        ("rows()", 32311),
+        ("untaken(1)", 1),
+        ("UNTAKEN", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type is read without a value, and a variable of the module still
+    // has no size a constant expression may read: the type alone where no
+    // value is asked for, as `size` has, and one diagnostic where one is.
+    for text in ["$size(D)", "$right(Q[1:$])", "$increment(E)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    for text in ["$size(v)", "$size(w, 1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}");
+        assert!(
+            diagnostics.messages()[0].contains("is not constant"),
+            "{text}"
+        );
+    }
+    // A variable of the module has a left bound, a right bound and an order
+    // to read without a value, as a type has, and nothing else is reported.
+    for (text, expected) in [("$left(w)", 0), ("$high(v)", -1), ("$increment(w)", 1)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+}
+
+/// What breaks the rule of an array query is reported where it is written,
+/// as one diagnostic (IEEE 1800-2017 §20.6.2, §20.7): a dynamic array, a
+/// queue or a dimension nested in another whose size is asked for and that
+/// holds no value a constant expression may read, at the argument; a
+/// dimension past those of the type, at the argument, as before; a dimension
+/// number that is not positive, at the number; and `$bits` of an array of no
+/// fixed size, at the argument.
+#[test]
+fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
+    let prefix = "localparam int D[] = '{1, 2}; localparam int N[2][] = '{'{1}, '{2, 3}}; \
+                  localparam int Q[$] = '{1}; int v[]; int w[$]; int a[int]; ";
+    for (statement, construct, message) in [
+        (
+            "localparam int R = $size(v);",
+            "v",
+            "the size of a dimension of `int $ []` is not constant",
+        ),
+        (
+            "localparam int R = $size(w, 1);",
+            "w",
+            "the size of a dimension of `int $ [$]` is not constant",
+        ),
+        (
+            "localparam int R = $size(N, 2);",
+            "N",
+            "the size of a dimension of `int $ [0:1] []` is not constant",
+        ),
+        (
+            "localparam int R = $size(Q, 2) + $size(v);",
+            "v",
+            "the size of a dimension of `int $ []` is not constant",
+        ),
+        (
+            "localparam int R = $size(D, 3);",
+            "D",
+            "`int $ []` has 2 dimensions, not 3",
+        ),
+        (
+            "localparam int R = $size(D, 0);",
+            "0",
+            "the dimension shall be a positive constant",
+        ),
+        (
+            "localparam int R = $bits(D);",
+            "D",
+            "`$bits` requires a fixed-size bit-stream type at elaboration, and this is a int $ []",
+        ),
+        (
+            "localparam int R = $size(a);",
+            "a",
+            "the size of a dimension of `int $ [int]` is not constant",
+        ),
+    ] {
+        let (found, at) = one_diagnostic(&format!("{}{statement}", prefix));
+        assert_eq!(found, message, "{statement}");
+        assert_eq!(at, construct, "{statement}");
+    }
 }

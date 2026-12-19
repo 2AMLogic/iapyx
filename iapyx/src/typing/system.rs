@@ -412,6 +412,11 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Dimension {
     Fixed(Range),
+    /// The dimension of a dynamic array or a queue read by the elements it
+    /// holds: `size` of them, indexed from 0.
+    Held(usize),
+    /// A dimension that has no bounds: `[]`, `[$]` and an associative
+    /// array's index, read without a value.
     Unbounded,
 }
 
@@ -421,7 +426,8 @@ pub(crate) enum Dimension {
 pub(crate) enum ArrayQuery {
     /// The value of the function.
     Value(i128),
-    /// `$size` of a dimension whose size is not constant.
+    /// `$size` of a dimension whose size is not constant: an error where a
+    /// value is asked for, and the type alone where none is.
     NotConstant,
     /// The dimension asked for is beyond those of the type.
     Fewer { count: usize },
@@ -459,7 +465,18 @@ pub(crate) fn array_query(
             count: dimensions.len(),
         };
     };
-    let range = match dimension {
+    let range = match *dimension {
+        // A dynamic array and a queue index their elements from 0 (IEEE
+        // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
+        // names no element where the array holds none.
+        Dimension::Held(size) => {
+            return match name {
+                "size" => ArrayQuery::Value(size as i128),
+                "left" | "low" => ArrayQuery::Value(0),
+                "right" | "high" => ArrayQuery::Value(size as i128 - 1),
+                _ => ArrayQuery::Value(if size > 1 { -1 } else { 1 }),
+            }
+        }
         Dimension::Unbounded => {
             return match name {
                 "size" => ArrayQuery::NotConstant,
@@ -468,7 +485,7 @@ pub(crate) fn array_query(
                 _ => ArrayQuery::Value(1),
             }
         }
-        Dimension::Fixed(range) => *range,
+        Dimension::Fixed(range) => range,
     };
     match name {
         "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
@@ -528,7 +545,7 @@ pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usiz
         .iter()
         .map(|dimension| match dimension {
             Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Unbounded => None,
+            Dimension::Held(_) | Dimension::Unbounded => None,
         })
         .collect::<Option<Vec<_>>>()?;
     Some((ranges, unpacked))
@@ -631,7 +648,7 @@ impl Evaluator<'_> {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
-            name if is_array_query(name) => self.array_query(name, args, range),
+            name if is_array_query(name) => self.array_query(name, args, range, want),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
             mathematical => self.math_function(mathematical, args, range, want),
@@ -819,7 +836,20 @@ impl Evaluator<'_> {
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
     /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
     /// dimension asked for shall be a positive constant within the type's.
-    fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
+    /// A dynamic array and a queue index their elements from 0 (IEEE
+    /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
+    /// argument is an expression, the elements it holds give the outermost
+    /// dimension its bounds, `[0:size-1]`. A type, an expression without a
+    /// value, and a dimension nested in another keep a dimension without
+    /// bounds, whose `$size` is `int` with no value where none is asked for,
+    /// as `size` is, and an error where one is.
+    fn array_query(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
@@ -831,7 +861,21 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let expression = !evaluated.is_type
+            && Self::written_type(arg).is_none()
+            && !matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        let held = matches!(
+            evaluated.ty.array().and_then(|array| array.dims.first()),
+            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
+        );
+        if want && expression && held && matches!(dimensions.first(), Some(Dimension::Unbounded)) {
+            match self.held_size(arg) {
+                Err(reported) => return reported,
+                Ok(Some(size)) => dimensions[0] = Dimension::Held(size),
+                Ok(None) => {}
+            }
+        }
         let number = match rest {
             [] => None,
             [arg] => match self
@@ -859,6 +903,10 @@ impl Evaluator<'_> {
         };
         match array_query(name, &dimensions, unpacked, number) {
             ArrayQuery::Value(value) => int(value),
+            // The size of a dimension without bounds is known where a value
+            // is read, as `size` is (IEEE 1800-2017 §7.5.3, §7.10.2): typed
+            // alone where none is asked for.
+            ArrayQuery::NotConstant if !want => Evaluated::new(DataType::int(), None),
             ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),
                 format!(
@@ -876,6 +924,27 @@ impl Evaluator<'_> {
                 ),
             ),
         }
+    }
+
+    /// The number of elements the expression `arg` holds, `None` where it
+    /// has no value to read. The read is a trial: what it reports of a
+    /// variable, or of another value no constant expression may read, is
+    /// dropped with the read, and the dimension is answered as one without
+    /// bounds. Any other diagnostic, and a budget the read exhausts, is
+    /// kept, being a fault of the argument itself or a limit of the whole
+    /// evaluation.
+    fn held_size(&mut self, arg: &ast::Arg) -> Result<Option<usize>, Evaluated> {
+        let saved = std::mem::take(self.diags);
+        let read = self.argument(arg, SELF, true);
+        let trial = std::mem::replace(self.diags, saved);
+        if trial.failed_constant_probe() {
+            self.diags.extend(trial);
+            return Err(Self::poison());
+        }
+        Ok(match read.value {
+            Some(Value::Array(elements)) => Some(elements.len()),
+            _ => None,
+        })
     }
 
     /// The mathematical functions over reals (IEEE 1364-2005 §17.11; IEEE
