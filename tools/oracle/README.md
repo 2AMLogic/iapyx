@@ -14,7 +14,7 @@ build and run the same pair.
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`iverilog.rs`](iverilog.rs) | The compile-and-run sequence (`iverilog -g2012`, then `vvp -n`) that the value library's and the typing's differential tests each include with `#[path]` |
 | [`verilator.rs`](verilator.rs) | The build-and-run sequence (`verilator --binary`, then the model) that the value library's and the typing's differential tests each include with `#[path]` |
-| [`scratch.rs`](scratch.rs) | The scratch directory for the sources one test generates, at `<temp_dir>/<prefix>-<tag>-<pid>` and removed on drop unless `IAPYX_DIFF_KEEP` is set to any value, that the value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests, the elaboration's conformance test and the result comparator's tests each include with `#[path]` |
+| [`scratch.rs`](scratch.rs) | The scratch directory for the sources one test generates, at `<temp_dir>/<prefix>-<tag>-<pid>` and removed on drop unless `IAPYX_DIFF_KEEP` is set to any value, that the value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests, the syntax parser's and the elaboration's conformance tests and the result comparator's tests each include with `#[path]` |
 | [`strip_comments.rs`](strip_comments.rs) | The text of a test without its comments, a line break kept where one was, that the syntax parser's and the elaboration's conformance tests each include with `#[path]` |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
