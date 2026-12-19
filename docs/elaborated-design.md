@@ -482,10 +482,24 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   scope (for example, `top.unnamedblk1.i`). Numbering skips names already
   declared in the enclosing named scope, including declarations later in the
   source. The design and its display probes use the same segments, and
-  `Design::find` resolves each variable's path. A parameter or a localparam
-  declared in a block is reported. Read as Verilog-2005, a declaration
-  assignment in a block and a declaration in a block without a name are
-  errors where they stand, which Icarus Verilog 13.0 makes too.
+  `Design::find` resolves each variable's path. A `parameter` or a
+  `localparam` declared in a block is an object of the scope of the block,
+  a `Param` with its value and its type, as a parameter of a module is an
+  object of the scope of the instance (IEEE 1364-2005 §9.8.1; IEEE 1800
+  §9.8.1, §6.20.1). Its value is a constant expression read in the scope of
+  the block, once per instance and once per iteration of a generate loop
+  that holds the block: a parameter of an enclosing block, of a generate
+  block or of the instance gives a name, a constant function may be called,
+  and a variable of the block can supply its type to a width query such
+  as `$bits(data[3:0])`. A value parameter takes an expression. Only a
+  type parameter can take a data type as its initializer. A value parameter
+  takes its declared type or infers one from its value. Its name hides a
+  parameter of an enclosing scope, is no name after the block, and no instance
+  override reaches it; a `defparam` that names it is refused. Read as
+  Verilog-2005, a declaration assignment in a block and a declaration in a
+  block without a name are errors where they stand; Icarus Verilog 13.0
+  makes each for a variable, and reads a `localparam` of a block without a
+  name.
   [The reference results](elaboration-coverage.md#where-the-references-disagree)
   record what Verilator 5.054 and Icarus Verilog 13.0 do with each.
 

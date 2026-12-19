@@ -1485,12 +1485,12 @@ impl Elaborator<'_> {
         implicit: bool,
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
-        self.check_specparam_target(expr);
+        self.check_writable_target(expr);
         expr
     }
 
-    /// Checks the written objects of a target. Select operands can still read specparams.
-    fn check_specparam_target(&mut self, expr: ExprId) -> bool {
+    /// Checks the written objects of a target. Select operands may still read constants.
+    fn check_writable_target(&mut self, expr: ExprId) -> bool {
         let mut pending = vec![expr];
         let mut writable = true;
         while let Some(id) = pending.pop() {
@@ -1498,12 +1498,15 @@ impl Elaborator<'_> {
             match &expr.kind {
                 ExprKind::Ref(id) => {
                     let object = self.design().object(*id);
-                    if matches!(object.kind, ObjKind::Specparam { .. }) {
-                        let message =
-                            format!("`{}` is a specparam and cannot be written", object.name);
-                        self.error(Code::Assignment, expr.loc, message);
-                        writable = false;
-                    }
+                    let kind = match object.kind {
+                        ObjKind::Param { local: true, .. } => "localparam",
+                        ObjKind::Param { .. } => "parameter",
+                        ObjKind::Specparam { .. } => "specparam",
+                        _ => continue,
+                    };
+                    let message = format!("`{}` is a {kind} and cannot be written", object.name);
+                    self.error(Code::Assignment, expr.loc, message);
+                    writable = false;
                 }
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),

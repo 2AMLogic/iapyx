@@ -15,8 +15,8 @@
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PATH_EXPR, PATH_NAME,
-    SELECT, UNPACKED_DIMENSION, VAR_DECL,
+    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
+    PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
@@ -81,7 +81,9 @@ impl Plan {
                             block
                                 .child_nodes(BLOCK_ITEM)
                                 .filter_map(|item| item.children().next())
-                                .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
+                                .filter(|decl| {
+                                    matches!(decl.kind(), VAR_DECL | EVENT_DECL | PARAM_DECL)
+                                })
                                 .collect()
                         };
                         locals.extend(
@@ -200,6 +202,7 @@ impl Probe<'_> {
                     .map(|_| Local::Block);
             }
             decl.child_nodes(DECL_ITEM)
+                .chain(decl.child_nodes(PARAM_ASSIGN))
                 .find(|item| {
                     item.child_text(NAME)
                         .is_some_and(|declared| super::simple_name(declared) == name)
@@ -210,6 +213,21 @@ impl Probe<'_> {
                     item,
                 })
         })
+    }
+
+    /// The value of a parameter a block around the call declares, from the
+    /// elaborated design that lowered the block once per instance (IEEE
+    /// 1364-2005 §9.8.1). A design with an error reads none here.
+    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        let (elaborated, blocks) = self
+            .lowered
+            .get_or_init(|| super::super::lower(self.design));
+        if elaborated.has_errors() {
+            return None;
+        }
+        let scope = blocks.get(&(self.scope, block))?.scope?;
+        let design = &elaborated.design;
+        crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -233,6 +251,12 @@ impl Probe<'_> {
                 super::super::block_value_error(&name),
             )));
         };
+        // A parameter of a block is a constant: the evaluator reads its
+        // value and type, so a select of it has the width of the select
+        // (IEEE 1800 §20.6.2).
+        if decl.kind() == PARAM_DECL {
+            return None;
+        }
         let alone =
             node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
         if !alone {
@@ -471,8 +495,18 @@ impl Probe<'_> {
     /// that enclose it: a loop index at its iteration, a parameter, or a
     /// specparam, which a process expression may read.
     fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        if self.local(name).is_some() {
-            return None;
+        match self.local(name) {
+            Some(Local::Block) => return None,
+            // A parameter of a block hides a parameter of the module, and
+            // its value is the one of the instance the process stands in.
+            Some(Local::Object { block, decl, .. }) => {
+                return if decl.kind() == PARAM_DECL {
+                    self.lowered_constant(block, &super::simple_name(name))
+                } else {
+                    None
+                };
+            }
+            None => {}
         }
         let name = super::simple_name(name);
         let reference = at.map_or(self.reference, |node| {
