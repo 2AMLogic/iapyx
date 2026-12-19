@@ -46,19 +46,36 @@ each a slice of 64-bit words. Bit `i` of the vector is bit `i % 64` of word
 | Z | 1 | 0 | |
 
 One encoding rule carries most of the design: **an X digit always has
-`v = 1`**. Every operator below writes its result with `v_out = … | x_out`,
-so two vectors holding the same digits always hold the same bits. That
-makes `===` (IEEE 1800-2017 § 11, case equality) a word compare, hashing and
-value-change detection cheap, and it means a Z digit is exactly an unknown
-digit whose `v` bit is clear.
+`v = 1`**. An operator whose result is unknown because an input is unknown
+writes `v_out = … | x_out`, so two vectors holding the same digits always
+hold the same bits. That makes `===` (IEEE 1800-2017 § 11, case equality) a
+word compare, hashing and value-change detection cheap, and it means a Z
+digit is exactly an unknown digit whose `v` bit is clear. An operator that
+passes a digit through unchanged — the selected arm of a `mux`, the
+Z-transparent net resolution of §2.3 — passes a Z as a Z.
 
 Z is kept distinct from X because the standard makes them different in
 three places: case equality and `case` patterns match Z; `$display` prints
 `z`; and net resolution treats a high-impedance driver as absent. In every
 *expression* context the standard treats Z as X (IEEE 1364-2005 § 5; IEEE
-1800-2017 § 11), and the operators below do that with the same formulas,
-because a Z digit differs from an X digit only in a `v` bit that the result
-masks out.
+1800-2017 § 11), and the computing operators below do that with the same
+formulas, because a Z digit differs from an X digit only in a `v` bit that
+`| x_out` sets. The exceptions are the operators that select or merge
+rather than compute (§1.2 `mux`, §2.3), which keep a Z a Z.
+
+**Relation to `iapyx-value`'s `Vec4`.** The production vector type stores
+a *0-or-x* plane `z0x` and a *1-or-x* plane `o1x`: 0 is `(1, 0)`, 1 is
+`(0, 1)`, X is `(1, 1)` and Z is `(0, 0)` (`iapyx-value/src/vec4.rs`).
+That is a different pair from this note's `(x, v)`, and in particular the
+digit `(0, 0)` is a 0 here and a Z there. The two are related word for
+word by `v = o1x` and `x = ~(z0x ^ o1x)`, and back by
+`z0x = ~(x ^ v)` (each masked to the vector's width): one xor and one not
+per word. The prototype and this note use `(x, v)`, and the equations
+below are the reference semantics in either encoding. Which pair the
+kernel stores is not decided by the prototype's measurements; adopting
+`Vec4`'s directly removes the conversion at the `Vec4` boundary
+(constants, `$display`, the VPI) and requires re-deriving §1.2 through the
+identities above. The kernel implementation issue settles it.
 
 ### 1.2 Operators on planes
 
@@ -79,7 +96,7 @@ instructions per word. Reductions (`&a`, `\|a`, `^a`) are the same formulas
 folded across the words of one vector, with the odd-parity rule of the
 standard for `^`.
 
-Addition, subtraction, multiplication, division and shifts have no
+Addition, subtraction, multiplication and division have no
 bit-parallel form in two planes: if any operand bit is X or Z, the whole
 result is X (IEEE 1364-2005 § 5; IEEE 1800-2017 § 11: an unknown operand
 makes an arithmetic result unknown). For a vector that fits in one word
@@ -88,31 +105,58 @@ integer `add`, and a mask. For a vector that spans several words, or for
 the batched layout, the carry ripples one word position per step:
 `sum = a ^ b ^ c`, `c' = (a & b) | (a & c) | (b & c)`. That is `w` steps
 of five boolean instructions, and the prototype measures what it costs
-(§5.3). A shift by a constant is a permutation of the words, which the
-bit-sliced layout makes free; a shift by a variable amount is a barrel
-shifter of `log2 w` stages.
+(§5.3). A shift is not in that group: it moves the digits of its left operand,
+unknown ones included, so `4'bx001 << 1` is `4'b0010` and only an unknown
+shift *amount* makes the whole result X (IEEE 1800-2017 § 11.4.10). A
+shift by a constant is a permutation of the words, which the bit-sliced
+layout makes free; a shift by a variable amount is a barrel shifter of
+`log2 w` stages plus the unknown-amount test.
 
-Comparison for equality has three outcomes per bit, so it is a reduction:
-`x_out = OR(xa | xb)` and `v_out = ~(OR(va ^ vb)) | x_out`, written into
-bit 0 with the other bits zero. Relational operators reduce to a
-subtraction's borrow chain plus the unknown test.
+Logical equality `==` has three outcomes, so it is a reduction: a bit
+position where both operands are known and differ decides the result as 0
+even when other positions are unknown, and only otherwise does an unknown
+position make it X (IEEE 1800-2017 § 11.4.5: the result is unknown only
+when the relation is ambiguous). With `kd` the OR over all words of the
+known-differing positions and `ux` the OR over all words of the unknown
+positions:
+
+```
+kd    = OR( ~xa & ~xb & (va ^ vb) )
+ux    = OR( xa | xb )
+x_out = ux & ~kd
+v_out = ~kd
+```
+
+written into bit 0 with the other bits zero (`kd` and `ux` are one word per
+lane group in the batched layout, one boolean at one lane). So
+`2'b0x == 2'b10` is 0, `2'b0x == 2'b11` is X and `2'bz1 == 2'bz1` is X.
+Relational operators reduce to a subtraction's borrow chain plus the
+unknown test.
 
 The 4-state ternary `c ? a : b` is per bit: where `c` is 1 take `a`, where
 `c` is 0 take `b`, and where `c` is X take `a` if `a === b` at that bit,
 else X (IEEE 1364-2005 § 5 and IEEE 1800-2017 § 11: a condition that is
-unknown gives a bit-by-bit merge). With `sx`, `sv` the selector planes
-broadcast across the vector:
+unknown gives a bit-by-bit merge). A known selector passes the chosen
+arm's planes through unchanged, so a selected Z stays Z (`1'b1 ? 1'bz : 1'b0`
+is z). An unknown selector keeps a digit that both arms hold identically,
+Z included (`1'bx ? 1'bz : 1'bz` is z), and makes every other digit X. With
+`sx`, `sv` the selector planes broadcast across the vector:
 
 ```
 ka  = ~sx & sv            kb  = ~sx & ~sv
-d   = (xa ^ xb) | (va ^ vb)
-x_out = (ka & xa) | (kb & xb) | (sx & ((xa | xb) | d))
-v_out = (ka & va) | (kb & vb) | (sx & va & vb) | x_out
+d   = (xa ^ xb) | (va ^ vb)                (digits that differ)
+x_out = (ka & xa) | (kb & xb) | (sx & (xa | d))
+v_out = (ka & va) | (kb & vb) | (sx & (va | d))
 ```
 
-These formulas are the prototype's `*_planes` functions
-(`tools/kernel-exec/src/lib.rs`) and are checked there against a
-bit-at-a-time model over every digit pair, both single-lane and 64-lane.
+These formulas are the prototype's `*_planes` functions and its `Eq`
+reduction (`tools/kernel-exec/src/lib.rs`). The reference tests
+(`tools/kernel-exec/tests/reference.rs`) check them against a
+bit-at-a-time model on random four-state state, single-lane and 64-lane,
+and check `==` and `?:` directly on the cases above (a known mismatch
+beside an unknown digit, a selected Z, an unknown selector over equal Zs)
+on the interpreter, the JIT and the ahead-of-time path at both lane
+counts. The expected values are Icarus Verilog 13.0's.
 
 ### 1.3 Width, sign and the two-state fast path
 
@@ -160,10 +204,14 @@ polarity, of which five are reachable from source text: `supply`, `strong`,
 Strength is a property of a *driver*, not of the value that an expression
 reads. So it lives in a third plane next to the net's two value planes:
 
-- A **driver** is `(value planes, strength)`: the strength is a 4-bit field
-  per bit, 0 for `highz`, 3 for `weak`, 5 for `pull`, 6 for `strong`,
-  7 for `supply` (the standard's numbering), packed 16 fields per 64-bit
-  word so that a 64-lane bit costs four words of strength.
+- A **driver** is `(value planes, strength0, strength1)`: per bit, the
+  strength with which it pulls toward 0 and toward 1 (the `(strong1, weak0)`
+  of a gate's drive list). Each is a 4-bit field, 0 for `highz`, 3 for
+  `weak`, 5 for `pull`, 6 for `strong`, 7 for `supply` (the standard's
+  numbering), packed 16 fields per 64-bit word. The two matter when the
+  value is X: a 0 pulls only at `strength0`, a 1 only at `strength1`, and an
+  X is *either* — a 0 at `strength0` or a 1 at `strength1` (IEEE 1364-2005
+  § 7.10.4) — so one strength per driver cannot describe it.
 - A **net** carries an optional strength plane (`Option<Box<[u64]>`), set
   at elaboration. It is allocated only for nets that have at least one
   strength-relevant driver: a gate primitive with a strength other than
@@ -175,10 +223,11 @@ reads. So it lives in a third plane next to the net's two value planes:
   and high, in the same plane. The common case stores low = high.
 
 Memory: a 64-lane 32-bit net is 2 planes × 32 words × 8 bytes = 512 bytes
-in its value planes. A 4-bit strength per lane-bit is another 1 KiB, and a
-strength range 2 KiB; a one-lane 32-bit net pays 16 bytes and 16 more. So
-the strength plane is never allocated for a net that does not need it, and
-in a standard-cell netlist no net needs it.
+in its value planes. A 4-bit field per lane-bit is another 1 KiB, so the
+pair of a driver, or the low and high of a range, is 2 KiB; a one-lane
+32-bit net pays 16 bytes for its value planes and 32 for the pair. So the
+strength plane is never allocated for a net that does not need it, and in
+a standard-cell netlist no net needs it.
 
 ### 2.2 Resolution
 
@@ -192,11 +241,24 @@ number:
 3. Otherwise the stronger driver wins; if the top two strengths are equal,
    the result is X with that strength.
 
-Step 2 and 3 are two SIMD compares over 16 packed fields: a lane-wise
-`max` of strength tagged with value, then a compare of the winner against
-the second-strongest of the opposite polarity. The portable SIMD layer of
-the value library (#19) provides the lane-wise `max`, `min` and blend;
-the kernel never falls back to a per-bit loop for a strength net.
+Steps 2 and 3 describe drivers holding a known 0 or 1. A driver holding X
+is a range, not a strength, and resolving ranges gives a range, which is
+why the net's plane stores a low and a high field. Checked against Icarus
+Verilog 13.0 (and covered by `ambiguous_strength_tries_both_sides` in
+`iapyx-value/src/strength.rs`): an X driven with `(strong1, weak0)` is a 0
+at weak or a 1 at strong. Resolved with a `pull1` driver the net is 1
+(only a 1 survives, at pull to strong); resolved with a `pull0` driver it
+is X, because `pull0` outpulls the weak 0 side but not the strong 1 side.
+This note does not restate the range arithmetic: `resolve` in
+`iapyx-value/src/strength.rs` is the reference, and the kernel's strength
+path is tested against it.
+
+For known drivers, steps 2 and 3 are two SIMD compares over 16 packed
+fields: a lane-wise `max` of strength tagged with value, then a compare of
+the winner against the second-strongest of the opposite polarity. The
+portable SIMD layer of the value library (#19) provides the lane-wise
+`max`, `min` and blend. Whether the range case vectorizes as cleanly is
+not established here.
 
 For a net with one driver — the overwhelmingly common gate-level case —
 elaboration removes the resolution step entirely and the driver's planes
@@ -208,19 +270,18 @@ Without strength, resolution among `n` drivers is the fold of a
 four-state wired operator that treats Z as neutral:
 
 ```
-za = xa & ~va              xb-side likewise        (Z digits)
-xa_eff = xa & va                                         (true X digits)
-both  = ~za & ~zb
-rx    = xa_eff | xb_eff | (both & ~(k0a & k0b) & ~(k1a & k1b))
-rz    = za & zb
-x_out = rx | rz
-v_out = (za & b.v) | (zb & a.v) | (both & a.v & b.v) | rx
+za = xa & ~va                  zb = xb & ~vb                (Z digits)
+ux = (xa & va) | (xb & vb)                                  (an X digit on either side)
+kd = ~xa & ~xb & (va ^ vb)                                  (two known digits that differ)
+x_out = ux | kd | (za & zb)
+v_out = (za & vb) | (zb & va) | (~za & ~zb & va & vb) | ux | kd
 ```
 
-with `k0 = ~x & ~v` and `k1 = ~x & v` as in §1.2. Two known drivers of 0
-and 1 give X; a Z driver is transparent; an X driver is contagious unless
-the other driver is a known 0 or 1; two Z drivers leave Z — exactly what
-a `wire` with two continuous assignments does. Continuous assignments and
+A Z driver is transparent: the other driver's digit passes through
+unchanged. Two known drivers of 0 and 1 give X. An X driver gives X
+whatever the other driver is — a known 0 or a known 1 included, because at
+equal strength neither wins. Two Z drivers leave Z — exactly what a `wire`
+with two continuous assignments does. Continuous assignments and
 primitive outputs are the drivers; `wand`, `wor`, `trior` and `triand`
 are the same fold with a different table.
 
@@ -268,9 +329,12 @@ Two rules make the loop terminate and stay observable:
   empty, then runs observed, reactive and its two sub-regions, then
   postponed. A design event generated in the reactive region restarts the
   active loop in the same slot.
-- The kernel counts the iterations of the inner loop. Past a configurable
-  limit (default 100 000) it reports a zero-delay loop with the processes
-  involved, instead of hanging.
+- The kernel counts the iterations of the inner loop *within one time
+  slot*; a count that spans slots would stop a long run of well-behaved
+  ones. Past a configurable limit (default 100 000) it reports a zero-delay
+  loop with the processes involved, instead of hanging. (The prototype's
+  limit is 1 000 000 per slot, kept apart from its lifetime total of
+  rounds, which is only reported.)
 
 ### 3.3 Processes as segments
 
@@ -297,7 +361,11 @@ sensitivity (`always_comb` and continuous assignments are sensitive to
 everything they read) into a **fanout table**: for each variable, the
 list of processes that wake when it changes. Edge sensitivities (`posedge`, `negedge`, `edge`)
 store the previous value plane of the variable and test the standard's
-transitions (posedge: 0→1, 0→X, X→1; negedge: 1→0, 1→X, X→0).
+transitions (IEEE 1800-2017 § 9.4.2): posedge is 0→1, 0→X, 0→Z, X→1 or
+Z→1; negedge is 1→0, 1→X, 1→Z, X→0 or Z→0. A change between X and Z is
+neither. So `0 → z → 1` is two positive edges and `1 → z → 0` two negative
+ones, as the scheduling specification records (`docs/specs/scheduling.md`,
+S21).
 
 When a variable commits a new value, the kernel walks the variable's
 fanout list once and pushes each process that is not already pending.
@@ -367,9 +435,13 @@ vector width in words. The tag is what the JIT specialises on.
 ### 4.3 Lowering rules
 
 - A continuous assignment is one process with an implicit sensitivity on
-  every variable of its right-hand side and a non-blocking update of the
-  target; a net with several drivers also has its resolution step
-  (§2.3) as a process.
+  every variable of its right-hand side. Its evaluation delivers the
+  target's new value as an *active-region* update event, not a
+  non-blocking update: after `assign b = a;` a process woken by `a` in the
+  same time slot, or a `#0` observer, already sees the new `b`, whereas a
+  non-blocking update would show the old value until the update region
+  (`docs/specs/scheduling.md`, S19). A net with several drivers also has its
+  resolution step (§2.3) as a process.
 - `always_comb` is a process with an implicit sensitivity on everything
   it reads, evaluated once at time zero so that outputs are consistent
   before the first event (the standard requires it, IEEE 1800-2017 § 9).
@@ -381,9 +453,9 @@ vector width in words. The tag is what the JIT specialises on.
 - Generate loops are unrolled at elaboration; the instance graph has no
   loops left.
 - Constants are folded at lowering; a constant `Load` disappears.
-- Combinational processes whose outputs are updated in the update
-  region (continuous assignments, primitives, `always_comb` with
-  non-blocking assignments) are **levelized**: the kernel evaluates them
+- Combinational processes whose outputs are delivered as active-region
+  update events (continuous assignments, primitives) or in the update
+  region (`always_comb` with non-blocking assignments) are **levelized**: the kernel evaluates them
   in an order that follows the data flow, so a change propagates through
   a chain in one pass of the run queue instead of one delta cycle per
   link. The standard allows any active-region order (§ 4.4.3). Processes
@@ -409,7 +481,11 @@ scheduler.
   4-state mux, 1 non-blocking store), plus `P/4` combinational processes
   of 10 instructions sensitive to the clocked processes' outputs. Every
   clock, the scheduler toggles the clock and runs the active and
-  non-blocking regions until quiescent.
+  non-blocking regions until quiescent. The prototype commits every
+  process's output through the non-blocking update region, including the
+  combinational processes' outputs, which §4.3 delivers as active-region
+  events; the measurements bound the cost of evaluating and committing a
+  process, not which region a commit lands in.
 - **Value layout.** The two bit-planes of §1, in two configurations: one
   lane (a 32-bit vector is one word per plane) and 64 lanes (the vector
   is 32 words per plane, one bit of each of 64 stimuli per word).
@@ -422,7 +498,12 @@ scheduler.
   The three run the same IR on the same scheduler through the same call
   site, and the tests check that all three, and a bit-at-a-time scalar
   model, agree on the final state for widths 1, 5, 32 and 64 in both lane
-  configurations.
+  configurations. A compiled engine is built from an object that owns the
+  JIT module or the loaded library together with the layout it was
+  compiled for (lanes, width, state size, outputs per process); the engine
+  refuses a mismatch, keeps the code alive as long as it can call it, and
+  holds its state in a fixed-size buffer that callers can read but not
+  resize.
 - **What it leaves out.** Control flow, memory, calls, the VPI, waveform
   dumping, and seven of the nine scheduling regions. Its numbers bound
   the *evaluation* cost of a process, not the cost of a real design.
@@ -434,18 +515,23 @@ scheduler.
 | Hardware | Intel Xeon Platinum 8488C (Sapphire Rapids), KVM guest, 16 vCPUs, 61 GiB |
 | Threads | 1 (the benchmark is single-threaded) |
 | Host load | 1-minute load average 2.9 to 7.3 from other jobs during the runs |
-| Toolchain | rustc 1.100.0, Cranelift 0.138.1, gcc 13.3.0 (`cc -O2`), Ubuntu 24.04, Linux 7.0.0 |
+| Toolchain | rustc 1.100.0, Cranelift 0.138.1 (held by `Cargo.lock`), gcc 13.3.0 (`cc -O2`), Ubuntu 24.04, Linux 7.0.0 |
 | Repetitions | one run per cell; differences under about 10 % are within noise |
+| Prototype | As of the date below, before the `==` and `?:` corrections of the review of #47. Those add a known-mismatch term per word to the compare and remove two operations per word from the mux; the tables were not remeasured and the effect on them is unmeasured |
 | Date | 2026-12-15 |
 
 Reproducing commands, from the repository root:
 
 ```
-cargo run --release -p kernel-exec-proto --features jit,aot --bin bench -- \
+cargo run --locked --release -p kernel-exec-proto --features jit,aot --bin bench -- \
   --processes 64,512 --lanes 1,64 --evals 4000000 --repeats 1
-cargo run --release -p kernel-exec-proto --features jit,aot --bin bench -- \
+cargo run --locked --release -p kernel-exec-proto --features jit,aot --bin bench -- \
   --processes 4096 --lanes 1 --evals 6000000 --repeats 1
 ```
+
+`--locked` makes Cargo use the Cranelift 0.138.1 that `Cargo.lock` holds;
+a lock refreshed to 0.138.2 (as a plain `cargo update` would) is not the
+measured toolchain.
 
 ### 5.3 Results
 
@@ -498,11 +584,14 @@ all lanes.
    for compiled code, the code itself — no longer fits the caches, so
    every back end is memory-bound at about 100 ns per evaluation.
 4. **Run speed, 64 lanes.** The interpreter is the fastest of the three
-   at 64 lanes: 5.5 to 10.4 ns per stimulus, against 91.6 to 94.1 ns for
-   the same interpreter at one lane — 9 to 17 times the throughput per
-   stimulus from batching alone. The compiled back ends do not help: the
-   JIT is 1.3 to 2.2 times slower than the interpreter and the
-   ahead-of-time path 1.0 to 1.9 times slower. The likely cause (not
+   at 512 processes and level with the ahead-of-time path at 64: 5.5 to
+   10.4 ns per stimulus, against 91.6 to 94.1 ns for the same interpreter
+   at one lane — 9 to 17 times the throughput per stimulus from batching
+   alone. The compiled back ends do not help: the JIT is 1.3 to 2.2 times
+   slower than the interpreter, and the ahead-of-time path is 1.9 times
+   slower at 512 processes. At 64 processes the ahead-of-time path's 343
+   ns and the interpreter's 355 ns differ by 3 %, inside the stated
+   noise, so that cell is a tie, not a ranking. The likely cause (not
    profiled) is that the prototype's code generators unroll the word
    dimension, so a process becomes thousands of instructions with
    hundreds of live values. A code generator that emits a loop over the
@@ -652,17 +741,17 @@ layout that note builds on.
    over the words before any JIT work is scheduled; if the looped JIT
    beats the interpreter by less than 1.3 times at 64 lanes, the JIT
    stays a single-lane tier only.
-3. **Is Cranelift's licence admitted by the licence gate (#4)?** Its
-   crates are `Apache-2.0 WITH LLVM-exception`, which `CONTRIBUTING.md`
-   does not list by name. The exception only removes the attribution
+3. **Is Cranelift's licence admitted by the licence gate (#4)?** Yes.
+   Its crates are `Apache-2.0 WITH LLVM-exception`, which `deny.toml`
+   now lists and `CONTRIBUTING.md` names (the ruling is recorded in #53
+   and was admitted by #165). The exception only removes the attribution
    requirement for combined works, so it is more permissive than plain
-   Apache-2.0. *Recommendation:* admit it explicitly in the cargo-deny
-   configuration; keep it behind the `jit` feature of the kernel crate
-   so that no build of iapyx without the JIT carries the dependency.
-   *What would change it:* a ruling that only the licences listed by
-   name are allowed, in which case the JIT tier is rewritten over a
-   hand-written encoder and the recommendation of §5.5 item 2 stands
-   with a longer schedule.
+   Apache-2.0. *Recommendation:* keep it behind the `jit` feature of the
+   kernel crate so that no build of iapyx without the JIT carries the
+   dependency. *What would change it:* a ruling that withdraws the
+   licence, in which case the JIT tier is rewritten over a hand-written
+   encoder and the recommendation of §5.5 item 2 stands with a longer
+   schedule.
 4. **Hierarchical wheel, calendar queue or heap for the time queue?**
    *Recommendation:* start with the binary heap behind the §3.5 contract,
    measure on the corpus, and add the wheel only if the heap shows in the
@@ -711,5 +800,6 @@ layout that note builds on.
   crates.io `cranelift-*` 0.138.1.
 - `libloading` (nagisa/rust_libloading), ISC, crates.io 0.9.1.
 
-Each external source should be recorded in `docs/sources.md` once that
-register exists (#6); this note cites them here so that nothing is lost.
+Each external source is recorded in [`sources.md`](sources.md): the IEEE
+standards and the two timing-queue papers under their general rows,
+Cranelift and `libloading` in rows of their own.
