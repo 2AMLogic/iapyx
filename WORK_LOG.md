@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #490**: fix(names): report a class extending itself or a class derived from it
+- **Issue #486** (closed): A class that extends itself, or a cycle of extends clauses, is not reported (§8.13)
 - **PR #484**: feat(names): check the scope operator after a class name
 - **PR #491**: fix(names): report a base an extends clause cannot bind once
 - **PR #488**: test: share one reference-stderr helper across the elaboration tests
