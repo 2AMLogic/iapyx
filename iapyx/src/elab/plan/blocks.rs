@@ -140,6 +140,40 @@ struct OpenBlock {
 }
 
 impl Plan {
+    /// Hierarchy declarations are visible before their children are lowered.
+    /// Index by the identifier, including for arrays and generate loops.
+    pub(in crate::elab) fn hierarchy_names(
+        &self,
+        id: ScopeId,
+    ) -> HashMap<String, super::super::NonValueName> {
+        use super::super::NonValueName;
+        let scope = &self.scopes[id];
+        let mut names: HashMap<_, _> = scope
+            .genvars
+            .iter()
+            .map(|name| (simple_name(name), NonValueName::Genvar))
+            .collect();
+        for item in &scope.items {
+            if let Some(node) = super::hierarchy::generate_construct(item) {
+                super::hierarchy::visit_generate_names(node, &mut |name, _| {
+                    names.insert(simple_name(name), NonValueName::GenerateBlock);
+                });
+            }
+        }
+        for &child in &scope.children {
+            let child = &self.scopes[child];
+            let kind = match child.kind {
+                super::ScopeKind::Generate { .. } => NonValueName::GenerateBlock,
+                super::ScopeKind::Instance { .. } | super::ScopeKind::Gate { .. } => {
+                    NonValueName::Instance
+                }
+                super::ScopeKind::Top => continue,
+            };
+            names.insert(simple_name(child.identifier()), kind);
+        }
+        names
+    }
+
     pub(in crate::elab) fn block_segments<'a>(
         &self,
         scope: ScopeId,

@@ -978,10 +978,7 @@ fn scalar(value: &Const) -> Value {
 
 impl RangeConstants<'_, '_> {
     fn block_declaration(&self, name: &str) -> Option<LexicalDeclaration> {
-        let nearest = self
-            .elaborator
-            .visible_declaration(self.ctx, name, self.at)
-            .0?;
+        let nearest = self.declaration(name)?;
         if let LexicalDeclaration::Object(id) = nearest {
             let object = self.elaborator.design().object(id);
             if !self.elaborator.block_scopes.contains(&object.scope) {
@@ -1015,11 +1012,14 @@ impl RangeConstants<'_, '_> {
         let (name, declaration) = names
             .iter()
             .find_map(|name| Some((name, self.block_declaration(name)?)))?;
-        let LexicalDeclaration::Object(id) = declaration else {
-            return Some(Err(iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                super::block_value_error(name),
-            )));
+        let id = match declaration {
+            LexicalDeclaration::Object(id) => id,
+            LexicalDeclaration::NonValue(kind) => {
+                return Some(Err(iapyx_syntax::Diagnostic::error(
+                    node.text_range(),
+                    kind.value_error(name),
+                )))
+            }
         };
         let design = self.elaborator.design();
         let object = design.object(id);
@@ -1049,11 +1049,7 @@ impl RangeConstants<'_, '_> {
     /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
         self.reference_position()?;
-        match self
-            .elaborator
-            .visible_declaration(self.ctx, name, self.at)
-            .0?
-        {
+        match self.declaration(name)? {
             LexicalDeclaration::Object(id) => {
                 let design = self.elaborator.design();
                 let object = design.object(id);
@@ -1063,7 +1059,7 @@ impl RangeConstants<'_, '_> {
                     ))
                 })
             }
-            LexicalDeclaration::Block(_) => Some(super::plan::Declaration::Other),
+            LexicalDeclaration::NonValue(_) => Some(super::plan::Declaration::Other),
         }
     }
 
@@ -1095,37 +1091,30 @@ impl RangeConstants<'_, '_> {
             .then_some(self.at)
     }
 
-    fn object(&self, name: &str) -> Option<crate::design::ObjectId> {
-        match self
-            .elaborator
+    fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
+        self.elaborator
             .visible_declaration(self.ctx, name, self.at)
-            .0?
-        {
-            LexicalDeclaration::Object(id) => Some(id),
-            LexicalDeclaration::Block(_) => None,
-        }
+            .0
     }
 
     /// The parameter a name denotes in the declaration's scope, with its
     /// declared packed bounds and whether its type is two-state; reports
     /// nothing.
-    fn parameter(&mut self, name: &str) -> Option<eval::Constant> {
+    fn parameter(&self, id: crate::design::ObjectId) -> Option<eval::Constant> {
         let design = self.elaborator.design();
-        self.object(name).and_then(|id| {
-            let object = design.object(id);
-            let ObjKind::Param { value, .. } = &object.kind else {
-                return None;
-            };
-            let ty = design.r#type(object.ty);
-            Some(eval::Constant {
-                value: constant_value(design, ty, value.as_ref()),
-                range: ty
-                    .packed
-                    .first()
-                    .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
-                two_state: !ty.element.is_four_state(),
-                dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
-            })
+        let object = design.object(id);
+        let ObjKind::Param { value, .. } = &object.kind else {
+            return None;
+        };
+        let ty = design.r#type(object.ty);
+        Some(eval::Constant {
+            value: constant_value(design, ty, value.as_ref()),
+            range: ty
+                .packed
+                .first()
+                .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
+            two_state: !ty.element.is_four_state(),
+            dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
         })
     }
 }
@@ -1154,34 +1143,39 @@ fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
 
 impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.parameter(name).map(|constant| constant.value)
+        let LexicalDeclaration::Object(id) = self.declaration(name)? else {
+            return None;
+        };
+        self.parameter(id).map(|constant| constant.value)
     }
 
     fn has_value_name(&self, name: &str) -> bool {
-        self.object(name).is_some()
+        matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
     }
 
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
-        let constant = self.parameter(name);
-        if constant.is_none() {
-            // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
-            let specparam = self
-                .object(name)
-                .map(|id| self.elaborator.design().object(id))
-                .filter(|object| matches!(object.kind, ObjKind::Specparam { .. }));
-            let message = if let Some(object) = specparam {
-                super::plan::specparam_order_error(
-                    &object.name,
-                    object.loc,
-                    self.elaborator.loc(at),
-                )
-                .unwrap_or_else(|| crate::typing::specparam_read(name))
-            } else {
-                format!("`{name}` does not name a constant in this scope")
-            };
-            self.report(at, message);
+        let message = match self.declaration(name) {
+            Some(LexicalDeclaration::NonValue(kind)) => Some(kind.value_error(name)),
+            Some(LexicalDeclaration::Object(id)) => {
+                if let Some(constant) = self.parameter(id) {
+                    return Some(constant);
+                }
+                let object = self.elaborator.design().object(id);
+                // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
+                matches!(object.kind, ObjKind::Specparam { .. }).then(|| {
+                    super::plan::specparam_order_error(
+                        &object.name,
+                        object.loc,
+                        self.elaborator.loc(at),
+                    )
+                    .unwrap_or_else(|| crate::typing::specparam_read(name))
+                })
+            }
+            None => None,
         }
-        constant
+        .unwrap_or_else(|| format!("`{name}` does not name a constant in this scope"));
+        self.report(at, message);
+        None
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {

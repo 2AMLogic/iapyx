@@ -111,14 +111,18 @@ impl Elaborator<'_> {
         for label in super::plan::block_names(container) {
             if let Some(name) = label.first_token_text() {
                 let loc = self.loc(&label);
-                let first = *self
-                    .named_blocks
+                let block = super::NonValueName::Block(loc);
+                let declaration = self
+                    .non_value_names
                     .entry(scope)
                     .or_default()
                     .entry(super::plan::simple_name(name))
-                    .or_insert(loc);
-                if first != loc {
-                    self.duplicate_object(name, loc, first);
+                    .or_insert(block);
+                match *declaration {
+                    super::NonValueName::Block(first) if first != loc => {
+                        self.duplicate_object(name, loc, first)
+                    }
+                    _ => *declaration = block,
                 }
             }
         }
@@ -502,7 +506,7 @@ impl Elaborator<'_> {
         let name = segments[0].clone();
         let (declaration, _) = self.visible_declaration(ctx, &name, loc);
         let target = match declaration {
-            Some(super::LexicalDeclaration::Block(declared)) => self
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Block(declared))) => self
                 .blocks
                 .iter()
                 .rev()
@@ -519,7 +523,7 @@ impl Elaborator<'_> {
                 );
                 return StmtKind::Disable { name, target: None };
             }
-            None => None,
+            Some(super::LexicalDeclaration::NonValue(_)) | None => None,
         };
         if target.is_none() {
             self.unsupported(

@@ -11237,6 +11237,111 @@ fn a_named_block_hides_an_enclosing_variable_at_the_assignment() {
     }
 }
 
+fn block_probe(text: &str) -> Result<Vec<String>, String> {
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(text),
+    )];
+    iapyx::elab::probe::lines(files, Some("top"))
+}
+
+#[test]
+fn hierarchical_declarations_hide_outer_parameters_in_procedural_scopes() {
+    for (declaration, kind) in [
+        ("if (1) begin : NAME int z; end", "a generate block"),
+        ("if (0) begin : NAME int z; end", "a generate block"),
+        ("leaf NAME ();", "an instance"),
+        (r"leaf \NAME [1:0] ();", "an instance"),
+        ("genvar NAME;", "a genvar outside its generate loop"),
+    ] {
+        let source = format!(
+            r#"module leaf; endmodule
+            module top;
+                parameter x = 8;
+                if (1) begin : g
+                    initial begin : b
+                        int n = x;
+                        logic [x-1:0] y;
+                        for (int i = x; i < 1; i++) ;
+                        $display("%m %0d", $bits(y));
+                    end
+                    {declaration}
+                end
+            endmodule"#
+        );
+        let bad = source.replace("NAME", "x");
+        let found = systemverilog(&bad);
+        assert_eq!(
+            found.diagnostics.len(),
+            3,
+            "{declaration}: {}",
+            found.render()
+        );
+        for prefix in ["int n = ", "logic [", "int i = "] {
+            let start = bad.find(prefix).unwrap() + prefix.len();
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error
+                        && d.loc.is_some_and(
+                            |loc| loc.start as usize == start && loc.end as usize == start + 1
+                        )
+                        && d.message == format!("`x` names {kind} and cannot be used as a value")),
+                "{declaration}: {}",
+                found.render()
+            );
+        }
+        assert!(block_probe(&bad).is_err(), "{declaration}");
+        let outer = object(&found, "top.x");
+        assert!(!found
+            .design
+            .exprs()
+            .iter()
+            .any(|expr| matches!(expr.kind, ExprKind::Ref(id) if id == outer)));
+
+        let renamed = source.replace("NAME", "other");
+        let found = systemverilog(&renamed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let outer = object(&found, "top.x");
+        assert_eq!(
+            found
+                .design
+                .exprs()
+                .iter()
+                .filter(|expr| matches!(expr.kind, ExprKind::Ref(id) if id == outer))
+                .count(),
+            2
+        );
+        let ty = found.design.object(object(&found, "top.g.b.y")).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(8));
+        assert_eq!(block_probe(&renamed).unwrap(), ["top.g.b 8"]);
+    }
+}
+
+#[test]
+fn a_probe_respects_the_assigned_name_of_an_unnamed_generate_block() {
+    let source = r#"module top;
+        parameter genblk1 = 8;
+        if (1) begin : g
+            if (1) begin int z; end
+            initial begin : b
+                logic [genblk1-1:0] y;
+                $display("%m %0d", $bits(y));
+            end
+        end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(
+        found.render().contains("`genblk1` names a generate block"),
+        "{}",
+        found.render()
+    );
+    assert!(block_probe(source).is_err());
+    let renamed = source.replace("begin int z", "begin : other int z");
+    assert_eq!(block_probe(&renamed).unwrap(), ["top.g.b 8"]);
+}
+
 #[test]
 fn a_block_label_hides_outer_names_in_ranges_and_display_probes() {
     let program = r#"module top;
@@ -11263,16 +11368,9 @@ fn a_block_label_hides_outer_names_in_ranges_and_display_probes() {
             found.render()
         );
     }
-    let probe = |src: &str| {
-        iapyx::elab::probe::lines(
-            vec![SourceFile::new(
-                "top.sv",
-                Language::SystemVerilog.parse(src),
-            )],
-            Some("top"),
-        )
-    };
-    assert!(probe(program).unwrap_err().contains("`x` names a block"));
+    assert!(block_probe(program)
+        .unwrap_err()
+        .contains("`x` names a block"));
     let renamed = program.replace("begin : x end", "begin : other end");
     let found = systemverilog(&renamed);
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -11280,7 +11378,7 @@ fn a_block_label_hides_outer_names_in_ranges_and_display_probes() {
         let ty = found.design.object(object(&found, path)).ty;
         assert_eq!(found.design.r#type(ty).width(), Some(32));
     }
-    assert_eq!(probe(&renamed).unwrap(), ["top.outer_b.inner_b 32"]);
+    assert_eq!(block_probe(&renamed).unwrap(), ["top.outer_b.inner_b 32"]);
 }
 
 #[test]

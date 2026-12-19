@@ -116,7 +116,27 @@ pub(crate) struct Ctx {
 #[derive(Clone, Copy)]
 enum LexicalDeclaration {
     Object(ObjectId),
+    NonValue(NonValueName),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonValueName {
     Block(Loc),
+    GenerateBlock,
+    Instance,
+    Genvar,
+}
+
+impl NonValueName {
+    fn value_error(self, name: &str) -> String {
+        let kind = match self {
+            Self::Block(_) => return block_value_error(name),
+            Self::GenerateBlock => "a generate block",
+            Self::Instance => "an instance",
+            Self::Genvar => "a genvar outside its generate loop",
+        };
+        format!("`{name}` names {kind} and cannot be used as a value")
+    }
 }
 
 fn block_value_error(name: &str) -> String {
@@ -157,7 +177,6 @@ pub(crate) struct Elaborator<'a> {
     modules: Vec<Option<ModuleDecl>>,
     unit_directives: UnitDirectives,
     units: Vec<UnitDirectives>,
-    child_names: HashMap<ScopeId, Vec<String>>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -166,8 +185,8 @@ pub(crate) struct Elaborator<'a> {
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
-    /// The first named procedural block declared under each name in its parent.
-    named_blocks: HashMap<ScopeId, HashMap<String, Loc>>,
+    /// Block labels and hierarchy declarations indexed in their declaring scope.
+    non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
     /// The scopes a block or a `for` header opens: what a declaration range
     /// reads before it reads the scopes of the plan.
     block_scopes: std::collections::HashSet<ScopeId>,
@@ -211,11 +230,10 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         modules: Vec::new(),
         unit_directives: UnitDirectives::default(),
         units: Vec::new(),
-        child_names: HashMap::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
-        named_blocks: HashMap::new(),
+        non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
@@ -922,21 +940,11 @@ impl Elaborator<'_> {
             }
         };
         let unit = self.unit;
+        self.non_value_names
+            .insert(ctx.scope, hierarchy.hierarchy_names(id));
         for process in &scope.processes {
             self.declare_block_names(ctx.scope, process);
         }
-        self.child_names.insert(
-            ctx.scope,
-            scope
-                .children
-                .iter()
-                .filter_map(|&id| {
-                    let child = &hierarchy.scopes[id];
-                    matches!(child.kind, plan::ScopeKind::Instance { .. })
-                        .then(|| child.name.clone())
-                })
-                .collect(),
-        );
         if let plan::ScopeKind::Generate {
             genvar: Some((name, value)),
             ..
@@ -1239,25 +1247,26 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
-    /// Objects and block labels share a namespace. Decide what the nearest
-    /// declaration denotes before deciding whether it can be used as a value.
+    /// Objects, block labels and hierarchy names share a namespace. Resolve
+    /// the nearest declaration before checking its use.
     fn declarations_named<'s>(
         &'s self,
         ctx: Ctx,
         name: &'s str,
     ) -> impl Iterator<Item = LexicalDeclaration> + 's {
         let design = self.design();
+        let key = crate::typing::scope::identifier_key(name);
         std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
             move |scope| {
                 design
                     .lookup(scope, name)
                     .map(LexicalDeclaration::Object)
                     .or_else(|| {
-                        self.named_blocks
+                        self.non_value_names
                             .get(&scope)?
-                            .get(crate::typing::scope::identifier_key(name))
+                            .get(key)
                             .copied()
-                            .map(LexicalDeclaration::Block)
+                            .map(LexicalDeclaration::NonValue)
                     })
             },
         )
@@ -1266,7 +1275,7 @@ impl Elaborator<'_> {
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
         match self.declarations_named(ctx, name).next()? {
             LexicalDeclaration::Object(id) => Some(id),
-            LexicalDeclaration::Block(_) => None,
+            LexicalDeclaration::NonValue(_) => None,
         }
     }
 
@@ -1278,11 +1287,13 @@ impl Elaborator<'_> {
     ) -> Option<ObjectId> {
         match declaration {
             LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
-            LexicalDeclaration::Block(declared) => {
-                self.report(
-                    Diagnostic::error(Code::Undeclared, loc, block_value_error(name))
-                        .with_note(declared, "block declared here"),
-                );
+            LexicalDeclaration::NonValue(kind) => {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Undeclared, loc, kind.value_error(name));
+                if let NonValueName::Block(declared) = kind {
+                    diagnostic = diagnostic.with_note(declared, "block declared here");
+                }
+                self.report(diagnostic);
                 None
             }
         }
@@ -1347,9 +1358,10 @@ impl Elaborator<'_> {
             if instance.name == name
                 || self.design().def(instance.def).name == name
                 || self
-                    .child_names
+                    .non_value_names
                     .get(&id)
-                    .is_some_and(|children| children.iter().any(|child| child == name))
+                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    == Some(&NonValueName::Instance)
             {
                 return true;
             }

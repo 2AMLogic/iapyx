@@ -272,7 +272,18 @@ impl Plan {
                 scope.params.iter().map(|p| &p.declared),
                 scope.specparams.iter().map(|p| &p.declared),
             );
-            (scope, constant)
+            // An unnamed generate block has no label in the syntax. After
+            // hierarchy construction its assigned name also hides outer names.
+            let implicit_block = || {
+                (name.starts_with("genblk")
+                    && scope.children.iter().any(|&child| {
+                        let child = &self.scopes[child];
+                        matches!(child.kind, ScopeKind::Generate { named: false, .. })
+                            && child.identifier() == name
+                    }))
+                .then_some(Declaration::Other)
+            };
+            (scope, constant.or_else(implicit_block))
         })
     }
 }
