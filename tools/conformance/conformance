@@ -5,8 +5,9 @@ The suite's revision, archive URL and SHA-256 digest live in suite.toml next
 to this script. `fetch` downloads the archive, checks its digest and unpacks
 it under IAPYX_CONFORMANCE_HOME. `list` and `run` select the suite's tests by
 IEEE clause and run each through a simulator command line, recording pass,
-fail, unsupported or timeout per test; `summarize` groups a results file by
-clause. See README.md.
+fail, unsupported or timeout per test; `list --json` prints what a run gives
+a simulator for each selected test, for a harness that runs it itself;
+`summarize` groups a results file by clause. See README.md.
 """
 
 import argparse
@@ -1171,9 +1172,32 @@ def cmd_fetch(args):
     return 0
 
 
+def inputs(test):
+    """A test's record for `list --json`: the columns of the listing, and what
+    the runner gives a simulator for the test, as it resolved it: the files,
+    the include directories, the defines, the top module (`None` when the test
+    declares none) and each tool's runner flags. A harness that runs the
+    selection itself reads these records instead of reading the suite's
+    metadata again."""
+    return {
+        "path": test["path"],
+        "clause": test["clause"],
+        "type": list(test["type"]),
+        "expected": test["expected"],
+        "files": [str(file) for file in test["files"]],
+        "incdirs": [str(directory) for directory in test["incdirs"]],
+        "defines": list(test["defines"]),
+        "top": test["top"] or None,
+        "tool_flags": {name: list(test["tool_flags"][name]) for name in sorted(test["tool_flags"])},
+    }
+
+
 def cmd_list(args):
     suite, _ = resolve_suite(args)
     picked, _ = selected_tests(suite, selection_of(args))
+    if args.json:
+        print(json.dumps([inputs(test) for test in picked], indent=2))
+        return 0
     for test in picked:
         print(
             "{}\t{}\t{}\t{}".format(
@@ -1322,6 +1346,11 @@ def parse_args(argv):
     where = sub.add_parser("path", parents=[common], help="print where the pinned suite is installed")
     where.set_defaults(func=cmd_fetch)
     listing = sub.add_parser("list", parents=[common, selecting], help="print the tests a run selects")
+    listing.add_argument(
+        "--json",
+        action="store_true",
+        help="print the selected tests as JSON records of what a run gives a simulator for each",
+    )
     listing.set_defaults(func=cmd_list)
     run = sub.add_parser("run", parents=[common, selecting], help="run the selected tests against a simulator")
     run.add_argument(

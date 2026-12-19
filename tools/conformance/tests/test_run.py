@@ -53,6 +53,32 @@ FILES = {
     "generic/uvm/uvm_1.sv": sim("uvm", "16.4 uvm", "ok"),
 }
 
+# Tests that name their inputs in their metadata, as the tests of FILES do
+# not: files, include directories, defines, runner flags and a top module.
+INPUTS = {
+    "chapter-6/6.20.2--parts.sv": test_file(
+        "parts",
+        "6.20.2",
+        "module chip(); endmodule\n",
+        type="elaboration",
+        files="chapter-6/6.20.2--parts.sv chapter-6/6.20.2--helper.svh",
+        incdirs="chapter-6/include",
+        defines="WIDTH=8 DEBUG",
+        top_module="chip",
+        runner_iverilog_flags="-gstrict-expr-width",
+        runner_VERILATOR_flags="-Werror-WIDTH  --assert",
+    ),
+    "chapter-6/6.20.5--specparam_inv.sv": test_file(
+        "specparam_inv",
+        "6.20.5",
+        type="elaboration",
+        should_fail_because="a specparam read in a constant expression",
+    ),
+    "chapter-6/6.20.6--const.sv": test_file("const", "6.20.6", "/* no module */\n"),
+    "chapter-7/7.4--arrays.sv": test_file("arrays", "7.4", type="simulation"),
+    "generic/uvm/uvm_1.sv": test_file("uvm-one", "16.4 uvm", type="elaboration"),
+}
+
 EXPECTED = {
     "chapter-5/5.7.1--ok.sv": ("pass", "accepted"),
     "chapter-5/5.7.1--sorry.sv": ("unsupported", "unsupported"),
@@ -759,7 +785,119 @@ class ListAndSummarizeTest(SuiteTestCase):
                 "chapter-9/9.2--rt.sv\t9.2\tsimulation\tpass",
             ],
         )
+        self.assertEqual(
+            [len(line.split("\t")) for line in result.lines],
+            [4] * len(result.lines),
+            "a line of the listing has four columns",
+        )
         self.assertEqual(self.calls(), [])
+
+    def inputs_suite(self):
+        return write_suite(
+            self.tmp / "inputs", INPUTS, third_party=("tests/uvm/src/uvm_pkg.sv",)
+        )
+
+    def test_list_json_gives_what_a_run_passes_to_a_simulator(self):
+        suite = self.inputs_suite()
+        tests = f"{suite}/tests"
+        library = f"{suite}/third_party/tests/uvm/src"
+        result = self.conformance("list", "--json", "--suite", suite, "--type", "elaboration")
+        self.assertEqual(result.returncode, OK, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            [
+                {
+                    "path": "chapter-6/6.20.2--parts.sv",
+                    "clause": "6.20.2",
+                    "type": ["elaboration"],
+                    "expected": "pass",
+                    "files": [
+                        f"{tests}/chapter-6/6.20.2--parts.sv",
+                        f"{tests}/chapter-6/6.20.2--helper.svh",
+                    ],
+                    "incdirs": [f"{tests}/chapter-6/include"],
+                    "defines": ["WIDTH=8", "DEBUG"],
+                    "top": "chip",
+                    "tool_flags": {
+                        "iverilog": ["-gstrict-expr-width"],
+                        "verilator": ["-Werror-WIDTH", "--assert"],
+                    },
+                },
+                {
+                    "path": "chapter-6/6.20.5--specparam_inv.sv",
+                    "clause": "6.20.5",
+                    "type": ["elaboration"],
+                    "expected": "fail",
+                    "files": [f"{tests}/chapter-6/6.20.5--specparam_inv.sv"],
+                    "incdirs": [f"{tests}/chapter-6"],
+                    "defines": [],
+                    "top": "top",
+                    "tool_flags": {},
+                },
+                {
+                    "path": "chapter-6/6.20.6--const.sv",
+                    "clause": "6.20.6",
+                    "type": ["parsing", "elaboration"],
+                    "expected": "pass",
+                    "files": [f"{tests}/chapter-6/6.20.6--const.sv"],
+                    "incdirs": [f"{tests}/chapter-6"],
+                    "defines": [],
+                    "top": None,
+                    "tool_flags": {},
+                },
+                {
+                    "path": "generic/uvm/uvm_1.sv",
+                    "clause": "16.4",
+                    "type": ["elaboration"],
+                    "expected": "pass",
+                    "files": [f"{library}/uvm_pkg.sv", f"{tests}/generic/uvm/uvm_1.sv"],
+                    "incdirs": [library, f"{tests}/generic/uvm"],
+                    "defines": [],
+                    "top": "top",
+                    "tool_flags": {},
+                },
+            ],
+        )
+        listing = self.conformance("list", "--suite", suite, "--type", "elaboration")
+        self.assertEqual(
+            [test["path"] for test in json.loads(result.stdout)],
+            [line.split("\t")[0] for line in listing.lines],
+        )
+        self.assertEqual(self.calls(), [])
+
+    def test_list_json_is_what_the_presets_pass_the_simulator(self):
+        suite = self.inputs_suite()
+        selecting = ("--suite", suite, "--type", "elaboration", "--match", "^parts$")
+        (record,) = json.loads(self.conformance("list", "--json", *selecting).stdout)
+        work = self.tmp / "work" / "chapter-6" / "6.20.2--parts"
+        self.outcomes("--simulator", "iverilog", *selecting, "--work", self.tmp / "work")
+        build = next(c for c in self.calls() if c.startswith("iverilog -g2012"))
+        self.assertEqual(
+            build.split(),
+            [
+                "iverilog",
+                "-g2012",
+                "-o",
+                f"{work}/top.vvp",
+                *("-I" + directory for directory in record["incdirs"]),
+                *("-D" + define for define in record["defines"]),
+                *record["tool_flags"]["iverilog"],
+                *record["files"],
+            ],
+        )
+        self.outcomes("--simulator", "verilator", *selecting, "--work", self.tmp / "work")
+        build = next(c for c in self.calls() if c.startswith("verilator --binary"))
+        self.assertEqual(
+            build.split()[build.split().index("--top-module") :],
+            [
+                "--top-module",
+                record["top"],
+                *("-I" + directory for directory in record["incdirs"]),
+                *("-D" + define for define in record["defines"]),
+                *record["tool_flags"]["verilator"],
+                *record["files"],
+            ],
+        )
 
     def test_summarize_prints_the_table_from_a_results_file(self):
         self.outcomes("--simulator", "iverilog", "--out", self.results)
