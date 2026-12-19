@@ -11070,6 +11070,139 @@ fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
 }
 
 #[test]
+fn procedural_references_bind_both_spellings_of_an_identifier_to_the_same_object() {
+    let found = systemverilog(
+        r"module top;
+        int x, k;
+        event e;
+        initial begin : b
+            int \x ;
+            event \e ;
+            x = 7;
+            -> e;
+            @(e) ;
+            for (int \k = 0; k < 2; k++) x = \k ;
+        end
+    endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let x = object(&found, r"top.b.\x");
+    let e = object(&found, r"top.b.\e");
+    let k = object(&found, r"top.b.unnamedblk1.\k");
+    assert_eq!(found.design.object(x).name, r"\x");
+    assert_eq!(object(&found, "top.b.x"), x);
+    assert_eq!(object(&found, "top.b.e"), e);
+    assert_eq!(object(&found, "top.b.unnamedblk1.k"), k);
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("expected block");
+    };
+    for (statement, expected) in stmts.iter().zip([x, e, e]) {
+        let mut ids = Vec::new();
+        references(&found, *statement, &mut ids);
+        assert_eq!(ids, [expected]);
+    }
+    let StmtKind::For {
+        init: Some(init),
+        cond: Some(cond),
+        step: Some(step),
+        body,
+    } = stmt(&found, stmts[3]).kind
+    else {
+        panic!("expected for loop");
+    };
+    assert_eq!(reads(&found, cond), [k]);
+    for (statement, expected) in [(init, &[k][..]), (step, &[k, k]), (body, &[x, k])] {
+        let mut ids = Vec::new();
+        references(&found, statement, &mut ids);
+        assert_eq!(ids, expected);
+    }
+}
+
+#[test]
+fn procedural_duplicate_names_are_compared_by_identifier_key() {
+    for (first, second) in [("x", r"\x"), (r"\x", "x")] {
+        let found = systemverilog(&format!(
+            "module top; initial begin : b int {first} ; int {second} ; end endmodule"
+        ));
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.notes[0].loc.start < duplicate.loc.unwrap().start);
+        let Some(Found::Scope(block)) = found.design.find("top.b") else {
+            panic!("expected b");
+        };
+        assert_eq!(declared(&found, block), [first]);
+    }
+}
+
+#[test]
+fn procedural_initializers_resolve_names_at_their_declaration_position() {
+    for (declaration, in_loop) in [
+        ("begin : b int y = x, x = 7, z = x; end", false),
+        ("for (int y = x, x = 7, z = x; y < 8; y++) ;", true),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; int x = 5; initial {declaration} endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let (scope, initializers) = if in_loop {
+            let (_, body) = procedural(&found, "top", 1);
+            let StmtKind::For {
+                init: Some(init), ..
+            } = stmt(&found, body).kind
+            else {
+                panic!("expected for loop");
+            };
+            ("top.unnamedblk1", stmt(&found, init).children())
+        } else {
+            let initializers = (1..=3)
+                .map(|n| {
+                    let (kind, body) = procedural(&found, "top", n);
+                    assert_eq!(kind, Construct::VariableInit);
+                    body
+                })
+                .collect();
+            ("top.b", initializers)
+        };
+        let local = |name: &str| object(&found, &format!("{scope}.{name}"));
+        let mut ids = Vec::new();
+        for statement in initializers {
+            references(&found, statement, &mut ids);
+        }
+        assert_eq!(
+            ids,
+            [
+                local("y"),
+                object(&found, "top.x"),
+                local("x"),
+                local("z"),
+                local("x")
+            ]
+        );
+
+        for outer_after_use in ["", "int x;"] {
+            let source = format!("module top; initial {declaration} {outer_after_use} endmodule");
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render());
+            };
+            assert_eq!(error.code, Code::Undeclared);
+            assert_eq!(error.message, "`x` is used before its declaration");
+            assert_eq!(
+                error.loc.unwrap().start as usize,
+                source.find("y = x").unwrap() + 4
+            );
+            assert_eq!(
+                error.notes[0].loc.start as usize,
+                source.find("x = 7").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn duplicate_named_blocks_are_reported_in_their_declaring_scope() {
     for outer in ["begin", "begin : outer_b"] {
         let found = systemverilog(&format!(

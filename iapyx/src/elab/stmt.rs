@@ -145,8 +145,8 @@ impl Elaborator<'_> {
             if first_block != loc {
                 self.duplicate_object(name, loc, first_block);
             } else if self.block_scopes.contains(&ctx.scope) {
-                if let Some(object) = self.block_object_in(ctx.scope, name) {
-                    self.duplicate_object(name, loc, object.loc);
+                if let Some(object) = self.design().lookup(ctx.scope, name) {
+                    self.duplicate_object(name, loc, self.design().object(object).loc);
                 }
             }
             self.open_block_scope(&mut ctx, name.clone(), node, loc);

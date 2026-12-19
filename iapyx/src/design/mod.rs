@@ -35,6 +35,8 @@ pub mod types;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::typing::scope::identifier_key;
+
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
@@ -538,7 +540,7 @@ impl Builder {
 
     pub fn add_object(&mut self, object: Object) -> ObjectId {
         let id = ObjectId::from(self.design.objects.len() as u32);
-        let key = (object.scope, Box::from(object.name.as_str()));
+        let key = (object.scope, Box::from(identifier_key(&object.name)));
         self.design.names.insert(key, id);
         self.design.scopes[object.scope.index()].objects.push(id);
         self.design.objects.push(object);
@@ -756,7 +758,9 @@ impl Design {
 
     /// The object a scope declares under a name.
     pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<ObjectId> {
-        self.names.get(&(scope, Box::from(name))).copied()
+        self.names
+            .get(&(scope, Box::from(identifier_key(name))))
+            .copied()
     }
 
     /// Where a location of the design sits in the original sources.

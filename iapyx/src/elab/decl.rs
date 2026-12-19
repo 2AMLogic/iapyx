@@ -967,12 +967,13 @@ fn scalar(value: &Const) -> Value {
 
 impl RangeConstants<'_, '_> {
     fn block_object(&self, name: &str) -> Option<&Object> {
+        let design = self.elaborator.design();
         let mut scope = self.ctx.scope;
         while self.elaborator.block_scopes.contains(&scope) {
-            if let Some(object) = self.elaborator.block_object_in(scope, name) {
-                return Some(object);
+            if let Some(object) = design.lookup(scope, name) {
+                return Some(design.object(object));
             }
-            scope = self.elaborator.design().scope(scope).parent?;
+            scope = design.scope(scope).parent?;
         }
         None
     }

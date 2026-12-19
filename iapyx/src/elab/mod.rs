@@ -1225,36 +1225,53 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
-    fn block_object_in(&self, scope: ScopeId, name: &str) -> Option<&Object> {
+    /// Declarations of a name, from the innermost scope outwards.
+    fn objects_named<'s>(&'s self, ctx: Ctx, name: &'s str) -> impl Iterator<Item = ObjectId> + 's {
         let design = self.design();
-        let key = crate::typing::scope::identifier_key(name);
-        design
-            .lookup(scope, key)
-            .map(|id| design.object(id))
-            .or_else(|| {
-                design
-                    .scope(scope)
-                    .objects
-                    .iter()
-                    .map(|&id| design.object(id))
-                    .find(|object| crate::typing::scope::identifier_key(&object.name) == key)
-            })
+        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent)
+            .filter_map(move |scope| design.lookup(scope, name))
     }
 
     /// The object a scope, or one that encloses it, declares under a
     /// name.
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
-        let canonical = plan::simple_name(name);
-        let mut scope = Some(ctx.scope);
-        while let Some(current) = scope {
-            if let Some(found) = self
-                .design()
-                .lookup(current, name)
-                .or_else(|| self.design().lookup(current, &canonical))
+        self.objects_named(ctx, name).next()
+    }
+
+    /// A block or loop initializer may be lowered after its whole list has
+    /// been declared. A later variable cannot hide an earlier, enclosing
+    /// declaration at the reference position (IEEE 1800 §6.5).
+    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let procedural = self.block_scopes.contains(&ctx.scope);
+        let mut later = None;
+        let visible = self.objects_named(ctx, name).find(|&id| {
+            let object = self.design().object(id);
+            if procedural
+                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && object.loc.unit == loc.unit
+                && loc.start < object.loc.start
             {
-                return Some(found);
+                later.get_or_insert(object.loc);
+                return false;
             }
-            scope = self.design().scope(current).parent;
+            true
+        });
+        if let Some(id) = visible {
+            return self.check_reference_order(id, loc).then_some(id);
+        }
+        if let Some(declaration) = later {
+            self.report(
+                Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` is used before its declaration"),
+                )
+                .with_note(declaration, "declared here"),
+            );
+        } else if self.is_module_scope(ctx, name) {
+            self.unsupported(Section::Names, loc, "a reference to a module scope");
+        } else {
+            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         }
         None
     }
@@ -1306,11 +1323,7 @@ impl Elaborator<'_> {
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
-            self.design()
-                .lookup(scope, &plan::simple_name(&name))
-                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
-        }) {
+        if let Some(previous) = self.design().lookup(scope, &name) {
             let previous = self.design().object(previous);
             // Constants are lowered before other objects, even if they appear later.
             let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })

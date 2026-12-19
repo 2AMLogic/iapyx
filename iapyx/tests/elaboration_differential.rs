@@ -4147,8 +4147,16 @@ fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segmen
         panic!("no scope `top.b`: {}", elaborated.render());
     };
     assert_eq!(elaborated.design.scope_path(block), "top.b");
+    let initializer = r#"module top;
+        int x = 5;
+        initial begin : b
+            int y = x, x = 7;
+            $display("%m %0d %0d", y, x);
+        end
+    endmodule"#;
     for (index, (program, expected)) in [
         (shadowing, [&["top.b 8"][..], &["top.b 8"][..]]),
+        (initializer, [&["top.b 5 7"][..], &["top.b 0 7"][..]]),
         (
             unnamed,
             [

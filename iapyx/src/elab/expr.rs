@@ -223,17 +223,9 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         }
         let name = segments[0].as_str();
-        let Some(object) = self.lookup(ctx, name) else {
-            if self.is_module_scope(ctx, name) {
-                self.unsupported(Section::Names, loc, "a reference to a module scope");
-            } else {
-                self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-            }
+        let Some(object) = self.expression_object(ctx, name, loc) else {
             return self.unread_expr(loc);
         };
-        if !self.check_reference_order(object, loc) {
-            return self.unread_expr(loc);
-        }
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
