@@ -15663,6 +15663,14 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
         ),
         (Some(32), 0)
     );
+    // The operand of a type query stays unevaluated when it has an index.
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{0}; int a[1]; \
+             return $bits(a[q.pop_front()]); endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
     let (r, errors) = value(
         "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
          endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
@@ -15696,6 +15704,18 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
             "const int q[$] = '{1}; int x;",
             "x = q.pop_back();",
             "q.pop_back",
+        ),
+        // A write in an index is a write where the statement runs, taken or
+        // not: in an ordinary select and in the select of a receiver.
+        (
+            "const int q[$] = '{0}; int a[1]; int x;",
+            "if (0) x = a[q.pop_front()];",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{0}; int a[1][$];",
+            "if (0) a[q.pop_front()].push_back(1);",
+            "q.pop_front",
         ),
     ] {
         let source = format!(

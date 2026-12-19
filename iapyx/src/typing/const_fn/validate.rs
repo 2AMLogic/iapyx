@@ -39,6 +39,10 @@ enum Access {
     /// reference, or a select of a path, whose index has a value only where
     /// the statement runs.
     Names,
+    /// A select of a path outside a type query. Its names need no constant
+    /// value, as with `Names`, but a method in it that writes still writes,
+    /// where the statement runs, so a `const` variable it names is an error.
+    Index,
     /// A value is assigned.
     Write,
 }
@@ -242,10 +246,11 @@ fn walk(
             PATH_EXPR => {
                 // The selects of a path are checked for the names in them.
                 // The value of an index is required only where the statement
-                // runs, which the evaluator checks.
+                // runs, which the evaluator checks. A write in an index is
+                // checked unless a type query leaves the path unevaluated.
                 pending.extend(node.children().map(|child| {
                     let access = if child.kind() == SELECT {
-                        Access::Names
+                        select_access(access)
                     } else {
                         access
                     };
@@ -438,6 +443,17 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     Some(target)
 }
 
+/// The access of a select of a path: its names only, in the operand of a type
+/// query, which is not evaluated, and otherwise an index that is evaluated
+/// where the statement runs.
+fn select_access(path: Access) -> Access {
+    if path == Access::Names {
+        Access::Names
+    } else {
+        Access::Index
+    }
+}
+
 fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
     locals
         .iter()
@@ -486,7 +502,7 @@ fn call_children(
         pending.extend(
             callee
                 .selects()
-                .map(|node| Visit::Node(node, Access::Names)),
+                .map(|node| Visit::Node(node, select_access(access))),
         );
     } else if callee.is_system() {
         // The name is checked whether or not the statement runs. A constant
