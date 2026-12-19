@@ -930,7 +930,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
     let design = elaborate(files, None);
     let rendered = design.render_diagnostics();
     for (line, column, message) in [
-        (4, 17, "`Y` does not name a parameter"),
+        (4, 17, "`Y` is not a name this scope knows"),
         (5, 24, "`P` is used in its own definition"),
         (
             7,
@@ -1226,7 +1226,7 @@ fn defparam_rhs_errors_survive_the_second_pass() {
     assert_eq!(specparam_decimal(&design, "top", "D"), "2");
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("top.sv:7:18: error: `MISSING` does not name a parameter"),
+        rendered.contains("top.sv:7:18: error: `MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -1271,7 +1271,7 @@ fn a_constant_index_in_a_defparam_target_is_evaluated_where_it_is_written() {
     ));
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("`MISSING` does not name a parameter"),
+        rendered.contains("`MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -2880,7 +2880,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
-            "top.sv:1:56: error: `MISSING` does not name a parameter",
+            "top.sv:1:56: error: `MISSING` is not a name this scope knows",
         ),
     ] {
         let rendered = one(source);
@@ -2928,14 +2928,25 @@ fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
 
 #[test]
 fn a_named_cast_width_uses_the_nearest_declaration() {
-    for (declaration, expected) in [
-        ("integer W;", None),
-        ("wire [3:0] W;", None),
-        ("event W;", None),
-        ("genvar W;", None),
-        ("localparam W = 2;", Some(3)),
-        ("localparam type W = byte;", Some(-85)),
-        ("", Some(11)),
+    // The name is the typing layer's to read: a variable gives the typing
+    // layer's error, and an event or a genvar outside its loop, which is no
+    // value at all, the error of what it names.
+    for (declaration, expected, error) in [
+        ("integer W;", None, "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        ("wire [3:0] W;", None, "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        (
+            "event W;",
+            None,
+            "`W` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "genvar W;",
+            None,
+            "`W` does not name a parameter or a loop index variable in this scope",
+        ),
+        ("localparam W = 2;", Some(3), ""),
+        ("localparam type W = byte;", Some(-85), ""),
+        ("", Some(11), ""),
     ] {
         let source = format!(
             r#"module top;
@@ -2955,10 +2966,7 @@ endmodule"#
         let probe = design.probe_lines();
         match expected {
             Some(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
-            None => assert_eq!(
-                probe.unwrap_err(),
-                "`W` does not name a parameter or a specparam of `top.g`"
-            ),
+            None => assert_eq!(probe.unwrap_err(), error, "{declaration}"),
         }
         assert_eq!(design.constant(scope, &cast), expected, "{source}");
     }
