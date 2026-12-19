@@ -418,6 +418,16 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let ty = method.result_type(&receiver.ty);
+        // The `with` clause is the syntax of an array method call (IEEE
+        // 1800-2017 Annex A.8.2, §7.12); no method read here takes one.
+        if let Some(clause) =
+            call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE))
+        {
+            return self.error(
+                clause.text_range(),
+                format!("`{}` does not accept a `with` clause", method.name()),
+            );
+        }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
         if call.is_none() && matches!(method, Method::String(_)) && method.takes_arguments() {

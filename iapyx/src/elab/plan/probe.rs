@@ -477,6 +477,23 @@ impl Constants for ScopeConstants<'_> {
         }
     }
 
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
+    }
+
     fn concatenated(
         &mut self,
         node: &SyntaxNode,
@@ -512,7 +529,14 @@ impl Probe<'_> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
+        // Lowering reports process calls, including the string method the
+        // probe is reading, as unsupported. The block parameters have already
+        // been resolved when those diagnostics are emitted.
+        if elaborated.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == crate::elab::Severity::Error
+                && !(diagnostic.code == crate::elab::Code::Unsupported
+                    && diagnostic.section == Some(crate::elab::Section::TasksFunctions))
+        }) {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
@@ -641,6 +665,30 @@ impl Constants for Probe<'_> {
             two_state: result.two_state,
             dimensions: None,
         }
+    }
+
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            Some(self.reference),
+            // A block around the call may declare what an argument names.
+            &|name| self.site(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
+        );
+        let messages = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone());
+        self.errors.extend(messages);
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
     }
 
     fn concatenated(
