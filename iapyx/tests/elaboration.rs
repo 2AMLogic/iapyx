@@ -659,6 +659,13 @@ fn number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_ex
              initial $display(\"%m W{at}=%0d U{at}=%0d F{at}=%0d\", W{at}, U{at}, F{at});\n"
         ));
     }
+    // 2^128 + 1. A based decimal keeps its written or inferred width
+    // (§5.7.1), while a plain decimal keeps its low 32 bits (Table 5-22).
+    let magnitude = "340282366920938463463374607431768211457";
+    declarations.push_str(&format!(
+        "  localparam WIDE = 129'd{magnitude}, UNSIZED = 'd{magnitude},\n\
+         NARROW = 8'd{magnitude}, PLAIN = {magnitude};\n"
+    ));
     declarations.push_str(concat!(
         // A string literal is the packed constant of its characters where an
         // integral value is read (IEEE 1364-2005 §2.6.1; IEEE 1800-2017
@@ -799,7 +806,15 @@ fn number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_ex
     // A string literal, packed and as a string; an unbased literal at the
     // width of its context; the state of an untyped parameter; a time literal.
     let unknown = |bit: &str, width: u32| Vec4::parse(&bit.repeat(width as usize)).unwrap();
+    let wide = Const::Int {
+        value: Vec4::from_value(129, &[1, 0, 1]),
+        signed: false,
+    };
     for (name, held) in [
+        ("WIDE", wide.clone()),
+        ("UNSIZED", wide),
+        ("NARROW", Const::int(1, 8, false)),
+        ("PLAIN", Const::int(1, 32, true)),
         ("S", Const::Str(b"a\nbAA".to_vec())),
         ("E", Const::Str(Vec::new())),
         (
