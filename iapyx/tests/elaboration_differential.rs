@@ -44,7 +44,10 @@
 //! argument. A twelfth pins `$rtoi` of a real beyond 32 bits, which Icarus
 //! Verilog reads as the low 32 bits and Verilator as -2147483648, and
 //! `$itor` of a real argument, which Icarus Verilog rounds to an integer and
-//! Verilator cannot read.
+//! Verilator cannot read. A thirteenth pins a byte at or above 0x80 read
+//! from a string through an index in a parameter initializer, which Verilator
+//! reads unsigned and elaboration reads as the signed `byte` the standard
+//! gives; Icarus Verilog refuses the string parameter.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2262,6 +2265,61 @@ endmodule"#;
             assert_eq!(
                 lines(&printed),
                 expected,
+                "{changed}: {:?}",
+                lines(&printed)
+            );
+        }
+    }
+}
+
+/// A byte at or above 0x80 read from a string through an index in a
+/// parameter initializer is the signed `byte` of `getc` (IEEE 1800-2017
+/// §6.16, Table 6-9; §6.16.3; §6.11.1), the reading the typing layer gives
+/// it, so a wider type takes it extended with its sign bit (§6.11.2).
+/// Verilator reads the byte unsigned, as it reads every spelling of it in
+/// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`,
+/// and Icarus Verilog 13.0 refuses the string parameter. What each prints is
+/// pinned beside the elaborated parameter values.
+#[test]
+fn a_byte_read_from_a_string_by_index_is_signed_here_and_unsigned_in_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-byte");
+    let program = r#"module top;
+  localparam string nh = 24'h6162ff;
+  localparam B = nh[2];
+  localparam int I = nh[2];
+  localparam [11:0] T = nh[2];
+  localparam N = nh[2] < 0;
+  initial $display("%m B=%0d I=%0d T=%0d N=%0d", B, I, T, N);
+endmodule"#;
+    let expected = ["top B=-1 I=-1 T=4095 N=1"];
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        expected
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let changed = format!(
+            "{simulator} {version} reads a byte of a string by index otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+        if *simulator == "iverilog" {
+            let Err(error) = run_iverilog(&source, work.path(), 0) else {
+                panic!("{changed}: the program was accepted");
+            };
+            assert!(
+                error.contains(
+                    "The expression '24'd6382335' cannot be implicitly cast to the target type."
+                ),
+                "{changed}: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 0)
+                .unwrap_or_else(|error| panic!("{changed}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                ["top B=255 I=255 T=255 N=0"],
                 "{changed}: {:?}",
                 lines(&printed)
             );

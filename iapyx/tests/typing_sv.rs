@@ -14375,15 +14375,18 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
     );
 }
 
-/// A byte read from a string is a `byte` through both spellings, `getc`
-/// (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
-/// replication (§6.16, Table 6-9), and `byte` is signed (§6.11.1, Table
-/// 6-8): a byte at or above 0x80 reads negative, and a wider type takes it
-/// extended with ones (§6.11.2). A byte below 0x80 and an index outside
-/// the string read as they do of an unsigned byte. Verilator 5.054 reads
-/// both spellings unsigned, which
+/// A byte read from a string is a `byte` through every spelling: `getc`
+/// (IEEE 1800-2017 §6.16.3), an index of a named string (§6.16, Table 6-9)
+/// and the select after a concatenation or a replication of one; and `byte`
+/// is signed (§6.11.1, Table 6-8). A byte at or above 0x80 reads negative,
+/// and a wider type takes it extended with ones (§6.11.2). A byte below
+/// 0x80 and an index outside the string read as they do of an unsigned
+/// byte. Verilator 5.054 reads every spelling unsigned, which
 /// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
-/// records.
+/// and `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// record. The elaborator's own evaluator reads an index of a named string
+/// through the same function:
+/// `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`.
 #[test]
 fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
     let scope = scope_of_sv(
@@ -14398,34 +14401,44 @@ fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
         ("X.getc(0)", -1),
         ("{S, 8'hff}[2]", -1),
         ("{2{H}}[5]", -1),
+        ("H[2]", -1),
+        ("X[0]", -1),
         ("A.getc(2)", -2),
         ("{S, 8'hfe}[2]", -2),
+        ("A[2]", -2),
         ("A.getc(1)", -128),
         ("{S, 8'h80}[2]", -128),
+        ("A[1]", -128),
         ("H.getc(0)", 97),
         ("{S, 8'hff}[0]", 97),
+        ("H[0]", 97),
         ("H.getc(1)", 98),
         ("{S, 8'hff}[1]", 98),
+        ("H[1]", 98),
         ("H.getc(3)", 0),
         ("{S, 8'hff}[3]", 0),
+        ("H[3]", 0),
+        ("H[-1]", 0),
     ] {
         assert_eq!(typed_sv(&scope, text), byte, "{text}");
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
-    for text in ["v.getc(n)", "{v, 8'hff}[n]", "{n{H}}[n]"] {
+    for text in ["v.getc(n)", "{v, 8'hff}[n]", "{n{H}}[n]", "v[n]"] {
         assert_eq!(typed_sv(&scope, text), byte, "{text}");
     }
     for (text, expected) in [
         ("int'(H.getc(2))", -1),
         ("int'({S, 8'hff}[2])", -1),
+        ("int'(H[2])", -1),
         ("A.getc(1) + 0", -128),
+        ("A[1] + 0", -128),
         ("sb_wide(H, 2)", -1),
         ("sb_narrow(H, 2)", -1),
         ("sb_wide(A, 1)", -128),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
-    for text in ["H.getc(2)", "{S, 8'hff}[2]"] {
+    for text in ["H.getc(2)", "{S, 8'hff}[2]", "H[2]"] {
         assert_eq!(eval_sv(&scope, &format!("{text} < 0")), bit_value(true));
         assert_eq!(
             hex(&eval_in_sv(&scope, text, "logic [11:0] w")),
