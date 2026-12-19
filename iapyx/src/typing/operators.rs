@@ -14,7 +14,7 @@ use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::{compare, getc, string_byte};
+use crate::typing::methods::compare;
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -1308,8 +1308,9 @@ impl Evaluator<'_> {
 
     /// The select after a concatenation or a replication, `{a, b}[i]` and
     /// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): it reads `inner` as
-    /// a select reads a constant of a name (§11.5.1), and the result is read
-    /// in its context as a leaf is. Without a select, `inner` as it is.
+    /// a select reads a constant of a name (§11.5.1), and, of a string, the
+    /// byte an index of a string reads (§6.16); the result is read in its
+    /// context as a leaf is. Without a select, `inner` as it is.
     fn selected(
         &mut self,
         inner: Evaluated,
@@ -1325,30 +1326,7 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            evaluated = if evaluated.ty == DataType::String {
-                let indices = operands(&select);
-                let [SyntaxElement::Node(index)] = indices.as_slice() else {
-                    return self.error(select.text_range(), "`string` has no bits to select");
-                };
-                let index = match self.index_for(index, want) {
-                    Index::Known { number } => Some(number),
-                    Index::Unknown => None,
-                    Index::Broken => return Self::poison(),
-                };
-                let value = match evaluated.value {
-                    Some(Value::Str(bytes)) if want => {
-                        let byte = index.map_or(0, |index| getc(&bytes, index));
-                        Some(string_byte(byte))
-                    }
-                    _ => None,
-                };
-                Evaluated::new(
-                    DataType::Vector(VectorType::scalar(ElementType::Byte)),
-                    value,
-                )
-            } else {
-                self.select(&evaluated.ty, evaluated.value, &select, want)
-            };
+            evaluated = self.select(&evaluated.ty, evaluated.value, &select, want);
         }
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }

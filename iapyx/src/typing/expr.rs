@@ -7,13 +7,15 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
+use crate::typing::data_type::{
+    ArrayDimension, DataType, ElementType, PackedArrayType, Range, VectorType,
+};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
 };
 use crate::typing::literal;
-use crate::typing::methods::{dotted_method_name, EnumMethod, Method};
+use crate::typing::methods::{dotted_method_name, getc, string_byte, EnumMethod, Method};
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
@@ -138,6 +140,10 @@ pub(crate) enum Selected {
     /// A member of an unpacked struct, at its index among the declared
     /// members.
     Member(usize, DataType),
+    /// A byte of a string at its index, as `getc` reads it (IEEE 1800-2017
+    /// §6.16, Table 6-9); `None` for an index outside the string or one that
+    /// is not known.
+    StringByte(Option<i128>),
 }
 
 /// After resolving the leading names to a value, only dot members and
@@ -460,6 +466,73 @@ impl Evaluator<'_> {
     pub(crate) fn index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
         // An index outside i128 is outside every representable declared range.
         self.index_element_for(&SyntaxElement::Node(node.clone()), want)
+            .unwrap_or(Index::Unknown)
+    }
+
+    /// Whether `node` is an unbased literal reached through grouping
+    /// parentheses and the context-determined unary `+`, `-` and `~` alone
+    /// (Table 5-22), which pass their context to the operand. The width is
+    /// decided by what the index is, not by how its first token is spelled.
+    fn is_unbased_in_context(node: &SyntaxNode) -> bool {
+        // Iterative over a finite tree, so no depth bound is needed here: the
+        // evaluator reports its own configured limit when the nesting reaches it.
+        let mut node = node.clone();
+        loop {
+            let Unwrapped::Node(inner) = Self::unwrap(&node) else {
+                return false;
+            };
+            node = inner;
+            match node.kind() {
+                SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node.clone()).inner() {
+                    Some(inner) => node = inner,
+                    None => return false,
+                },
+                SyntaxKind::UNARY_EXPR => {
+                    let unary = ast::UnaryExpr::from_syntax(node.clone());
+                    if !matches!(unary.op().unwrap_or_default(), "+" | "-" | "~") {
+                        return false;
+                    }
+                    match operands(&node).as_slice() {
+                        [SyntaxElement::Node(inner)] => node = inner.clone(),
+                        _ => return false,
+                    }
+                }
+                _ => {
+                    return node
+                        .first_token()
+                        .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
+                        && node.children_with_tokens().count() == 1;
+                }
+            }
+        }
+    }
+
+    /// Reads the index of a string. `Str[index]` is equivalent to `getc`
+    /// (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an `int`
+    /// (§6.16.3): the index is cut to 32 signed bits before it is read, so
+    /// the bits above the 32nd are dropped, known or not, and an unknown
+    /// bit among the 32 kept makes the index unknown. An unbased literal
+    /// (`'1`) takes the width of that `int`; any other index is
+    /// self-determined, as the index of a bit-select is (§11.6.1).
+    fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        let unbased = Self::is_unbased_in_context(node);
+        let ctx = if unbased {
+            Context {
+                width: Some(32),
+                ..SELF
+            }
+        } else {
+            SELF
+        };
+        // A type is not a value: `S[Idx]` is diagnosed at the index, as `getc(Idx)` is.
+        let mut evaluated = self.value_of_node(node, ctx, want);
+        if evaluated.ty.is_integral() {
+            if let Some(Value::Int(bits, sign)) = &evaluated.value {
+                evaluated.value = Some(Value::Int(bits.resized(32, *sign), Sign::Signed));
+            }
+        }
+        // An index of 32 bits is inside i128.
+        self.index_of(evaluated, &SyntaxElement::Node(node.clone()), want)
             .unwrap_or(Index::Unknown)
     }
 
@@ -969,7 +1042,8 @@ impl Evaluator<'_> {
     /// One select of a path, of a concatenation or of a replication: `[i]`,
     /// `[msb:lsb]`, `[base+:width]` or `[base-:width]` (IEEE 1364-2005
     /// §5.2.1; IEEE 1800-2017 §11.5.1), the element of an unpacked array
-    /// that `[i]` names, or the member a name after a value selects.
+    /// that `[i]` names, the byte of a string that `[i]` names (§6.16), or
+    /// the member a name after a value selects.
     pub(crate) fn select(
         &mut self,
         ty: &DataType,
@@ -1016,6 +1090,18 @@ impl Evaluator<'_> {
                 ty,
                 match value {
                     Some(Value::Struct(members)) => members.into_iter().nth(index),
+                    _ => None,
+                },
+            ),
+            // An index of a string reads a byte, the ASCII code at the index,
+            // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
+            // outside the string or one that is not known reads 0.
+            Ok(Selected::StringByte(index)) => Evaluated::new(
+                DataType::Vector(VectorType::scalar(ElementType::Byte)),
+                match value {
+                    Some(Value::Str(bytes)) if want => {
+                        Some(string_byte(index.map_or(0, |index| getc(&bytes, index))))
+                    }
                     _ => None,
                 },
             ),
@@ -1068,6 +1154,20 @@ impl Evaluator<'_> {
                 Index::Broken => return Err(Self::poison()),
             };
             return Ok(Selected::Element(position));
+        }
+        if *ty == DataType::String {
+            // `Str[index]` returns a byte, the ASCII code at the index, and 0
+            // outside the string, as `getc` does (IEEE 1800-2017 §6.16,
+            // Table 6-9). A string has no other select.
+            if exprs.len() != 1 || operator.is_some() {
+                return Err(self.error(select.text_range(), "`string` has no bits to select"));
+            }
+            let index = match self.string_index_for(&exprs[0], want) {
+                Index::Known { number } => Some(number),
+                Index::Unknown => None,
+                Index::Broken => return Err(Self::poison()),
+            };
+            return Ok(Selected::StringByte(index));
         }
         if ty.bit_width().is_none() {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));

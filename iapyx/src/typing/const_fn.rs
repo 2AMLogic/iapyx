@@ -1644,6 +1644,15 @@ impl Frame {
                     path.parts.push(Part::Member(index));
                     ty = member_type;
                 }
+                // A write through an index of a string, `s[i] = c;`, which
+                // §6.16.11 makes the equivalent of `putc`, is not read.
+                Selected::StringByte(_) => {
+                    evaluator.diags.unsupported(
+                        step.text_range(),
+                        "a write through an index of a string in a constant function",
+                    );
+                    return Err(());
+                }
             }
         }
         Ok((ty, path))
