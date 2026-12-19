@@ -412,6 +412,9 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Dimension {
     Fixed(Range),
+    /// A dynamic array or queue dimension, with its length when known.
+    Dynamic(Option<usize>),
+    /// An associative array's index, which has no fixed bounds.
     Unbounded,
 }
 
@@ -421,7 +424,8 @@ pub(crate) enum Dimension {
 pub(crate) enum ArrayQuery {
     /// The value of the function.
     Value(i128),
-    /// `$size` of a dimension whose size is not constant.
+    /// `$size` of a dimension whose size is not constant. A legal runtime
+    /// query can be typed without a value.
     NotConstant,
     /// The dimension asked for is beyond those of the type.
     Fewer { count: usize },
@@ -459,7 +463,25 @@ pub(crate) fn array_query(
             count: dimensions.len(),
         };
     };
-    let range = match dimension {
+    let range = match *dimension {
+        // A dynamic array and a queue index their elements from 0 (IEEE
+        // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
+        // names no element where the array holds none.
+        Dimension::Dynamic(size) => {
+            return match name {
+                "size" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128)
+                }),
+                "left" | "low" => ArrayQuery::Value(0),
+                // An unavailable length leaves the upper bound unknown; only
+                // a known length, empty included, gives `size - 1`.
+                "right" | "high" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128 - 1)
+                }),
+                // IEEE 1800-2017 §20.7 specifies -1 at every length.
+                _ => ArrayQuery::Value(-1),
+            };
+        }
         Dimension::Unbounded => {
             return match name {
                 "size" => ArrayQuery::NotConstant,
@@ -468,7 +490,7 @@ pub(crate) fn array_query(
                 _ => ArrayQuery::Value(1),
             }
         }
-        Dimension::Fixed(range) => *range,
+        Dimension::Fixed(range) => range,
     };
     match name {
         "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
@@ -489,6 +511,7 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     while let Some(array) = ty.array() {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
             ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
+            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Dimension::Dynamic(None),
             _ => Dimension::Unbounded,
         }));
         ty = &array.element;
@@ -528,7 +551,7 @@ pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usiz
         .iter()
         .map(|dimension| match dimension {
             Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Unbounded => None,
+            Dimension::Dynamic(_) | Dimension::Unbounded => None,
         })
         .collect::<Option<Vec<_>>>()?;
     Some((ranges, unpacked))
@@ -832,6 +855,15 @@ impl Evaluator<'_> {
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
     /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
     /// dimension asked for shall be a positive constant within the type's.
+    /// A dynamic array and a queue index their elements from 0 (IEEE
+    /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
+    /// argument is an expression, the elements it holds give the outermost
+    /// dimension its bounds, `[0:size-1]`. Only the queries that depend on
+    /// the length need to read the expression. `$size` of an expression's
+    /// dynamically sized outermost dimension can be typed without a value,
+    /// as `size` is. A type operand must have fixed dimensions (§20.7).
+    /// An expression may select a variable-sized dimension only if it is
+    /// the outermost (§20.7.1).
     fn array_query(
         &mut self,
         name: &str,
@@ -850,7 +882,25 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let is_type = evaluated.is_type
+            || Self::written_type(arg).is_some()
+            || matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        // The restriction is on the type operand itself, even for dimension
+        // counts or a query of its fixed-size element (§20.7).
+        if is_type
+            && dimensions
+                .iter()
+                .any(|dim| !matches!(dim, Dimension::Fixed(_)))
+        {
+            return self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`${name}` cannot query the dynamically sized array type `{}` directly",
+                    evaluated.ty
+                ),
+            );
+        }
         let number = match rest {
             [] => None,
             // An arm a known condition leaves is typed and not run (IEEE
@@ -889,8 +939,52 @@ impl Evaluator<'_> {
             }
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        // A query on an expression may select a dynamic array or queue
+        // dimension only at dimension 1 (§20.7.1).
+        let selected = number.unwrap_or(1) - 1;
+        if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
+            let message = if name == "size" {
+                format!(
+                    "the size of a dimension of `{}` is not constant",
+                    evaluated.ty
+                )
+            } else {
+                format!(
+                    "`${name}` of a dynamically sized dimension of `{}` is not \
+                     constant and cannot be queried directly",
+                    evaluated.ty
+                )
+            };
+            return self.error(arg.syntax().text_range(), message);
+        }
+        // Resolve the dimension before reading the argument. Type-determined
+        // queries must not evaluate an expression that happens to be an array.
+        let runtime_length =
+            selected == 0 && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
+        if want && runtime_length && matches!(name, "size" | "right" | "high") {
+            match self.held_size(arg) {
+                Err(reported) => return reported,
+                Ok(Some(size)) => dimensions[0] = Dimension::Dynamic(Some(size)),
+                Ok(None) => {}
+            }
+        }
         match array_query(name, &dimensions, unpacked, number) {
             ArrayQuery::Value(value) => int(value),
+            // A legal runtime size query has type int even without a value.
+            ArrayQuery::NotConstant if !want && runtime_length => {
+                Evaluated::new(DataType::int(), None)
+            }
+            // Legal at run time: an optional constant fold may fall back.
+            ArrayQuery::NotConstant if runtime_length => {
+                self.diags.runtime_value_error(
+                    arg.syntax().text_range(),
+                    format!(
+                        "the size of a dimension of `{}` is not constant",
+                        evaluated.ty
+                    ),
+                );
+                Self::poison()
+            }
             ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),
                 format!(
@@ -908,6 +1002,27 @@ impl Evaluator<'_> {
                 ),
             ),
         }
+    }
+
+    /// The number of elements the expression `arg` holds, `None` where it
+    /// has no value to read. The read is a trial: what it reports of a
+    /// variable, or of another value no constant expression may read, is
+    /// dropped with the read, and the dimension is answered as one without
+    /// bounds. Any other diagnostic, and a budget the read exhausts, is
+    /// kept, being a fault of the argument itself or a limit of the whole
+    /// evaluation.
+    fn held_size(&mut self, arg: &ast::Arg) -> Result<Option<usize>, Evaluated> {
+        let saved = std::mem::take(self.diags);
+        let read = self.argument(arg, SELF, true);
+        let trial = std::mem::replace(self.diags, saved);
+        if trial.failed_constant_probe() {
+            self.diags.extend(trial);
+            return Err(Self::poison());
+        }
+        Ok(match read.value {
+            Some(Value::Array(elements)) => Some(elements.len()),
+            _ => None,
+        })
     }
 
     /// The mathematical functions over reals (IEEE 1364-2005 §17.11; IEEE
