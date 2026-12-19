@@ -14440,3 +14440,253 @@ fn block_parameter_self_reference_with_an_escaped_identifier() {
     );
     assert_eq!(value_of(&found, "top.b.N"), None);
 }
+
+/// The declarations every probe of the two constant evaluators stands in.
+const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V = 8'hA5; \
+ localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
+ parameter type T = logic [3:0]; wire [7:0] w; localparam bit [3:0] B = 4'b1010; \
+ localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3;";
+
+/// The constant functions a probe may call, declared in the module only
+/// when the probe calls them: a function no constant expression calls is
+/// reported where it is declared.
+const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
+    (
+        "f",
+        "function automatic integer f(input integer n); f = n * 2; endfunction",
+    ),
+    (
+        "fact",
+        "function automatic integer fact(input integer n); if (n <= 1) return 1; return n * \
+         fact(n - 1); endfunction",
+    ),
+    (
+        "rfun",
+        "function automatic real rfun(input real x); return x / 2; endfunction",
+    ),
+    (
+        "bits",
+        "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
+    ),
+];
+
+/// A value elaboration holds as the typing layer holds it.
+fn typed_constant(constant: &Const) -> iapyx::typing::Value {
+    use iapyx::typing::{Sign, Value};
+    match constant {
+        Const::Int { value, signed } => Value::Int(
+            value.clone(),
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+        ),
+        Const::Real(real) => Value::Real(*real),
+        Const::Str(bytes) => Value::Str(bytes.clone()),
+        other => panic!("a value the typing layer holds: {other:?}"),
+    }
+}
+
+/// The two constant evaluators give one value in every construct family
+/// where they agree (#511): elaboration, reading a `localparam`, and the
+/// typing layer, reading the same declaration into a scope. The families
+/// where they differ, with the clause each difference turns on, are the
+/// table of `docs/constant-evaluators.md`.
+#[test]
+fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
+    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+
+    let probes: &[(&str, &[&str])] = &[
+        (
+            "literals",
+            &[
+                "2147483647",
+                "'h1_0000_0000",
+                "4'bx1",
+                "2.5e-2",
+                "\"a\\nb\\101\\x41\"",
+                "'z",
+            ],
+        ),
+        ("names", &["P", "N", "B", "S"]),
+        (
+            "selects",
+            &["V[2+:4]", "V[P-:4]", "B[9]", "A[P/2]", "X[3:0]", "V[X]"],
+        ),
+        ("string index", &["S[1]", "S['1]", "S[-1]", "S[X]"]),
+        ("unary operators", &["-P", "^X", "~-N", "&B", "!X", "!B"]),
+        (
+            "binary operators",
+            &[
+                "V << 2",
+                "N >>> 2",
+                "X ** 2",
+                "8'sd100 + 8'sd100",
+                "V == R",
+                "-7 % 2",
+                "X <-> X",
+                "P % 0",
+                "2 ** 128",
+            ],
+        ),
+        (
+            "conditional expressions",
+            &[
+                "X ? 8'h0F : 8'hF0",
+                "1 ? 1 : 1 / 0",
+                "P ? V : 8'h0F",
+                "P ? \"a\" : \"bcd\"",
+                "X ? 1 : 2 / 0",
+            ],
+        ),
+        (
+            "concatenation and replication",
+            &[
+                "{V, 8'h0F}[7:2]",
+                "{2{V}}[31:24]",
+                "{B, B}",
+                "{X[9], B[9]}",
+                "{B[9] & B[9], 1'b1}",
+            ],
+        ),
+        (
+            "casts",
+            &[
+                "8'(P)",
+                "int'(8'hFF)",
+                "bit'(X)",
+                "signed'(4'(V))",
+                "real'(\"A\")",
+                "string'(300)",
+                "T'(0)",
+                "byte'(8'hFF)",
+            ],
+        ),
+        (
+            "$signed and $unsigned",
+            &["$signed(4'(V))", "$unsigned(N)", "$signed(\"A\")"],
+        ),
+        (
+            "bit-vector queries",
+            &[
+                "$countbits(X, 'x, 'z)",
+                "$onehot(4'bx010)",
+                "$isunknown(f(1))",
+                "$countbits(\"A\", '1, '0)",
+            ],
+        ),
+        (
+            "$bits and $clog2",
+            &[
+                "$clog2(1e40)",
+                "$bits(logic [7:0] [0:3])",
+                "$bits(w[3:0])",
+                "$bits(f(1))",
+                "$bits($signed(V))",
+            ],
+        ),
+        (
+            "constant functions",
+            &[
+                "f(3)",
+                "fact(5)",
+                "bits(4'h0)",
+                "rfun(1.0)",
+                "f(X)",
+                "{f(1), f(2)}",
+            ],
+        ),
+        (
+            "mathematical functions",
+            &[
+                "$ln(\"A\")",
+                "$pow(2.0, 10.0)",
+                "$floor(-1.5)",
+                "$ln(8'hxFF)",
+            ],
+        ),
+        (
+            "array query functions",
+            &[
+                "$left(V, 1)",
+                "$unpacked_dimensions(logic [7:0] [0:3])",
+                "$size(A[1])",
+                "$size(T)",
+                "$size(12'(V))",
+            ],
+        ),
+        (
+            "conversions",
+            &[
+                "$itor(\"A\")",
+                "$rtoi(-2.5)",
+                "$realtobits(-2.0)",
+                "$bitstoreal(64'h7ff0000000000000)",
+            ],
+        ),
+        (
+            "parentheses, min:typ:max and attributes",
+            &["(1:2:3)", "1 + (* attr *) 2", "((V))", "(P ? 1 : 2) + 0"],
+        ),
+    ];
+    for (family, expressions) in probes {
+        for expression in *expressions {
+            let called: String = EVALUATOR_PROBE_FUNCTIONS
+                .iter()
+                .filter(|(name, _)| {
+                    expression
+                        .match_indices(&format!("{name}("))
+                        .any(|(at, _)| {
+                            !expression[..at].chars().next_back().is_some_and(|last| {
+                                last == '$' || last == '_' || last.is_ascii_alphanumeric()
+                            })
+                        })
+                })
+                .map(|(_, declared)| *declared)
+                .collect();
+            let declarations = format!("{EVALUATOR_PROBE_DECLARATIONS}{called}");
+            let declaration = format!("localparam PROBE = {expression};");
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
+            ));
+            assert!(
+                problems(&found, Severity::Error).is_empty(),
+                "{family}: `{expression}`: {}",
+                found.render()
+            );
+            let elaborated = top_parameter(&found, "PROBE")
+                .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
+
+            let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
+            let Binding::Value {
+                value: Some(typed), ..
+            } = scope
+                .get("PROBE")
+                .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
+            else {
+                panic!("{family}: `{expression}` has no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&elaborated),
+                *typed,
+                "{family}: `{expression}` as a parameter"
+            );
+
+            // The same expression read on its own, not as a parameter.
+            let node = typing::expr_sv(expression);
+            let mut diagnostics = Diagnostics::new();
+            let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+            assert!(
+                !diagnostics.has_errors(),
+                "{family}: `{expression}`: {:?}",
+                diagnostics.messages()
+            );
+            assert_eq!(
+                on_its_own.as_ref(),
+                Some(typed),
+                "{family}: `{expression}` read on its own"
+            );
+        }
+    }
+}
