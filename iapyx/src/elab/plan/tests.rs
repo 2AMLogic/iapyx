@@ -953,7 +953,8 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         (
             15,
             17,
-            "not supported yet in a constant expression: a hierarchical or scoped name",
+            "`top.X` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)",
         ),
         (
             16,

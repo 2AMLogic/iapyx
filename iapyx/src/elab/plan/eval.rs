@@ -9,9 +9,11 @@
 //! What a name means is left to [`Constants`]: the scope the expression is
 //! written in answers for a simple identifier, and runs a call of a constant
 //! function with the arguments read here and the names of the body read
-//! where the function was declared (IEEE 1364-2005 §10.3.5). Anything else
-//! the tree may hold, a hierarchical name or a construct of a later stage,
-//! is reported where it stands and gives [`Value::Error`].
+//! where the function was declared (IEEE 1364-2005 §10.3.5). A hierarchical
+//! name is an error where it stands: no constant expression reads one (IEEE
+//! 1800-2017 §6.20.2, §11.2.1). Anything else the tree may hold, a construct
+//! of a later stage, is reported where it stands as not elaborated yet, and
+//! each gives [`Value::Error`].
 //!
 //! An operand of a concatenation or of a replication is read with the state
 //! type of its expression, so that a select after the concatenation reads
@@ -854,6 +856,42 @@ pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
     names.next().is_none().then(|| super::simple_name(name))
 }
 
+/// The rule a hierarchical name breaks in a constant expression (IEEE
+/// 1800-2017 §6.20.2, §11.2.1).
+const HIERARCHICAL_NAME: &str =
+    "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
+
+/// A path with more than one name, written `text`: the value it gives. No
+/// constant expression reads a hierarchical name: a value parameter takes
+/// none (IEEE 1800-2017 §6.20.2), the operands of a constant expression are
+/// the ones §11.2.1 lists, and elaboration computes parameter values before
+/// it resolves hierarchical names (§23.10.4). So a hierarchical name is an
+/// error at the name. The first name of the path tells it from a member
+/// select (§23.7): a first name that is a value of the scope makes the path
+/// a member select of that value or a method call on it, reported as
+/// `member` and not elaborated yet, and a name that `::` qualifies with a
+/// package or a class scope is not elaborated yet either.
+fn joined_name(cx: &mut impl Constants, node: &SyntaxNode, text: &str, member: &str) -> Value {
+    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
+    let value_name = names
+        .first()
+        .and_then(|name| name.first_token_text())
+        .is_some_and(|name| cx.has_value_name(&super::simple_name(name)));
+    if node.children_with_tokens().any(|child| child.kind() == DOT) && !value_name {
+        cx.report(node, format!("`{text}` {HIERARCHICAL_NAME}"));
+        return Value::Error;
+    }
+    if value_name {
+        unsupported(cx, node, &format!("{member} (`{text}`)"))
+    } else {
+        unsupported(
+            cx,
+            node,
+            &format!("a name qualified with a scope (`{text}`)"),
+        )
+    }
+}
+
 /// A simple identifier, with an optional constant part select (IEEE 1364-2005
 /// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7). A
 /// select reads in the declared type of the constant, so that comes with the
@@ -872,11 +910,7 @@ fn path(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     if names.len() != 1 {
         let text: String = node.text().split_whitespace().collect();
         return (
-            unsupported(
-                cx.scope,
-                node,
-                &format!("a hierarchical or scoped name in a constant expression (`{text}`)"),
-            ),
+            joined_name(cx.scope, node, &text, "a member select of a constant"),
             State::FOUR_STATE,
         );
     }
@@ -2513,14 +2547,10 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     };
     if !callee.is_system() {
         if callee.segments().count() != 1 {
+            let path = callee.syntax();
+            let text: String = path.text().split_whitespace().collect();
             return (
-                unsupported(
-                    cx.scope,
-                    node,
-                    &format!(
-                        "a call through a hierarchical name (`{name}`) in a constant expression"
-                    ),
-                ),
+                joined_name(cx.scope, path, &text, "a method call"),
                 State::FOUR_STATE,
             );
         }

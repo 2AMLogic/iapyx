@@ -7217,8 +7217,10 @@ fn constant_functions_use_the_effective_time_scale_of_their_module() {
 }
 
 /// What a constant call, the function or its body gets wrong is reported
-/// where it stands, and the design is not complete (IEEE 1364-2005
-/// §10.3.5; IEEE 1800 §13.4).
+/// where it stands, and no parameter takes a value from a call that failed
+/// (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4). A call through a hierarchy is
+/// an error of the design (§6.20.2), not an unread construct, so the design
+/// is complete and reported with errors.
 #[test]
 fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     let found = systemverilog(concat!(
@@ -7288,7 +7290,8 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:7:18: a call through a hierarchical name (`u`) in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+            "top.sv:7:18: `u.timed` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)"
         ),
         "{}",
         found.render()
@@ -7302,7 +7305,8 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
         found.render()
     );
     assert_eq!(errors.len(), 7, "{}", found.render());
-    assert!(!found.design.is_complete());
+    assert!(found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     for parameter in ["a", "b", "c", "d", "e", "f", "g"] {
         assert!(
             matches!(
@@ -7313,6 +7317,293 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
                 ObjKind::Param { value: None, .. }
             ),
             "`{parameter}` takes no value from a call that failed"
+        );
+    }
+}
+
+/// A hierarchical name is no operand of a constant expression: a value
+/// parameter takes none (IEEE 1800-2017 §6.20.2), the operands of a constant
+/// expression are the ones §11.2.1 lists, and elaboration computes parameter
+/// values before it resolves hierarchical names (§23.10.4). Icarus Verilog
+/// 13.0 refuses the name in Verilog-2005 text with the same rule. A
+/// parameter value, a range bound, a generate condition and item, an
+/// instance override, a defparam value and a call through a hierarchy each
+/// report the name where it stands. A parameter read by its simple name, an
+/// upward simple name from a generate block, and a defparam that names its
+/// target through the hierarchy (§23.10.1) are unchanged, and a method call
+/// on a constant of the scope and a name a package qualifies are not taken
+/// for a hierarchical name.
+#[test]
+fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
+    const RULE: &str = "is a hierarchical name: a constant expression reads none \
+                        (IEEE 1800-2017 §6.20.2, §11.2.1)";
+    // A program without its `@`, the `line:column` where the `@` stood and
+    // the dotted name it marked.
+    fn unmark(program: &str) -> (String, String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let rest = &program[at + 1..];
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(rest.len());
+        (
+            program.replace('@', ""),
+            format!("{line}:{column}"),
+            rest[..end].to_owned(),
+        )
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region, loop_header) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+            "genvar i; for (i = 0; i < @top.P0; i = i + 1) begin : l wire w; end\n",
+        ),
+        (
+            "top.sv",
+            systemverilog,
+            ("", ""),
+            "for (genvar i = 0; i < @top.P0; i = i + 1) begin : l wire w; end\n",
+        ),
+    ] {
+        let (open, close) = region;
+        let module =
+            |items: String| format!("module top;\n  parameter P0 = 3;\n{items}endmodule\n");
+        // What follows the rule for a program: nothing; the code of a range
+        // bound, which every bound takes that cannot be evaluated; the
+        // lowering of an instance override's expression after the plan has
+        // read it, as for a name that resolves to nothing; or the function
+        // a call through a hierarchy left uncalled, an unread declaration.
+        #[derive(Clone, Copy)]
+        enum After {
+            Nothing,
+            Range,
+            Lowered,
+            Uncalled,
+        }
+        let programs = [
+            (After::Nothing, module(format!(
+                "{open}  if (1) begin : g localparam G = 1; wire w; end\n{close}  localparam T = @g.G;\n"
+            ))),
+            (After::Nothing, module(format!(
+                "{open}  if (1) begin : g localparam U = @top.P0; wire w; end\n{close}"
+            ))),
+            (After::Range, module("  wire [@top.P0:0] w;\n".to_owned())),
+            (After::Nothing, module(format!(
+                "{open}  if (@top.P0 > 2) begin : g wire w; end\n{close}"
+            ))),
+            (After::Nothing, module(format!(
+                "{open}  case (P0) @top.P0: begin : g wire w; end default: begin : d wire v; end endcase\n{close}"
+            ))),
+            (After::Nothing, module(format!("{open}  {loop_header}{close}"))),
+            (
+                After::Nothing,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  localparam T = @u.W;\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Lowered,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf #(.W(@u.W)) u2();\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Lowered,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf #(@u.W) u2();\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Nothing,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf u2();\n",
+                    "  defparam u2.W = @u.W;\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Uncalled,
+                concat!(
+                    "module leaf;\n",
+                    "  function integer f(input integer a); f = a + 1; endfunction\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf u();\n",
+                    "  localparam T = @u.f(1);\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Nothing,
+                concat!(
+                    "module top;\n",
+                    "  parameter P0 = 3;\n",
+                    "  initial begin : b\n",
+                    "    localparam N = @top.P0;\n",
+                    "  end\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+        ];
+        for (after, marked) in programs {
+            let (program, at, name) = unmark(&marked);
+            let found = read(&program);
+            let (code, next, unread): (_, Option<String>, Option<Section>) = match after {
+                After::Nothing => (Code::Parameter, None, None),
+                After::Range => (Code::Range, None, None),
+                After::Lowered => (
+                    Code::Parameter,
+                    Some(format!(
+                        "{file}:{at}: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 \
+                         clause 23) is not elaborated yet"
+                    )),
+                    Some(Section::Names),
+                ),
+                After::Uncalled => (
+                    Code::Parameter,
+                    Some(format!(
+                        "{file}:2:3: a function declaration (IEEE 1364-2005 clause 10; IEEE 1800 \
+                         clause 13) is not elaborated yet"
+                    )),
+                    Some(Section::TasksFunctions),
+                ),
+            };
+            let mut expected = vec![format!("{file}:{at}: `{name}` {RULE}")];
+            expected.extend(next);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            let Some(diagnostic) = found.diagnostics.first() else {
+                panic!("{program}\n{}", found.render())
+            };
+            assert_eq!(diagnostic.code, code, "{program}");
+            assert_eq!(
+                found.unsupported().collect::<Vec<_>>(),
+                unread.into_iter().collect::<Vec<_>>(),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+        // The control: the parameters read by their simple names, from the
+        // module and from a generate block, and a defparam that names its
+        // target through the hierarchy.
+        let found = read(&format!(
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  localparam T = P0;\n",
+                "{}",
+                "  if (1) begin : g localparam U = P0; wire w; end\n",
+                "{}",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf u2();\n",
+                "  defparam u2.W = P0 + 1;\n",
+                "endmodule\n",
+            ),
+            open, close
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for (path, expected) in [("top.T", 3), ("top.g.U", 3), ("top.u2.W", 4)] {
+            assert!(
+                matches!(
+                    &found.design.object(object(&found, path)).kind,
+                    ObjKind::Param { value: Some(value), .. }
+                        if *value == Const::int(expected, 32, true)
+                ),
+                "{path}: {}",
+                found.render()
+            );
+        }
+    }
+    // A method call on a constant of the scope, a member select of one and
+    // a name a package qualifies are no hierarchical names: each stays
+    // reported as not elaborated yet.
+    for (program, at, what) in [
+        (
+            concat!(
+                "module top;\n",
+                "  parameter string S = \"abc\";\n",
+                "  parameter N = S.len();\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+            "a method call (`S.len`)",
+        ),
+        (
+            concat!(
+                "package pkg;\n",
+                "  localparam K = 4;\n",
+                "endpackage\n",
+                "module top;\n",
+                "  localparam T = pkg::K;\n",
+                "endmodule\n",
+            ),
+            "top.sv:5:18",
+            "a name qualified with a scope (`pkg::K`)",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter int A[2] = '{1, 2};\n",
+                "  parameter X = A.x;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+            "a member select of a constant (`A.x`)",
+        ),
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            has(
+                &errors,
+                &format!(
+                    "{at}: {what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+                )
+            ),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(
+            !has(&errors, "is a hierarchical name"),
+            "{program}\n{}",
+            found.render()
         );
     }
 }
