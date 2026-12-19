@@ -703,6 +703,8 @@ these verdicts. Icarus Verilog 13.0 reads no class.
 | `class C #(type T = int)` with `T x;`, `C #(.T(struct packed {int a; bit [7:0] b;})) s;` read as `s.x.a` and `s.x.b`; the aggregate at the position of the parameter; `typedef struct packed {int a;} S; C #(S) t;` | Accept |
 | `class F #(type V = struct packed {int a; bit [7:0] b;})` with `V z;` and a method reading `z.a`, `F f;` read as `f.z.a` and `f.f()` | Accept |
 | A struct nested in the aggregate, an unpacked struct, a union whose members have one size and a field of a class type, each read through the parameter | Accept |
+| A field of type `U` in `C #(struct packed {U field;})`, where `Outer` overrides `U` | Accept `field.a` when the override supplies a struct declaring `a`. Reject the same read when the override supplies `int`. |
+| A net used as a field type inside a second inline aggregate type argument | Reject, `Expecting a data type: 'w'` |
 | A typedef of a specialization given the aggregate, a base class given it through a typedef, a nested aggregate of another parameterized class and `C #(struct packed {int a;})::T v;` read as `v.a` | Accept |
 | `C #(enum {RED, GREEN}) e;` with `e.x == RED`, `e.x.next()` and `e.x.name()` | Accept |
 | A member the aggregate does not declare: by name, through a typedef, in the default, in a nested aggregate, in the class of a field, through a scope qualifier and in a base class; and one of two aggregates that lacks a member | Reject, `Member 'q' not found in structure`, `Member 'q' not found in class 'D'` and `Member 'b' not found in structure` |
@@ -730,6 +732,12 @@ for `C #(enum {RED, GREEN}) e;` and `e.RED` for `enum {RED, GREEN} e;`, it
 reports `Unknown built-in enum method 'RED'` and an internal fault. The
 resolver reports the first, a value of an enum having no member (§6.19),
 and reads the second, which is no probe.
+
+Three further cases have resolver tests because Verilator 5.054 exits with
+an internal error. The resolver follows a class-typed field through two
+nested aggregate type arguments, reads a nested field of a default aggregate
+in the enclosing specialization, and reports `e.x.RED` when a typedef
+giving an inline enum to a class is also used as a base class.
 
 Verilator 5.054 reports the unadorned name of a parameterized class before
 `::` as `%Warning-NONSTD: Reference to parameterized class without #()

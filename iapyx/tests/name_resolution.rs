@@ -13777,6 +13777,91 @@ fn the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_
     clean(&design);
 }
 
+#[test]
+fn inline_aggregate_fields_use_the_enclosing_type_override() {
+    let declarations = concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type T = int); T x; endclass\n",
+    );
+    let program = |default, actual| {
+        format!(
+            "{declarations}class Outer #(type U = {default}); C #(struct packed {{U field;}}) value; endclass\n\
+             module top; Outer #({actual}) v; initial $display(v.value.x.field.a); endmodule\n"
+        )
+    };
+    let design = resolve(&program("int", "S"));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(target(&design, "v.value.x.field.a"), Target::Member(member));
+    error_at(
+        &program("S", "int"),
+        4,
+        "a);",
+        &["`field` is a variable and has no member `a` (v.value.x.field.a)"],
+    );
+}
+
+#[test]
+fn inline_aggregate_defaults_and_nested_fields_keep_the_enclosing_specialization() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type U = int, type T = struct packed {struct packed {U field;} nested;});\n",
+        "  T x; endclass\n",
+        "module top; C #(S) v; initial $display(v.x.nested.field.a); endmodule\n",
+    ));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(
+        target(&design, "v.x.nested.field.a"),
+        Target::Member(member)
+    );
+}
+
+#[test]
+fn inline_aggregate_fields_keep_the_specialization_for_local_member_access() {
+    let program = |actual| {
+        format!(
+            "class Box #(type T = int); T x; endclass\n\
+             class C #(type P = int); local int s;\n\
+             function int f(); Box #(struct {{C #({actual}) obj;}}) b; return b.x.obj.s; endfunction\n\
+             endclass\n\
+             module top; C #(bit) c; initial $display(c.f()); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("P")));
+    error_at(
+        &program("int"),
+        3,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+}
+
+#[test]
+fn nested_inline_aggregate_type_arguments_resolve_their_field_types() {
+    let classes = concat!(
+        "class Inner #(type T = int); T x; endclass\n",
+        "class Outer #(type T = int); T x; endclass\n",
+    );
+    let bad = format!(
+        "{classes}module top; wire w; Outer #(struct {{Inner #(struct {{w d;}}) inner;}}) outer; endmodule\n"
+    );
+    error_at(&bad, 3, "w d;", &["`w` is a net, not a type"]);
+    let design = resolve(&format!(
+        "{classes}class D; int a; endclass\n\
+         module top; Outer #(struct {{Inner #(struct {{D d;}}) inner;}}) outer;\n\
+         initial $display(outer.x.inner.x.d.a); endmodule\n"
+    ));
+    clean(&design);
+    let member = design.symbols_of(body(&design, "D"))["a"];
+    assert_eq!(
+        target(&design, "outer.x.inner.x.d.a"),
+        Target::Member(member)
+    );
+}
+
 // A built-in type has no member, and the names of an enum are declared in
 // the scope the enum is written in (§6.19), not in a value of its type.
 #[test]
@@ -13803,6 +13888,17 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
             )],
         );
     }
+    error_at(
+        concat!(
+            "class C #(type T = int); T x; endclass\n",
+            "typedef C #(enum {RED, GREEN}) TD;\n",
+            "class X extends TD; endclass\n",
+            "module top; TD e; initial $display(RED, e.x.RED); endmodule\n",
+        ),
+        4,
+        "RED);",
+        &["`x` is a variable and has no member `RED` (e.x.RED)"],
+    );
     clean(&resolve(concat!(
         "class C #(type T = int); T x; endclass\n",
         "module top; C #(enum {RED, GREEN}) e; initial $display(e.x == RED, e.x == GREEN, e.x.next(), e.x.name()); endmodule\n",

@@ -3200,6 +3200,29 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             &[],
         ),
         (
+            "aggregate_field_uses_its_enclosing_type_override",
+            "typedef struct packed {int a;} S;\n\
+             class Outer #(type U = int); C #(struct packed {U field;}) value; endclass\n\
+             module top; Outer #(S) v; initial $display(v.value.x.field.a); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "aggregate_field_loses_its_members_with_an_integer_override",
+            "typedef struct packed {int a;} S;\n\
+             class Outer #(type U = S); C #(struct packed {U field;}) value; endclass\n\
+             module top; Outer #(int) v; initial $display(v.value.x.field.a); endmodule\n",
+            &["Unsupported: Member call on object", "BASICDTYPE 'int'"],
+            &["`field` is a variable and has no member `a` (v.value.x.field.a)"],
+        ),
+        (
+            "net_used_as_a_field_type_in_a_nested_type_argument",
+            "class Inner #(type T = int); T x; endclass\n\
+             module top; wire w; C #(struct {Inner #(struct {w d;}) inner;}) outer; endmodule\n",
+            &["Expecting a data type: 'w'"],
+            &["`w` is a net, not a type"],
+        ),
+        (
             "member_through_a_field_of_a_class_type",
             "module top; C #(struct {D d; int a;}) s; initial $display(s.x.a, s.x.d.m); endmodule\n",
             &[],

@@ -266,9 +266,10 @@ impl Builder {
                         continue;
                     };
                     let (scope, args) = self.denoted(reference, &enclosing)?;
-                    if let Some(class) = self.scopes[scope].element {
-                        enclosing = self.specialization_bindings(class, &args, &enclosing);
-                    }
+                    enclosing = match self.scopes[scope].element {
+                        Some(class) => self.specialization_bindings(class, &args, &enclosing),
+                        None => args,
+                    };
                 }
                 Some(enclosing)
             }

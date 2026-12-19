@@ -7264,9 +7264,9 @@ impl Builder {
                 let types = self.types[scope].len();
                 let declared = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
-                self.inline_aggregates.insert(at, declared);
                 let members =
                     declared.filter(|&members| self.scopes[members].kind == ScopeKind::Struct);
+                self.inline_aggregates.insert(at, members);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
                     // `sites_of` has one list per scope.
@@ -7306,8 +7306,11 @@ impl Builder {
     /// Reads the named types of the fields of the aggregates the pass read
     /// in place (§7.2), once the declarations of every scope are read.
     fn resolve_deferred_types(&mut self) {
-        for (scope, pending) in std::mem::take(&mut self.deferred_types) {
-            self.resolve_declared_type(scope, pending);
+        // A field's class specialization can introduce another inline aggregate.
+        while !self.deferred_types.is_empty() {
+            for (scope, pending) in std::mem::take(&mut self.deferred_types) {
+                self.resolve_declared_type(scope, pending);
+            }
         }
     }
 
@@ -11219,10 +11222,20 @@ impl Builder {
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => *symbol,
             _ => return Vec::new(),
         };
-        self.named_types
-            .get(&symbol)
-            .and_then(|reference| self.denoted(reference, enclosing))
-            .map_or_else(Vec::new, |(_, bindings)| bindings)
+        if let Some(reference) = self.named_types.get(&symbol) {
+            return self
+                .denoted(reference, enclosing)
+                .map_or_else(Vec::new, |(_, bindings)| bindings);
+        }
+        // A field declared with an anonymous struct or union has a member
+        // scope directly. Its fields still use the enclosing specialization.
+        if self.symbols[symbol]
+            .members
+            .is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Struct)
+        {
+            return enclosing.to_vec();
+        }
+        Vec::new()
     }
 
     /// The scope of the members of what `reference` names and what the type
@@ -11311,7 +11324,7 @@ impl Builder {
         {
             return Some((
                 *members,
-                self.substituted_bindings(&reference.arguments, enclosing, depth),
+                self.inline_bindings(Some(*members), &reference.arguments, enclosing),
             ));
         }
         let named = reference.symbol()?;
@@ -11371,6 +11384,37 @@ impl Builder {
         bindings
     }
 
+    /// Capture the declaration's environment before forwarding an inline type
+    /// (§8.25). Packed bounds can use constants, and aggregate fields can use
+    /// the type parameters of their lexical scopes and their base classes.
+    fn inline_bindings(
+        &self,
+        members: Option<ScopeId>,
+        captured: &[(SymbolId, ClassArgument)],
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> ClassBindings {
+        let type_in_scope = |id: SymbolId| {
+            let declared = self.symbols[id].scope;
+            std::iter::successors(members, |&scope| self.scopes[scope].parent).any(|scope| {
+                scope == declared
+                    || matches!((self.scopes[scope].element, self.scopes[declared].element),
+                        (Some(class), Some(owner)) if self.derives_from(class, owner))
+            })
+        };
+        let mut bindings = captured.to_vec();
+        for (id, arg) in enclosing {
+            let needed = match arg {
+                ClassArgument::Type(_) => type_in_scope(*id),
+                ClassArgument::Constant(_) => true,
+                ClassArgument::Value { .. } => false,
+            };
+            if needed && !bindings.iter().any(|(bound, _)| bound == id) {
+                bindings.push((*id, arg.clone()));
+            }
+        }
+        bindings
+    }
+
     /// `reference` with each type parameter `enclosing` gives a type to
     /// replaced by that type, and each typedef by what it names.
     fn substituted(
@@ -11385,20 +11429,11 @@ impl Builder {
 
         let named = match reference.name {
             TypeName::Symbol(named) => named,
-            TypeName::Inline { .. } => {
-                // Keep any values used by packed bounds after this type is
-                // passed to a different class or read through an alias.
-                let mut ty = reference.clone();
-                ty.arguments.extend(
-                    enclosing
-                        .iter()
-                        .filter(|(id, arg)| {
-                            matches!(arg, ClassArgument::Constant(_))
-                                && !reference.arguments.iter().any(|(bound, _)| bound == id)
-                        })
-                        .cloned(),
-                );
-                return ty;
+            TypeName::Inline { members, .. } => {
+                return TypeRef {
+                    name: reference.name.clone(),
+                    arguments: self.inline_bindings(members, &reference.arguments, enclosing),
+                };
             }
             TypeName::Unknown | TypeName::Resolved(_) => return reference.clone(),
         };
