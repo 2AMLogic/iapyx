@@ -12021,12 +12021,98 @@ fn a_defparam_does_not_reach_a_parameter_of_a_block() {
     );
 }
 
+#[test]
+fn block_parameters_cannot_be_written_through_assignment_targets() {
+    for kind in ["parameter", "localparam"] {
+        for statement in [
+            "N = 2;",
+            "N[0] <= 1;",
+            "{r[0], N[1:0]} = 3;",
+            "force N = 3;",
+            "N += 1;",
+            "N++;",
+        ] {
+            let program = format!(
+                "module top;\n  initial begin : blk\n    {kind} [3:0] N = 1;\n    reg [3:0] r;\n    {statement}\n  end\nendmodule\n"
+            );
+            let found = systemverilog(&program);
+            let column = statement.find('N').unwrap() + 5;
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.sv:5:{column}: `N` is a {kind} and cannot be written"
+                )],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert!(found.has_errors());
+        }
+        let program = format!(
+            "module top;\n  initial begin : blk\n    {kind} N = 1;\n    reg [3:0] r;\n    r[N] = N;\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+    }
+}
+
+#[test]
+fn block_parameter_names_reserve_paths_for_nested_scopes() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : outer\n",
+        "    localparam shadow = 7;\n",
+        "    parameter unnamedblk1 = 8;\n",
+        "    begin\n",
+        "      int x;\n",
+        "      begin : shadow\n",
+        "        $display(\"%m\");\n",
+        "      end\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let Some(Found::Scope(outer)) = design.find("top.outer") else {
+        panic!("missing outer block");
+    };
+    for name in ["shadow", "unnamedblk1"] {
+        let parameter = design.lookup(outer, name).expect("block parameter");
+        let path = design.object_path(parameter);
+        assert_eq!(path, format!("top.outer.{name}"));
+        assert_eq!(design.find(&path), Some(Found::Object(parameter)));
+    }
+
+    let (index, _) = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .find(|(_, scope)| scope.name == "shadow")
+        .expect("nested shadow block");
+    let scope = iapyx::design::ScopeId::from(index as u32);
+    let path = design.scope_path(scope);
+    assert_eq!(path, "top.outer.unnamedblk2.shadow");
+    assert_eq!(design.find(&path), Some(Found::Scope(scope)));
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        [path]
+    );
+}
+
 /// A parameter of a block reads its names where it is written, as a
 /// declaration range does (IEEE 1800 §6.5): a variable the block declares
 /// after it does not hide a parameter of the module with the same name, as
 /// Icarus Verilog 13.0 reads it and Verilator 5.054 does not, and a
-/// parameter the block declares after it is no name yet, which both
-/// references refuse.
+/// parameter the block declares after it is no name yet in iapyx and
+/// Icarus Verilog 13.0. Verilator 5.054 resolves the later parameter,
+/// as pinned by the forward-reference differential test.
 #[test]
 fn a_parameter_of_a_block_reads_the_names_declared_before_it() {
     let found = plain(concat!(
@@ -12045,6 +12131,26 @@ fn a_parameter_of_a_block_reads_the_names_declared_before_it() {
         found.design.object(object(&found, "top.blk.W")).kind,
         ObjKind::Var
     ));
+
+    let later_parameter = plain(concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam C = W + 1;\n",
+        "    localparam W = 7;\n",
+        "    $display(\"%m C=%0d\", C);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        later_parameter.diagnostics.is_empty(),
+        "{}",
+        later_parameter.render()
+    );
+    assert_eq!(
+        value_of(&later_parameter, "top.blk.C"),
+        Some(Const::int(5, 32, true))
+    );
 
     let later = plain(concat!(
         "module top;\n",

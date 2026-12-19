@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt};
-use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, VAR_DECL};
+use iapyx_syntax::SyntaxKind::{
+    BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, VAR_DECL,
+};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
@@ -243,7 +245,10 @@ fn declared_names(block: &SyntaxNode) -> HashSet<String> {
     block
         .child_nodes(BLOCK_ITEM)
         .filter_map(|item| item.children().next())
-        .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+        .flat_map(|decl| {
+            decl.child_nodes(DECL_ITEM)
+                .chain(decl.child_nodes(PARAM_ASSIGN))
+        })
         .filter_map(|item| item.child_text(NAME).map(simple_name))
         .collect()
 }

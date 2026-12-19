@@ -228,7 +228,7 @@ impl Elaborator<'_> {
                     .map(|target| {
                         let expr = self.lvalue(ctx, &target, true);
                         if index == 0 {
-                            self.check_specparam_target(expr);
+                            self.check_writable_target(expr);
                         }
                         expr
                     });
@@ -368,7 +368,7 @@ impl Elaborator<'_> {
                 None => None,
             };
             if let Some(expr) = expr {
-                if driven && self.check_specparam_target(expr) && !self.is_lvalue(expr) {
+                if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
                     let name = ports[index].name.clone();
                     let text = self.design().expr_text(expr);
                     let at = self.design().expr(expr).loc;
@@ -393,7 +393,7 @@ impl Elaborator<'_> {
                         loc,
                     });
                     if port.direction.is_some_and(Direction::is_driven) {
-                        self.check_specparam_target(expr);
+                        self.check_writable_target(expr);
                     }
                     found[index] = Some(expr);
                     located[index] = Some(loc);
@@ -591,7 +591,7 @@ impl Elaborator<'_> {
                 | GateKind::Rtranif1 => index < 2,
                 _ => output,
             };
-            let writable = !driven || self.check_specparam_target(expr);
+            let writable = !driven || self.check_writable_target(expr);
             if output && writable && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(

@@ -4036,6 +4036,17 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
             ),
         ),
         (
+            "a write to a parameter of a block",
+            concat!(
+                "module top;\n",
+                "  initial begin : blk\n",
+                "    localparam N = 1;\n",
+                "    N = 2;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+        ),
+        (
             "a parameter of a block declared twice in it",
             concat!(
                 "module top;\n",
@@ -4372,6 +4383,72 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                  1364-2005, which `elaboration-coverage.md` records it reads: {}",
                 String::from_utf8_lossy(&linted.stderr)
             );
+        }
+    }
+}
+
+/// Icarus Verilog 13.0 and iapyx read block parameter initializers at
+/// their source position. Verilator 5.054 instead binds to the later
+/// block parameter, even when a module parameter is already visible.
+#[test]
+fn forward_references_to_block_parameters_have_recorded_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-parameter-forward");
+    let forward = concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam A = B;\n",
+        "    localparam B = 1;\n",
+        "    $display(\"%m A=%0d B=%0d\", A, B);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let shadow = concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam C = W + 1;\n",
+        "    localparam W = 7;\n",
+        "    $display(\"%m C=%0d\", C);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let error = ours(forward, Language::SystemVerilog, false).unwrap_err();
+    assert!(
+        error.contains("`B` does not name a constant in this scope"),
+        "{error}"
+    );
+    assert_eq!(
+        ours(shadow, Language::SystemVerilog, false).unwrap(),
+        ["top.blk C=5"]
+    );
+    let forward_source = work.path().join("forward.sv");
+    let shadow_source = work.path().join("shadow.sv");
+    fs::write(&forward_source, forward).expect("the source");
+    fs::write(&shadow_source, shadow).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&forward_source, work.path(), 0).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("Unable to bind parameter `B'"),
+                "{simulator} {version}: {error}"
+            );
+            let printed = run_iverilog(&shadow_source, work.path(), 1)
+                .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), ["top.blk C=5"], "{simulator} {version}");
+        } else {
+            for (index, (source, expected)) in [
+                (&forward_source, "top.blk A=1 B=1"),
+                (&shadow_source, "top.blk C=8"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let printed = run_verilator(source, work.path(), index)
+                    .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+            }
         }
     }
 }
