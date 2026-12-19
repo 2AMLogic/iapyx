@@ -473,7 +473,11 @@ pub(crate) fn array_query(
                     ArrayQuery::Value(size as i128)
                 }),
                 "left" | "low" => ArrayQuery::Value(0),
-                "right" | "high" => ArrayQuery::Value(size.unwrap_or(0) as i128 - 1),
+                // An unavailable length leaves the upper bound unknown; only
+                // a known length, empty included, gives `size - 1`.
+                "right" | "high" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128 - 1)
+                }),
                 // IEEE 1800-2017 §20.7 specifies -1 at every length.
                 _ => ArrayQuery::Value(-1),
             };
@@ -893,6 +897,30 @@ impl Evaluator<'_> {
             },
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        // A dynamically sized dimension of a type identifier or `type`
+        // reference, and a nested one of an array variable, cannot be
+        // queried directly (IEEE 1800-2017 §20.7, §20.7.1). This holds
+        // whether or not the answer needs the length.
+        if !matches!(name, "dimensions" | "unpacked_dimensions") {
+            let selected = number.map_or(0, |number| number - 1);
+            if matches!(dimensions.get(selected), Some(Dimension::Dynamic(_)))
+                && (!expression || selected > 0)
+            {
+                let message = if name == "size" {
+                    format!(
+                        "the size of a dimension of `{}` is not constant",
+                        evaluated.ty
+                    )
+                } else {
+                    format!(
+                        "`${name}` of a dynamically sized dimension of `{}` is not \
+                         constant and cannot be queried directly",
+                        evaluated.ty
+                    )
+                };
+                return self.error(arg.syntax().text_range(), message);
+            }
+        }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
         let runtime_length = expression
@@ -910,6 +938,17 @@ impl Evaluator<'_> {
             // A legal runtime size query has type int even without a value.
             ArrayQuery::NotConstant if !want && runtime_length => {
                 Evaluated::new(DataType::int(), None)
+            }
+            // Legal at run time: an optional constant fold may fall back.
+            ArrayQuery::NotConstant if runtime_length => {
+                self.diags.runtime_value_error(
+                    arg.syntax().text_range(),
+                    format!(
+                        "the size of a dimension of `{}` is not constant",
+                        evaluated.ty
+                    ),
+                );
+                Self::poison()
             }
             ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),

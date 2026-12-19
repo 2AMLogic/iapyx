@@ -9875,7 +9875,6 @@ fn array_query_functions_read_the_dimensions() {
         ("$right(st)", 2),
         ("$dimensions(rec)", 1),
         ("$left(q)", 0),
-        ("$right(q)", -1),
         ("$increment(d)", -1),
         ("$size(8'hFF)", 8),
         ("$size(8'hFF, 1)", 8),
@@ -9895,7 +9894,7 @@ fn array_query_functions_read_the_dimensions() {
     }
     // A dimension without bounds has no size where a constant is needed, an
     // error at the argument, and the type alone where none is, as `size` has.
-    for expression in ["$size(q)", "$size(d)"] {
+    for expression in ["$size(q)", "$size(d)", "$right(q)", "$high(d)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
@@ -17279,7 +17278,7 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
         );
         assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
     }
-    for text in ["$size(v)", "$size(w, 1)"] {
+    for text in ["$size(v)", "$size(w, 1)", "$high(v)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
@@ -17300,7 +17299,7 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
     }
     // A variable of the module has a left bound, a right bound and an order
     // to read without a value, as a type has, and nothing else is reported.
-    for (text, expected) in [("$left(w)", 0), ("$high(v)", -1), ("$increment(w)", -1)] {
+    for (text, expected) in [("$left(w)", 0), ("$increment(w)", -1)] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
@@ -17403,6 +17402,83 @@ fn array_queries_type_check_runtime_size_arguments() {
         let (message, at) = one_diagnostic(&format!("{declarations} int n = {text};"));
         assert!(message.contains("not constant"), "{text}: {message}");
         assert_eq!(at, argument, "{text}");
+    }
+}
+
+/// A known empty array still reads -1 for `$right` and `$high`; an unknown
+/// length leaves the bound unknown (§20.7).
+#[test]
+fn array_query_upper_bound_stays_unknown_without_a_length() {
+    let scope = scope_of_sv("int q[$]; int d[]; localparam int E[] = '{};");
+    assert_eq!(
+        eval_sv(&scope, "$right(E)").to_i128(),
+        Some(-1),
+        "a known empty array"
+    );
+    for text in ["$right(q)", "$high(d)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}");
+    }
+    // An unknown count makes the replication a string, never a vector.
+    let scope = scope_of_sv("int d[]; string s = {($high(d) + 2){\"x\"}};");
+    assert_eq!(typed_sv(&scope, "s"), DataType::String);
+}
+
+/// A legal runtime query stands where a constant is only optional.
+#[test]
+fn array_queries_fall_back_where_a_constant_is_optional() {
+    let scope = scope_of_sv(
+        "int q[$]; string s = {$size(q){\"x\"}}; \
+         typedef struct packed { logic [3:0] x; } S; typedef S [5:2] T; \
+         localparam T p = 16'h1234;",
+    );
+    assert_eq!(typed_sv(&scope, "s"), DataType::String);
+    let mut diagnostics = Diagnostics::new();
+    let ty = typed_sv_diags(&scope, "p[$size(q) +: 2]", &mut diagnostics);
+    assert_ne!(ty, DataType::Error, "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let (message, _) = one_diagnostic("int q[$]; localparam int N = $size(q);");
+    assert!(message.contains("not constant"), "{message}");
+}
+
+/// Every dimension function rejects a dynamically sized type identifier, a
+/// `type` reference to one, and a nested variable-sized dimension, whether
+/// or not the answer needs the length (§20.7–20.7.1).
+#[test]
+fn array_queries_reject_invalid_dynamic_arguments_for_every_function() {
+    let scope = scope_of_sv("int a[3][]; typedef int dyn_t[]; int q[$];");
+    for function in ["size", "left", "right", "high", "low", "increment"] {
+        for arguments in ["dyn_t", "type(q)", "a, 2"] {
+            let text = format!("${function}({arguments})");
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, &text, &mut diagnostics),
+                DataType::Error,
+                "{text}"
+            );
+            assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        }
+        for arguments in ["a[0]", "a, 3", "q"] {
+            let text = format!("${function}({arguments})");
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, &text, &mut diagnostics),
+                DataType::int(),
+                "{text}"
+            );
+            assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        }
     }
 }
 

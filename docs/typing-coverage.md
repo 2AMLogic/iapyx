@@ -1974,10 +1974,13 @@ that write the array and after a `new`, as for `size`. Only `$size`,
 `$right` and `$high` of the outermost dynamic dimension need to read
 the argument's value. Dimension counts, fixed dimensions and the remaining
 queries are answered by the type. Where the length is unavailable,
-`$right` and `$high` read -1 as before. For a dynamic array or queue
-expression, `$size` of the outermost dimension is typed `int` without a
-value, as `size` is, and reports an error when a constant size is required
-but unavailable. `$size` of a dynamically sized type identifier, a
+`$right` and `$high` keep the bound unknown, and a known empty array still
+reads -1. For a dynamic array or queue
+expression, `$size`, `$right` and `$high` of the outermost dimension are typed
+`int` without a value, as `size` is, and report an error when a constant is
+required but unavailable; where the constant is only optional, as in a
+replication count or an indexed part-select base, the typing falls back to
+the runtime reading, as `q.size()` does. Every dimension function of a dynamically sized type identifier, a
 `type` reference to such a type, or a nested dynamically sized dimension
 reports an error even during type checking (§20.7–20.7.1).
 `Evaluator::array_query` and `Evaluator::held_size` in
@@ -2022,7 +2025,7 @@ before. Neither reference reads a constant of either type:
 | `$increment` of a dynamic array and of a queue that hold none, one, and two or more elements | `-1` and `0`; `0` and `0`; the number of elements less one, and `0` | `-1` for each | `-1` for each (§20.7); covered by the rule tests and compared with Verilator in `array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime` |
 | `$size(m, 2)` for `int m[][]` whose rows hold one, two and three elements | not measured | `3`, the size of the last row | an error at `m` even during type checking (§20.7.1): the requested dimension is nested and dynamically sized |
 | `localparam int N = $size(D);` for `localparam int D[] = '{1, 2, 3}` | `sorry: unpacked array parameters are not supported yet` | `Expecting expression to be constant, but can't convert a CONSDYNARRAY to constant` | 3 |
-| `int n = $size(q); int m = $right(d); int k = $increment(q);` for a queue and a dynamic array of the module, read at run time | reads `0`, `-1` and `0` | accepts them, and reads `0`, `-1` and `-1` | typed `int` without a value, as `q.size()` is; `$left`, `$right`, `$high`, `$low` and `$increment` read `0`, `-1`, `-1`, `0` and `-1` without a value |
+| `int n = $size(q); int m = $right(d); int k = $increment(q);` for a queue and a dynamic array of the module, read at run time | reads `0`, `-1` and `0` | accepts them, and reads `0`, `-1` and `-1` | typed `int` without a value, as `q.size()` is; `$right` and `$high` also have no value; `$left`, `$low` and `$increment` read `0`, `0` and `-1` without a value |
 | `$bits(d)` of a dynamic array | not measured | `Unsupported: $bits for dynamic array`, then an internal fault | an error at `d` |
 
 `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
