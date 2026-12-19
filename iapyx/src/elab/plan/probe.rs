@@ -251,6 +251,12 @@ impl Probe<'_> {
                 super::super::block_value_error(&name),
             )));
         };
+        // A parameter of a block is a constant: the evaluator reads its
+        // value and type, so a select of it has the width of the select
+        // (IEEE 1800 §20.6.2).
+        if decl.kind() == PARAM_DECL {
+            return None;
+        }
         let alone =
             node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
         if !alone {

@@ -11923,13 +11923,77 @@ fn a_parameter_of_a_block_declared_twice_is_reported() {
     assert_eq!(names(&found, "top"), Vec::<String>::new());
 }
 
+/// A constant function called by a parameter of a block reads its argument
+/// in the block: a parameter the block declares hides a parameter of the
+/// module with the name (IEEE 1364-2005 §9.8.1), as both pinned references
+/// read it, `N=6`.
+#[test]
+fn a_constant_function_argument_reads_the_parameter_of_the_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam W = 1;\n",
+        "  function automatic integer twice(input integer x); twice = x * 2; endfunction\n",
+        "  initial begin : blk\n",
+        "    localparam W = 3;\n",
+        "    localparam N = twice(W);\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.blk.N"), Some(Const::int(6, 32, true)));
+}
+
+/// `$bits` of a select of a parameter of a block is the width of the select
+/// (IEEE 1800 §20.6.2), in a parameter of the block and in a probe: both
+/// pinned references print 4.
+#[test]
+fn a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam [7:0] P = 8'h3c;\n",
+        "    localparam B = $bits(P[3:0]);\n",
+        "    $display(\"%m B=%0d Q=%0d\", B, $bits(P[3:0]));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.blk.B"), Some(Const::int(4, 32, true)));
+    assert_eq!(
+        probes(program, Language::SystemVerilog),
+        ["top.blk B=4 Q=4"]
+    );
+}
+
+/// A data type a range reads and this stage does not is reported as a
+/// constant expression it cannot read, and the report ends there.
+#[test]
+fn an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    reg [$bits(chandle) - 1:0] r;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].starts_with("top.sv:3:16: a type parameter whose data type is a struct"),
+        "{}",
+        found.render()
+    );
+}
+
 /// A `defparam` does not reach a parameter a block declares: the names a
 /// block declares are local to it (IEEE 1364-2005 §9.8.1), and a defparam
 /// names a parameter of a module instance (IEEE 1364-2005 §12.2.1). The
 /// defparam is reported as naming no instance, and the parameter keeps the
-/// value of its declaration. Verilator 5.054 refuses it too; Icarus Verilog
-/// 13.0 accepts the program with a warning, which
-/// `docs/elaboration-coverage.md` records.
+/// value of its declaration. Icarus Verilog 13.0 applies it and Verilator
+/// 5.054 stops on an internal error, which `docs/elaboration-coverage.md`
+/// records.
 #[test]
 fn a_defparam_does_not_reach_a_parameter_of_a_block() {
     let found = systemverilog(concat!(
@@ -11941,13 +12005,13 @@ fn a_defparam_does_not_reach_a_parameter_of_a_block() {
         "  end\n",
         "endmodule\n",
         "module upper;\n",
-        "  defparam top.blk.N = 9;\n",
         "  top t();\n",
+        "  defparam t.blk.N = 9;\n",
         "endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
-        ["top.sv:9:12: no instance named `top.blk.N` in the scope `upper`"],
+        ["top.sv:10:12: no instance named `t.blk.N` in the scope `upper`"],
         "{}",
         found.render()
     );

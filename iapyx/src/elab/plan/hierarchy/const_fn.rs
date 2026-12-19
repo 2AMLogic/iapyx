@@ -53,6 +53,12 @@ pub(in crate::elab) enum Declaration {
     },
     /// A visible variable whose type was already lowered in the caller.
     LoweredVariable(DataType),
+    /// A parameter of a block at the call site, already read in the caller:
+    /// it hides a parameter of an enclosing scope of the same name.
+    LoweredConstant {
+        ty: DataType,
+        value: Value,
+    },
     /// A named event or a genvar outside its loop iteration.
     Nonconstant,
     Other,
@@ -502,9 +508,12 @@ impl Resolver for ScopeView<'_, '_> {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.scopes.declaration(self.id, &simple_name(name)) {
-            Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
-                ConstantName::ConstantOrType
-            }
+            Some((
+                _,
+                Declaration::Parameter(_)
+                | Declaration::Index(_)
+                | Declaration::LoweredConstant { .. },
+            )) => ConstantName::ConstantOrType,
             Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
                 ConstantName::ConstantOrType
             }
@@ -539,6 +548,10 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::LoweredVariable(ty) => Some(Binding::variable(ty)),
+            Declaration::LoweredConstant { ty, value } => match value {
+                Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
+                value => Some(Binding::constant(ty, typed_value(&value)?)),
+            },
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
                 name,

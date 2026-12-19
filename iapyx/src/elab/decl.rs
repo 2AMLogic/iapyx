@@ -1116,6 +1116,11 @@ impl RangeConstants<'_, '_> {
         };
         let design = self.elaborator.design();
         let object = design.object(id);
+        // A parameter of a block is a constant the plan reads with its value
+        // and type, so a select of it has the width of the select.
+        if matches!(object.kind, ObjKind::Param { .. }) {
+            return None;
+        }
         // A select or a concatenation of the name is an expression of its own
         // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
         let alone = node.kind() == PATH_EXPR
@@ -1146,6 +1151,15 @@ impl RangeConstants<'_, '_> {
             LexicalDeclaration::Object(id) => {
                 let design = self.elaborator.design();
                 let object = design.object(id);
+                if matches!(object.kind, ObjKind::Param { .. }) {
+                    // A parameter of a block hides the module's of the same
+                    // name, so an argument reads the value the block gave it.
+                    let constant = constant_of(design, id)?;
+                    return Some(super::plan::Declaration::LoweredConstant {
+                        ty: super::plan::data_type(design.r#type(object.ty)),
+                        value: constant.value,
+                    });
+                }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
                     super::plan::Declaration::LoweredVariable(super::plan::data_type(
                         design.r#type(object.ty),
@@ -1307,7 +1321,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 .unsupported(Section::Parameters, self.elaborator.loc(node), what);
             return;
         }
-        eval::Constants::unsupported_type(self, node, what);
+        self.unsupported(node, what);
     }
 
     fn undefined_escape(
