@@ -796,6 +796,13 @@ impl Evaluator<'_> {
         }
         Some(match method_of(&receiver.ty, text) {
             Some(found) => self.method_call(receiver, found, &method, Some(call), want),
+            None if writes_array(&receiver.ty, text) => self.unsupported(
+                method.text_range(),
+                format!(
+                    "the `{text}` method of a dynamic array or of a queue, \
+                     which writes it, in a constant function"
+                ),
+            ),
             None => self.error(
                 method.text_range(),
                 format!(
@@ -824,6 +831,31 @@ impl Evaluator<'_> {
         };
         self.method_call(Evaluated::new(ty.clone(), value), found, name, None, want)
     }
+}
+
+/// Whether `name` is a built-in method that writes a dynamic array or a
+/// queue (IEEE 1800-2017 §7.5.4, §7.10.2, §7.12): valid, but not yet read.
+fn writes_array(ty: &DataType, name: &str) -> bool {
+    matches!(
+        ty,
+        DataType::Array(array)
+            if matches!(
+                array.dims.first(),
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
+            )
+    ) && matches!(
+        name,
+        "delete"
+            | "insert"
+            | "push_front"
+            | "push_back"
+            | "pop_front"
+            | "pop_back"
+            | "reverse"
+            | "sort"
+            | "rsort"
+            | "shuffle"
+    )
 }
 
 /// The final dot name of a path, if it can name a method.

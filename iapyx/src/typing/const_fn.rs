@@ -1095,6 +1095,7 @@ impl Frame {
         let names = loop_variable_slots(statement.syntax());
         let named = names.iter().filter(|name| name.is_some()).count();
         let mut slots = Vec::new();
+        let mut holds_none = false;
         for (index, name) in names.into_iter().enumerate() {
             // An empty slot iterates nothing, so it reads no value either.
             let Some(variable) = name else {
@@ -1131,8 +1132,12 @@ impl Frame {
                         );
                         return Err(());
                     };
+                    // An empty one runs no pass, but its header is still
+                    // checked whole.
                     if elements.is_empty() {
-                        return Ok(Flow::Next);
+                        holds_none = true;
+                        slots.push(Slot::Skipped);
+                        continue;
                     }
                     slots.push(Slot::Variable(
                         variable,
@@ -1159,7 +1164,7 @@ impl Frame {
                 }
             }
         }
-        if !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
+        if holds_none || !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
             return Ok(Flow::Next);
         }
         let loops = Loops {
@@ -1782,9 +1787,22 @@ impl Frame {
                         ty.array().and_then(|array| array.dims.first()),
                         Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
                     );
+                    // The index just past the last element of a queue names
+                    // the place of a new one, for the last select of a write
+                    // (IEEE 1800-2017 §7.10.2); an index past it, and any
+                    // other index past a dynamic array, names none.
+                    let appends = matches!(
+                        ty.array().and_then(|array| array.dims.first()),
+                        Some(ArrayDimension::Queue { bound })
+                            if step == steps.last().expect("a step")
+                                && bound.is_none_or(|bound| {
+                                    reached_len(&reached).is_some_and(|len| (len as i128) <= bound)
+                                })
+                    );
                     let position = match (position, reached) {
                         (Some(position), Some(Value::Array(elements))) if unfixed => {
-                            (position < elements.len()).then_some(position)
+                            (position < elements.len() || (appends && position == elements.len()))
+                                .then_some(position)
                         }
                         (position, _) => position,
                     };
@@ -1955,6 +1973,24 @@ impl Frame {
                 // An index that names no element gives nothing a value.
                 (Part::Element(None), _) => return Ok(Flow::Next),
                 (Part::Element(Some(position)), Value::Array(elements)) => {
+                    // The place just past the last element of a queue takes
+                    // a new one.
+                    if *position == elements.len() {
+                        if !path.bits.is_empty() {
+                            return Err(());
+                        }
+                        elements.push(value.clone());
+                        if let Some(size) = size {
+                            let mut grown = size.bits.saturating_add(value.stored_bits());
+                            grown = grown.max(size.bits);
+                            if let Err(message) = checked_total(grown, "the constant") {
+                                elements.pop();
+                                return fail(evaluator, range, message);
+                            }
+                            size.bits = grown;
+                        }
+                        return Ok(Flow::Next);
+                    }
                     elements.get_mut(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => {
@@ -1986,6 +2022,14 @@ impl Frame {
     }
 }
 
+/// The number of elements of an array value.
+fn reached_len(value: &Option<&Value>) -> Option<usize> {
+    match value {
+        Some(Value::Array(elements)) => Some(elements.len()),
+        _ => None,
+    }
+}
+
 /// The declared width of an aggregate plus the string payload it holds.
 struct AggregateSize {
     bits: u128,
@@ -1998,7 +2042,12 @@ impl AggregateSize {
         let declared = ty.value_bits();
         let included_bytes = usize::from(declared.is_some());
         Self {
-            bits: declared.unwrap_or(0) + value.additional_string_bits(included_bytes),
+            // A variable-size aggregate has no declared width: count what it
+            // stores.
+            bits: match declared {
+                Some(declared) => declared + value.additional_string_bits(included_bytes),
+                None => value.stored_bits(),
+            },
             included_bytes,
         }
     }

@@ -14622,8 +14622,8 @@ const COLLECTIONS: &str = r#"localparam int A[] = '{5, 6, 7};
 /// one and one that is not known read the default value of the element
 /// type. `size` gives the number of elements (§7.5.3, §7.10.2); it is no
 /// method of a fixed-size array, which Verilator 5.054 rejects too. An
-/// empty pattern gives no element, and a bounded queue takes no more
-/// values than its bound (§7.10.3).
+/// empty pattern gives no element, and a bounded queue holds elements up to
+/// its bound as an index, keeping the first of any more (§7.10.3).
 #[test]
 fn dynamic_arrays_and_queues_have_values() {
     let scope = scope_of_sv(&format!(
@@ -14686,25 +14686,12 @@ fn dynamic_arrays_and_queues_have_values() {
     assert_eq!(typed_sv(&scope, "w.size()"), DataType::int());
     assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
 
-    // A keyed pattern, and values past the bound of a bounded queue, are
-    // reported where they are written.
-    for (declarations, construct, message) in [
-        (
-            "localparam int A[] = '{0: 1, default: 0};",
-            "'{0: 1, default: 0}",
-            "a keyed assignment pattern for a dynamic array or a queue",
-        ),
-        (
-            "localparam int A[$:1] = '{1, 2};",
-            "'{1, 2}",
-            "the assignment pattern has 2 values, and `int $ [$:1]` holds at most 1",
-        ),
-        (
-            "localparam int A[$:1] = '{2{1}};",
-            "'{2{1}}",
-            "the assignment pattern has 2 values, and `int $ [$:1]` holds at most 1",
-        ),
-    ] {
+    // A keyed pattern is reported where it is written.
+    for (declarations, construct, message) in [(
+        "localparam int A[] = '{0: 1, default: 0};",
+        "'{0: 1, default: 0}",
+        "a keyed assignment pattern for a dynamic array or a queue",
+    )] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
@@ -14880,5 +14867,97 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
         ("bounded()", 7),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A queue bounded `[$:1]` holds two elements, the bound being its last
+/// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
+/// write at the index just past a queue's last element appends, and one past
+/// a dynamic array's is dropped (§7.10.2, §7.5.1). A `foreach` over an empty
+/// array still checks its header, a method that writes a queue is
+/// unsupported in an expression as it is in a statement, and an aggregate of
+/// a dynamic size counts what it stores against the width limit.
+#[test]
+fn queues_append_and_keep_their_bound_in_constant_functions() {
+    let scope = scope_of_sv(
+        "function automatic int full(); int q[$:1] = '{7, 8}; return 100 * q.size() + q[1]; endfunction \
+         function automatic int cut(); int u[$] = '{7, 8, 9}; int q[$:1]; q = u; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int appended(); int q[$] = '{7}; q[q.size()] = 8; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int bounded_append(); int q[$:1] = '{7, 8}; q[q.size()] = 9; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int dynamic_append(); int d[] = '{7}; d[d.size()] = 8; \
+           return 100 * d.size() + d[1]; endfunction",
+    );
+    for (text, expected) in [
+        ("full()", 208),
+        ("cut()", 208),
+        ("appended()", 208),
+        ("bounded_append()", 208),
+        ("dynamic_append()", 100),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressions() {
+    for (body, needle, unsupported) in [
+        (
+            "int d[]; foreach (d[i, j, k]) return 1; return 0;",
+            "loop variables",
+            false,
+        ),
+        ("int q[$]; return q.pop_front();", "pop_front", true),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {body} endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let reported = if unsupported {
+            diagnostics.unsupported_constructs().len() == 1 && diagnostics.errors().is_empty()
+        } else {
+            diagnostics.errors().len() == 1
+        };
+        assert!(reported, "{body}: {:?}", diagnostics.messages());
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(needle)),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+    }
+}
+
+/// An aggregate of a dynamic size counts the bits it stores against the
+/// constant width limit, and one whose fixed outer dimensions alone would
+/// allocate past it is not allocated.
+#[test]
+fn variable_size_aggregates_count_against_the_width_limit() {
+    for (declarations, name) in [
+        (
+            "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
+             function automatic int g(); int e[2000000][]; return e.size(); endfunction \
+             localparam int R = f(); localparam int S = g();",
+            "S",
+        ),
+    ] {
+        let source = format!("module m; {declarations} endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
     }
 }

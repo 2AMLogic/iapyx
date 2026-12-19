@@ -1298,25 +1298,13 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let (placed, values) = match self.placed_values(node, target, items, count) {
+        let (placed, _) = match self.placed_values(node, target, items, count) {
             Ok(placed) => placed,
             Err(reported) => return reported,
         };
-        // A bounded queue holds no more elements than its bound (IEEE
-        // 1800-2017 §7.10.3).
-        if let DataType::Array(array) = target {
-            if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
-                if i128::try_from(values).is_ok_and(|values| values > *bound) {
-                    return self.error(
-                        node.text_range(),
-                        format!(
-                            "the assignment pattern has {values} values, and `{target}` holds at most {bound}"
-                        ),
-                    );
-                }
-            }
-        }
         let declared_bits = target.value_bits();
+        // A variable-size aggregate has no declared width: what it stores is
+        // counted instead.
         let mut bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
             return self.error(node.text_range(), message);
@@ -1337,11 +1325,22 @@ impl Evaluator<'_> {
                 return value;
             }
             if let Some(value) = value.value {
-                bits += value.additional_string_bits(included_bytes);
+                bits = bits.saturating_add(if declared_bits.is_some() {
+                    value.additional_string_bits(included_bytes)
+                } else {
+                    value.stored_bits()
+                });
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
                 values.push(value);
+            }
+        }
+        // A bounded queue given more values keeps the first `bound + 1` of
+        // them (IEEE 1800-2017 §7.10.3).
+        if let DataType::Array(array) = target {
+            if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
+                values.truncate(usize::try_from(*bound).map_or(0, |b| b.saturating_add(1)));
             }
         }
         let values = want.then_some(values);

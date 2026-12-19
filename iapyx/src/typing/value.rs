@@ -139,6 +139,20 @@ impl Value {
         }
     }
 
+    /// The bits the value stores: its integral width, 64 for a real, and a
+    /// byte for each of a string, at least one, with the parts of an
+    /// aggregate added up.
+    pub(crate) fn stored_bits(&self) -> u128 {
+        match self {
+            Value::Int(bits, _) => u128::from(bits.width()),
+            Value::Real(_) => 64,
+            Value::Str(bytes) => bytes.len().max(1) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => {
+                parts.iter().map(Value::stored_bits).sum()
+            }
+        }
+    }
+
     /// Whether the value is not known: an integral value with an `x` or a
     /// `z`, a real that is NaN, or an aggregate with a part that is not
     /// known.
@@ -249,9 +263,18 @@ impl Value {
             DataType::Array(array) => match self {
                 Value::Array(elements) if self.fits(target) => {
                     let element = array.element_type();
+                    // A bounded queue keeps no element past its bound, an
+                    // index (IEEE 1800-2017 §7.10.3).
+                    let kept = match array.dims.first() {
+                        Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                            usize::try_from(*bound).map_or(0, |bound| bound.saturating_add(1))
+                        }
+                        _ => usize::MAX,
+                    };
                     Value::Array(
                         elements
                             .iter()
+                            .take(kept)
                             .map(|value| value.convert_to(&element))
                             .collect(),
                     )
@@ -324,17 +347,10 @@ impl Value {
                             }
                         }
                         // A dynamic array or a queue holds any number of
-                        // elements (IEEE 1800-2017 §7.5, §7.10); a queue
-                        // no more than its bound.
-                        Some(ArrayDimension::Dynamic) => {}
-                        Some(ArrayDimension::Queue { bound }) => {
-                            if bound.is_some_and(|bound| {
-                                u128::try_from(bound)
-                                    .is_ok_and(|bound| count.is_some_and(|count| count > bound))
-                            }) {
-                                return false;
-                            }
-                        }
+                        // elements (IEEE 1800-2017 §7.5, §7.10). A bounded
+                        // queue given more keeps the first `bound + 1` of
+                        // them (§7.10.3), as `convert_to` does.
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {}
                         _ => return false,
                     }
                     let element = array.element_type();
@@ -380,6 +396,7 @@ impl Value {
                 if ty
                     .value_bits()
                     .is_some_and(|bits| bits > u128::from(MAX_WIDTH))
+                    || allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH))
                 {
                     return None;
                 }
@@ -417,6 +434,29 @@ impl Value {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
             Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => false,
         }
+    }
+}
+
+/// The values allocated for the default of `ty`, each at least one bit: a
+/// fixed dimension holds one for each element, and a dynamic array or a
+/// queue, which starts empty, none. `None` past what fits in a count.
+fn allocated_parts(ty: &DataType) -> Option<u128> {
+    match ty {
+        DataType::Array(array) => match array.dims.first()? {
+            ArrayDimension::Fixed(range) => range
+                .checked_len()?
+                .checked_mul(allocated_parts(&array.element_type())?.max(1)),
+            _ => Some(1),
+        },
+        DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            members,
+            ..
+        }) => members.iter().try_fold(1u128, |total, member| {
+            total.checked_add(allocated_parts(&member.ty)?)
+        }),
+        _ => Some(1),
     }
 }
 
@@ -966,12 +1006,13 @@ mod tests {
         );
         assert_eq!(Value::initial(&dynamic(vec![ArrayDimension::Any])), None);
         // Any number of elements takes a dynamic array or a queue, a
-        // bounded queue no more than its bound, and a fixed array its own.
+        // bounded queue too (it keeps the first `bound + 1`), and a fixed
+        // array its own.
         let elements = |count: usize| Value::Array(vec![Value::int(0, 32, Sign::Signed); count]);
         assert!(elements(3).fits(&dynamic(vec![ArrayDimension::Dynamic])));
         assert!(elements(0).fits(&dynamic(vec![ArrayDimension::Queue { bound: None }])));
         assert!(elements(2).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(2) }])));
-        assert!(!elements(3).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(2) }])));
+        assert!(elements(3).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(1) }])));
         assert!(!elements(3).fits(&dynamic(vec![ArrayDimension::Any])));
         // An aggregate wider than the widest vector is not allocated.
         assert_eq!(

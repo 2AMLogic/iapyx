@@ -4501,9 +4501,39 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         d = '{};
                         foreach (d[i]) n++;
                         return n * 10 + d.size() + d[0];
+                      endfunction
+                      function automatic int appended();
+                        int q[$] = '{7};
+                        q[q.size()] = 8;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_full();
+                        int q[$:1] = '{7, 8};
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_cut();
+                        int u[$] = '{7, 8, 9};
+                        int q[$:1];
+                        q = u;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_append();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()] = 9;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int dynamic_append();
+                        int d[] = '{7};
+                        d[d.size()] = 8;
+                        return 100 * d.size() + d[1];
                       endfunction"#,
     };
     let cases = cases_of(&[
+        "appended()",
+        "bounded_full()",
+        "bounded_cut()",
+        "bounded_append()",
+        "dynamic_append()",
         "filled()",
         "queued()",
         "element(1, 9)",
