@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #483**: fix(names): let a class extend a typedef of a class type
+- **PR #477**: fix(elab): cut a string index to the int of getc, as typing does
+- **PR #478**: feat(typing): support indexed string writes in constant functions
+- **PR #470**: test: move syntax conformance tests onto the Scratch helper
+- **PR #455**: feat(names): read members in parameterized class specializations
+- **Issue #479** (closed): A class cannot extend a typedef of a class type
+- **Issue #472** (closed): The elaborator's evaluator and typing disagree on the width of a string's index (§6.16.3)
+- **Issue #468** (closed): test: syntax conformance hand-rolls scratch directories instead of the shared Scratch helper
 - **PR #474**: fix(names): read hierarchical override values through bound instances
 - **PR #476**: feat(typing): read case ... inside in a constant function as inside does
 - **PR #473**: fix(elab): read a string index as a signed byte, as typing does
