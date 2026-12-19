@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #474**: fix(names): read hierarchical override values through bound instances
+- **PR #476**: feat(typing): read case ... inside in a constant function as inside does
+- **PR #473**: fix(elab): read a string index as a signed byte, as typing does
+- **PR #475**: test: move result-compare test fixtures onto the Scratch helper
+- **PR #461**: feat(typing): read a string in $bits, inside and case
+- **PR #456**: fix(names): resolve a cell clause's override in each parent scope
+- **Issue #462** (closed): names: resolve an override's hierarchical value through the configuration's effective bindings
+- **Issue #458** (closed): Typing and the elaborator's evaluator disagree on the sign of a byte read from a string by index (§6.16.3, §6.11.1)
+- **Issue #469** (closed): Use shared Scratch for result-compare transient test fixtures
+- **Issue #445** (closed): A cell-clause override value is not read in a parent when the cell has several (§33.4.3)
 - **PR #454**: fix(typing): read an index of a string as the byte getc returns
 - **Issue #446** (closed): typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16)
 
