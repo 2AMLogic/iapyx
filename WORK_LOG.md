@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #540**: feat(elab): read string methods through the typing evaluator
+- **PR #532**: feat(typing): read array queries of a dynamic array and a queue
+- **PR #542**: refactor(elab): read constant-expression names through the typing layer
+- **Issue #548** (closed): syntax: read the initial, final, always, assign and instance items of the compilation unit
+- **Issue #525** (closed): Retire the elaborator evaluator: string methods (#481)
+- **Issue #514** (closed): Retire the elaborator evaluator: names and hierarchical names (#481)
 - **PR #504**: feat(names): read members of an aggregate given to a type parameter
 - **Issue #519** (closed): Retire the elaborator evaluator: concatenation and replication (#481)
 - **PR #535**: feat(elab): read concatenations through the typing evaluator
