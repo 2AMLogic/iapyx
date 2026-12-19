@@ -990,8 +990,6 @@ struct CellName {
 struct Selection<'a> {
     cell: Option<ElementId>,
     parents: Vec<ScopeId>,
-    // Different occurrences of a declaring scope can have different rules.
-    parent_rules: BTreeMap<ScopeId, Vec<Option<&'a InstanceRules>>>,
     // A potentially selected instance is under a generate branch whose
     // activity the static hierarchy cannot establish.
     unknown_generate: Option<ScopeId>,
@@ -1009,7 +1007,7 @@ enum ConfigSite<'a> {
 
 /// Instance clauses indexed by their path from a design top. A rule may keep
 /// the declared cell (e.g. `liblist work`) and still supersede a cell clause.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InstanceRules {
     selected: bool,
     bound: Option<ElementId>,
@@ -1017,7 +1015,7 @@ struct InstanceRules {
     children: BTreeMap<String, InstanceRules>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ConfigBindings {
     instances: InstanceRules,
     cells: BTreeMap<ElementId, ElementId>,
@@ -1039,6 +1037,44 @@ impl ConfigBindings {
             _ => self.cell_parameters.contains(&declared),
         }
     }
+
+    /// The instance clause that selects the instance at `path`, the names
+    /// from its top-level instance to it (§33.4.1.3).
+    fn rule(&self, path: Option<&[String]>) -> Option<&InstanceRules> {
+        path?
+            .iter()
+            .try_fold(&self.instances, |rules, name| rules.children.get(name))
+    }
+}
+
+/// An instance a hierarchical identifier in the value of an override has
+/// entered, whose members are read in a definition the static instance tree
+/// was not built from (IEEE 1800 §33.4.1).
+#[derive(Clone)]
+struct Entered {
+    /// The definition the configuration gives the instance.
+    definition: ElementId,
+    /// The configuration binds the instance to another definition than the
+    /// one it is declared with.
+    rebound: bool,
+    /// The names of the occurrence from its top-level instance; `None` when
+    /// no instance clause can select it.
+    path: Option<Vec<String>>,
+}
+
+/// The configuration a hierarchical identifier in the value of an override
+/// is resolved through, while it is (IEEE 1800 §33.4.1): its rules and the
+/// top-level cells of its design statement. An instance below another
+/// top-level cell keeps the declared hierarchy. The rules are a copy of
+/// those `resolve_configs` builds, as the walk that reads them takes
+/// `&mut self`.
+pub(super) struct ConfigLens {
+    bindings: ConfigBindings,
+    tops: Vec<ElementId>,
+    /// The instance the identifier entered last below a definition the
+    /// configuration changed. It has no instance in the static instance
+    /// tree, so its declaration says where the identifier got to.
+    entered: Option<(SymbolId, Entered)>,
 }
 
 /// Whether `node` is a literal, a signed number included: the sign is one
@@ -3697,22 +3733,12 @@ impl Builder {
                     .is_some_and(|use_clause| Self::config_assigns_parameters(&use_clause));
             }
             if let Some(use_clause) = clause.child_node(CONFIG_USE) {
-                instance_overrides.push((bound, selected, use_clause, names));
+                instance_overrides.push((bound, selected, use_clause));
             }
         }
         // Names in override values are read once every clause is known: the
         // definition an instance has depends on all of them (§33.4.1).
-        for (bound, mut selected, use_clause, names) in instance_overrides {
-            if let ([parent], Some((_, ancestors))) =
-                (selected.parents.as_slice(), names.split_last())
-            {
-                let rules = ancestors
-                    .iter()
-                    .try_fold(&bindings.instances, |rules, name| {
-                        rules.children.get(&name.text)
-                    });
-                selected.parent_rules.insert(*parent, vec![rules]);
-            }
+        for (bound, mut selected, use_clause) in instance_overrides {
             selected.tops = &tops;
             selected.bindings = Some(&bindings);
             self.config_overrides(bound, selected, &use_clause, file, scope);
@@ -4279,7 +4305,10 @@ impl Builder {
     /// A hierarchical identifier that is the whole value of an override, read
     /// starting in `read_in` (IEEE 1800 §33.4.3): it names a parameter and
     /// not another declaration, and does not resolve through an arrayed
-    /// instance or a generate block.
+    /// instance or a generate block. Each instance it passes through below
+    /// a top-level cell of the design statement is read in the definition
+    /// the configuration gives that occurrence (§33.4.1), which
+    /// [`Self::config_entered`] tracks while the identifier is resolved.
     fn config_path_in(
         &mut self,
         read_in: ScopeId,
@@ -4289,24 +4318,12 @@ impl Builder {
         selected: &Selection<'_>,
     ) {
         let text = parsed.text();
-        if let Some(name) = self.rebound_instance(read_in, parsed, selected) {
-            self.error(
-                file,
-                node.text_range(),
-                format!(
-                    "`{text}` passes through the instance `{name}`, which the configuration binds to another definition: iapyx does not resolve a hierarchical identifier in an override through a bound instance (§33.4.3)"
-                ),
-            );
-            self.references.push(Reference {
-                node: node.clone(),
-                scope: read_in,
-                file,
-                target: None,
-                instance: None,
-                sites: Vec::new(),
-            });
-            return;
-        }
+        let saved = self.config_lens.take();
+        self.config_lens = selected.bindings.map(|bindings| ConfigLens {
+            bindings: bindings.clone(),
+            tops: selected.tops.to_vec(),
+            entered: None,
+        });
         let Resolved {
             target,
             instance,
@@ -4314,6 +4331,7 @@ impl Builder {
             through,
             ..
         } = self.resolve_path(read_in, file, node, parsed, PathUse::ConfigValue, None);
+        self.config_lens = saved;
         if let Some(through) = through {
             self.error(
                 file,
@@ -4347,139 +4365,172 @@ impl Builder {
         });
     }
 
-    /// The first instance on the declared path whose effective binding
-    /// changes its definition. An instance rule takes precedence at that
-    /// occurrence, including when it keeps the declared definition.
-    fn rebound_instance<'a>(
-        &self,
-        read_in: ScopeId,
-        parsed: &Path,
-        selected: &Selection<'a>,
-    ) -> Option<String> {
-        let bindings = selected.bindings?;
-        if bindings.cells.is_empty() && bindings.instances.children.is_empty() {
-            return None;
-        }
-        let (_, through) = parsed.segments.split_last()?;
-        let root = through
-            .first()
-            .is_some_and(|segment| segment.system && segment.text == "$root");
-        let names = &through[usize::from(root)..];
-        let first = names.first()?;
-        let lexical = if root {
-            None
-        } else {
-            std::iter::successors(Some(read_in), |&id| self.scopes[id].parent)
-                .find_map(|id| self.scopes[id].symbols.get(&first.text).copied())
-        };
-        let instance_target = |id: SymbolId| match self.symbols[id].kind {
-            SymbolKind::Instance {
-                target,
-                gate: false,
-            } => target,
+    /// Where a hierarchical identifier in the value of an override that has
+    /// got to `cursor` is in the configuration being read (IEEE 1800
+    /// §33.4.1): an instance, or a scope of one, whose members are read in
+    /// a definition the configuration gives it, which the static instance
+    /// tree was not built from. `None` everywhere else, where the declared
+    /// hierarchy is read as it is. Such an instance has no instance in the
+    /// tree, so the one the identifier entered last is kept by its
+    /// declaration.
+    fn config_entered(&mut self, cursor: &Cursor) -> Option<Entered> {
+        let entered = match cursor {
+            Cursor::Instance(id) => self.config_entered_instance(*id),
+            // A generate block of the definition an instance is bound to.
+            Cursor::Scope(_, Some(id)) => {
+                self.config_entered_instance(*id).map(|entered| Entered {
+                    path: None,
+                    ..entered
+                })
+            }
+            // A scope or a declaration without an instance of the tree is
+            // read in the instance entered last.
+            Cursor::Scope(_, None) => self.config_entered_last().map(|(_, entered)| Entered {
+                path: None,
+                ..entered
+            }),
+            Cursor::Symbol(symbol) => self
+                .config_entered_last()
+                .filter(|(reached, _)| reached == symbol)
+                .map(|(_, entered)| entered),
             _ => None,
         };
-        let child_rule = |rule: Option<&'a InstanceRules>, name: &str| {
-            rule.and_then(|rule| rule.children.get(name))
-        };
-        let (element, rules) = if let Some(symbol) = lexical {
-            let declared = instance_target(symbol)?;
-            let scope = self.symbols[symbol].scope;
-            let owner = self.element_of(scope)?;
-            let rules = if scope == self.elements[owner].scope {
-                selected.parent_rules.get(&read_in).map(|parents| {
-                    parents
-                        .iter()
-                        .map(|&rule| child_rule(rule, &first.text))
-                        .collect()
-                })
-            } else {
-                None
-            };
-            (declared, rules.unwrap_or_else(|| vec![None]))
-        } else {
-            // A name an upward search finds (§23.8) is read through the
-            // instances that enclose each occurrence being read.
-            if !root {
-                for &site in self.sites(read_in) {
-                    let Some(Cursor::Instance(found)) = self.search_upward(site, &first.text, None)
-                    else {
-                        continue;
-                    };
-                    let mut chain = Vec::new();
-                    let mut current = found;
-                    while current != ROOT {
-                        chain.push(current);
-                        current = self.instances[current].parent.unwrap_or(ROOT);
-                    }
-                    chain.reverse();
-                    let Some(&top) = chain.first() else {
-                        continue;
-                    };
-                    let Some(top_element) = self.instances[top]
-                        .element
-                        .filter(|element| selected.tops.contains(element))
-                    else {
-                        continue;
-                    };
-                    let mut walked: Vec<&str> = chain
-                        .iter()
-                        .map(|&id| self.instances[id].name.as_str())
-                        .collect();
-                    walked.extend(names[1..].iter().map(|segment| segment.text.as_str()));
-                    let rules = vec![bindings.instances.children.get(&self.instances[top].name)];
-                    if let Some(name) = self.rebound_along(bindings, top_element, rules, &walked) {
-                        return Some(name);
-                    }
-                }
-            }
-            // A hierarchical name can start at a design top.
-            let top = selected
-                .tops
-                .iter()
-                .copied()
-                .find(|&top| self.elements[top].name == first.text)?;
-            (top, vec![bindings.instances.children.get(&first.text)])
-        };
-        let walked: Vec<&str> = names.iter().map(|segment| segment.text.as_str()).collect();
-        self.rebound_along(bindings, element, rules, &walked)
-    }
-
-    /// The first of the instances `names`, the first of them an occurrence
-    /// of `element` under `rules`, whose effective binding changes its
-    /// definition.
-    fn rebound_along<'a>(
-        &self,
-        bindings: &'a ConfigBindings,
-        mut element: ElementId,
-        mut rules: Vec<Option<&'a InstanceRules>>,
-        names: &[&str],
-    ) -> Option<String> {
-        for (index, &name) in names.iter().enumerate() {
-            if rules
-                .iter()
-                .any(|&rule| bindings.effective(element, rule) != element)
-            {
-                return Some(name.to_owned());
-            }
-            let Some(&next) = names.get(index + 1) else {
-                break;
-            };
-            let symbol = *self.scopes[self.elements[element].scope]
-                .symbols
-                .get(next)?;
-            element = match self.symbols[symbol].kind {
-                SymbolKind::Instance {
-                    target,
-                    gate: false,
-                } => target?,
-                _ => return None,
-            };
-            for rule in &mut rules {
-                *rule = rule.and_then(|rule| rule.children.get(next));
+        if !matches!(cursor, Cursor::Scope(_, None) | Cursor::Symbol(_)) {
+            if let Some(lens) = self.config_lens.as_mut() {
+                lens.entered = None;
             }
         }
-        None
+        entered
+    }
+
+    /// The instance the identifier entered last and where it got to in it.
+    fn config_entered_last(&self) -> Option<(SymbolId, Entered)> {
+        self.config_lens.as_ref()?.entered.clone()
+    }
+
+    /// The instance `id` of the static instance tree, when it is below a
+    /// top-level cell of the design statement and the configuration binds
+    /// it to another definition than the one it is declared with.
+    fn config_entered_instance(&self, id: InstanceId) -> Option<Entered> {
+        let lens = self.config_lens.as_ref()?;
+        let declared = self.instances[id].element?;
+        let (names, direct) = self.config_site(id)?;
+        let path = direct.then(|| names.iter().map(ToString::to_string).collect());
+        let definition = lens
+            .bindings
+            .effective(declared, lens.bindings.rule(path.as_deref()));
+        (definition != declared).then_some(Entered {
+            definition,
+            rebound: true,
+            path,
+        })
+    }
+
+    /// The names of the instance `id` from its top-level instance, and
+    /// whether an instance clause can select it: it and each instance above
+    /// it is declared directly in the element of the instance above, not in
+    /// a generate block (§33.4.1.3). `None` below a top-level cell the
+    /// design statement does not name, which the configuration binds nothing
+    /// of.
+    fn config_site(&self, id: InstanceId) -> Option<(Vec<&str>, bool)> {
+        let tops = &self.config_lens.as_ref()?.tops;
+        let mut names = Vec::new();
+        let mut direct = true;
+        let mut current = id;
+        while let Some(above) = self.instances[current]
+            .parent
+            .filter(|&parent| parent != ROOT)
+        {
+            let instance = &self.instances[current];
+            names.push(instance.name.as_str());
+            let owner = self.instances[above].element?;
+            direct &= instance.scope == self.elements[owner].scope;
+            current = above;
+        }
+        let top = &self.instances[current];
+        let declared = top.element?;
+        names.push(top.name.as_str());
+        names.reverse();
+        tops.contains(&declared).then_some((names, direct))
+    }
+
+    /// The diagnostic of the member `segment` of the path `text` that the
+    /// instance `instance` does not declare, in the definition the
+    /// configuration entered: it names the definition the instance is bound
+    /// to when that is what took the name away.
+    fn config_undeclared(
+        &self,
+        segment: &Segment,
+        text: &str,
+        instance: &str,
+        entered: Option<&Entered>,
+    ) -> String {
+        match entered {
+            Some(Entered {
+                rebound: true,
+                definition,
+                ..
+            }) => {
+                let definition = &self.elements[*definition];
+                format!(
+                    "the configuration binds the instance `{instance}` to {} `{}`, which does not declare `{}` ({text})",
+                    definition.kind.as_str(),
+                    definition.name,
+                    segment.text
+                )
+            }
+            _ => format!(
+                "`{}` is not declared in `{instance}` ({text})",
+                segment.text
+            ),
+        }
+    }
+
+    /// `member_cursor`, and, where the identifier has entered an instance
+    /// whose definition the configuration changed, the instance a member
+    /// declares is entered the same way: it has no instance in the static
+    /// instance tree either (§33.4.1).
+    fn config_member(
+        &mut self,
+        symbol: SymbolId,
+        instance: Option<InstanceId>,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        entered: Option<&Entered>,
+    ) -> Option<Cursor> {
+        let cursor = self.member_cursor(symbol, instance, segment, file, text);
+        if !matches!(cursor, Some(Cursor::Symbol(reached)) if reached == symbol) {
+            return cursor;
+        }
+        let (Some(entered), Some(lens)) = (entered, self.config_lens.as_mut()) else {
+            return cursor;
+        };
+        let declaration = &self.symbols[symbol];
+        let SymbolKind::Instance {
+            target: Some(declared),
+            gate: false,
+        } = declaration.kind
+        else {
+            return cursor;
+        };
+        let path = entered.path.as_ref().map(|path| {
+            let mut path = path.clone();
+            path.push(declaration.name.clone());
+            path
+        });
+        let definition = lens
+            .bindings
+            .effective(declared, lens.bindings.rule(path.as_deref()));
+        lens.entered = Some((
+            symbol,
+            Entered {
+                definition,
+                rebound: definition != declared,
+                path,
+            },
+        ));
+        cursor
     }
 
     /// What an override name denotes when it resolves to a non-parameter.
@@ -4648,6 +4699,7 @@ impl Builder {
             bindings: Some(bindings),
             ..Selection::default()
         };
+        let mut parents = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut pending = Vec::new();
         for &top in tops {
@@ -4695,10 +4747,7 @@ impl Builder {
                         if let Some(generate) = unknown {
                             selected.unknown_generate.get_or_insert(generate);
                         } else {
-                            let rules = selected.parent_rules.entry(scope).or_default();
-                            if path.is_some() || !rules.iter().any(Option::is_none) {
-                                rules.push(path);
-                            }
+                            parents.insert(scope);
                         }
                     }
                     let below = match site {
@@ -4716,7 +4765,7 @@ impl Builder {
                 }
             }
         }
-        selected.parents = selected.parent_rules.keys().copied().collect();
+        selected.parents = parents.into_iter().collect();
         selected
             .parents
             .sort_unstable_by_key(|&scope| (self.element_of(scope), scope));
@@ -9385,6 +9434,23 @@ impl Builder {
         text: &str,
         is_call: bool,
     ) -> Option<Cursor> {
+        // Where the path is in the configured design, while a hierarchical
+        // identifier in the value of an override is resolved.
+        let entered = self.config_entered(&cursor);
+        let entered_instance = match (&cursor, entered.as_ref()) {
+            (Cursor::Symbol(symbol), Some(entered))
+                if matches!(
+                    self.symbols[*symbol].kind,
+                    SymbolKind::Instance {
+                        target: Some(_),
+                        gate: false
+                    }
+                ) =>
+            {
+                Some((*symbol, entered))
+            }
+            _ => None,
+        };
         match cursor {
             // Hierarchical references into checkers are not permitted
             // (IEEE 1800 §23.6): neither through an instance of one, which
@@ -9404,7 +9470,9 @@ impl Builder {
             }
             Cursor::Scope(scope, instance) => self
                 .scope_member(scope, segment, file, text)
-                .and_then(|symbol| self.member_cursor(symbol, instance, segment, file, text)),
+                .and_then(|symbol| {
+                    self.config_member(symbol, instance, segment, file, text, entered.as_ref())
+                }),
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {
@@ -9424,17 +9492,38 @@ impl Builder {
                 let element = self.instances[id]
                     .element
                     .expect("only the root instance has no element");
-                let body = self.elements[element].scope;
+                // The configuration may bind the instance to another
+                // definition, whose members are read there (§33.4.1).
+                let definition = entered
+                    .as_ref()
+                    .map(|entered| &self.elements[entered.definition]);
+                // A hierarchy another configuration specifies is not read.
+                if let Some(configuration) =
+                    definition.filter(|definition| definition.kind == ElementKind::Config)
+                {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "the configuration binds the instance `{instance}` to configuration `{}`: iapyx does not resolve a hierarchical identifier in an override through a hierarchy another configuration specifies ({text}, §33.4.2)",
+                            configuration.name
+                        ),
+                    );
+                    return None;
+                }
+                let body = self.elements[entered
+                    .as_ref()
+                    .map_or(element, |entered| entered.definition)]
+                .scope;
                 match self.scopes[body].symbols.get(&segment.text).copied() {
-                    Some(symbol) => self.member_cursor(symbol, Some(id), segment, file, text),
+                    Some(symbol) => {
+                        self.config_member(symbol, Some(id), segment, file, text, entered.as_ref())
+                    }
                     None => {
                         self.error(
                             file,
                             segment.node.text_range(),
-                            format!(
-                                "`{}` is not declared in `{instance}` ({text})",
-                                segment.text
-                            ),
+                            self.config_undeclared(segment, text, &instance, entered.as_ref()),
                         );
                         None
                     }
@@ -9565,6 +9654,26 @@ impl Builder {
                     ),
                 );
                 None
+            }
+            // An instance entered through a definition the configuration
+            // bound has no instance in the static instance tree (§33.4.1).
+            Cursor::Symbol(symbol) if entered_instance.is_some() => {
+                let entered = entered_instance.expect("guarded by the arm").1;
+                let instance = self.symbols[symbol].name.clone();
+                let body = self.elements[entered.definition].scope;
+                match self.scopes[body].symbols.get(&segment.text).copied() {
+                    Some(member) => {
+                        self.config_member(member, None, segment, file, text, Some(entered))
+                    }
+                    None => {
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            self.config_undeclared(segment, text, &instance, Some(entered)),
+                        );
+                        None
+                    }
+                }
             }
             Cursor::Symbol(symbol)
                 if matches!(self.symbols[symbol].kind, SymbolKind::Instance { .. }) =>

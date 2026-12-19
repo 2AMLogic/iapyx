@@ -215,6 +215,9 @@ pub(crate) struct Builder {
     /// Restricts lookup to a directive's new readers during placement, or to
     /// its target instances while resolving its ports and parameters (§23.11).
     pub(super) bind_sites: Option<BoundInstances>,
+    /// The configuration a hierarchical identifier in the value of an
+    /// override is resolved through, while it is (§33.4.1).
+    pub(super) config_lens: Option<resolve::ConfigLens>,
     /// The scope the name of an instantiated checker is read in, when it
     /// is not the scope of the connections: where a `bind` directive is
     /// written, while its connections are read in its target (§17.3,
@@ -307,6 +310,7 @@ impl Builder {
             bound: BTreeMap::new(),
             in_bind: InBind::None,
             bind_sites: None,
+            config_lens: None,
             checker_scope: None,
             item_in: None,
             crossed_in: None,

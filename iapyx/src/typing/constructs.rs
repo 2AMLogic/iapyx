@@ -192,8 +192,33 @@ impl Evaluator<'_> {
         let Some(operand) = elements.next() else {
             return self.error(node.text_range(), "`inside` has no operand");
         };
-        let Some(operand_type) = self.inside_type(&operand, false) else {
-            return Self::poison();
+        let members: Vec<SyntaxElement> = elements.collect();
+        match self.inside_members(&operand, &members, node.text_range(), want, false) {
+            Ok(results) => flag(Some(results.into_iter().fold(Bit::Zero, bit_or)), false),
+            Err(reported) => reported,
+        }
+    }
+
+    /// The comparison of `operand` with each member of `members`, in
+    /// order, as `inside` compares them (IEEE 1800-2017 §11.4.13): a value
+    /// by the wildcard equality, a range `[low:high]` by its two bounds;
+    /// `Bit::One` where the operand is inside the member, `Bit::Zero` where
+    /// it is not and `Bit::X` where that is unknown. The members are typed
+    /// before the operand is read, once. With `until_match`, the members
+    /// after the first the operand is inside are not read and have no
+    /// result, as the arms of a `case ... inside` after the one that runs
+    /// are not (§12.5.2). `Err` is what was reported, at `report_at` for
+    /// the comparison itself.
+    pub(crate) fn inside_members(
+        &mut self,
+        operand: &SyntaxElement,
+        members: &[SyntaxElement],
+        report_at: TextRange,
+        want: bool,
+        until_match: bool,
+    ) -> Result<Vec<Bit>, Evaluated> {
+        let Some(operand_type) = self.inside_type(operand, false) else {
+            return Err(Self::poison());
         };
         let string_operand = operand_type == DataType::String;
         let mut saw_string = string_operand;
@@ -211,7 +236,7 @@ impl Evaluator<'_> {
                 integral_comparison = true;
                 width = width.max(ty.bit_width()?);
                 sign = signs_together(sign, ty.sign().unwrap_or_default());
-            } else if bound && !can_order_strings(&operand, &operand_type, &member, &ty) {
+            } else if bound && !can_order_strings(operand, &operand_type, &member, &ty) {
                 self.error(
                     member.text_range(),
                     format!(
@@ -223,37 +248,38 @@ impl Evaluator<'_> {
             Some((member, as_string))
         };
         let mut items = Vec::new();
-        for member in elements {
+        for member in members {
             match member {
                 SyntaxElement::Node(range) if range.kind() == SyntaxKind::VALUE_RANGE => {
-                    let mut bounds = operands_of(&range).into_iter();
+                    let mut bounds = operands_of(range).into_iter();
                     let (Some(low), Some(high), None) =
                         (bounds.next(), bounds.next(), bounds.next())
                     else {
-                        return self
-                            .error(range.text_range(), "a range of `inside` is `[low:high]`");
+                        return Err(
+                            self.error(range.text_range(), "a range of `inside` is `[low:high]`")
+                        );
                     };
                     let Some(low) = prepare(low, true) else {
-                        return Self::poison();
+                        return Err(Self::poison());
                     };
                     let Some(high) = prepare(high, true) else {
-                        return Self::poison();
+                        return Err(Self::poison());
                     };
                     items.push((low, Some(high)));
                 }
                 member => {
-                    let Some(member) = prepare(member, false) else {
-                        return Self::poison();
+                    let Some(member) = prepare(member.clone(), false) else {
+                        return Err(Self::poison());
                     };
                     items.push((member, None));
                 }
             }
         }
         if !want {
-            return flag(None, false);
+            return Ok(Vec::new());
         }
         if let Err(message) = checked_width(width, "the comparison") {
-            return self.error(node.text_range(), message);
+            return Err(self.error(report_at, message));
         }
         let at = Context {
             width: Some(width),
@@ -271,9 +297,9 @@ impl Evaluator<'_> {
             self.selector_reads = Some(Default::default());
         }
         let selector_context = if integral_comparison { at } else { SELF };
-        let value = self.eval_element(&operand, selector_context, true).value;
+        let value = self.eval_element(operand, selector_context, true).value;
         let own_value = if mixed && value.is_some() {
-            self.eval_element(&operand, SELF, true).value
+            self.eval_element(operand, SELF, true).value
         } else {
             None
         };
@@ -281,7 +307,7 @@ impl Evaluator<'_> {
             self.selector_reads = None;
         }
         let Some(value) = value else {
-            return Self::poison();
+            return Err(Self::poison());
         };
         let selector_bits = if integral_comparison {
             integral_bits(&value).map(|bits| bits.resized(width, sign))
@@ -290,7 +316,7 @@ impl Evaluator<'_> {
         };
         let selector_string = if mixed {
             let Some(own_value) = own_value else {
-                return Self::poison();
+                return Err(Self::poison());
             };
             string_of(&own_value)
         } else if saw_string {
@@ -317,14 +343,14 @@ impl Evaluator<'_> {
                 _ => unreachable!("an inside comparison"),
             })
         };
-        let mut result = Bit::Zero;
+        let mut results = Vec::new();
         for (low, high) in items {
             let matched = if let Some(high) = high {
                 let Some(lower) = compare(&low, SyntaxKind::GE) else {
-                    return Self::poison();
+                    return Err(Self::poison());
                 };
                 let Some(upper) = compare(&high, SyntaxKind::LE) else {
-                    return Self::poison();
+                    return Err(Self::poison());
                 };
                 match (lower, upper) {
                     (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
@@ -333,13 +359,16 @@ impl Evaluator<'_> {
                 }
             } else {
                 let Some(equal) = compare(&low, SyntaxKind::EQ2) else {
-                    return Self::poison();
+                    return Err(Self::poison());
                 };
                 equal
             };
-            result = bit_or(result, matched);
+            results.push(matched);
+            if until_match && matched == Bit::One {
+                break;
+            }
         }
-        flag(Some(result), false)
+        Ok(results)
     }
 
     fn inside_type(&mut self, element: &SyntaxElement, beside_string: bool) -> Option<DataType> {

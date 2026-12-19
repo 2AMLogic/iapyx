@@ -4312,3 +4312,80 @@ fn cases_of_strings_match_verilator() {
         mismatches.len()
     );
 }
+
+/// `case ... inside` in a constant function (IEEE 1800-2017 §12.5.2):
+/// integral values of one and of several widths beside an `int` selector, a
+/// negative value, a value computed from a parameter, a string selector
+/// beside string literals and a string parameter, `default`, and no arm
+/// that matches. Verilator 5.054 reads no range of an arm where a constant
+/// is needed, and reads no arm with a `?` as matching there; Icarus
+/// Verilog 13.0 does not parse `case ... inside`. Verilator 5.054 alone is
+/// the reference, and the ranges and the wildcards are checked against the
+/// standard in `tests/typing_sv.rs`.
+const INSIDE_CASES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\"; localparam int nb = 2;",
+    functions: "function automatic int ic_values(input int x); \
+         case (x) inside 1, 2: return 1; nb + 1: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_signed(input int x); case (x) inside -1: return 1; 0: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_narrow(input int x); case (x) inside 8'h7f: return 1; 16'h0100: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_wide(input logic [15:0] x); case (x) inside 16'h00ff: return 1; 8'hfe: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_string(input string s); case (s) inside \"ab\": return 1; \"c\", \"d\": return 2; ns: return 3; default: return 0; endcase endfunction \
+         function automatic int ic_fall(input int x); case (x) inside 7: return 1; endcase return 4; endfunction",
+};
+
+/// The calls of the constant functions of [`INSIDE_CASES`].
+fn inside_case_cases() -> Vec<Case> {
+    cases_of(&[
+        "ic_values(0)",
+        "ic_values(1)",
+        "ic_values(2)",
+        "ic_values(3)",
+        "ic_values(5)",
+        "ic_signed(-1)",
+        "ic_signed(0)",
+        "ic_signed(1)",
+        "ic_narrow(127)",
+        "ic_narrow(256)",
+        "ic_narrow(1)",
+        "ic_wide(16'h00ff)",
+        "ic_wide(16'h00fe)",
+        "ic_wide(16'hfffe)",
+        "ic_wide(1)",
+        "ic_string(\"ab\")",
+        "ic_string(\"c\")",
+        "ic_string(\"d\")",
+        "ic_string(\"x\")",
+        "ic_fall(7)",
+        "ic_fall(1)",
+    ])
+}
+
+#[test]
+fn cases_inside_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse `case ... inside`",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "insidecases");
+    let cases = inside_case_cases();
+    let source = module(&INSIDE_CASES, &cases);
+    let output = run_verilator(&dir, "insidecases", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &INSIDE_CASES, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of a `case ... inside` in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}

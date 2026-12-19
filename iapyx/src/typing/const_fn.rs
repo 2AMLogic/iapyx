@@ -1179,25 +1179,73 @@ impl Frame {
         }
     }
 
-    /// Whether an arm of the `case` holds a range, `[low:high]`, which
-    /// `case ... inside` admits (IEEE 1800-2017 §12.5.2) and a constant
-    /// function does not read yet: it is reported as unsupported at the
-    /// range, where it was passed over in silence and its arm never
-    /// matched.
-    fn range_arm(evaluator: &mut Evaluator<'_>, statement: &ast::CaseStmt) -> bool {
-        let range = statement
-            .arms()
-            .filter_map(ast::CaseItem::cast)
-            .find_map(|item| item.syntax().child_node(SyntaxKind::VALUE_RANGE));
-        match range {
-            Some(range) => {
-                evaluator.diags.unsupported(
-                    range.text_range(),
-                    "a range in an arm of `case ... inside` in a constant function",
-                );
-                true
+    /// A `case ... inside` (IEEE 1800-2017 §12.5.2, §11.4.13): each value of
+    /// an arm and each range `[low:high]` of one is a member of a set the
+    /// selector is compared with as `inside` compares it, by the wildcard
+    /// equality or by its two bounds, and the first arm it is inside runs;
+    /// an arm whose comparison is unknown is not one it is inside. The arms
+    /// are typed before the selector is read, and those after the arm that
+    /// runs are not read. With no arm that matches, the `default` runs, else
+    /// the statement after the `case`.
+    fn case_inside(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        statement: &ast::CaseStmt,
+        selector: &SyntaxNode,
+        selector_type: &DataType,
+        range: TextRange,
+    ) -> Ran {
+        if !selector_type.is_integral() && *selector_type != DataType::String {
+            return fail(
+                evaluator,
+                selector.text_range(),
+                format!(
+                    "the selector of `case ... inside` shall be integral or a string, and this is a {selector_type}"
+                ),
+            );
+        }
+        let mut members: Vec<SyntaxElement> = Vec::new();
+        let mut arms: Vec<ast::CaseItem> = Vec::new();
+        let mut default = None;
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = Some(arm);
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                for member in item
+                    .syntax()
+                    .children()
+                    .filter(|child| child.kind() == SyntaxKind::VALUE_RANGE || ast::is_expr(child))
+                {
+                    members.push(SyntaxElement::Node(member));
+                    arms.push(item.clone());
+                }
             }
-            None => false,
+        }
+        let results = self.read(evaluator, |inner| {
+            inner
+                .inside_members(
+                    &SyntaxElement::Node(selector.clone()),
+                    &members,
+                    range,
+                    true,
+                    true,
+                )
+                .ok()
+        });
+        let Some(results) = results else {
+            return Err(());
+        };
+        for (result, item) in results.into_iter().zip(arms) {
+            if result == Bit::One {
+                return self.body(evaluator, item.statement());
+            }
+        }
+        match default
+            .and_then(ast::CaseDefault::cast)
+            .and_then(|default| default.statement())
+        {
+            Some(statement) => self.execute(evaluator, &statement),
+            None => Ok(Flow::Next),
         }
     }
 
@@ -1230,8 +1278,11 @@ impl Frame {
         let selector_type = self.read(evaluator, |inner| {
             inner.value_of_node(&selector, SELF, false).ty
         });
-        if selector_type == DataType::Error || Self::range_arm(evaluator, statement) {
+        if selector_type == DataType::Error {
             return Err(());
+        }
+        if statement.is_inside() {
+            return self.case_inside(evaluator, statement, &selector, &selector_type, range);
         }
         let Some(mut width) = selector_type.bit_width() else {
             if selector_type == DataType::String {
