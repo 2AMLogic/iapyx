@@ -32,6 +32,10 @@
 //! `$bits` and `$clog2`, and the bit-vector queries. An integral value
 //! becomes a real by its bits, an `x` or a `z` bit reading 0, as the
 //! references read it.
+//!
+//! The index of a string, `S[i]`, is read as the typing layer reads it, the
+//! `int` argument of `getc` (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3):
+//! `crate::typing::getc_index` gives both layers one value.
 
 use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
@@ -49,6 +53,7 @@ use crate::typing::system::{
     is_array_query, math_arguments, math_value, rtoi, rtoi_integral, string_operand, ArrayQuery,
     BitQuery, Dimension, COUNTBITS_ARGUMENTS,
 };
+use crate::typing::{getc_index, Evaluator, GETC_INDEX_WIDTH};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -281,8 +286,15 @@ impl<'a, C: Constants> Preparation<'a, C> {
         }
     }
 
+    /// The value of `node` read on its own, in a context of `width` bits
+    /// where it is given one: an unbased literal takes that width (IEEE
+    /// 1800-2017 §5.7.1).
+    fn operand_in(&mut self, node: &SyntaxNode, width: Option<u32>) -> Value {
+        prepare(self, node).0.evaluate(width)
+    }
+
     fn operand(&mut self, node: &SyntaxNode) -> Value {
-        prepare(self, node).0.evaluate(None)
+        self.operand_in(node, None)
     }
 }
 
@@ -1035,12 +1047,17 @@ fn string_index(
             "a string subscript shall select one character",
         );
     };
-    let value = cx.operand(&index);
+    // The index is the `int` argument of `getc` (IEEE 1800-2017 §6.16,
+    // Table 6-9; §6.16.3), as the typing layer reads it: an unbased literal
+    // is as wide as that `int` (§5.7.1), and `getc_index` cuts it to 32
+    // signed bits, where a bit that is not known reads 0.
+    let unbased = Evaluator::is_unbased_in_context(&index);
+    let value = cx.operand_in(&index, unbased.then_some(GETC_INDEX_WIDTH));
     match value {
-        Value::Int(..) => {
-            let byte = integer_operand(&value)
-                .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| bytes.get(i))
+        Value::Int(bits, sign) => {
+            let byte = getc_index(&bits, sign)
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| bytes.get(index))
                 .copied()
                 .unwrap_or(0);
             Value::Int(Vec4::from_u128(8, u128::from(byte)), Sign::Unsigned)

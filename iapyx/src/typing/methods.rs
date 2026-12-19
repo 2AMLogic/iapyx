@@ -11,7 +11,7 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
-use iapyx_value::{Bit, Sign};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
@@ -542,6 +542,34 @@ fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> 
         }
         StringMethod::Atoreal => Value::Real(atoreal(bytes)),
     }
+}
+
+/// The width of the index of a string, which is the `int` argument of
+/// `getc` (IEEE 1800-2017 §6.16.3; Table 6-9, §6.16): 32 bits, as `int` is
+/// (§6.3.2). An unbased literal written as the index takes this width
+/// (§5.7.1).
+pub(crate) const GETC_INDEX_WIDTH: u32 = 32;
+
+/// The index of a string as `getc` reads its `int` argument (IEEE 1800-2017
+/// §6.16.3; Table 6-9, §6.16): the bits of the index, read with their own
+/// signedness and cut to [`GETC_INDEX_WIDTH`] signed bits, as an assignment
+/// to an `int` converts them. The bits above the 32nd are dropped, known or
+/// not; `None` when a bit kept is not known, which reads 0, as an index
+/// outside the string does (§6.16.3).
+///
+/// Both layers that evaluate a constant read an index of a string through
+/// this function, the typing layer (`Evaluator::string_index_for` in
+/// `expr.rs`) and the elaborator's own evaluator (`string_index` in
+/// `crate::elab::plan::eval`), so they give one value. Each reads an
+/// unbased literal as [`GETC_INDEX_WIDTH`] bits wide first
+/// (`Evaluator::is_unbased_in_context`); any other index is
+/// self-determined (§11.6.1).
+pub(crate) fn getc_index(bits: &Vec4, sign: Sign) -> Option<i128> {
+    let index = bits.resized(GETC_INDEX_WIDTH, sign);
+    if !index.is_two_state() {
+        return None;
+    }
+    Some(index.resized(128, Sign::Signed).to_u128()? as i128)
 }
 
 /// The second argument of a call, read as an `int`.

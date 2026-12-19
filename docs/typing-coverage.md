@@ -1559,6 +1559,32 @@ crate, reading the signed `byte` of the standard, gives -1. The same test
 checks each side's output for four calls affected by byte signedness and
 the five unary indexes in the table above.
 
+The elaborator's own constant evaluator reads the index of a string in a
+parameter initializer through the same function as this layer, `getc_index`
+in [`iapyx/src/typing/methods.rs`](../iapyx/src/typing/methods.rs), which
+`Evaluator::string_index_for` in
+[`iapyx/src/typing/expr.rs`](../iapyx/src/typing/expr.rs) and `string_index`
+in [`iapyx/src/elab/plan/eval.rs`](../iapyx/src/elab/plan/eval.rs) each
+call: the index cut to 32 signed bits, an unbased literal as wide as that
+`int`, and any other index self-determined. Until 2026-12-19 that evaluator
+read the index whole and an unbased literal as one bit, so `localparam A =
+S[64'h1_0000_0001]`, `S[64'h1_0000_0000]` and `S[64'hxxxx_xxxx_0000_0001]`
+gave 0 where this layer gives 98, 97 and 98, and `S['1]` gave 98 where this
+layer gives 0. Verilator prints 98, 97, 98 and 0 for the four in a
+parameter initializer, as both layers do now: measured on the 5.050 build of
+the host that made the change, where the pinned 5.054 reads
+`ns[64'h1_0000_0001]`, `ns[64'hxxxx_xxxx_0000_0001]` and `ns['1]` as this
+crate does in
+`tests/typing_differential.rs::an_index_of_a_string_matches_verilator`, and
+`tests/elaboration_differential.rs` compares the elaborator's values of its
+differential case `an index of a string cut to the int of getc`
+with Verilator. Of the five unary indexes in the table above that evaluator
+read Verilator's byte before and reads 0 now, as this layer does.
+`tests/elaboration.rs::elaboration_and_typing_agree_on_the_index_of_a_string`
+holds both layers to one value for an index at or beyond bit 32, unknown
+bits above the 32nd, an unbased literal under each of `+`, `-`, `~` and the
+parentheses, a name of a constant and a self-determined sum.
+
 Icarus Verilog 13.0 reads `S[1]` in a parameter initializer as one bit of
 the vector of the characters, `16'h6162`: `$bits` is 1 and `S[1]` is 1,
 `S[2]` is 0 and `S[-1]` is `x`. It aborts on an assertion where a sum, as

@@ -1344,6 +1344,22 @@ endmodule"#,
         ),
         "Icarus Verilog 13.0 rejects this program at its real selectors and reached real items. Verilator 5.054 compares them by value (IEEE 1364-2005 §12.4.3; IEEE 1800 §27.5).",
     ),
+    (
+        "an index of a string cut to the int of getc",
+        concat!(
+            "module top;\n",
+            "  localparam string S = \"ab\";\n",
+            "  localparam longint L = 64'h1_0000_0001;\n",
+            "  localparam longint unsigned U = 64'h1_0000_0000;\n",
+            "  localparam A1 = S[64'h1_0000_0001], A2 = S[64'h1_0000_0000], A3 = S[64'hxxxx_xxxx_0000_0001];\n",
+            "  localparam A4 = S['1], A5 = S['0], A6 = S[64'h1_0000_0002];\n",
+            "  localparam B1 = S[64'hffff_ffff], B2 = S[64'h1_ffff_ffff], B3 = S[8'hff + 8'd2];\n",
+            "  localparam B4 = S[1 ? '1 : '1], B5 = S[L], B6 = S[U], B7 = S[-1], B8 = S[2];\n",
+            "  initial $display(\"%m a=%0d %0d %0d %0d %0d %0d b=%0d %0d %0d %0d %0d %0d %0d %0d\", A1, A2, A3, A4, A5, A6, B1, B2, B3, B4, B5, B6, B7, B8);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 reads an index of a string in a parameter initializer as one bit of the vector of the characters, `16'h6162` for `\"ab\"`, so it prints `x` for an index at or above its 16 bits. Verilator 5.054 reads the index as the `int` argument of `getc`, cut to 32 signed bits with an unbased literal as wide (IEEE 1800 §6.16, Table 6-9; §6.16.3; §5.7.1).",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
