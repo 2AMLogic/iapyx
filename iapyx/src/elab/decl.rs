@@ -12,14 +12,15 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::plan::{eval, Value};
+use super::plan::{eval, param, Value};
 use super::{
     direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
-    Object, Port, Section, Type, TypeId,
+    Object, ParameterOrigin, Port, Section, Type, TypeId,
 };
+use crate::typing::scope::identifier_key;
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -251,6 +252,70 @@ impl Elaborator<'_> {
                     "an event declaration initializer",
                 );
             }
+        }
+    }
+
+    /// Declares the parameters and the localparams of a declaration inside
+    /// a block in the scope of the block (IEEE 1364-2005 §9.8.1; IEEE 1800
+    /// §9.8.1, §6.20.1, §6.20.2). Each value is a constant expression read
+    /// in the scope of the block, once per instance: a parameter of an
+    /// enclosing block, of a generate block or of the instance gives a
+    /// name, and a variable of the block does not. The type is the one the
+    /// declaration writes, or the one of the value. A name of the block
+    /// hides a parameter of an enclosing scope and is no name after the
+    /// block. No instance override reaches a parameter of a block: it takes
+    /// the value its declaration gives.
+    pub(crate) fn declare_block_parameters(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        let decl = ast::ParamDecl::from_syntax(node.clone());
+        let module = self
+            .design()
+            .def(self.design().instance(ctx.instance).def)
+            .name
+            .clone();
+        for declared in param::collect(&decl, false) {
+            let name = declared.name.clone();
+            let loc = self.name_loc(&declared.decl);
+            let default = declared.default.as_ref().map(|node| self.loc(node));
+            let mut read = || {
+                let mut constants = RangeConstants {
+                    elaborator: self,
+                    ctx,
+                    at: loc,
+                    code: Code::Parameter,
+                    defining: Some(name.clone()),
+                };
+                let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
+                let (value, two_state) = match &declared.default {
+                    Some(default) => {
+                        param::evaluate(&mut constants, default, &ty, (&name, &module))
+                    }
+                    // A declaration without a value is a syntax error the
+                    // parser reports.
+                    None => (Value::Error, None),
+                };
+                (value, ty.with_value(two_state))
+            };
+            let (value, ty) = read();
+            self.declare_parameter(
+                Object {
+                    name,
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: declared.local,
+                        default,
+                        value: None,
+                        origin: ParameterOrigin::Default,
+                        value_loc: default,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                },
+                &value,
+                &ty,
+            );
         }
     }
 
@@ -847,6 +912,8 @@ impl Elaborator<'_> {
             elaborator: self,
             ctx,
             at: loc,
+            code: Code::Range,
+            defining: None,
         };
         let evaluated = eval::eval(&mut constants, expr);
         match evaluated {
@@ -925,10 +992,42 @@ impl Elaborator<'_> {
     }
 }
 
+/// A constant expression read where the design is being lowered, in the
+/// scope of a block or of the instance: a range bound, or the value of a
+/// parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
     at: Loc,
+    /// The code of a report: `Range` for a range bound, `Parameter` for
+    /// the value of a parameter a block declares.
+    code: Code,
+    /// The parameter a block declares whose type or value is being read:
+    /// its name hides an enclosing one in the whole block, so a reference
+    /// to it from its own declaration is a cycle (IEEE 1800 §6.20.1).
+    defining: Option<String>,
+}
+
+/// The parameter an object is, as a constant expression reads it: its
+/// value, its declared packed bounds, whether its type is two-state, and
+/// the dimensions the array queries read of its type. `None` for an
+/// object that is not a parameter.
+pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
+    let object = design.object(id);
+    let ObjKind::Param { value, .. } = &object.kind else {
+        return None;
+    };
+    let ty = design.r#type(object.ty);
+    let value = constant_value(design, ty, value.as_ref());
+    Some(eval::Constant {
+        range: ty
+            .packed
+            .first()
+            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
+        two_state: !ty.element.is_four_state(),
+        dimensions: declared_dimensions(ty, &value),
+        value,
+    })
 }
 
 /// A parameter's value as the evaluator reads it: an array keeps the bounds
@@ -977,82 +1076,30 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
-    fn block_declaration(&self, name: &str) -> Option<LexicalDeclaration> {
-        let nearest = self.declaration(name)?;
-        if let LexicalDeclaration::Object(id) = nearest {
-            let object = self.elaborator.design().object(id);
-            if !self.elaborator.block_scopes.contains(&object.scope) {
-                return None;
-            }
-        }
-        Some(nearest)
-    }
-
-    /// The width of a `$bits` operand that names a variable a block or a
-    /// `for` header declares. The plan knows the scopes of the hierarchy
-    /// only, so a name the block declares is read here, before the module's
-    /// of the same name (IEEE 1800 §20.6.2, §23.9).
-    fn block_operand_bits(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let names: Vec<String> = std::iter::once(node.clone())
-            .chain(node.descendants())
-            .filter(|path| path.kind() == PATH_EXPR)
-            .filter_map(|path| {
-                let mut names = path.child_nodes(PATH_NAME);
-                let name = names.next()?;
-                names
-                    .next()
-                    .is_none()
-                    .then(|| name.first_token_text().map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        let (name, declaration) = names
-            .iter()
-            .find_map(|name| Some((name, self.block_declaration(name)?)))?;
-        let id = match declaration {
-            LexicalDeclaration::Object(id) => id,
-            LexicalDeclaration::NonValue(kind) => {
-                return Some(Err(iapyx_syntax::Diagnostic::error(
-                    node.text_range(),
-                    kind.value_error(name),
-                )))
-            }
-        };
-        let design = self.elaborator.design();
-        let object = design.object(id);
-        // A select or a concatenation of the name is an expression of its own
-        // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
-        let alone = node.kind() == PATH_EXPR
-            && names.len() == 1
-            && node.children().all(|child| child.kind() == PATH_NAME);
-        let bits = alone
-            .then(|| {
-                let ty = design.r#type(object.ty);
-                u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
-            })
-            .flatten();
-        Some(bits.ok_or_else(|| {
-            iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                format!(
-                    "`$bits` of `{}`, a variable of a block, is read here only as the name of a variable of a fixed size",
-                    object.name
-                ),
-            )
-        }))
+    fn is_defining(&self, name: &str) -> bool {
+        self.defining.as_deref() == Some(identifier_key(name))
     }
 
     /// The type of a variable already lowered in a procedural scope, or the
     /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
         self.reference_position()?;
+        if self.is_defining(name) {
+            return Some(super::plan::Declaration::DefiningParameter);
+        }
         match self.declaration(name)? {
             LexicalDeclaration::Object(id) => {
                 let design = self.elaborator.design();
                 let object = design.object(id);
+                if matches!(object.kind, ObjKind::Param { .. }) {
+                    // A parameter of a block hides the module's of the same
+                    // name, so an argument reads the value the block gave it.
+                    let constant = constant_of(design, id)?;
+                    return Some(super::plan::Declaration::LoweredConstant {
+                        ty: super::plan::data_type(design.r#type(object.ty)),
+                        value: constant.value,
+                    });
+                }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
                     super::plan::Declaration::LoweredVariable(super::plan::data_type(
                         design.r#type(object.ty),
@@ -1098,21 +1145,7 @@ impl RangeConstants<'_, '_> {
     /// declared packed bounds and whether its type is two-state; reports
     /// nothing.
     fn parameter(&self, id: crate::design::ObjectId) -> Option<eval::Constant> {
-        let design = self.elaborator.design();
-        let object = design.object(id);
-        let ObjKind::Param { value, .. } = &object.kind else {
-            return None;
-        };
-        let ty = design.r#type(object.ty);
-        Some(eval::Constant {
-            value: constant_value(design, ty, value.as_ref()),
-            range: ty
-                .packed
-                .first()
-                .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
-            two_state: !ty.element.is_four_state(),
-            dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
-        })
+        constant_of(self.elaborator.design(), id)
     }
 }
 
@@ -1140,6 +1173,9 @@ fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
 
 impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
+        if self.is_defining(name) {
+            return None;
+        }
         let LexicalDeclaration::Object(id) = self.declaration(name)? else {
             return None;
         };
@@ -1147,10 +1183,15 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn has_value_name(&self, name: &str) -> bool {
-        matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
+        self.is_defining(name)
+            || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
     }
 
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
+        if self.is_defining(name) {
+            self.report(at, param::recursive_reference(identifier_key(name)));
+            return None;
+        }
         let message = match self.declaration(name) {
             Some(LexicalDeclaration::NonValue(kind)) => Some(kind.value_error(name)),
             Some(LexicalDeclaration::Object(id)) => {
@@ -1176,9 +1217,6 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        if let Some(bits) = self.block_operand_bits(node) {
-            return Some(bits);
-        }
         let mut diagnostics = Vec::new();
         let result = super::plan::operand_bits_resolved(
             self.elaborator.hierarchy,
@@ -1216,7 +1254,19 @@ impl eval::Constants for RangeConstants<'_, '_> {
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(Code::Range, self.elaborator.range(range), message);
+            .error(self.code, self.elaborator.range(range), message);
+    }
+
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
+        // A parameter of a type this stage does not read is reported under
+        // the parameters, as the plan reports one, and not as a constant
+        // expression it cannot read.
+        if self.code == Code::Parameter {
+            self.elaborator
+                .unsupported(Section::Parameters, self.elaborator.loc(node), what);
+            return;
+        }
+        self.unsupported(node, what);
     }
 
     fn undefined_escape(

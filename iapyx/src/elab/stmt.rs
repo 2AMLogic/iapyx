@@ -229,9 +229,9 @@ impl Elaborator<'_> {
     }
 
     /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
-    /// 1800 §9.8.1). A variable and an event declare in the scope of the
-    /// block; a parameter, a typedef, an import and a `let` are reported
-    /// where they stand.
+    /// 1800 §9.8.1). A variable, an event, a parameter and a localparam
+    /// declare in the scope of the block; a typedef, an import and a `let`
+    /// are reported where they stand.
     fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
         let Some(decl) = item.children().next() else {
             return;
@@ -264,11 +264,7 @@ impl Elaborator<'_> {
                 }
             }
             EVENT_DECL => self.declare_event(ctx, None, &decl),
-            PARAM_DECL => self.unsupported(
-                Section::LocalDeclarations,
-                loc,
-                "a parameter or a localparam declared in a block",
-            ),
+            PARAM_DECL => self.declare_block_parameters(ctx, &decl),
             TYPEDEF_DECL => {
                 self.unsupported(Section::AggregateTypes, loc, "a typedef in a block");
             }
