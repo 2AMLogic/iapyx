@@ -1539,7 +1539,9 @@ impl<'s> Parser<'s> {
                         // A task or function call can omit its argument list.
                         self.wrap_range(start, self.events.len(), CALL);
                     }
-                    Some(Event::Start(CALL | POSTFIX_EXPR)) => {}
+                    // A member of the result of a call is a method called on
+                    // it, `obj.get().m(1)`, or one that omits its list.
+                    Some(Event::Start(CALL | POSTFIX_EXPR | MEMBER_EXPR)) => {}
                     Some(Event::Start(UNARY_EXPR)) if increment => {}
                     _ => self.error("expected a sequence match item"),
                 }

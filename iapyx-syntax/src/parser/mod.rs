@@ -3779,20 +3779,18 @@ impl<'s> Parser<'s> {
     /// A hierarchical identifier with selects, or a call of it, whose first
     /// segment is a system identifier when `system` is set. An attribute
     /// instance before the argument list is read when `attribute` is set.
+    /// In IEEE 1800 a member, a method call or a select may follow the
+    /// argument list of the call; `call_suffixes` reads them.
     fn path_from(&mut self, system: bool, attribute: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
         self.path_segments(system);
         self.complete(mark);
-        if attribute
-            && self.at_attribute()
-            && self.tokens[self.index_after_attributes()].kind == LPAREN
-        {
-            self.attributes();
-        }
+        self.attributes_before_args(attribute);
         let mut called = false;
+        let mut closed = true;
         if self.at_paren_expr() {
-            self.call_args(system);
+            closed = self.call_args(system);
             called = true;
         }
         if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
@@ -3801,8 +3799,80 @@ impl<'s> Parser<'s> {
         }
         if called {
             self.complete(call);
+            // A suffix is read after a list that closed: the `[` an argument
+            // left open is not a select of the result.
+            if self.is_sv() && closed {
+                self.call_suffixes(call, system, attribute);
+            }
         } else {
             self.events.remove(call);
+        }
+    }
+
+    /// The member, the method call and the select that may follow the
+    /// argument list of a call in IEEE 1800 (§A.8.1 `primary`): `make().x`,
+    /// `u.f(1).g()` and `f()[3:0]`. Each wraps the expression it applies
+    /// to, the call or the suffix before it, so a chain nests to the left
+    /// and the result of `u.f(1)` is the receiver of `g()`.
+    fn call_suffixes(&mut self, call: Mark, system: bool, attribute: bool) {
+        // Each suffix closes as it is read, and the nodes are opened before
+        // the call once, the first suffix read the innermost: inserting a
+        // start before the call for each suffix would move the events of
+        // the chain once per suffix.
+        let mut kinds = Vec::new();
+        while self.at(DOT) || self.at_select() {
+            let member = self.at(DOT);
+            kinds.push(if member { MEMBER_EXPR } else { SELECT_EXPR });
+            let closed = if member {
+                self.member_suffix(system, attribute)
+            } else {
+                self.select();
+                true
+            };
+            self.complete(call);
+            if !closed {
+                break;
+            }
+        }
+        let starts = kinds.iter().rev().map(|kind| Event::Start(*kind));
+        self.events.splice(call..call, starts);
+    }
+
+    /// `.name`, with the argument list of a method call and its `with`
+    /// clause, after the result of a call: the member itself, or the method
+    /// called on that result. Returns whether the argument list, when there
+    /// is one, closed on its `)`.
+    fn member_suffix(&mut self, system: bool, attribute: bool) -> bool {
+        self.bump(); // the `.`
+        let part = self.start(PATH_NAME);
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.kind().is_keyword() {
+            // A member or a method may be named by a keyword, `f().unique`
+            // (§7.12).
+            self.bump();
+        } else {
+            self.error("expected a name");
+        }
+        self.complete(part);
+        self.attributes_before_args(attribute);
+        let mut closed = true;
+        if self.at_paren_expr() {
+            closed = self.call_args(system);
+        }
+        if closed && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
+            self.opt_with_clause();
+        }
+        closed
+    }
+
+    /// An attribute instance that stands between the name of a call and its
+    /// argument list, `f (* k *) (b)` (IEEE 1800 §A.8.2); read when
+    /// `attribute` is set and a list follows.
+    fn attributes_before_args(&mut self, attribute: bool) {
+        if attribute
+            && self.at_attribute()
+            && self.tokens[self.index_after_attributes()].kind == LPAREN
+        {
+            self.attributes();
         }
     }
 
@@ -3820,9 +3890,7 @@ impl<'s> Parser<'s> {
                 self.error("expected a name");
             }
             self.complete(part);
-            while self.at(LBRACKET)
-                && !(self.assertion_context.is_some() && self.at_sequence_repeat())
-            {
+            while self.at_select() {
                 self.select();
             }
             if self.is_sv()
@@ -3898,17 +3966,20 @@ impl<'s> Parser<'s> {
         self.leave();
     }
 
-    /// Whether a select of a concatenation follows: a `[` that is not the
-    /// repetition of a sequence expression (§A.2.10, §16.9).
+    /// Whether a select opens here: a `[` that is not the repetition of a
+    /// sequence expression (§A.2.10, §16.9).
+    fn at_select(&self) -> bool {
+        self.at(LBRACKET) && !(self.assertion_context.is_some() && self.at_sequence_repeat())
+    }
+
+    /// Whether a select of a concatenation follows (§A.8.1, A.8.4).
     fn at_concat_select(&self) -> bool {
-        self.is_sv()
-            && self.at(LBRACKET)
-            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
+        self.is_sv() && self.at_select()
     }
 
     /// The `( args )` of a call; an empty argument is allowed where the
-    /// grammar permits one.
-    fn call_args(&mut self, allow_empty: bool) {
+    /// grammar permits one. Returns whether the list closed on its `)`.
+    fn call_args(&mut self, allow_empty: bool) -> bool {
         let mark = self.start(ARG_LIST);
         self.expect(LPAREN);
         let empty = allow_empty || self.is_sv();
@@ -3933,8 +4004,9 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
-        self.expect(RPAREN);
+        let closed = self.expect(RPAREN);
         self.complete(mark);
+        closed
     }
 
     /// `expr` or `min:typ:max` (§7.12).

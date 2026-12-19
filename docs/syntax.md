@@ -387,6 +387,34 @@ the file still parses.
   5.054 diagnoses these brackets. Icarus Verilog 13.0 reports a syntax
   error at every select after a concatenation. An empty concatenation `{}`
   is the empty queue or string (§5.11).
+- A member, a method call or a select may follow the argument list of a
+  call, `make().x`, `u.f(1).g()` and `f()[3:0]` (Annex A.8.1). Each is a
+  node whose first child is the expression it applies to, the call or the
+  suffix before it, so a chain nests to the left: a `MEMBER_EXPR` holds the
+  receiver, the `.` and the `PATH_NAME` of the member, with an `ARG_LIST`
+  and a `with` clause when the member is called, and a `SELECT_EXPR` holds
+  the receiver and its `SELECT`. In `u.f(1).g()` the receiver is the `CALL`
+  of `u.f(1)`, so the result of the call is the object of `g()`, and
+  `f(1)[3:0].x` is a member of a select of a call. `MemberExpr::receiver`,
+  `MemberExpr::name`, `MemberExpr::args`, `SelectExpr::receiver` and
+  `SelectExpr::select` read them. A member may be named by a keyword, an
+  attribute instance may stand before the argument list of the method, as
+  before that of any call (A.8.2), and the chain goes on after a `with`
+  clause. A repetition of a sequence, `f(1)[*2]`, is not a select. In a
+  sequence, a method called on the result of a call is a match item,
+  `SequenceMatchItem::Member`, and a select of the result is not one. A
+  suffix is read after an argument list that closed: the `[` an argument
+  left open is not a select of the result. IEEE 1364-2005 has none of the
+  readings: read as Verilog-2005, the `.` and the `[` are errors where
+  they stand. The references part on the forms: Verilator 5.054 lints each
+  probe of `POST_CALL_PROBES` in
+  [`tests/conformance.rs`](../iapyx-syntax/tests/conformance.rs) without
+  an error, and Icarus Verilog 13.0 reports a syntax error at each, so
+  Verilator is the reference for them, and
+  `tests/conformance.rs::every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part`
+  holds both to that verdict. The member of the result of a call is not
+  resolved, and the typing and the elaboration report the expression as
+  one they do not read.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
