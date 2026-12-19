@@ -13,7 +13,9 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::plan::{eval, Value};
-use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
+use super::{
+    direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
+};
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
     Object, Port, Section, Type, TypeId,
@@ -966,16 +968,15 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
-    fn block_object(&self, name: &str) -> Option<&Object> {
-        let design = self.elaborator.design();
-        let mut scope = self.ctx.scope;
-        while self.elaborator.block_scopes.contains(&scope) {
-            if let Some(object) = design.lookup(scope, name) {
-                return Some(design.object(object));
+    fn block_declaration(&self, name: &str) -> Option<LexicalDeclaration> {
+        let nearest = self.elaborator.declarations_named(self.ctx, name).next()?;
+        if let LexicalDeclaration::Object(id) = nearest {
+            let object = self.elaborator.design().object(id);
+            if !self.elaborator.block_scopes.contains(&object.scope) {
+                return None;
             }
-            scope = design.scope(scope).parent?;
         }
-        None
+        Some(nearest)
     }
 
     /// The width of a `$bits` operand that names a variable a block or a
@@ -999,13 +1000,22 @@ impl RangeConstants<'_, '_> {
                     .flatten()
             })
             .collect();
-        let object = names.iter().find_map(|name| self.block_object(name))?;
+        let (name, declaration) = names
+            .iter()
+            .find_map(|name| Some((name, self.block_declaration(name)?)))?;
+        let LexicalDeclaration::Object(id) = declaration else {
+            return Some(Err(iapyx_syntax::Diagnostic::error(
+                node.text_range(),
+                super::block_value_error(name),
+            )));
+        };
+        let design = self.elaborator.design();
+        let object = design.object(id);
         // A select or a concatenation of the name is an expression of its own
         // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
         let alone = node.kind() == PATH_EXPR
             && names.len() == 1
             && node.children().all(|child| child.kind() == PATH_NAME);
-        let design = self.elaborator.design();
         let bits = alone
             .then(|| {
                 let ty = design.r#type(object.ty);
@@ -1038,10 +1048,15 @@ impl RangeConstants<'_, '_> {
             name,
             want_value,
             &|name| {
-                let object = self.block_object(name)?;
-                Some(super::plan::data_type(
-                    self.elaborator.design().r#type(object.ty),
-                ))
+                Some(match self.block_declaration(name)? {
+                    LexicalDeclaration::Object(id) => {
+                        let design = self.elaborator.design();
+                        super::plan::Declaration::BlockVariable(super::plan::data_type(
+                            design.r#type(design.object(id).ty),
+                        ))
+                    }
+                    LexicalDeclaration::Block(_) => super::plan::Declaration::Other,
+                })
             },
         );
         self.elaborator.constant_functions.extend(result.ran);

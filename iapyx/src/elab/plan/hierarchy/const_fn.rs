@@ -23,7 +23,7 @@ use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
 use crate::elab::plan::param::{Declared, ResolvedType};
-use crate::elab::plan::{loc, simple_name, Plan, Value};
+use crate::elab::plan::{block_names, loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
@@ -34,7 +34,7 @@ use crate::typing::{Diagnostics, Evaluator, Value as Typed};
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
 
-pub(in crate::elab::plan) enum Declaration {
+pub(in crate::elab) enum Declaration {
     Index(i128),
     Parameter(usize),
     /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
@@ -78,38 +78,6 @@ fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
         .find(|item| item.name().is_some_and(|text| simple_name(text) == name))
 }
 
-/// Which block names the process declares in its enclosing scope. Plain
-/// begin/end and control statements can wrap such a block without naming it.
-pub(super) fn process_names(process: &SyntaxNode) -> Vec<SyntaxNode> {
-    use SyntaxKind::*;
-    let mut names = Vec::new();
-    let mut pending = vec![process.clone()];
-    while let Some(node) = pending.pop() {
-        if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
-            if let Some(label) = node.child_node(NAME) {
-                names.push(label);
-                continue;
-            }
-            if node.child_node(BLOCK_ITEM).is_some() {
-                continue;
-            }
-        }
-        match node.kind() {
-            FOREACH_STMT => continue,
-            FOR_STMT
-                if node
-                    .child_node(FOR_SPEC)
-                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-            {
-                continue
-            }
-            EXPR | LVALUE | ATTRIBUTE => continue,
-            _ => pending.extend(node.children()),
-        }
-    }
-    names
-}
-
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
     let named = |declared: &str| simple_name(declared) == name;
     let node = item.syntax();
@@ -144,7 +112,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
         .child_node(SyntaxKind::NAME)
         .and_then(|node| node.first_token_text().map(simple_name))
         .is_some_and(|declared| declared == name)
-        || matches!(item, Item::Process(process) if process_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
+        || matches!(item, Item::Process(process) if block_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
     is_named.then_some(Declaration::Other)
 }
@@ -292,9 +260,9 @@ impl Plan {
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
     building: Option<&'a RefCell<&'b mut Builder>>,
-    /// Lowered variables visible at a procedural call site. Declaration
+    /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
-    block_type: &'a dyn Fn(&str) -> Option<DataType>,
+    block_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Whether the call stands in the expression of a specparam, whose
     /// arguments may read the other specparams of the scope.
     in_specparam: bool,
@@ -341,7 +309,7 @@ impl Scopes<'_, '_> {
         let declared = ScopeView {
             scopes: Self {
                 in_specparam: false,
-                block_type: &|_| None,
+                block_declaration: &|_| None,
                 ..self
             },
             id: module,
@@ -360,8 +328,8 @@ impl Scopes<'_, '_> {
     }
 
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
-        if let Some(ty) = (self.block_type)(name) {
-            return Some((id, Declaration::BlockVariable(ty)));
+        if let Some(declaration) = (self.block_declaration)(name) {
+            return Some((id, declaration));
         }
         if let Some(builder) = self.building {
             builder.borrow().declaration(self.plan, id, name)
@@ -469,7 +437,7 @@ impl ScopeView<'_, '_> {
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView {
             scopes: Scopes {
-                block_type: &|_| None,
+                block_declaration: &|_| None,
                 ..self.scopes
             },
             id,
@@ -770,7 +738,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
-        block_type: &|_| None,
+        block_declaration: &|_| None,
         in_specparam: cx.in_specparam,
     };
     scopes.with_evaluator(
@@ -803,7 +771,7 @@ pub(super) fn operand_bits(
         Scopes {
             plan: cx.design,
             building: Some(&builder),
-            block_type: &|_| None,
+            block_declaration: &|_| None,
             in_specparam: cx.in_specparam,
         },
         cx.scope,
@@ -823,7 +791,7 @@ pub(in crate::elab) fn operand_bits_resolved(
         Scopes {
             plan,
             building: None,
-            block_type: &|_| None,
+            block_declaration: &|_| None,
             in_specparam: false,
         },
         scope,
@@ -908,7 +876,7 @@ pub(super) fn call(
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
-        block_type: &|_| None,
+        block_declaration: &|_| None,
         in_specparam: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
@@ -929,13 +897,13 @@ pub(in crate::elab) fn call_resolved(
     call: &ast::Call,
     name: &str,
     want_value: bool,
-    block_type: &dyn Fn(&str) -> Option<DataType>,
+    block_declaration: &dyn Fn(&str) -> Option<Declaration>,
 ) -> CallResult {
     run(
         Scopes {
             plan,
             building: None,
-            block_type,
+            block_declaration,
             in_specparam: false,
         },
         scope,

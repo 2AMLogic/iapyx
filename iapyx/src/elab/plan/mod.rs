@@ -9,7 +9,10 @@ mod blocks;
 mod hierarchy;
 mod timing;
 
-pub(super) use hierarchy::const_fn::{call_resolved, data_type, operand_bits_resolved};
+pub(super) use blocks::block_names;
+pub(super) use hierarchy::const_fn::{
+    call_resolved, data_type, operand_bits_resolved, Declaration,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

@@ -1,4 +1,4 @@
-//! Assign the synthetic path segments shared by design lookup and display probes.
+//! Procedural block names and the synthetic path segments shared by design lookup and display probes.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,6 +8,40 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
+
+/// The block labels declared directly inside this process, block or loop, in
+/// source order. A control statement or a plain begin/end can wrap a label
+/// without introducing a scope.
+pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
+    use iapyx_syntax::SyntaxKind::*;
+    let mut names = Vec::new();
+    let mut pending: Vec<_> = container.children().collect();
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
+            if let Some(label) = node.child_node(NAME) {
+                names.push(label);
+                continue;
+            }
+            if node.child_node(BLOCK_ITEM).is_some() {
+                continue;
+            }
+        }
+        match node.kind() {
+            FOREACH_STMT => continue,
+            FOR_STMT
+                if node
+                    .child_node(FOR_SPEC)
+                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+            {
+                continue
+            }
+            EXPR | LVALUE | ATTRIBUTE => continue,
+            _ => pending.extend(node.children()),
+        }
+    }
+    names.reverse();
+    names
+}
 
 /// All blocks that would appear immediately under one named hierarchy path.
 /// Anonymous ancestors are omitted until two names would otherwise coincide.

@@ -13,8 +13,8 @@ use super::expr::binary_op;
 use super::{Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
-    ExprKind, Join, Loc, ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind,
-    TimingControl,
+    ExprKind, Join, Loc, ProcdAssignKind, Scope, ScopeId, Section, Sensitivity, Stmt, StmtId,
+    StmtKind, TimingControl,
 };
 
 impl Elaborator<'_> {
@@ -107,6 +107,25 @@ impl Elaborator<'_> {
         })
     }
 
+    /// Block labels are visible throughout their declaring scope, including
+    /// in statements preceding the labeled block.
+    pub(super) fn declare_block_names(&mut self, scope: ScopeId, container: &SyntaxNode) {
+        for label in super::plan::block_names(container) {
+            if let Some(name) = label.first_token_text() {
+                let loc = self.loc(&label);
+                let first = *self
+                    .named_blocks
+                    .entry(scope)
+                    .or_default()
+                    .entry(super::plan::simple_name(name))
+                    .or_insert(loc);
+                if first != loc {
+                    self.duplicate_object(name, loc, first);
+                }
+            }
+        }
+    }
+
     fn open_block_scope(&mut self, ctx: &mut Ctx, name: String, node: &SyntaxNode, loc: Loc) {
         ctx.scope = self.builder.add_scope(Scope {
             name,
@@ -116,6 +135,7 @@ impl Elaborator<'_> {
             loc,
         });
         self.block_scopes.insert(ctx.scope);
+        self.declare_block_names(ctx.scope, node);
         self.procedural_blocks
             .entry((ctx.plan_scope, node.text_range()))
             .or_default()
@@ -138,13 +158,7 @@ impl Elaborator<'_> {
             // The block's name is declared in the scope it stands in, next
             // to the variables of that scope (IEEE 1800 §6.20, §9.3.4).
             // Hierarchy elaboration reports a name the module scope holds.
-            let first_block = *self
-                .named_blocks
-                .entry((ctx.scope, super::plan::simple_name(name)))
-                .or_insert(loc);
-            if first_block != loc {
-                self.duplicate_object(name, loc, first_block);
-            } else if self.block_scopes.contains(&ctx.scope) {
+            if self.block_scopes.contains(&ctx.scope) {
                 if let Some(object) = self.design().lookup(ctx.scope, name) {
                     self.duplicate_object(name, loc, self.design().object(object).loc);
                 }

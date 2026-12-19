@@ -11203,6 +11203,87 @@ fn procedural_initializers_resolve_names_at_their_declaration_position() {
 }
 
 #[test]
+fn a_named_block_hides_an_enclosing_variable_at_the_assignment() {
+    for (nested, label) in [
+        ("begin : LABEL int v; end x = 7;", "x"),
+        ("x = 7; if (1) fork : LABEL int v; join", r"\x"),
+    ] {
+        let source = format!(
+            "module top; initial begin : outer_b int x; begin : inner_b {nested} end end endmodule"
+        );
+        let program = source.replace("LABEL", label);
+        let found = systemverilog(&program);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("expected a single error for {nested}: {}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(
+            error.message,
+            "`x` names a block and cannot be used as a value"
+        );
+        assert_eq!(
+            error.loc.unwrap().start as usize,
+            program.find("x = 7").unwrap()
+        );
+        let mut ids = Vec::new();
+        references(&found, procedural(&found, "top", 0).1, &mut ids);
+        assert!(ids.is_empty());
+
+        let renamed = source.replace("LABEL", "other");
+        let found = systemverilog(&renamed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        references(&found, procedural(&found, "top", 0).1, &mut ids);
+        assert_eq!(ids, [object(&found, "top.outer_b.x")]);
+    }
+}
+
+#[test]
+fn a_block_label_hides_outer_names_in_ranges_and_display_probes() {
+    let program = r#"module top;
+        function int same(input int n); return n; endfunction
+        initial begin : outer_b
+            int x;
+            begin : inner_b
+                logic [$bits(x)-1:0] y;
+                logic [same($bits(x))-1:0] z;
+                $display("%m %0d", $bits(x));
+                begin : x end
+            end
+        end
+    endmodule"#;
+    let found = systemverilog(program);
+    for line in [6, 7] {
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error
+                    && found.design.position(d.loc.unwrap()).unwrap().line == line),
+            "{}",
+            found.render()
+        );
+    }
+    let probe = |src: &str| {
+        iapyx::elab::probe::lines(
+            vec![SourceFile::new(
+                "top.sv",
+                Language::SystemVerilog.parse(src),
+            )],
+            Some("top"),
+        )
+    };
+    assert!(probe(program).unwrap_err().contains("`x` names a block"));
+    let renamed = program.replace("begin : x end", "begin : other end");
+    let found = systemverilog(&renamed);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in ["top.outer_b.inner_b.y", "top.outer_b.inner_b.z"] {
+        let ty = found.design.object(object(&found, path)).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(32));
+    }
+    assert_eq!(probe(&renamed).unwrap(), ["top.outer_b.inner_b 32"]);
+}
+
+#[test]
 fn duplicate_named_blocks_are_reported_in_their_declaring_scope() {
     for outer in ["begin", "begin : outer_b"] {
         let found = systemverilog(&format!(

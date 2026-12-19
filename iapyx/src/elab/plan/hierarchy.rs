@@ -1270,7 +1270,7 @@ impl Builder {
                 }
             }
             Item::Process(process) => {
-                for name in const_fn::process_names(process) {
+                for name in super::block_names(process) {
                     check(&name);
                 }
             }

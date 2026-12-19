@@ -85,7 +85,17 @@ impl Plan {
                                 .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
                                 .collect()
                         };
-                        locals.extend(decls.into_iter().map(|decl| (block.text_range(), decl)));
+                        if block.child_node(NAME).is_some()
+                            || block.child_node(BLOCK_ITEM).is_some()
+                            || !decls.is_empty()
+                        {
+                            locals.extend(
+                                decls
+                                    .into_iter()
+                                    .chain(super::block_names(&block))
+                                    .map(|decl| (block.text_range(), decl)),
+                            );
+                        }
                     }
                     let mut cx = Probe {
                         design: self,
@@ -164,25 +174,44 @@ struct Probe<'a> {
     scope: ScopeId,
     /// The named blocks that enclose the call, outermost first.
     blocks: Vec<String>,
-    /// The variable and event declarations of the blocks and `for` headers
+    /// Variables, events and block labels of the blocks and `for` headers
     /// that enclose the call, innermost first.
     locals: Vec<(TextRange, SyntaxNode)>,
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
     errors: Vec<String>,
 }
 
+enum Local {
+    Block,
+    Object {
+        block: TextRange,
+        decl: SyntaxNode,
+        item: SyntaxNode,
+    },
+}
+
 impl Probe<'_> {
     /// The declaration of `name` in the blocks around the call, when one
     /// declares it.
-    fn local(&self, name: &str) -> Option<(TextRange, SyntaxNode, SyntaxNode)> {
+    fn local(&self, name: &str) -> Option<Local> {
         let name = super::simple_name(name);
         self.locals.iter().find_map(|(block, decl)| {
+            if decl.kind() == NAME {
+                return decl
+                    .first_token_text()
+                    .filter(|text| super::simple_name(text) == name)
+                    .map(|_| Local::Block);
+            }
             decl.child_nodes(DECL_ITEM)
                 .find(|item| {
                     item.child_text(NAME)
                         .is_some_and(|declared| super::simple_name(declared) == name)
                 })
-                .map(|item| (*block, decl.clone(), item))
+                .map(|item| Local::Object {
+                    block: *block,
+                    decl: decl.clone(),
+                    item,
+                })
         })
     }
 
@@ -201,7 +230,12 @@ impl Probe<'_> {
                 .then(|| name.first_token_text().map(str::to_owned))
                 .flatten()?
         };
-        let (block, decl, item) = self.local(&name)?;
+        let Local::Object { block, decl, item } = self.local(&name)? else {
+            return Some(Err(iapyx_syntax::Diagnostic::error(
+                path.text_range(),
+                super::super::block_value_error(&name),
+            )));
+        };
         let alone =
             node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
         if !alone {
@@ -227,8 +261,9 @@ impl Probe<'_> {
         // of a block nested inside it start after the declaration.
         let start = decl.text_range().start;
         let all = self.locals.clone();
-        self.locals
-            .retain(|(_, local)| local.text_range().start <= start);
+        self.locals.retain(|(scope, local)| {
+            scope.start <= start && (local.kind() == NAME || local.text_range().start <= start)
+        });
         let bits = self.declared_bits(node, &name, &decl, &item);
         self.locals = all;
         Some(bits)
@@ -498,7 +533,11 @@ impl Constants for Probe<'_> {
     }
 
     fn has_value_name(&self, name: &str) -> bool {
-        self.local(name).is_some() || self.design.has_value_name(self.scope, name)
+        match self.local(name) {
+            Some(Local::Object { .. }) => true,
+            Some(Local::Block) => false,
+            None => self.design.has_value_name(self.scope, name),
+        }
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {

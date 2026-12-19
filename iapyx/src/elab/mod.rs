@@ -113,6 +113,16 @@ pub(crate) struct Ctx {
     plan_scope: plan::ScopeId,
 }
 
+#[derive(Clone, Copy)]
+enum LexicalDeclaration {
+    Object(ObjectId),
+    Block(Loc),
+}
+
+fn block_value_error(name: &str) -> String {
+    format!("`{name}` names a block and cannot be used as a value")
+}
+
 /// The state of the directives that apply where a construct stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Directives {
@@ -157,7 +167,7 @@ pub(crate) struct Elaborator<'a> {
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(String, StmtId)>,
     /// The first named procedural block declared under each name in its parent.
-    named_blocks: HashMap<(ScopeId, String), Loc>,
+    named_blocks: HashMap<ScopeId, HashMap<String, Loc>>,
     /// The scopes a block or a `for` header opens: what a declaration range
     /// reads before it reads the scopes of the plan.
     block_scopes: std::collections::HashSet<ScopeId>,
@@ -911,6 +921,9 @@ impl Elaborator<'_> {
             }
         };
         let unit = self.unit;
+        for process in &scope.processes {
+            self.declare_block_names(ctx.scope, process);
+        }
         self.child_names.insert(
             ctx.scope,
             scope
@@ -1225,17 +1238,53 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
-    /// Declarations of a name, from the innermost scope outwards.
-    fn objects_named<'s>(&'s self, ctx: Ctx, name: &'s str) -> impl Iterator<Item = ObjectId> + 's {
+    /// Objects and block labels share a namespace. Decide what the nearest
+    /// declaration denotes before deciding whether it can be used as a value.
+    fn declarations_named<'s>(
+        &'s self,
+        ctx: Ctx,
+        name: &'s str,
+    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
         let design = self.design();
-        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent)
-            .filter_map(move |scope| design.lookup(scope, name))
+        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
+            move |scope| {
+                design
+                    .lookup(scope, name)
+                    .map(LexicalDeclaration::Object)
+                    .or_else(|| {
+                        self.named_blocks
+                            .get(&scope)?
+                            .get(crate::typing::scope::identifier_key(name))
+                            .copied()
+                            .map(LexicalDeclaration::Block)
+                    })
+            },
+        )
     }
 
-    /// The object a scope, or one that encloses it, declares under a
-    /// name.
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
-        self.objects_named(ctx, name).next()
+        match self.declarations_named(ctx, name).next()? {
+            LexicalDeclaration::Object(id) => Some(id),
+            LexicalDeclaration::Block(_) => None,
+        }
+    }
+
+    fn referenced_object(
+        &mut self,
+        declaration: LexicalDeclaration,
+        name: &str,
+        loc: Loc,
+    ) -> Option<ObjectId> {
+        match declaration {
+            LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
+            LexicalDeclaration::Block(declared) => {
+                self.report(
+                    Diagnostic::error(Code::Undeclared, loc, block_value_error(name))
+                        .with_note(declared, "block declared here"),
+                );
+                None
+            }
+        }
     }
 
     /// A block or loop initializer may be lowered after its whole list has
@@ -1244,7 +1293,10 @@ impl Elaborator<'_> {
     fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
         let procedural = self.block_scopes.contains(&ctx.scope);
         let mut later = None;
-        let visible = self.objects_named(ctx, name).find(|&id| {
+        let visible = self.declarations_named(ctx, name).find(|&declaration| {
+            let LexicalDeclaration::Object(id) = declaration else {
+                return true;
+            };
             let object = self.design().object(id);
             if procedural
                 && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
@@ -1256,8 +1308,8 @@ impl Elaborator<'_> {
             }
             true
         });
-        if let Some(id) = visible {
-            return self.check_reference_order(id, loc).then_some(id);
+        if let Some(declaration) = visible {
+            return self.referenced_object(declaration, name, loc);
         }
         if let Some(declaration) = later {
             self.report(
@@ -1298,13 +1350,11 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        if let Some(id) = self.lookup(ctx, name) {
-            if self.check_reference_order(id, loc) {
-                return Some(id);
-            }
-        } else {
-            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        let declaration = self.declarations_named(ctx, name).next();
+        if let Some(declaration) = declaration {
+            return self.referenced_object(declaration, name, loc);
         }
+        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         None
     }
 
@@ -1388,7 +1438,9 @@ impl Elaborator<'_> {
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
         let loc = self.loc(node);
         let simple = expr::simple_name(node);
-        if implicit && simple.is_some_and(|name| self.lookup(ctx, name).is_none()) {
+        if implicit
+            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+        {
             let name = simple.unwrap_or_default();
             return match self.implicit_net(ctx, name, loc) {
                 Some(object) => self.builder.add_expr(crate::design::Expr {
