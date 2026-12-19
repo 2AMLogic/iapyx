@@ -5808,14 +5808,14 @@ fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
         (
             "input logic a = MISSING",
             ".a(1'b0), .y(y)",
-            "`MISSING` does not name a constant in this scope",
+            "`MISSING` is not a name this scope knows",
             Reading::Prints(&["0"]),
             Reading::Refuses("Can't find definition of variable: 'MISSING'"),
         ),
         (
             "input wire signal, input wire a = signal",
             ".signal(1'b1), .y(y)",
-            "`signal` does not name a constant in this scope",
+            "`signal` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
             Reading::Refuses("is not allowed in a constant expression"),
             Reading::Prints(&["1"]),
         ),

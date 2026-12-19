@@ -8228,9 +8228,9 @@ fn input_port_defaults_require_a_constant_even_when_connected() {
     for (default, error) in [
         (
             "MISSING",
-            "`MISSING` does not name a constant in this scope",
+            "`MISSING` is not a name this scope knows",
         ),
-        ("signal", "`signal` does not name a constant in this scope"),
+        ("signal", "`signal` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
         ("T", "an input port default requires a value expression"),
     ] {
         for actual in [".a(1'b0)", ".a()", ""] {
