@@ -415,8 +415,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reported at each assignment in the written body, even when no instance
   reaches it, a program follows its extern declaration, or the program
   is nested inside a module or interface.
-  `PATHPULSE$` specparams and specparams in specify blocks receive
-  unsupported diagnostics.
+  A specparam a specify block declares is one of the instance too, with
+  those of the body, and a specify block that declares nothing else is read
+  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
+  path, a system timing check and a pulse style declaration are reported
+  where each stands, and a `PATHPULSE$` specparam, whose pulse limits
+  nothing reads, with them. A specify block inside a generate block, in an
+  interface and in a program is an error of the design at its keyword,
+  reported once with its definition, as a specparam is in each (IEEE
+  1364-2005 A.1.4; IEEE 1800 A.1.4, A.1.6 and A.1.7); one written directly
+  in a generate region belongs to the module, as a specparam of one does.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

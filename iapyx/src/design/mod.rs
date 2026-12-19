@@ -381,6 +381,9 @@ pub enum ObjKind {
     /// check its value; no parameter takes its value from it.
     Specparam {
         value: Option<Const>,
+        /// Whether its references must follow its declaration: not so for
+        /// one a specify block declares (IEEE 1800-2017 §6.20.5).
+        ordered: bool,
     },
     Event,
 }
