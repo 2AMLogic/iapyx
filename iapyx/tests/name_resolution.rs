@@ -11646,6 +11646,24 @@ fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
 }
 
 #[test]
+fn a_type_parameter_and_a_static_member_are_read_in_the_specialization_written() {
+    // `C#(D)::T` and `CD::s` with `typedef C#(D) CD` read `T` as `D`, not as
+    // the default `E` (§8.25.1).
+    let prefix =
+        format!("{SPECIALIZED}class F #(type T = E); static T s; endclass typedef C#(D) CD; ");
+    clean(&resolve(&format!(
+        "{prefix}module top; C#(D)::T v; initial $display(v.m, CD::s.m); endmodule\n"
+    )));
+    for member in ["v.n", "CD::s.n"] {
+        let errors = reported(&format!(
+            "{prefix}module top; C#(D)::T v; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
 fn an_inherited_member_is_read_in_the_specialization_the_extends_clause_writes() {
     clean(&resolve(&format!(
         "{SPECIALIZED}class Child extends C#(D); endclass class Far extends pk::P#(D); endclass class Deep extends Child; endclass module top; Child b; Far f; Deep g; initial $display(b.x.m, f.x.m, g.x.m, b.s.m); endmodule\n"

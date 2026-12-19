@@ -6228,7 +6228,10 @@ impl Builder {
         let mut reference =
             self.class_type_reference(scope, file, &actual, assignment.as_ref(), symbol)?;
         // `C#(D)::t` names `t` read in the specialization `C#(D)` (§8.25.1).
-        if matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. }) {
+        if matches!(
+            self.symbols[symbol].kind,
+            SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
+        ) {
             reference.arguments = scope_arguments;
         }
         Some(reference)
@@ -6857,6 +6860,24 @@ impl Builder {
                                 symbol,
                             ) {
                                 given = reference.arguments;
+                            }
+                        }
+                    }
+                    // A typedef of a specialization (`typedef C#(D) CD`) names
+                    // the class read in that specialization, as `C#(D)` does
+                    // (§8.25.1).
+                    if given.is_empty() && index == 1 && previous.assignment.is_none() {
+                        if let Ok(symbol) = self.lookup(
+                            read_in.scope,
+                            &previous.text,
+                            self.used(file, &previous.node),
+                        ) {
+                            if matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. }) {
+                                given = self
+                                    .named_types
+                                    .get(&symbol)
+                                    .and_then(|own| self.denoted(own, &[]))
+                                    .map_or_else(Vec::new, |(_, bindings)| bindings);
                             }
                         }
                     }
@@ -9538,7 +9559,15 @@ impl Builder {
                 })
             }
             SymbolKind::TypeParam { .. } => {
-                if let Some((_, given)) =
+                // `C#(D)::T` reads `T` in the specialization written (§8.25.1).
+                if let Some((_, given)) = reference
+                    .arguments
+                    .iter()
+                    .find(|(parameter, _)| *parameter == named)
+                {
+                    let given = self.substituted(given, enclosing, depth + 1);
+                    self.denoted_at(&given, &[], depth + 1)
+                } else if let Some((_, given)) =
                     enclosing.iter().find(|(parameter, _)| *parameter == named)
                 {
                     self.denoted_at(given, &[], depth + 1)
@@ -9576,7 +9605,14 @@ impl Builder {
                 )
             }
             SymbolKind::TypeParam { .. } => {
-                if let Some((_, given)) =
+                if let Some((_, given)) = reference
+                    .arguments
+                    .iter()
+                    .find(|(parameter, _)| *parameter == named)
+                {
+                    let given = self.substituted(given, enclosing, depth + 1);
+                    self.substituted(&given, &[], depth + 1)
+                } else if let Some((_, given)) =
                     enclosing.iter().find(|(parameter, _)| *parameter == named)
                 {
                     self.substituted(given, &[], depth + 1)
