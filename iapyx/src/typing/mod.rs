@@ -69,7 +69,6 @@ pub use data_type::{
 };
 pub use diagnostics::Diagnostics;
 pub use evaluator::{Evaluator, Options};
-pub(crate) use expr::specparam_read;
 pub use iapyx_value::Sign;
 pub(crate) use methods::{getc_index, string_byte, GETC_INDEX_WIDTH};
 pub use scope::{Binding, MapScope, Resolver};
