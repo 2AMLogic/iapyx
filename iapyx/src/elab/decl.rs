@@ -18,7 +18,7 @@ use super::{
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
-    Object, Port, Section, Type, TypeId,
+    Object, ParameterOrigin, Port, Section, Type, TypeId,
 };
 use iapyx_value::Sign;
 
@@ -251,6 +251,70 @@ impl Elaborator<'_> {
                     "an event declaration initializer",
                 );
             }
+        }
+    }
+
+    /// Declares the parameters and the localparams of a declaration inside
+    /// a block in the scope of the block (IEEE 1364-2005 §9.8.1; IEEE 1800
+    /// §9.8.1, §6.20.1, §6.20.2). Each value is a constant expression read
+    /// in the scope of the block, once per instance: a parameter of an
+    /// enclosing block, of a generate block or of the instance gives a
+    /// name, and a variable of the block does not. The type is the one the
+    /// declaration writes, or the one of the value. A name of the block
+    /// hides a parameter of an enclosing scope and is no name after the
+    /// block. No instance override reaches a parameter of a block: it takes
+    /// the value its declaration gives.
+    pub(crate) fn declare_block_parameters(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        use super::plan::param;
+        let decl = ast::ParamDecl::from_syntax(node.clone());
+        let module = self
+            .design()
+            .def(self.design().instance(ctx.instance).def)
+            .name
+            .clone();
+        for declared in param::collect(&decl, false) {
+            let name = declared.name.clone();
+            let loc = self.name_loc(&declared.decl);
+            let default = declared.default.as_ref().map(|node| self.loc(node));
+            let mut read = || {
+                let mut constants = RangeConstants {
+                    elaborator: self,
+                    ctx,
+                    at: loc,
+                    code: Code::Parameter,
+                };
+                let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
+                let (value, two_state) = match &declared.default {
+                    Some(default) => {
+                        param::evaluate(&mut constants, default, &ty, (&name, &module))
+                    }
+                    // A declaration without a value is a syntax error the
+                    // parser reports.
+                    None => (Value::Error, None),
+                };
+                (value, ty.with_value(two_state))
+            };
+            let (value, ty) = read();
+            self.declare_parameter(
+                Object {
+                    name,
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: declared.local,
+                        default,
+                        value: None,
+                        origin: ParameterOrigin::Default,
+                        value_loc: default,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                },
+                &value,
+                &ty,
+            );
         }
     }
 
@@ -847,6 +911,7 @@ impl Elaborator<'_> {
             elaborator: self,
             ctx,
             at: loc,
+            code: Code::Range,
         };
         let evaluated = eval::eval(&mut constants, expr);
         match evaluated {
@@ -925,10 +990,38 @@ impl Elaborator<'_> {
     }
 }
 
+/// A constant expression read where the design is being lowered, in the
+/// scope of a block or of the instance: a range bound, or the value of a
+/// parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
     at: Loc,
+    /// The code of a report: `Range` for a range bound, `Parameter` for
+    /// the value of a parameter a block declares.
+    code: Code,
+}
+
+/// The parameter an object is, as a constant expression reads it: its
+/// value, its declared packed bounds, whether its type is two-state, and
+/// the dimensions the array queries read of its type. `None` for an
+/// object that is not a parameter.
+pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
+    let object = design.object(id);
+    let ObjKind::Param { value, .. } = &object.kind else {
+        return None;
+    };
+    let ty = design.r#type(object.ty);
+    let value = constant_value(design, ty, value.as_ref());
+    Some(eval::Constant {
+        range: ty
+            .packed
+            .first()
+            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
+        two_state: !ty.element.is_four_state(),
+        dimensions: declared_dimensions(ty, &value),
+        value,
+    })
 }
 
 /// A parameter's value as the evaluator reads it: an array keeps the bounds
@@ -1098,21 +1191,7 @@ impl RangeConstants<'_, '_> {
     /// declared packed bounds and whether its type is two-state; reports
     /// nothing.
     fn parameter(&self, id: crate::design::ObjectId) -> Option<eval::Constant> {
-        let design = self.elaborator.design();
-        let object = design.object(id);
-        let ObjKind::Param { value, .. } = &object.kind else {
-            return None;
-        };
-        let ty = design.r#type(object.ty);
-        Some(eval::Constant {
-            value: constant_value(design, ty, value.as_ref()),
-            range: ty
-                .packed
-                .first()
-                .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
-            two_state: !ty.element.is_four_state(),
-            dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
-        })
+        constant_of(self.elaborator.design(), id)
     }
 }
 
@@ -1216,7 +1295,19 @@ impl eval::Constants for RangeConstants<'_, '_> {
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(Code::Range, self.elaborator.range(range), message);
+            .error(self.code, self.elaborator.range(range), message);
+    }
+
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
+        // A parameter of a type this stage does not read is reported under
+        // the parameters, as the plan reports one, and not as a constant
+        // expression it cannot read.
+        if self.code == Code::Parameter {
+            self.elaborator
+                .unsupported(Section::Parameters, self.elaborator.loc(node), what);
+            return;
+        }
+        eval::Constants::unsupported_type(self, node, what);
     }
 
     fn undefined_escape(
