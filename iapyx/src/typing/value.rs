@@ -142,6 +142,38 @@ impl Value {
         }
     }
 
+    /// As `unaccounted_bits`, with each part charged at the width of the
+    /// type `ty` gives it: a `shortreal` stores 32 bits, not 64. A part the
+    /// type does not describe falls back to `unaccounted_bits`.
+    pub(crate) fn unaccounted_bits_of(&self, ty: &DataType, declared: bool) -> u128 {
+        if declared {
+            return self.unaccounted_bits(true);
+        }
+        match (self, ty) {
+            (Value::Real(_), DataType::Real(_)) => ty.value_bits().unwrap_or(64),
+            (Value::Array(parts), DataType::Array(array)) => {
+                let element = array.element_type();
+                parts
+                    .iter()
+                    .map(|part| part.unaccounted_bits_of(&element, false))
+                    .sum()
+            }
+            (
+                Value::Struct(parts),
+                DataType::Struct(StructType {
+                    packed: false,
+                    members,
+                    ..
+                }),
+            ) if parts.len() == members.len() => parts
+                .iter()
+                .zip(members.iter())
+                .map(|(part, member)| part.unaccounted_bits_of(&member.ty, false))
+                .sum(),
+            _ => self.stored_bits(),
+        }
+    }
+
     /// The bits the value stores: its integral width, 64 for a real, and a
     /// byte for each of a string, at least one, with the parts of an
     /// aggregate added up.
@@ -445,7 +477,7 @@ impl Value {
 /// A variable-size dimension starts empty; every fixed part still counts.
 fn initial_stored_bits(ty: &DataType) -> Option<u128> {
     match ty {
-        DataType::Real(_) => Some(64),
+        DataType::Real(_) => ty.value_bits(),
         DataType::Array(array) => match array.dims.first()? {
             ArrayDimension::Fixed(range) => range
                 .checked_len()?

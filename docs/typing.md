@@ -196,7 +196,9 @@ An index of an array constant picks the element at the position the index
 has in the declared range. For a dynamic array or a queue the index counts
 from 0, an index past the elements it holds gives the same default value
 of the element type (§7.5.1, §7.10.1), and a write through it in a constant
-function stores nothing. `size` gives the number of elements a dynamic
+function stores nothing, except at the next queue index of a queue with room,
+which appends an element, also through a select of its bits (§7.10.2). The
+index `$` of the last element is not read yet. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same

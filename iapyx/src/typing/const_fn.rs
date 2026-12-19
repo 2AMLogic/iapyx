@@ -1612,7 +1612,7 @@ impl Frame {
         let reaches = path.reaches();
         let new = if let Some(operator) = operator {
             let current = if reaches {
-                self.selected_value(evaluator, &name, &ty, &path, range)?
+                self.selected_value(evaluator, &name, &path, range)?
             } else if let Some(default) = Value::initial(&ty) {
                 // An invalid array index reads the element type's default.
                 default
@@ -1692,7 +1692,7 @@ impl Frame {
         if !path.reaches() {
             return Ok(Some(Flow::Next));
         }
-        let current = self.selected_value(evaluator, &name, &ty, &path, at)?;
+        let current = self.selected_value(evaluator, &name, &path, at)?;
         let Value::Str(bytes) = &current else {
             return Err(());
         };
@@ -1799,12 +1799,16 @@ impl Frame {
                     );
                     // The index just past the last element of a queue names
                     // the place of a new one, for the last select of a write
-                    // (IEEE 1800-2017 §7.10.2); an index past it, and any
-                    // other index past a dynamic array, names none.
+                    // or for one followed only by selects of the bits of a
+                    // packed element (IEEE 1800-2017 §7.10.2); an index past
+                    // it, and any other index past a dynamic array, names
+                    // none.
+                    let element = ty.array().map(|array| array.element_type());
                     let appends = matches!(
                         ty.array().and_then(|array| array.dims.first()),
                         Some(ArrayDimension::Queue { bound })
-                            if step == steps.last().expect("a step")
+                            if (step == steps.last().expect("a step")
+                                || element.as_ref().is_some_and(|e| e.bit_width().is_some()))
                                 && bound.is_none_or(|bound| {
                                     reached_len(&reached).is_some_and(|len| (len as i128) <= bound)
                                 })
@@ -1812,6 +1816,9 @@ impl Frame {
                     let position = match (position, reached) {
                         (Some(position), Some(Value::Array(elements))) if unfixed => {
                             path.append = appends && position == elements.len();
+                            if path.append {
+                                path.appended = element;
+                            }
                             (position < elements.len() || path.append).then_some(position)
                         }
                         (position, _) => position,
@@ -1843,16 +1850,24 @@ impl Frame {
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
-        ty: &DataType,
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
         if path.append {
-            return Value::initial(ty).ok_or_else(|| {
-                evaluator
-                    .diags
-                    .error(range, "the queue element has no default constant value");
-            });
+            let initial = path
+                .appended
+                .as_ref()
+                .and_then(Value::initial)
+                .ok_or_else(|| {
+                    evaluator
+                        .diags
+                        .error(range, "the queue element has no default constant value");
+                })?;
+            return if path.bits.is_empty() {
+                Ok(initial)
+            } else {
+                path.read_bits(initial)
+            };
         }
         let Some(mut value) = self.binding(name).and_then(Binding::value) else {
             return report(
@@ -1906,7 +1921,7 @@ impl Frame {
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
-            .then(|| self.selected_value(evaluator, &name, &ty, &path, range))
+            .then(|| self.selected_value(evaluator, &name, &path, range))
             .transpose()?;
         let one = reaches.then(|| Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned));
         let new = evaluator.assignment_operator(
@@ -1991,7 +2006,18 @@ impl Frame {
         {
             *size = Some(AggregateSize::of(ty, current));
         }
+        // The type of the part reached, to charge a value at its own width.
+        let mut reached_ty = ty.clone();
         for part in &path.parts {
+            let inner_ty = match part {
+                Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
+                Part::Member(index) => match &reached_ty {
+                    DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
+                    _ => None,
+                },
+                Part::StringByte(_) => None,
+            };
+            reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
                 // An index that names no element gives nothing a value.
                 (Part::Element(None), _) => return Ok(Flow::Next),
@@ -1999,10 +2025,23 @@ impl Frame {
                     // The place just past the last element of a queue takes
                     // a new one.
                     if *position == elements.len() {
+                        // Selects of the bits of the new element write into
+                        // its default value.
+                        let value = if path.bits.is_empty() {
+                            value
+                        } else {
+                            let Some(Value::Int(mut base, sign)) =
+                                path.appended.as_ref().and_then(Value::initial)
+                            else {
+                                return Err(());
+                            };
+                            Selection::store(&path.bits, &mut base, value.bits().ok_or(())?);
+                            Value::Int(base, sign)
+                        };
                         if let Some(size) = size {
-                            let grown = size
-                                .bits
-                                .saturating_add(value.unaccounted_bits(size.declared));
+                            let grown = size.bits.saturating_add(
+                                value.unaccounted_bits_of(&reached_ty, size.declared),
+                            );
                             if let Err(message) = checked_total(grown, "the constant") {
                                 return fail(evaluator, range, message);
                             }
@@ -2027,7 +2066,7 @@ impl Frame {
         }
         if path.bits.is_empty() {
             if let Some(size) = size {
-                if let Err(message) = size.replace(current, &value) {
+                if let Err(message) = size.replace(&reached_ty, current, &value) {
                     return fail(evaluator, range, message);
                 }
             }
@@ -2061,14 +2100,14 @@ impl AggregateSize {
     fn of(ty: &DataType, value: &Value) -> Self {
         let declared = ty.value_bits();
         Self {
-            bits: declared.unwrap_or(0) + value.unaccounted_bits(declared.is_some()),
+            bits: declared.unwrap_or(0) + value.unaccounted_bits_of(ty, declared.is_some()),
             declared: declared.is_some(),
         }
     }
 
-    fn replace(&mut self, old: &Value, new: &Value) -> Result<(), String> {
-        let retained = self.bits - old.unaccounted_bits(self.declared);
-        let bits = retained + new.unaccounted_bits(self.declared);
+    fn replace(&mut self, ty: &DataType, old: &Value, new: &Value) -> Result<(), String> {
+        let retained = self.bits - old.unaccounted_bits_of(ty, self.declared);
+        let bits = retained + new.unaccounted_bits_of(ty, self.declared);
         checked_total(bits, "the constant")?;
         self.bits = bits;
         Ok(())
@@ -2205,6 +2244,8 @@ struct Target {
     bits: Vec<Selection>,
     /// The last select writes a new element at the end of a queue.
     append: bool,
+    /// The type of that new element.
+    appended: Option<DataType>,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

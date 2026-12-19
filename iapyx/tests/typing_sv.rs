@@ -14758,6 +14758,37 @@ fn dynamic_arrays_and_queues_have_values() {
 /// pattern, from a fixed-size array and between the two kinds, and a copy
 /// does not share its elements. A method that writes the array is reported
 /// as unsupported at the method.
+/// A write through a part select of the element just past a queue's last
+/// one appends it, and a `shortreal` or a bounded queue is charged at the
+/// width it keeps (IEEE 1800-2017 §7.10.2, §7.10.3, §6.12).
+#[test]
+fn queue_appends_through_part_selects_and_charges_what_is_kept() {
+    let scope = scope_of_sv(
+        "function automatic int part_append();
+           bit [7:0] q[$]; q[q.size()][3:0] = 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int part_compound();
+           bit [7:0] q[$]; q[q.size()][3:0] += 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int part_full();
+           bit [7:0] q[$:0] = '{1}; q[q.size()][3:0] = 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int shorts(); shortreal a[] = '{16385{1.0}}; return a.size(); endfunction
+         function automatic int fixed_shorts(); shortreal a[16385] = '{16385{1.0}}; return int'(a[16384]); endfunction
+         function automatic int capped(); bit [65535:0] q[$:1] = '{17{'0}}; return q.size(); endfunction",
+    );
+    for (text, expected) in [
+        ("part_append()", 105),
+        ("part_compound()", 105),
+        ("part_full()", 101),
+        ("shorts()", 16385),
+        ("fixed_shorts()", 1),
+        ("capped()", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
 #[test]
 fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
     let scope = scope_of_sv(COLLECTIONS);
@@ -14965,7 +14996,7 @@ fn queues_append_and_keep_their_bound_in_constant_functions() {
         ("cut()", 208),
         ("appended()", 208),
         ("bounded_append()", 208),
-        ("partial_append()", 100),
+        ("partial_append()", 205),
         ("dynamic_append()", 100),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");

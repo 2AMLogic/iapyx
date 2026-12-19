@@ -4542,6 +4542,11 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         q[q.size()] = 9;
                         return 100 * q.size() + q[1];
                       endfunction
+                      function automatic int part_append();
+                        bit [7:0] q[$];
+                        q[q.size()][3:0] = 4'd5;
+                        return 100 * q.size() + q[0];
+                      endfunction
                       function automatic int dynamic_append();
                         int d[] = '{7};
                         d[d.size()] = 8;
@@ -4558,6 +4563,7 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "bounded_cut()",
         "bounded_append()",
         "dynamic_append()",
+        "part_append()",
         "filled()",
         "queued()",
         "element(1, 9)",

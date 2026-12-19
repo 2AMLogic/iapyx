@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 24] = [
+const PROBES: [Probe; 25] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -145,6 +145,12 @@ const PROBES: [Probe; 24] = [
         section: "§7.5, §7.8, §7.10",
         construct: "push_back",
         source: "function automatic int f(); int q[$]; q.push_back(1); return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "$",
+        source: "function automatic int f(); int q[$] = '{3, 7}; return q[$]; endfunction \
                  localparam P = f();",
     },
     Probe {

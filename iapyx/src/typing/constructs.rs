@@ -1311,6 +1311,15 @@ impl Evaluator<'_> {
         let declared = declared_bits.is_some();
         let mut copies = EntryCache::default();
         let mut values = Vec::new();
+        let capacity = match target {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                    Some(ArrayDimension::bounded_queue_capacity(*bound))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         for (placed, part) in placed.iter().zip(parts) {
             let value = match placed {
                 Placed::Entry(item) => self.pattern_value(item, part, want),
@@ -1323,11 +1332,15 @@ impl Evaluator<'_> {
                 return value;
             }
             if let Some(value) = value.value {
-                bits = bits.saturating_add(value.unaccounted_bits(declared));
-                if let Err(message) = checked_total(bits, "the constant") {
-                    return self.error(node.text_range(), message);
+                // Every value is checked above, but a bounded queue keeps,
+                // and so charges, only the first `bound + 1` of them.
+                if capacity.is_none_or(|capacity| values.len() < capacity) {
+                    bits = bits.saturating_add(value.unaccounted_bits_of(part, declared));
+                    if let Err(message) = checked_total(bits, "the constant") {
+                        return self.error(node.text_range(), message);
+                    }
+                    values.push(value);
                 }
-                values.push(value);
             }
         }
         // A bounded queue given more values keeps the first `bound + 1` of
