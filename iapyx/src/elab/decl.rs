@@ -1300,11 +1300,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
 
     fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
         let result = self.read_expression(node, None, want_value);
-        eval::Called {
-            two_state: (!matches!(result.value, Value::Error)).then_some(result.two_state),
+        eval::Called::from(eval::Concatenated {
             value: result.value,
-            dimensions: None,
-        }
+            two_state: result.two_state,
+        })
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
