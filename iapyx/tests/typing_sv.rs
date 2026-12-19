@@ -15636,6 +15636,68 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
 /// call without parentheses, and the methods of an associative array and
 /// the other methods of a queue, which stay unsupported.
 #[test]
+fn methods_that_write_an_array_do_not_write_a_const_variable() {
+    for (locals, statement, target) in [
+        ("const int q[$] = '{1};", "q.push_back(2);", "q.push_back"),
+        ("const int q[$] = '{1};", "q.push_front(2);", "q.push_front"),
+        ("const int q[$] = '{1};", "q.insert(0, 2);", "q.insert"),
+        ("const int q[$] = '{1};", "q.delete();", "q.delete"),
+        ("const int q[$] = '{1};", "q.delete(0);", "q.delete"),
+        ("const int q[$] = '{1};", "if (0) q.delete();", "q.delete"),
+        (
+            "const int q[$] = '{1}; int x = q.pop_front();",
+            "",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = q.pop_back();",
+            "q.pop_back",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error
+                .message
+                .contains("cannot assign to const variable `q`"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target, "{source}: {error:?}");
+    }
+
+    // A method that only reads a const queue stays valid.
+    let source = "module m; function automatic int f(); const int q[$] = '{1}; return q.size(); \
+                  endfunction localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
+    assert!(scope.get("R").and_then(Binding::value).is_some());
+}
+
+#[test]
 fn methods_that_write_an_array_report_what_is_not_read() {
     for (body, message, unsupported) in [
         (
