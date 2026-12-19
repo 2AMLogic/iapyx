@@ -1981,17 +1981,18 @@ standard by the rule tests in `tests/typing_sv.rs`.
   5.054 on 34 calls. It also checked both outputs for nine disagreements
   (four on byte signedness and five on unary index width), and the output
   of Icarus Verilog 13.0 for three plain indexes.
-- On 2026-12-19, the 17 calls of
-  `dynamic_arrays_and_queues_match_verilator_at_runtime`, a dynamic array
-  and a queue in a constant function, made 17 comparisons with zero
-  mismatches, with Verilator 5.054 alone and at run time: Icarus Verilog
-  13.0 aborts on an assertion where it runs them, and neither reference
-  reads a parameter of either type. Four more calls now exercise compound
-  assignment and increment at the end of empty and full queues. With local
-  Verilator 5.050, 20 of the 21 calls match, including all four new ones;
-  `bounded_cut()` gives 100 there and 208 in iapyx and the pinned 5.054
-  run on the earlier fixture. The reproducing command for this fixture is
-  `cargo test -p iapyx --test typing_differential dynamic_arrays_and_queues_match_verilator_at_runtime`.
+- On 2026-12-19, Verilator 5.054 matched iapyx on all 21 calls in
+  `dynamic_arrays_and_queues_match_verilator_at_runtime`, including compound
+  assignment and increment at the end of an empty queue and a full bounded
+  queue. Verilator runs the functions at run time. Icarus Verilog 13.0
+  aborts on an assertion when running them, and neither reference reads a
+  parameter of either type. To reproduce the comparison from the repository
+  root, run
+
+  ```sh
+  PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
+    cargo test -p iapyx --test typing_differential dynamic_arrays_and_queues_match_verilator_at_runtime -- --exact
+  ```
 - On 2026-12-19, `cases_inside_match_verilator` matched Verilator 5.054
   on 21 calls of a `case ... inside` in a constant function whose arms hold
   values, with the other 31 tests of `typing_differential` passing with the
