@@ -2571,6 +2571,36 @@ fn every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer
     );
 }
 
+/// A real is no index of a select: the index, the base and the width of a
+/// select are integral expressions (IEEE 1800-2017 §11.5.1). Verilator 5.054
+/// rejects `V[R]` and converts the real for `A[R]`, reading `A[3]`, with a
+/// warning; elaboration rejects each at the real, as the typing layer reports
+/// it. Until #515 it read `A[R]` as the default value of the element.
+#[test]
+fn a_real_index_of_a_select_is_an_error_at_the_real() {
+    for (select, real) in [
+        ("A[R]", "R]"),
+        ("V[R]", "R]"),
+        ("V[R][0]", "R]"),
+        ("V[2.0+:2]", "2.0"),
+        ("V[2+:2.0]", "2.0"),
+    ] {
+        let text = format!(
+            "module top;\n  localparam [7:0] V = 8'hA5; localparam int A[4] = '{{1, 2, 3, 4}};\n  \
+             localparam real R = 2.5;\n  localparam X = {select};\nendmodule\n"
+        );
+        let at = text.rfind(real).unwrap();
+        let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(&text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:{column}: `real` is not an integer")],
+            "{select}"
+        );
+        assert_eq!(top_parameter(&found, "X"), None, "{select}");
+    }
+}
+
 /// A select after a parenthesized expression, `(A)[3:1]`, is a syntax
 /// error: `primary` ends a parenthesized expression at its closing
 /// parenthesis, and only a name, a concatenation and a replication take a
