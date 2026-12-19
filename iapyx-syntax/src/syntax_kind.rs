@@ -493,6 +493,8 @@ pub enum SyntaxKind {
     SEQ_BLOCK,
     /// A `fork ... join` block, named or not (§9.8.2).
     PAR_BLOCK,
+    /// The optional closing label after a procedural block's end or join keyword.
+    BLOCK_END_LABEL,
     /// A block's declaration (§9.8.1).
     BLOCK_ITEM,
     /// The name before a block's semicolon.

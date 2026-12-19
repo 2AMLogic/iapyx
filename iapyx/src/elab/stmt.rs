@@ -34,18 +34,10 @@ impl Elaborator<'_> {
             return self.unread_stmt(loc);
         }
         let written = ast::Stmt::from_syntax(node.clone());
+        if let Some((block, label)) = written.block_scope() {
+            return self.block(ctx, block, label, written.kind());
+        }
         let kind = match written.kind() {
-            WrittenKind::Seq(block) => {
-                return self.block(ctx, block.syntax(), written.block_label(), Join::All)
-            }
-            WrittenKind::Par(block) => {
-                let join = match block.join_kind() {
-                    Some("join_any") => Join::Any,
-                    Some("join_none") => Join::None,
-                    _ => Join::All,
-                };
-                return self.block(ctx, block.syntax(), written.block_label(), join);
-            }
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
             WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
@@ -155,7 +147,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         label: Option<SyntaxNode>,
-        join: Join,
+        body: &WrittenKind,
     ) -> StmtId {
         let loc = self.loc(node);
         let name = label.as_ref().and_then(SyntaxNode::first_token_text);
@@ -202,24 +194,31 @@ impl Elaborator<'_> {
             self.block_item(ctx, item);
         }
         let mut stmts = Vec::new();
-        for statement in self.branches(node) {
-            stmts.push(self.lower_stmt(ctx, &statement));
+        if let WrittenKind::For(statement) = body {
+            let kind = self.for_stmt(ctx, statement.syntax());
+            stmts.push(self.builder.add_stmt(Stmt {
+                kind,
+                loc: self.loc(statement.syntax()),
+            }));
+        } else {
+            for statement in self.branches(node) {
+                stmts.push(self.lower_stmt(ctx, &statement));
+            }
         }
         if name.is_some() {
             self.blocks.pop();
         }
         let name = name.map(str::to_owned);
-        let kind = if node.kind() == SEQ_BLOCK {
-            StmtKind::Block {
-                name,
-                stmts: stmts.into_boxed_slice(),
-            }
+        let stmts = stmts.into_boxed_slice();
+        let kind = if let WrittenKind::Par(block) = body {
+            let join = match block.join_kind() {
+                Some("join_any") => Join::Any,
+                Some("join_none") => Join::None,
+                _ => Join::All,
+            };
+            StmtKind::Parallel { name, join, stmts }
         } else {
-            StmtKind::Parallel {
-                name,
-                join,
-                stmts: stmts.into_boxed_slice(),
-            }
+            StmtKind::Block { name, stmts }
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
         id

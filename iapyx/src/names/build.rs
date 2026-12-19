@@ -2156,6 +2156,13 @@ impl Builder {
 
     fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
         match node.kind() {
+            FOR_STMT
+                if !node
+                    .child_node(FOR_SPEC)
+                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+            {
+                self.walk_statements(scope, file, &node);
+            }
             FOR_STMT | FOREACH_STMT => {
                 let inner = self.new_scope(
                     ScopeKind::Block,
@@ -2178,12 +2185,8 @@ impl Builder {
                 self.walk_statements(inner, file, &node);
             }
             STMT => {
-                if let Some(block) = node
-                    .children()
-                    .find(|child| matches!(child.kind(), SEQ_BLOCK | PAR_BLOCK))
-                {
-                    let statement = ast::Stmt::from_syntax(node);
-                    let label_node = statement.block_label();
+                let statement = ast::Stmt::from_syntax(node.clone());
+                if let Some((block, label_node)) = statement.block_scope() {
                     let label = label_node.as_ref().and_then(path::identifier);
                     let inner = self.new_scope(
                         ScopeKind::Block,
@@ -2202,7 +2205,7 @@ impl Builder {
                     for item in block.child_nodes(BLOCK_ITEM) {
                         self.declare_item(inner, file, Item::from_node(item));
                     }
-                    self.walk_statements(inner, file, &block);
+                    self.walk_statements(inner, file, block);
                     return;
                 }
                 let mut elements = node

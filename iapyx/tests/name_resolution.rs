@@ -271,6 +271,34 @@ fn a_prefix_block_label_exposes_the_variables_of_the_block() {
     }
 }
 
+#[test]
+fn a_labeled_for_declares_the_enclosing_scope() {
+    for header in ["int i = 0", "i = 0"] {
+        let design = resolve(&format!(
+            "module top; int i; initial loop_label: for ({header}; i < 2; i++) begin : body
+                int v; disable loop_label;
+            end endmodule"
+        ));
+        clean(&design);
+        let Target::Symbol(label) = target(&design, "loop_label") else {
+            panic!("expected the scope enclosing the for loop")
+        };
+        assert_eq!(design.symbols()[label].kind, SymbolKind::Scope);
+    }
+
+    let design = resolve(
+        "module top; int i;
+         initial loop_label: for (i = 0; i < 1; i++) begin : body int v; end
+         initial $display(top.loop_label.body.v);
+         endmodule",
+    );
+    clean(&design);
+    let Target::Symbol(v) = target(&design, "top.loop_label.body.v") else {
+        panic!("expected the variable in the loop body")
+    };
+    assert_eq!(design.symbols()[v].kind, SymbolKind::Var);
+}
+
 // ---- declaration order (§6.5, §3.12.1, §13.7, §23.8.1)
 
 #[test]

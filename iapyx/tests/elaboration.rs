@@ -11952,6 +11952,140 @@ fn block_prefix_labels_name_the_scope_and_the_disable_target() {
 }
 
 #[test]
+fn block_closing_labels_must_match_the_opening_name() {
+    for (open, close) in [
+        ("begin", "end"),
+        ("fork", "join"),
+        ("fork", "join_any"),
+        ("fork", "join_none"),
+    ] {
+        for opening in [open.to_owned(), format!("{open} : a"), format!("a: {open}")] {
+            let source = format!("module top; initial {opening} int v; {close} : other endmodule");
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!(
+                    "expected one closing label error for {source}: {}",
+                    found.render()
+                );
+            };
+            assert_eq!(error.code, Code::Syntax);
+            let reason = if opening == open {
+                "requires a named block"
+            } else {
+                "does not match"
+            };
+            assert!(error.message.contains(reason), "{}", found.render());
+            assert_eq!(
+                found.design.sources().text(error.loc.unwrap()),
+                Some("other")
+            );
+            assert!(found.design.find("top.other").is_none());
+            if opening != open {
+                let matching = source.replace(": other", r": \a ");
+                let found = systemverilog(&matching);
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+                object(&found, "top.a.v");
+            }
+        }
+    }
+}
+
+#[test]
+fn labeled_for_blocks_enclose_the_header_body_and_disable() {
+    for header in ["int i = 0", "i = 0"] {
+        let source = format!(
+            r#"module top; int i;
+            initial begin
+                loop_label: for ({header}; i < 2; i++) begin : body
+                    int v;
+                    $display("%m %0d", $bits(v));
+                    disable loop_label;
+                end
+                $display("%m after");
+            end
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        let top = procedural(&found, "top", 0).1;
+        let label = stmt(&found, top).children()[0];
+        assert!(
+            matches!(&stmt(&found, label).kind, StmtKind::Block { name: Some(name), .. } if name == "loop_label")
+        );
+        let loop_stmt = stmt(&found, label).children()[0];
+        let StmtKind::For { body, .. } = stmt(&found, loop_stmt).kind else {
+            panic!("expected the labeled for loop")
+        };
+        let disable = stmt(&found, body).children()[1];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == label)
+        );
+        assert!(matches!(
+            design.find("top.loop_label"),
+            Some(Found::Scope(_))
+        ));
+        if header.starts_with("int") {
+            object(&found, "top.loop_label.unnamedblk1.i");
+        }
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+        assert_eq!(lines, ["top.loop_label.body 32", "top after"]);
+        object(&found, "top.loop_label.body.v");
+        assert!(design.find("top.body").is_none());
+    }
+}
+
+#[test]
+fn escaped_block_paths_find_the_same_scope_and_object_in_both_spellings() {
+    let source = r#"module top;
+        initial begin : \worker int v; $display("%m"); end
+        initial begin int i; begin : \worker int v; $display("%m"); end end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(source),
+    )];
+    let paths = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(paths, ["top.worker", "top.unnamedblk1.worker"]);
+    for path in paths {
+        let escaped = path.replace("worker", r"\worker ");
+        let Some(Found::Scope(scope)) = found.design.find(&escaped) else {
+            panic!("expected a scope at {escaped}")
+        };
+        assert_eq!(found.design.find(&path), Some(Found::Scope(scope)));
+        let v = found.design.lookup(scope, "v").unwrap();
+        for name in [path, escaped] {
+            assert_eq!(
+                found.design.find(&format!("{name}.v")),
+                Some(Found::Object(v))
+            );
+        }
+    }
+}
+
+#[test]
+fn escaped_root_and_instance_names_match_without_changing_array_indices() {
+    let found = systemverilog(
+        r"module leaf; int v; endmodule
+        module \top ; leaf \arr [1:0] (); leaf \arr[1] (); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let first = instance(&found, "top.arr[1]");
+    assert_eq!(instance(&found, r"\top .\arr [1]"), first);
+    assert_ne!(instance(&found, r"top.\arr[1] "), first);
+    assert_eq!(
+        object(&found, "top.arr[1].v"),
+        object(&found, r"\top .\arr [1].\v ")
+    );
+}
+
+#[test]
 fn block_event_initializers_are_reported_at_the_expression() {
     let plain = systemverilog("module top; initial begin : b event src, e; -> e; end endmodule");
     assert!(plain.diagnostics.is_empty(), "{}", plain.render());

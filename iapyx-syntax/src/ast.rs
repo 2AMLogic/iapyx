@@ -1014,17 +1014,22 @@ impl AstNode for Stmt {
 }
 
 impl Stmt {
-    /// The label naming a sequential or parallel block, in either
-    /// `name: begin` or `begin : name` position (IEEE 1800 §9.3.5).
-    pub fn block_label(&self) -> Option<SyntaxNode> {
+    /// The explicit block, or the implicit sequential block around a
+    /// labeled `for`. Its label and the loop's header belong to distinct scopes.
+    pub fn block_scope(&self) -> Option<(&SyntaxNode, Option<SyntaxNode>)> {
+        let prefix = self.node.child_node(NAME);
         let block = match self.kind() {
             StmtKind::Seq(block) => block.syntax(),
             StmtKind::Par(block) => block.syntax(),
+            StmtKind::For(_) if prefix.is_some() => return Some((&self.node, prefix)),
             _ => return None,
         };
-        self.node
-            .child_node(NAME)
-            .or_else(|| block.child_node(NAME))
+        Some((block, prefix.or_else(|| block.child_node(NAME))))
+    }
+
+    /// The name of the block opened by this statement, when it has one.
+    pub fn block_label(&self) -> Option<SyntaxNode> {
+        self.block_scope()?.1
     }
 
     /// What the statement does.

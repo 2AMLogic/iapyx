@@ -838,43 +838,26 @@ impl Design {
 
     /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
-        self.find_by_walk(path).or_else(|| self.find_by_path(path))
+        let segments = path_segments(path)?;
+        self.find_by_walk(&segments)
+            .or_else(|| self.find_by_path(&segments))
     }
 
     /// Finds a scope or an object by the path `scope_path` writes for it
     /// when a segment names a block without a name, which the walk of
     /// `find_by_walk` does not take.
-    fn find_by_path(&self, path: &str) -> Option<Found> {
-        let wanted: Vec<String> = path_segments(path)?
-            .iter()
-            .map(PathSegment::local_name)
-            .collect();
-        let segments_of = |scope: ScopeId| -> Option<Vec<String>> {
-            Some(
-                path_segments(&self.scope_path(scope))?
-                    .iter()
-                    .map(PathSegment::local_name)
-                    .collect(),
-            )
-        };
+    fn find_by_path(&self, wanted: &[PathSegment<'_>]) -> Option<Found> {
         let (last, parent) = wanted.split_last()?;
         for (index, scope) in self.scopes.iter().enumerate() {
             let id = ScopeId::from(index as u32);
             let named = !scope.name.is_empty();
-            let own = segments_of(id)?;
-            if named && own == wanted {
+            let holder = self.container_path(id);
+            let segments = path_segments(&holder)?;
+            if named && segments == wanted {
                 return Some(Found::Scope(id));
             }
-            let holder = if named {
-                own
-            } else {
-                path_segments(&self.container_path(id))?
-                    .iter()
-                    .map(PathSegment::local_name)
-                    .collect()
-            };
-            if holder == parent {
-                if let Some(object) = self.lookup(id, last) {
+            if last.index.is_none() && segments == parent {
+                if let Some(object) = self.lookup(id, last.identifier) {
                     return Some(Found::Object(object));
                 }
             }
@@ -882,17 +865,13 @@ impl Design {
         None
     }
 
-    fn find_by_walk(&self, path: &str) -> Option<Found> {
-        let segments: Vec<String> = path_segments(path)?
-            .iter()
-            .map(PathSegment::local_name)
-            .collect();
+    fn find_by_walk(&self, segments: &[PathSegment<'_>]) -> Option<Found> {
         let (first, rest) = segments.split_first()?;
         let root = self
             .roots
             .iter()
             .copied()
-            .find(|root| self.instance(*root).name == *first)?;
+            .find(|root| first.matches_local_name(&self.instance(*root).name))?;
         let mut found = Found::Instance(root);
         for (index, segment) in rest.iter().enumerate() {
             let scope = match found {
@@ -906,7 +885,7 @@ impl Design {
                 .copied()
                 .find(|child| {
                     let child = self.instance(*child);
-                    child.parent_scope == Some(scope) && child.name == *segment
+                    child.parent_scope == Some(scope) && segment.matches_local_name(&child.name)
                 })
             {
                 found = Found::Instance(child);
@@ -915,13 +894,13 @@ impl Design {
                 // it holds is named through the scope around it, as
                 // `scope_path` writes it. Of several of one name the one
                 // that owns the plain path is the one this path names.
-                candidate.name == *segment
+                segment.matches_local_name(&candidate.name)
                     && self.named_parent(candidate.parent) == Some(scope)
                     && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
             }) {
                 found = Found::Scope(ScopeId::from(id as u32));
-            } else if index + 1 == rest.len() {
-                return self.lookup(scope, segment).map(Found::Object);
+            } else if index + 1 == rest.len() && segment.index.is_none() {
+                return self.lookup(scope, segment.identifier).map(Found::Object);
             } else {
                 return None;
             }
@@ -1458,32 +1437,21 @@ pub(crate) struct PathSegment<'a> {
     pub(crate) index: Option<i128>,
 }
 
-impl PathSegment<'_> {
-    /// The name an instance or a scope is stored under: an escaped name and
-    /// the index of an element of its instance array are separated by one
-    /// space.
-    fn local_name(&self) -> String {
-        match self.index {
-            Some(index) => {
-                let separator = if self.identifier.starts_with('\\') {
-                    " "
-                } else {
-                    ""
-                };
-                format!("{}{separator}[{index}]", self.identifier)
-            }
-            None => self.identifier.to_owned(),
-        }
+impl PartialEq for PathSegment<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && identifier_key(self.identifier) == identifier_key(other.identifier)
     }
 }
 
-/// The names of a hierarchical path, split at the dots that are not inside
-/// an escaped identifier. An escaped identifier starts with a backslash and
-/// ends at white space, which is not part of its name (IEEE 1364-2005
-/// §2.7.1).
-pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
-    let mut segments = Vec::new();
-    loop {
+impl<'a> PathSegment<'a> {
+    fn matches_local_name(&self, name: &str) -> bool {
+        PathSegment::parse(name)
+            .is_some_and(|(candidate, rest)| rest.is_empty() && *self == candidate)
+    }
+
+    /// Reads one identifier and its optional index, leaving the next dot.
+    fn parse(path: &'a str) -> Option<(Self, &'a str)> {
         let boundary = if path.starts_with('\\') {
             path.find(char::is_whitespace)
         } else {
@@ -1500,7 +1468,17 @@ pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
         } else {
             (None, rest)
         };
-        segments.push(PathSegment { identifier, index });
+        Some((Self { identifier, index }, rest))
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside
+/// an escaped identifier (IEEE 1364-2005 §2.7.1).
+pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
+    let mut segments = Vec::new();
+    loop {
+        let (segment, rest) = PathSegment::parse(path)?;
+        segments.push(segment);
         if rest.is_empty() {
             return Some(segments);
         }

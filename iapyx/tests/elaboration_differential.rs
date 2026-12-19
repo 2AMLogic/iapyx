@@ -4183,6 +4183,20 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
             "top.x 32",
         ),
         (
+            r#"initial loop_label: for (int i = 0; i < 2; i++) begin : body
+                int v; $display("%m %0d", $bits(v)); disable loop_label;
+            end : body"#,
+            "top.loop_label.body 32",
+            None,
+            "top.loop_label.unnamedblk1.body 32",
+        ),
+        (
+            r#"initial begin : \worker int v; $display("%m %0d", $bits(v)); end : worker"#,
+            "top.worker 32",
+            Some("top.worker 32"),
+            "top.worker 32",
+        ),
+        (
             r#"parameter P = 12; if (1) begin : g
             initial begin : b int v; $display("%m %0d", P); end
             int P; end"#,

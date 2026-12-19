@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt, StmtKind};
-use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, FOR_SPEC, NAME, VAR_DECL};
+use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt};
+use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, VAR_DECL};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
@@ -48,18 +48,12 @@ pub(super) fn scoped_blocks(
     process: &SyntaxNode,
 ) -> impl Iterator<Item = (SyntaxNode, Option<SyntaxNode>)> + '_ {
     process.descendants().filter_map(|node| {
+        if node.kind() == FOR_STMT {
+            node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
+            return Some((node, None));
+        }
         let statement = Stmt::cast(node)?;
-        let block = match statement.kind() {
-            StmtKind::Seq(block) => block.syntax(),
-            StmtKind::Par(block) => block.syntax(),
-            StmtKind::For(header) => {
-                let node = header.syntax();
-                node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
-                return Some((node.clone(), None));
-            }
-            _ => return None,
-        };
-        let label = statement.block_label();
+        let (block, label) = statement.block_scope()?;
         (label.is_some() || block.child_node(BLOCK_ITEM).is_some()).then(|| (block.clone(), label))
     })
 }
