@@ -202,8 +202,12 @@ impl Evaluator<'_> {
     /// constant, a type query such as `$bits(v)` stays legal, and each
     /// function it reaches is checked without running.
     pub(crate) fn type_of_untaken_call(&mut self, call: &ast::Call) -> DataType {
+        let errors = self.diags.error_count();
         let ty = self.type_of(call.syntax());
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+        // An invalid argument already has its diagnostic at the use site.
+        if self.diags.error_count() != errors
+            || !self.check_call_bodies(validate::call_tree(call, self.scope))
+        {
             return DataType::Error;
         }
         ty

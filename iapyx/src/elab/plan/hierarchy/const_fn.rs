@@ -1785,6 +1785,21 @@ fn read_system_function(
 ) -> CallResult {
     let name = simple_name(name);
     let node = call.syntax();
+    let path_error = |path: &ast::PathExpr| {
+        let node = path.syntax();
+        if !node
+            .children_with_tokens()
+            .any(|part| part.kind() == SyntaxKind::DOT)
+            || path.is_system()
+            || scopes
+                .declaration(id, &simple_name(path.name()?))
+                .is_some_and(|(_, decl)| decl.is_value_name())
+        {
+            return None;
+        }
+        let text: String = node.text().split_whitespace().collect();
+        Some(super::eval::hierarchical_name_error(&text))
+    };
     read_call(
         scopes,
         id,
@@ -1792,6 +1807,8 @@ fn read_system_function(
         want_value,
         &format!("the call of `{name}`"),
         |evaluator| {
+            let mut evaluator = evaluator.in_scope(evaluator.scope);
+            evaluator.path_error = Some(&path_error);
             if want_value {
                 let ty = crate::typing::system::constant_result_type(&name[1..])
                     .unwrap_or(DataType::real());

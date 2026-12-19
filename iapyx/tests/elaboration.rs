@@ -7043,6 +7043,12 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             Uncalled,
         }
         let programs = [
+            (After::Nothing, module("  localparam T = $sqrt(1 ? 4 : @top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = $sqrt($itor(@top.P0));\n".into())),
+            (After::Nothing, module("  localparam T = $sqrt(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = $itor(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = 1 ? 4.0 : $sqrt(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = 0 ? $itor(@top.P0) : 4.0;\n".into())),
             (After::Nothing, module(format!(
                 "{open}  if (1) begin : g localparam G = 1; wire w; end\n{close}  localparam T = @g.G;\n"
             ))),
@@ -10709,6 +10715,62 @@ fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
             "top.sv:3:24: the operand of a cast to `real` shall be an integral \
           value, a real or a string (IEEE 1800 §6.24.1), and this is an unpacked array"
         ]
+    );
+}
+
+#[test]
+fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+
+    impl Constants for Scope {
+        fn name(&mut self, path: &SyntaxNode, _: Option<&SyntaxNode>) -> Option<Constant> {
+            assert_eq!(path.first_token_text(), Some("N"));
+            Some(Constant {
+                value: Value::integer(9),
+                range: None,
+                two_state: false,
+                dimensions: Dimensions::default(),
+            })
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "N"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    let mut scope = Scope::default();
+    for (call, expected) in [
+        ("$sqrt(9)", Value::Real(3.0)),
+        ("$itor(7)", Value::Real(7.0)),
+        ("$rtoi(2.75)", Value::int32(2)),
+        ("$sqrt(N)", Value::Real(3.0)),
+        ("$itor(N + 1)", Value::Real(10.0)),
+        (r#"$itor("A")"#, Value::Real(65.0)),
+        ("0 ? $sqrt(N) : 2.0", Value::Real(2.0)),
+        ("$pow($sqrt(N), 2)", Value::Real(9.0)),
+        ("$bitstoreal($realtobits(2.75))", Value::Real(2.75)),
+    ] {
+        assert_eq!(eval(&mut scope, &typing::expr(call)), expected, "{call}");
+        assert!(scope.0.is_empty(), "{call}: {:?}", scope.0);
+    }
+    let expr = typing::expr("$itor(2.75)");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0)
+    };
+    assert_eq!(expr.text_at(*range), "2.75");
+    assert_eq!(
+        message,
+        "`$itor` needs an integral argument, and this is a real"
     );
 }
 

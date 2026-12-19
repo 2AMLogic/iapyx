@@ -884,9 +884,17 @@ impl Evaluator<'_> {
         })
     }
 
+    pub(super) fn check_path(&mut self, path: &ast::PathExpr) -> Option<Evaluated> {
+        let message = self.path_error?(path)?;
+        Some(self.error(path.syntax().text_range(), message))
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        if let Some(error) = self.check_path(path) {
+            return error;
+        }
         if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
             return result;
         }

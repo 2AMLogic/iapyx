@@ -67,7 +67,7 @@ use crate::typing::system::{
     is_integer_real_conversion, math_arguments, string_operand, ArrayQuery, BitQuery, Dimension,
     COUNTBITS_ARGUMENTS,
 };
-use crate::typing::{getc_index, Evaluator, GETC_INDEX_WIDTH};
+use crate::typing::{getc_index, Evaluated, Evaluator, Value as Typed, GETC_INDEX_WIDTH};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -248,6 +248,16 @@ pub struct Called {
     pub dimensions: Option<Dimensions>,
 }
 
+impl Called {
+    fn error() -> Self {
+        Self {
+            value: Value::Error,
+            two_state: None,
+            dimensions: None,
+        }
+    }
+}
+
 /// A concatenation, a replication or the select after one (IEEE 1800-2017
 /// §11.4.12, Annex A.8.1), as the scope reads it through the typing layer:
 /// the value, and whether a two-state type gives the expression, which the
@@ -306,11 +316,7 @@ pub trait Constants {
             node,
             &format!("a call to the function `{name}` in a constant expression"),
         );
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+        Called::error()
     }
 
     /// Checks the call in an untaken arm. The value supplies only the
@@ -322,11 +328,7 @@ pub trait Constants {
         name: &str,
     ) -> Called {
         self.unsupported(node, &format!("the return type of the function `{name}`"));
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+        Called::error()
     }
 
     /// A call of a constant system function the typing layer evaluates
@@ -334,20 +336,53 @@ pub trait Constants {
     /// and `$realtobits` (IEEE 1364-2005 §17.11, §17.4; IEEE 1800-2017
     /// §20.8, §20.4), read in this scope. `node` is the call, and
     /// `want_value` is false in an untaken arm, where only the type is
-    /// read. A scope that reads none reports the call and gives an error
-    /// value of no read type.
+    /// read. The default supplies arguments through this scope's ordinary
+    /// expression reader. A scope with a typing resolver can evaluate the
+    /// whole call directly.
     fn system_function(
         &mut self,
         node: &SyntaxNode,
-        _call: &iapyx_syntax::ast::Call,
+        call: &iapyx_syntax::ast::Call,
         name: &str,
-        _want_value: bool,
-    ) -> Called {
-        self.unsupported(node, &format!("the system function `{name}`"));
+        want_value: bool,
+    ) -> Called
+    where
+        Self: Sized,
+    {
+        let Some(callee) = call.callee() else {
+            self.report(node, "the call names nothing".into());
+            return Called::error();
+        };
+        let bare = name.strip_prefix('$').unwrap_or(name);
+        let mut cx = Preparation {
+            scope: self,
+            want_value,
+        };
+        let args = Evaluator::arguments(call);
+        let result = Evaluator::number_function(&callee, Some(call), bare, &args, |arg| {
+            cx.number_argument(arg)
+        });
+        let evaluated = match result {
+            Ok(evaluated) => evaluated,
+            Err(diagnostic) => {
+                self.report_range(diagnostic.range, diagnostic.message);
+                return Called::error();
+            }
+        };
+        let value = if want_value {
+            evaluated.value
+        } else {
+            Typed::initial(&evaluated.ty)
+        };
+        let value = match value {
+            Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
+            Some(Typed::Real(real)) => Value::Real(real),
+            _ => return Called::error(),
+        };
         Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
+            two_state: Some(evaluated.ty.is_integral() && evaluated.ty.is_two_state()),
+            dimensions: Some(dimensions_of(&evaluated.ty, &value)),
+            value,
         }
     }
 
@@ -440,6 +475,32 @@ impl<'a, C: Constants> Preparation<'a, C> {
     /// 1800-2017 §5.7.1).
     fn operand_in(&mut self, node: &SyntaxNode, width: Option<u32>) -> Value {
         prepare(self, node).0.evaluate(width)
+    }
+
+    /// Read a self-determined number-function argument through the caller's
+    /// scope. A literal supplies packed bytes, while a string parameter keeps
+    /// its string type (IEEE 1800-2017 §5.9, §6.16).
+    fn number_argument(&mut self, arg: &Arg) -> Result<Evaluated, &'static str> {
+        let value = match arg.expr() {
+            Some(Expr::Str(token)) => {
+                string_constant(read_string(self.scope, arg.syntax(), &token))
+            }
+            Some(Expr::Node(expr)) => self.operand(expr.syntax()),
+            _ => unsupported(
+                self.scope,
+                arg.syntax(),
+                "a number-function argument without an expression",
+            ),
+        };
+        match value {
+            Value::Int(bits, sign) => Ok(Evaluated::new(
+                DataType::vector(bits.width(), sign),
+                Some(Typed::Int(bits, sign)),
+            )),
+            Value::Real(real) => Ok(Evaluated::new(DataType::real(), Some(Typed::Real(real)))),
+            Value::Error => Ok(Evaluated::error()),
+            other => Err(kind(&other)),
+        }
     }
 
     fn operand(&mut self, node: &SyntaxNode) -> Value {
@@ -995,6 +1056,10 @@ fn based(
 const HIERARCHICAL_NAME: &str =
     "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
 
+pub(super) fn hierarchical_name_error(text: &str) -> String {
+    format!("`{text}` {HIERARCHICAL_NAME}")
+}
+
 /// The methods of a string a constant expression reads through the typing
 /// layer (IEEE 1800-2017 §6.16.1, §6.16.3 to §6.16.8).
 const STRING_METHODS: [&str; 7] = [
@@ -1092,7 +1157,7 @@ fn joined_name(
         };
         unsupported(cx.scope, node, &format!("{member} (`{text}`)"))
     } else if node.children_with_tokens().any(|child| child.kind() == DOT) {
-        invalid(cx.scope, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
+        invalid(cx.scope, node, &hierarchical_name_error(&text))
     } else {
         unsupported(
             cx.scope,
