@@ -3119,6 +3119,49 @@ fn a_failed_conditional_arm_gives_the_expression_around_it_no_value() {
     assert_eq!(top_parameter(&found, "P"), Some(Const::int(0, 32, false)));
 }
 
+/// An array query over a conditional of two array arms reads the packed
+/// bounds the arms declare, in an initializer as in a constant function
+/// (IEEE 1800-2017 §11.4.11, §20.7): not the bounds rebuilt from the width
+/// of a value. Verilator 5.054 gives the same answer for the conditional
+/// and for the array named.
+#[test]
+fn an_array_query_over_a_conditional_keeps_the_packed_range() {
+    for (range, queries) in [
+        (
+            "[0:7]",
+            [("$left", 0), ("$right", 7), ("$increment", -1i64)],
+        ),
+        ("[11:4]", [("$low", 4), ("$high", 11), ("$increment", 1)]),
+        ("[0:0]", [("$left", 0), ("$right", 0), ("$size", 1)]),
+    ] {
+        for (query, expected) in queries {
+            let found = systemverilog(&format!(
+                "module top;
+                   localparam logic {range} A[2] = '{{default: '0}};
+                   localparam int NAMED = {query}(A, 2);
+                   localparam int DIRECT = {query}(1 ? A : A, 2);
+                   function automatic int f();
+                     return {query}(1 ? A : A, 2);
+                   endfunction
+                   localparam int FN = f();
+                 endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{range} {query}: {}",
+                found.render()
+            );
+            for name in ["NAMED", "DIRECT", "FN"] {
+                assert_eq!(
+                    top_parameter(&found, name),
+                    Some(Const::int((expected & 0xFFFF_FFFF) as u64, 32, true)),
+                    "{range} {query} {name}"
+                );
+            }
+        }
+    }
+}
+
 /// The branches of a conditional may be of one aggregate type, and the
 /// conditional is then that array (IEEE 1800-2017 §11.4.11): a parameter
 /// declared with the array type takes it, whichever arm the condition

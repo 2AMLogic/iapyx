@@ -3009,6 +3009,7 @@ fn queried_dimensions(
     }
     let declared = declared_dimensions(cx.scope, &node)
         .or_else(|| call_dimensions(cx, &node))
+        .or_else(|| conditional_dimensions(cx, &node))
         .or_else(|| cast_dimensions(cx, &node));
     let dimensions = match declared {
         Some(mut dimensions) => {
@@ -3049,6 +3050,30 @@ fn call_dimensions(
     cx.scope
         .constant_function_type(&node, &call, name)
         .dimensions
+}
+
+/// The declared dimensions of the type a conditional gives (IEEE 1800-2017
+/// §11.4.11), read without running either arm; `None` for any other
+/// expression. The value is rebuilt from the type alone, so the packed
+/// bounds come from the declaration and not from the width of the value.
+fn conditional_dimensions(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+) -> Option<Dimensions> {
+    let node = unwrapped(node);
+    if node.kind() != CONDITIONAL_EXPR {
+        return None;
+    }
+    let ty = cx
+        .scope
+        .conditional(&node, ConditionalRead::Type { check_calls: false })
+        .ty;
+    if !matches!(ty, crate::typing::DataType::Array(_)) {
+        return None;
+    }
+    let value = crate::typing::Value::initial(&ty)
+        .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())?;
+    Some(dimensions_of(&ty, &value))
 }
 
 /// The dimensions of the type a cast to a named type gives its operand.
