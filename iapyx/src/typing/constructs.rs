@@ -49,6 +49,9 @@ impl Evaluator<'_> {
         if callee.is_system() {
             return self.system_function(&callee, Some(call), want);
         }
+        if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
+            return error;
+        }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let Some(function) = self.scope.function(&names) {

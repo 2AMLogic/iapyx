@@ -1309,12 +1309,12 @@ impl eval::Constants for RangeConstants<'_, '_> {
         Some(self.read_method(node, want_value))
     }
 
-    fn concatenated(
+    fn typed_expression(
         &mut self,
         node: &SyntaxNode,
         target: Option<&crate::typing::DataType>,
         want_value: bool,
-    ) -> eval::Concatenated {
+    ) -> Option<eval::TypedExpression> {
         let result = super::plan::expression_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
@@ -1330,10 +1330,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
-        eval::Concatenated {
+        Some(eval::TypedExpression {
             value: result.value,
             two_state: result.two_state,
-        }
+        })
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
