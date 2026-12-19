@@ -15375,6 +15375,33 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
              q[2] = q.pop_front();
              return fold(q);
            endfunction
+           function automatic int pop_into_stale_append();
+             int q[$] = '{1, 2};
+             q[2] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_stale_member_append();
+             holder_t s;
+             s.q.push_back(1); s.q.push_back(2);
+             s.q[2] = s.q.pop_back();
+             return fold(s.q);
+           endfunction
+           function automatic int pop_into_stale_bounded_append();
+             int q[$:3] = '{1, 2};
+             q[2] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_stale_compound_append();
+             int q[$] = '{1, 2};
+             q[2] += q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_other_queue_append();
+             int q[$] = '{1, 2};
+             int other[$] = '{3};
+             q[2] = other.pop_back();
+             return fold(q) * 10 + other.size();
+           endfunction
            function automatic int delete_all();
              int q[$] = '{1, 2};
              q.delete();
@@ -15565,6 +15592,11 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
         ("pop_into_own_slot()", 20120),
         ("pop_into_own_slot_compound()", 20140),
         ("pop_into_slot_past_end()", 32310),
+        ("pop_into_stale_append()", 10001),
+        ("pop_into_stale_member_append()", 10001),
+        ("pop_into_stale_bounded_append()", 10001),
+        ("pop_into_stale_compound_append()", 10001),
+        ("pop_into_other_queue_append()", 301230),
         ("delete_all()", 0),
         ("delete_index()", 20013),
         ("delete_out_of_range()", 30123),

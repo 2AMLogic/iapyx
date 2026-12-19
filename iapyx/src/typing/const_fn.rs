@@ -2142,7 +2142,7 @@ impl Frame {
                             if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
                         {
                             in_new_element = true;
-                            Part::Append(element.clone())
+                            Part::Append(pos, element.clone())
                         }
                         (
                             Some(pos),
@@ -2187,7 +2187,7 @@ impl Frame {
         let mut reached = self.binding(name).and_then(Binding::value);
         for part in &mut path.parts {
             match part {
-                Part::Element(position) => {
+                Part::Element(position) | Part::Append(position, _) => {
                     let position = *position;
                     let Some(array) = ty.array() else {
                         return;
@@ -2202,12 +2202,13 @@ impl Frame {
                                 if position == elements.len()
                                     && bound.is_none_or(|b| (position as i128) <= b) =>
                             {
-                                Part::Append(element)
+                                Part::Append(position, element)
                             }
                             _ => Part::Missing(element),
                         };
                         return;
                     }
+                    *part = Part::Element(position);
                     reached = elements.get(position);
                     ty = element;
                 }
@@ -2247,7 +2248,7 @@ impl Frame {
         let mut initial;
         for part in &path.parts {
             value = match (part, value) {
-                (Part::Append(ty) | Part::Missing(ty), _) => {
+                (Part::Append(_, ty) | Part::Missing(ty), _) => {
                     initial = Value::initial(ty).ok_or_else(|| {
                         evaluator
                             .diags
@@ -2389,7 +2390,7 @@ impl Frame {
         while let Some(part) = parts.next() {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
-                Part::Append(ty) => Some(ty.clone()),
+                Part::Append(_, ty) => Some(ty.clone()),
                 Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
                 Part::Member(index) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
@@ -2399,7 +2400,7 @@ impl Frame {
             };
             reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
-                (Part::Append(ty), Value::Array(elements)) => {
+                (Part::Append(_, ty), Value::Array(elements)) => {
                     let mut push = |element: Value| -> Result<(), ()> {
                         if let Some(size) = size {
                             let grown = size
@@ -2628,8 +2629,8 @@ struct Target {
 enum Part {
     /// An existing element at its position in the unpacked array.
     Element(usize),
-    /// The next element of a queue with room to grow.
-    Append(DataType),
+    /// The next element of a queue with room to grow, at its evaluated index.
+    Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
     Missing(DataType),
     /// A member of an unpacked struct at its index among the declared
@@ -2642,7 +2643,7 @@ enum Part {
 impl Part {
     /// An element a write would append to a queue.
     fn appends(part: &Self) -> bool {
-        matches!(part, Self::Append(_))
+        matches!(part, Self::Append(..))
     }
 }
 
@@ -2659,7 +2660,7 @@ impl Target {
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(_) => return true,
+                Part::Append(..) => return true,
                 Part::Missing(_) => return false,
                 _ => {}
             }

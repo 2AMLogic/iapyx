@@ -214,9 +214,11 @@ width of the constant, as an appended element is charged. `push_back`,
 calls them as statements. A pop gives the element it removes, and is read
 where the pop is the whole of what the function reads for a value: an
 assignment's right-hand side, plain or compound, an initializer, the value
-of a `return` and a condition. Elsewhere the pop would be read for its
-value while its write was passed over, so it is reported as unsupported
-at the method. A bounded queue keeps its first elements after an
+of a `return` and a condition. `Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop: a write
+at the index equal to the new length appends if there is room, and a write
+at a larger index is dropped. A pop as an operand of a larger expression
+is reported as unsupported at the method. A bounded queue keeps its first elements after an
 insertion (§7.10.3). An index that is negative or past the end changes
 nothing. A pop of a queue that holds no element gives the default value of
 the element type: the standard says nothing of it, and Verilator 5.054

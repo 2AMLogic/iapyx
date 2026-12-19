@@ -4690,6 +4690,33 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
                         q.insert(-1, 9);
                         return fold(q);
                       endfunction
+                      function automatic int pop_into_stale_append();
+                        int q[$] = '{1, 2};
+                        q[2] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_stale_member_append();
+                        holder_t s;
+                        s.q.push_back(1); s.q.push_back(2);
+                        s.q[2] = s.q.pop_back();
+                        return fold(s.q);
+                      endfunction
+                      function automatic int pop_into_stale_bounded_append();
+                        int q[$:3] = '{1, 2};
+                        q[2] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_stale_compound_append();
+                        int q[$] = '{1, 2};
+                        q[2] += q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_other_queue_append();
+                        int q[$] = '{1, 2};
+                        int other[$] = '{3};
+                        q[2] = other.pop_back();
+                        return fold(q) * 10 + other.size();
+                      endfunction
                       function automatic int delete_all();
                         int q[$] = '{1, 2};
                         q.delete();
@@ -4862,6 +4889,11 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
         "insert_end()",
         "insert_out_of_range()",
         "insert_negative()",
+        "pop_into_stale_append()",
+        "pop_into_stale_member_append()",
+        "pop_into_stale_bounded_append()",
+        "pop_into_stale_compound_append()",
+        "pop_into_other_queue_append()",
         "delete_all()",
         "delete_index()",
         "delete_out_of_range()",
