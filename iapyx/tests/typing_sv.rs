@@ -14842,6 +14842,63 @@ fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
     }
 }
 
+/// A statement that calls a name that does not write a queue is not reported
+/// as a writing method: `size` is read, and a name that is no method is an
+/// error of the source, not a construct that is not read yet.
+#[test]
+fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
+    for statement in ["q.size();", "q.bogus();"] {
+        let source = format!(
+            "module m; function automatic int f(); int q[$]; {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics
+                .unsupported_constructs()
+                .iter()
+                .all(|unsupported| !unsupported.message.contains("which writes it")),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+/// An element appended to a queue counts against the constant width limit
+/// whatever its kind, as the same elements given by a pattern do.
+#[test]
+fn a_queue_append_counts_against_the_width_limit() {
+    for declarations in [
+        "function automatic int f(); int q[$]; for (int i = 0; i < 40000; i++) q[i] = i; return q.size(); endfunction",
+        "function automatic int f(); logic [65535:0] q[$]; logic [65535:0] w = 'x; \
+         for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
+    ] {
+        let source = format!("module m; {declarations} localparam int R = f(); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{source}");
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|message| message.message.contains("the widest a value may be")),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
 /// A `foreach` over a dynamic array or a queue in a constant function runs
 /// its body once for each element the array holds when the loop starts, the
 /// loop variable taking 0 on (IEEE 1800-2017 §12.7.5): a local, an argument,

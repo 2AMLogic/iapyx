@@ -835,7 +835,7 @@ impl Evaluator<'_> {
 
 /// Whether `name` is a built-in method that writes a dynamic array or a
 /// queue (IEEE 1800-2017 §7.5.4, §7.10.2, §7.12): valid, but not yet read.
-fn writes_array(ty: &DataType, name: &str) -> bool {
+pub(super) fn writes_array(ty: &DataType, name: &str) -> bool {
     matches!(
         ty,
         DataType::Array(array)

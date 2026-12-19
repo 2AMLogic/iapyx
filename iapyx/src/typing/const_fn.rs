@@ -23,7 +23,7 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    dotted_method_name, putc, string_byte, string_written, writing_method, Method,
+    dotted_method_name, putc, string_byte, string_written, writes_array, writing_method, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -1717,7 +1717,10 @@ impl Frame {
         if !matches!(
             ty.array().and_then(|array| array.dims.first()),
             Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-        ) {
+        ) || !writes_array(&ty, method.text())
+        {
+            // Not a method that writes the array: the call is read, or
+            // reported, where its name is looked up.
             return Ok(false);
         }
         evaluator.diags.unsupported(
@@ -1964,9 +1967,14 @@ impl Frame {
             };
             return fail(evaluator, range, message);
         };
-        // Only a string or an aggregate replacement can change the size.
-        // Count the enclosing array once, then charge each changed element.
-        if size.is_none() && matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)) {
+        // Only a string or an aggregate replacement can change the size of
+        // a fixed-size array, but any element appended to a variable-size
+        // one grows it. Count the enclosing array once, then charge each
+        // changed element.
+        if size.is_none()
+            && (ty.value_bits().is_none()
+                || matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)))
+        {
             *size = Some(AggregateSize::of(ty, current));
         }
         for part in &path.parts {
