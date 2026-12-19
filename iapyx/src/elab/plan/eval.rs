@@ -42,6 +42,12 @@
 //! The index of a string, `S[i]`, is read as the typing layer reads it, the
 //! `int` argument of `getc` (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3):
 //! `crate::typing::getc_index` gives both layers one value.
+//!
+//! A method of a string value, `len`, `getc`, `tolower`, `toupper`,
+//! `compare`, `icompare` and `substr` (IEEE 1800-2017 §6.16.1, §6.16.3 to
+//! §6.16.8), written with or without its argument list, is read by the
+//! typing layer over the scope ([`Constants::string_method`]), as a call of
+//! a constant function is.
 
 use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
@@ -320,6 +326,18 @@ pub trait Constants {
             two_state: None,
             dimensions: None,
         }
+    }
+
+    /// A method of a string value of the scope in a constant expression
+    /// (IEEE 1800-2017 §6.16), read by the typing layer over the scope.
+    /// `node` is the call, or the path the method ends when its argument
+    /// list is omitted, and the value it is called on is a string. No value
+    /// is read unless `want_value` is set, as in an arm a conditional does
+    /// not take. `None` when the scope reads no method of a string, which
+    /// leaves the method where it stands.
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<Called> {
+        let _ = (node, want_value);
+        None
     }
 
     /// A concatenation, a replication or the select after one (IEEE 1800-2017
@@ -954,6 +972,12 @@ fn based(
 const HIERARCHICAL_NAME: &str =
     "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
 
+/// The methods of a string a constant expression reads through the typing
+/// layer (IEEE 1800-2017 §6.16.1, §6.16.3 to §6.16.8).
+const STRING_METHODS: [&str; 7] = [
+    "len", "getc", "tolower", "toupper", "compare", "icompare", "substr",
+];
+
 /// A path with more than one name. No
 /// constant expression reads a hierarchical name: a value parameter takes
 /// none (IEEE 1800-2017 §6.20.2), the operands of a constant expression are
@@ -961,9 +985,12 @@ const HIERARCHICAL_NAME: &str =
 /// it resolves hierarchical names (§23.10.4). So a hierarchical name is an
 /// error at the name. The first name of the path tells it from a member
 /// select (§23.7): a first name that is a value of the scope makes the path
-/// a member select of that value or a method call on it.
+/// a member select of that value or a method call on it. A method of a
+/// string among [`STRING_METHODS`], called on a value that is a string, is
+/// read by the typing layer over the scope; any other stays where it
+/// stands.
 fn joined_name(
-    cx: &mut impl Constants,
+    cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
     names: &[SyntaxNode],
     call: Option<&iapyx_syntax::ast::Call>,
@@ -971,22 +998,65 @@ fn joined_name(
     let receiver = names
         .first()
         .and_then(SyntaxNode::first_token_text)
-        .filter(|name| cx.has_value_name(&super::simple_name(name)));
-    if let (Some(_), [_, method]) = (receiver, names) {
-        // Only a simple receiver and a dot introduce this method. Selects
+        .filter(|name| cx.scope.has_value_name(&super::simple_name(name)));
+    if let (Some(_), [_, name]) = (&receiver, names) {
+        let method = name
+            .first_token_text()
+            .map(crate::typing::scope::identifier_key)
+            .filter(|method| STRING_METHODS.contains(method));
+        // Only a simple receiver and a dot introduce the method. Selects
         // and scope qualification have their own semantics.
-        if node.language().is_systemverilog()
-            && method
-                .first_token_text()
-                .map(crate::typing::scope::identifier_key)
-                == Some("len")
-            && node
-                .children_with_tokens()
-                .filter(|e| !e.is_trivia())
-                .map(|e| e.kind())
-                .eq([PATH_NAME, DOT, PATH_NAME])
-        {
-            return string_length(cx, node, method, call);
+        if let Some(method) = method.filter(|_| {
+            node.language().is_systemverilog()
+                && node
+                    .children_with_tokens()
+                    .filter(|e| !e.is_trivia())
+                    .map(|e| e.kind())
+                    .eq([PATH_NAME, DOT, PATH_NAME])
+        }) {
+            // A method of a string is called on a string (IEEE 1800-2017
+            // §6.16).
+            match cx
+                .scope
+                .name(node, Some(name))
+                .map(|constant| constant.value)
+            {
+                Some(Value::Str(_)) => {}
+                None | Some(Value::Error) => return (Value::Error, State::FOUR_STATE),
+                Some(_) => {
+                    return (
+                        invalid(cx.scope, node, &format!("`{method}` requires a string")),
+                        State::FOUR_STATE,
+                    );
+                }
+            }
+            let read = call.map_or(node, |call| call.syntax());
+            // An arm a conditional does not take is typed and not run, so
+            // the typing layer does not look at its arguments for names
+            // or calls that no constant expression may hold (IEEE 1800-2017
+            // §11.2.1, §11.4.11). The elaborator reads each as it reads an
+            // operand of the arm: its names are checked and a constant
+            // function it calls is read for its type, as the call stands.
+            if !cx.want_value {
+                for expr in call
+                    .and_then(|call| call.args())
+                    .into_iter()
+                    .flat_map(|list| list.args())
+                    .filter_map(|argument| argument.expr())
+                {
+                    // A literal holds no name or call to check.
+                    if let Some(operand) = expr.node() {
+                        cx.operand(operand);
+                    }
+                }
+            }
+            if let Some(Called {
+                value, two_state, ..
+            }) = cx.scope.string_method(read, cx.want_value)
+            {
+                let state = State::of_type(two_state.unwrap_or(false), &value);
+                return (value, state);
+            }
         }
     }
 
@@ -997,46 +1067,17 @@ fn joined_name(
         } else {
             "a member select of a constant"
         };
-        unsupported(cx, node, &format!("{member} (`{text}`)"))
+        unsupported(cx.scope, node, &format!("{member} (`{text}`)"))
     } else if node.children_with_tokens().any(|child| child.kind() == DOT) {
-        invalid(cx, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
+        invalid(cx.scope, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
     } else {
         unsupported(
-            cx,
+            cx.scope,
             node,
             &format!("a name qualified with a scope (`{text}`)"),
         )
     };
     (value, State::FOUR_STATE)
-}
-
-/// The number of bytes in a string as a signed, two-state `int` (IEEE
-/// 1800-2017 §6.16.1). Annex A.8.2 permits the empty list to be omitted.
-fn string_length(
-    cx: &mut impl Constants,
-    path: &SyntaxNode,
-    method: &SyntaxNode,
-    call: Option<&iapyx_syntax::ast::Call>,
-) -> (Value, State) {
-    if let Some(call) = call {
-        if let Some(clause) = call.syntax().child_node(WITH_CLAUSE) {
-            return (
-                invalid(cx, &clause, "`len` does not accept a `with` clause"),
-                State::FOUR_STATE,
-            );
-        }
-        if let Err(error) = arguments_of(cx, call, "len", 0) {
-            return (error, State::FOUR_STATE);
-        }
-    }
-    match cx.name(path, Some(method)).map(|constant| constant.value) {
-        Some(Value::Str(bytes)) => (Value::int32(bytes.len() as i128), State::TWO_STATE),
-        None => (Value::Error, State::FOUR_STATE),
-        Some(_) => (
-            invalid(cx, path, "`len` requires a string"),
-            State::FOUR_STATE,
-        ),
-    }
 }
 
 /// A name, with the selects after it: a simple identifier with an optional
@@ -1057,7 +1098,7 @@ fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     }
     let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if names.len() != 1 {
-        return joined_name(cx.scope, node, &names, None);
+        return joined_name(cx, node, &names, None);
     }
     let before = node.child_node(SELECT);
     let Some(Constant {
@@ -2459,7 +2500,7 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     if !callee.is_system() {
         let names: Vec<_> = callee.syntax().child_nodes(PATH_NAME).collect();
         if names.len() != 1 {
-            return joined_name(cx.scope, callee.syntax(), &names, Some(&call));
+            return joined_name(cx, callee.syntax(), &names, Some(&call));
         }
         let Called {
             value, two_state, ..
@@ -2653,7 +2694,6 @@ fn arguments_of(
 ) -> Result<Vec<Arg>, Value> {
     let takes = || {
         let count = match count {
-            0 => "no arguments".to_owned(),
             1 => "one argument".to_owned(),
             2 => "two arguments".to_owned(),
             count => format!("{count} arguments"),
