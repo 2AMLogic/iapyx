@@ -2314,6 +2314,57 @@ endmodule"#;
     }
 }
 
+#[test]
+fn string_lengths_select_generate_blocks_per_instance() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-length");
+    let source = work.path().join("top.sv");
+    let program = r#"module leaf #(parameter string S = "abc");
+  localparam N = S.len();
+  if (N > 1) begin : many
+    initial $display("%m N=%0d", N);
+  end else begin : few
+    initial $display("%m N=%0d", N);
+  end
+endmodule
+module top;
+  leaf a();
+  leaf #(.S("x")) b();
+  leaf #(.S("")) c();
+endmodule"#;
+    let expected = ["top.a.many N=3", "top.b.few N=1", "top.c.few N=0"];
+    for (i, spelling) in ["S.len()", "S.len"].iter().enumerate() {
+        let program = program.replace("S.len()", spelling);
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            expected
+        );
+        fs::write(&source, &program).unwrap();
+        for (tool, _, version) in &references {
+            if *tool == "iverilog" {
+                let result = run_iverilog(&source, work.path(), i);
+                if *spelling == "S.len" {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains("A hierarchical reference"),
+                        "{version}: {error}"
+                    );
+                } else {
+                    assert_eq!(
+                        lines(&result.unwrap()),
+                        [expected[0], expected[1], "top.c.many N=4"]
+                    );
+                }
+            } else {
+                assert_eq!(
+                    lines(&run_verilator(&source, work.path(), i).unwrap()),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 /// A byte at or above 0x80 read from a string through an index in a
 /// parameter initializer is the signed `byte` of `getc` (IEEE 1800-2017
 /// §6.16, Table 6-9; §6.16.3; §6.11.1), the reading the typing layer gives

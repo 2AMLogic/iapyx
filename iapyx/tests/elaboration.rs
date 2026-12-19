@@ -7559,11 +7559,11 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             concat!(
                 "module top;\n",
                 "  parameter string S = \"abc\";\n",
-                "  parameter N = S.len();\n",
+                "  parameter N = S.toupper();\n",
                 "endmodule\n",
             ),
             "top.sv:3:17",
-            "a method call (`S.len`)",
+            "a method call (`S.toupper`)",
         ),
         (
             concat!(
@@ -7605,6 +7605,61 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             "{program}\n{}",
             found.render()
         );
+    }
+}
+
+#[test]
+fn string_length_in_a_constant_expression_returns_a_signed_int() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "a\nb", EMPTY = "";
+             localparam N = S.len(), BARE = S.len, ZERO = EMPTY.len();
+             localparam HI = N[32];
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, length) in [("N", 3), ("BARE", 3), ("ZERO", 0)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(length, 32, true))
+        );
+    }
+    assert_eq!(top_parameter(&found, "HI"), Some(Const::int(0, 1, false)));
+}
+
+#[test]
+fn string_length_rejects_arguments_and_nonstring_receivers() {
+    for (declaration, expression, column, message) in [
+        (
+            "string S = \"a\"",
+            "S.len(1)",
+            18,
+            "`len` takes no arguments",
+        ),
+        (
+            "string S = \"a\"",
+            "S.len() with (1)",
+            26,
+            "`len` does not accept a `with` clause",
+        ),
+        ("int I = 4", "I.len()", 18, "`len` requires a string"),
+        (
+            "PACKED = \"abc\"",
+            "PACKED.len()",
+            18,
+            "`len` requires a string",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            has(&errors, &format!("top.sv:3:{column}: {message}")),
+            "{}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "N"), None);
     }
 }
 
