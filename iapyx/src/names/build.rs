@@ -45,6 +45,7 @@ pub(super) struct PendingTarget {
 
 /// A declaration whose named type decides what it declares: a variable
 /// whose type may be an interface or a class, or a port of an interface.
+#[derive(Clone)]
 pub(super) struct PendingType {
     /// The name of the type.
     pub node: SyntaxNode,

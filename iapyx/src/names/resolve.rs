@@ -730,6 +730,15 @@ impl Resolved {
     }
 }
 
+/// What the `extends` clause of a class names (IEEE 1800 §8.26).
+enum Base {
+    /// The base class, and the name it is written with.
+    Class(SymbolId, ElementId),
+    /// A typedef of a class type (§6.18): the class its own type names and
+    /// what that type gives the type parameters of the class.
+    Typedef(ElementId, Vec<(SymbolId, TypeRef)>),
+}
+
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
@@ -2284,218 +2293,219 @@ impl Builder {
         }
     }
 
-    /// Decides what a declaration with a named type declares: an instance
-    /// when the type is an interface, a value with members when the type is
-    /// a typedef or a class.
+    /// Decides what each declaration with a named type of the scope
+    /// declares: an instance when the type is an interface, a value with
+    /// members when the type is a typedef or a class.
     fn resolve_types(&mut self, scope: ScopeId) {
         if self.scopes[scope].kind == ScopeKind::Class {
             let file = self.scopes[scope].file;
             self.type_defaults(scope, file);
         }
         for pending in std::mem::take(&mut self.types[scope]) {
-            let Some(&first) = pending.symbols.first() else {
-                continue;
-            };
-            let file = self.symbols[first].file;
-            let Some(name) = path::identifier(&pending.node) else {
-                continue;
-            };
-            let is_port = pending.symbols.iter().any(|&symbol| {
-                matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
-            });
-            let mut target = None;
-            let mut qualified = Vec::new();
-            let parsed = path::parse(&pending.node);
-            let binding = if parsed.segments.len() > 1 {
-                let Resolved {
-                    target,
-                    scope_arguments,
-                    ..
-                } = self.resolve_path(scope, file, &pending.node, &parsed, PathUse::Value, None);
-                qualified = scope_arguments;
-                match target {
-                    Some(Target::Symbol(id)) => Ok(id),
-                    Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
-                        self.class_symbol(id).ok_or(Miss::NotFound)
-                    }
-                    _ => {
-                        self.typed.push(pending.node.clone());
-                        self.references.push(Reference {
-                            node: pending.node,
-                            scope,
-                            file,
-                            target: None,
-                            instance: None,
-                            sites: Vec::new(),
-                        });
-                        continue;
-                    }
+            self.resolve_declared_type(scope, pending);
+        }
+    }
+
+    /// [`Self::resolve_types`] for one declaration.
+    fn resolve_declared_type(&mut self, scope: ScopeId, pending: PendingType) {
+        let Some(&first) = pending.symbols.first() else {
+            return;
+        };
+        let file = self.symbols[first].file;
+        let Some(name) = path::identifier(&pending.node) else {
+            return;
+        };
+        let is_port = pending
+            .symbols
+            .iter()
+            .any(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. }));
+        let mut target = None;
+        let mut qualified = Vec::new();
+        let parsed = path::parse(&pending.node);
+        let binding = if parsed.segments.len() > 1 {
+            let Resolved {
+                target,
+                scope_arguments,
+                ..
+            } = self.resolve_path(scope, file, &pending.node, &parsed, PathUse::Value, None);
+            qualified = scope_arguments;
+            match target {
+                Some(Target::Symbol(id)) => Ok(id),
+                Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
+                    self.class_symbol(id).ok_or(Miss::NotFound)
                 }
-            } else {
-                let used = self.used(file, &pending.node);
-                self.lookup_simple_type(scope, &pending, &name, used)
-                    .map(|(symbol, wildcard)| {
-                        if let Some(wildcard) = wildcard {
-                            self.record_wildcard(&name, used.map(|at| (at, at)), symbol, wildcard);
-                        }
-                        symbol
-                    })
-            };
-            match binding {
-                Ok(symbol) => {
-                    target = Some(symbol);
-                    match self.symbols[symbol].kind {
-                        SymbolKind::Element(element)
-                            if self.elements[element].kind == ElementKind::Interface =>
-                        {
-                            for &declared in &pending.symbols {
-                                let current = self.symbols[declared].kind.clone();
-                                match &current {
-                                    SymbolKind::Var
-                                        if self.scopes[self.symbols[declared].scope].kind
-                                            != ScopeKind::Struct =>
-                                    {
-                                        self.symbols[declared].kind =
-                                            if self.port_slots.contains_key(&declared) {
-                                                SymbolKind::InterfacePort {
-                                                    interface: Some(element),
-                                                    modport: None,
-                                                    generic: false,
-                                                }
-                                            } else {
-                                                SymbolKind::Instance {
-                                                    target: Some(element),
-                                                    gate: false,
-                                                }
-                                            };
-                                    }
-                                    SymbolKind::Port { .. } if pending.interface_candidate => {
-                                        self.symbols[declared].kind = SymbolKind::InterfacePort {
-                                            interface: Some(element),
-                                            modport: None,
-                                            generic: false,
+                _ => {
+                    self.typed.push(pending.node.clone());
+                    self.references.push(Reference {
+                        node: pending.node,
+                        scope,
+                        file,
+                        target: None,
+                        instance: None,
+                        sites: Vec::new(),
+                    });
+                    return;
+                }
+            }
+        } else {
+            let used = self.used(file, &pending.node);
+            self.lookup_simple_type(scope, &pending, &name, used)
+                .map(|(symbol, wildcard)| {
+                    if let Some(wildcard) = wildcard {
+                        self.record_wildcard(&name, used.map(|at| (at, at)), symbol, wildcard);
+                    }
+                    symbol
+                })
+        };
+        match binding {
+            Ok(symbol) => {
+                target = Some(symbol);
+                match self.symbols[symbol].kind {
+                    SymbolKind::Element(element)
+                        if self.elements[element].kind == ElementKind::Interface =>
+                    {
+                        for &declared in &pending.symbols {
+                            let current = self.symbols[declared].kind.clone();
+                            match &current {
+                                SymbolKind::Var
+                                    if self.scopes[self.symbols[declared].scope].kind
+                                        != ScopeKind::Struct =>
+                                {
+                                    self.symbols[declared].kind =
+                                        if self.port_slots.contains_key(&declared) {
+                                            SymbolKind::InterfacePort {
+                                                interface: Some(element),
+                                                modport: None,
+                                                generic: false,
+                                            }
+                                        } else {
+                                            SymbolKind::Instance {
+                                                target: Some(element),
+                                                gate: false,
+                                            }
                                         };
-                                    }
-                                    SymbolKind::InterfacePort { modport, .. } => {
-                                        self.symbols[declared].kind = SymbolKind::InterfacePort {
-                                            interface: Some(element),
-                                            modport: modport.clone(),
-                                            generic: false,
-                                        };
-                                        if let Some(modport) = &modport {
-                                            if !self.elements[element]
-                                                .modports
-                                                .contains_key(modport)
-                                            {
-                                                let node = self.symbols[declared].node.clone();
-                                                let interface = self.elements[element].name.clone();
-                                                self.error(
+                                }
+                                SymbolKind::Port { .. } if pending.interface_candidate => {
+                                    self.symbols[declared].kind = SymbolKind::InterfacePort {
+                                        interface: Some(element),
+                                        modport: None,
+                                        generic: false,
+                                    };
+                                }
+                                SymbolKind::InterfacePort { modport, .. } => {
+                                    self.symbols[declared].kind = SymbolKind::InterfacePort {
+                                        interface: Some(element),
+                                        modport: modport.clone(),
+                                        generic: false,
+                                    };
+                                    if let Some(modport) = &modport {
+                                        if !self.elements[element].modports.contains_key(modport) {
+                                            let node = self.symbols[declared].node.clone();
+                                            let interface = self.elements[element].name.clone();
+                                            self.error(
                                                     file,
                                                     node.text_range(),
                                                     format!("interface `{interface}` has no modport `{modport}`"),
                                                 );
-                                            }
                                         }
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
-                        }
-                        SymbolKind::Element(element)
-                            if self.elements[element].kind == ElementKind::Class =>
-                        {
-                            for &declared in &pending.symbols {
-                                self.type_bindings.insert(declared, symbol);
-                            }
-                            if let Some(reference) = self.class_type_reference(
-                                scope,
-                                file,
-                                &pending.node,
-                                pending
-                                    .class_type
-                                    .as_ref()
-                                    .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
-                                    .as_ref(),
-                                symbol,
-                            ) {
-                                // `C#(D)::Inner` is `Inner` read in the
-                                // specialization `C#(D)` (§8.25.1).
-                                let mut reference = reference;
-                                reference.arguments.extend(qualified.iter().cloned());
-                                for &declared in &pending.symbols {
-                                    self.named_types.insert(declared, reference.clone());
-                                }
-                            }
-                        }
-                        // A variable of a covergroup type is instantiated by
-                        // `new` and has the covergroup's coverage items
-                        // (§19.3).
-                        SymbolKind::Covergroup => {
-                            for &declared in &pending.symbols {
-                                self.type_bindings.insert(declared, symbol);
-                            }
-                        }
-                        SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
-                            for &declared in &pending.symbols {
-                                self.type_bindings.insert(declared, symbol);
-                                // `C#(D)::t` is `t` read in the specialization
-                                // `C#(D)` (§8.25.1).
-                                self.named_types.insert(
-                                    declared,
-                                    TypeRef {
-                                        named: Some(symbol),
-                                        arguments: qualified.clone(),
-                                    },
-                                );
-                            }
-                            if is_port {
-                                self.error(
-                                    file,
-                                    pending.node.text_range(),
-                                    format!("`{name}` is a type, not an interface"),
-                                );
-                            }
-                        }
-                        _ => {
-                            let message = match &self.symbols[symbol].kind {
-                                SymbolKind::Element(element) => {
-                                    let what = self.elements[*element].kind.with_article();
-                                    if is_port {
-                                        format!("`{name}` is {what}, not an interface")
-                                    } else {
-                                        format!("`{name}` is {what}, not a type")
-                                    }
-                                }
-                                other => format!("`{name}` is {}, not a type", other.as_str()),
-                            };
-                            self.error(file, pending.node.text_range(), message);
                         }
                     }
-                }
-                Err(miss) => {
-                    if (is_port || pending.interface_candidate) && miss == Miss::NotFound {
-                        self.error(
+                    SymbolKind::Element(element)
+                        if self.elements[element].kind == ElementKind::Class =>
+                    {
+                        for &declared in &pending.symbols {
+                            self.type_bindings.insert(declared, symbol);
+                        }
+                        if let Some(reference) = self.class_type_reference(
+                            scope,
                             file,
-                            pending.node.text_range(),
-                            format!(
-                                "`{name}` is not declared: no interface of that name is declared"
-                            ),
-                        );
-                    } else {
-                        self.miss(file, &pending.node, &name, miss);
+                            &pending.node,
+                            pending
+                                .class_type
+                                .as_ref()
+                                .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
+                                .as_ref(),
+                            symbol,
+                        ) {
+                            // `C#(D)::Inner` is `Inner` read in the
+                            // specialization `C#(D)` (§8.25.1).
+                            let mut reference = reference;
+                            reference.arguments.extend(qualified.iter().cloned());
+                            for &declared in &pending.symbols {
+                                self.named_types.insert(declared, reference.clone());
+                            }
+                        }
+                    }
+                    // A variable of a covergroup type is instantiated by
+                    // `new` and has the covergroup's coverage items
+                    // (§19.3).
+                    SymbolKind::Covergroup => {
+                        for &declared in &pending.symbols {
+                            self.type_bindings.insert(declared, symbol);
+                        }
+                    }
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
+                        for &declared in &pending.symbols {
+                            self.type_bindings.insert(declared, symbol);
+                            // `C#(D)::t` is `t` read in the specialization
+                            // `C#(D)` (§8.25.1).
+                            self.named_types.insert(
+                                declared,
+                                TypeRef {
+                                    named: Some(symbol),
+                                    arguments: qualified.clone(),
+                                },
+                            );
+                        }
+                        if is_port {
+                            self.error(
+                                file,
+                                pending.node.text_range(),
+                                format!("`{name}` is a type, not an interface"),
+                            );
+                        }
+                    }
+                    _ => {
+                        let message = match &self.symbols[symbol].kind {
+                            SymbolKind::Element(element) => {
+                                let what = self.elements[*element].kind.with_article();
+                                if is_port {
+                                    format!("`{name}` is {what}, not an interface")
+                                } else {
+                                    format!("`{name}` is {what}, not a type")
+                                }
+                            }
+                            other => format!("`{name}` is {}, not a type", other.as_str()),
+                        };
+                        self.error(file, pending.node.text_range(), message);
                     }
                 }
             }
-            self.typed.push(pending.node.clone());
-            self.references.push(Reference {
-                node: pending.node,
-                scope,
-                file,
-                target: target.map(Target::Symbol),
-                instance: None,
-                sites: Vec::new(),
-            });
+            Err(miss) => {
+                if (is_port || pending.interface_candidate) && miss == Miss::NotFound {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!("`{name}` is not declared: no interface of that name is declared"),
+                    );
+                } else {
+                    self.miss(file, &pending.node, &name, miss);
+                }
+            }
         }
+        self.typed.push(pending.node.clone());
+        self.references.push(Reference {
+            node: pending.node,
+            scope,
+            file,
+            target: target.map(Target::Symbol),
+            instance: None,
+            sites: Vec::new(),
+        });
     }
 
     fn backing_port(&self, formal: SymbolId) -> SymbolId {
@@ -5306,26 +5316,17 @@ impl Builder {
             self.diagnostics.truncate(reported);
             self.typed.truncate(typed);
             self.references.truncate(references);
-            let class = match target {
-                Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
-                    SymbolKind::Element(base) => Some((symbol, base)),
-                    _ => None,
-                },
+            let named = match target {
+                Some(Target::Symbol(symbol)) => self.base_named(symbol, &scope_arguments),
                 Some(Target::Scope(found)) => self.scopes[found]
                     .element
-                    .and_then(|base| Some((self.class_symbol(found)?, base))),
+                    .filter(|&base| self.elements[base].kind == ElementKind::Class)
+                    .and_then(|base| Some(Base::Class(self.class_symbol(found)?, base))),
                 _ => None,
             };
-            match (target, class) {
-                (_, Some((symbol, base))) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(
-                        element,
-                        path,
-                        assignment.as_ref(),
-                        symbol,
-                        base,
-                        scope_arguments,
-                    );
+            match (target, named) {
+                (_, Some(named)) => {
+                    self.bind_base(element, path, assignment.as_ref(), named, scope_arguments)
                 }
                 (Some(Target::Builtin) | None, _) => {}
                 _ => self.error(
@@ -5344,19 +5345,104 @@ impl Builder {
             return;
         };
         match self.lookup(scope, &name, self.used(file, path.syntax())) {
-            Ok(symbol) => match self.symbols[symbol].kind {
-                SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(element, path, assignment.as_ref(), symbol, base, Vec::new());
+            Ok(symbol) => match self.base_named(symbol, &[]) {
+                Some(named) => {
+                    self.bind_base(element, path, assignment.as_ref(), named, Vec::new())
                 }
-                _ => {
-                    self.error(
-                        file,
-                        path.syntax().text_range(),
-                        format!("`{name}` is not a class and cannot be extended"),
-                    );
-                }
+                None => self.error(
+                    file,
+                    path.syntax().text_range(),
+                    format!("`{name}` is not a class and cannot be extended"),
+                ),
             },
             Err(miss) => self.miss(file, path.syntax(), &name, miss),
+        }
+    }
+
+    /// The class the `extends` clause names through `symbol` (IEEE 1800
+    /// §8.26): the class itself, or, for a typedef of a class type, the
+    /// class its own type names (§6.18), with what that type gives the type
+    /// parameters of the class. `enclosing` is what a specialization written
+    /// before the last `::` gives the type parameters the typedef is
+    /// declared against (§8.25.1). A typedef of any other type names no
+    /// class.
+    fn base_named(&mut self, symbol: SymbolId, enclosing: &[(SymbolId, TypeRef)]) -> Option<Base> {
+        match self.symbols[symbol].kind {
+            SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
+                Some(Base::Class(symbol, base))
+            }
+            SymbolKind::Typedef { .. } => {
+                let reference = self.typedef_reference(symbol)?;
+                let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
+                Some(Base::Typedef(base, arguments))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the typedef `symbol` names, as its declaration writes it (IEEE
+    /// 1800 §6.18). An `extends` clause is bound before the third pass
+    /// reads the types of its scope, so the declaration of a typedef the
+    /// clause names is read here when the pass has not reached it; what
+    /// that reading would record, its references and its diagnostics, is
+    /// left to the pass.
+    fn typedef_reference(&mut self, symbol: SymbolId) -> Option<TypeRef> {
+        if let Some(reference) = self.named_types.get(&symbol) {
+            return Some(reference.clone());
+        }
+        let scope = self.symbols[symbol].scope;
+        let pending = self.types[scope]
+            .iter()
+            .find(|pending| pending.symbols.as_slice() == [symbol])
+            .cloned()?;
+        let typed = self.typed.len();
+        let references = self.references.len();
+        let reported = self.diagnostics.len();
+        self.resolve_declared_type(scope, pending);
+        self.typed.truncate(typed);
+        self.references.truncate(references);
+        self.diagnostics.truncate(reported);
+        self.named_types.get(&symbol).cloned()
+    }
+
+    /// The class the typedef `reference` names and what its declaration
+    /// gives the type parameters of that class (IEEE 1800 §6.18, §8.25.1):
+    /// a typedef names what its own type names, each link read in the
+    /// specialization an earlier qualifier writes, as [`Self::denoted`]
+    /// reads it. Where no qualifier writes one, the arguments stay as
+    /// written, to be read in the derived class as those of any `extends`
+    /// clause are (§8.26). A typedef of a type parameter names no class.
+    fn typedef_base(
+        &mut self,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, TypeRef)],
+        depth: usize,
+    ) -> Option<(ElementId, Vec<(SymbolId, TypeRef)>)> {
+        if depth > 32 {
+            return None;
+        }
+        let named = reference.named?;
+        match &self.symbols[named].kind {
+            SymbolKind::Element(class) if self.elements[*class].kind == ElementKind::Class => {
+                let arguments = if enclosing.is_empty() {
+                    reference.arguments.clone()
+                } else {
+                    reference
+                        .arguments
+                        .iter()
+                        .map(|&(parameter, ref argument)| {
+                            (parameter, self.substituted(argument, enclosing, depth))
+                        })
+                        .collect()
+                };
+                Some((*class, arguments))
+            }
+            SymbolKind::Typedef { .. } => {
+                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let own = self.typedef_reference(named)?;
+                self.typedef_base(&own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
+            }
+            _ => None,
         }
     }
 
@@ -5370,8 +5456,7 @@ impl Builder {
         element: ElementId,
         path: &ast::PathExpr,
         assignment: Option<&SyntaxNode>,
-        symbol: SymbolId,
-        base: ElementId,
+        base: Base,
         scope_arguments: Vec<(SymbolId, TypeRef)>,
     ) {
         let typed = self.typed.len();
@@ -5381,7 +5466,16 @@ impl Builder {
         // The derived class's header parameters are in scope for the
         // actuals in `extends`. Bind the base after reading those actuals.
         let scope = self.elements[element].scope;
-        let reference = self.class_type_reference(scope, file, path.syntax(), assignment, symbol);
+        let (base, arguments) = match base {
+            Base::Class(symbol, base) => (
+                base,
+                self.class_type_reference(scope, file, path.syntax(), assignment, symbol)
+                    .map(|reference| reference.arguments),
+            ),
+            // The specialization a typedef names is the one its own
+            // declaration writes; the clause adds none to it.
+            Base::Typedef(base, arguments) => (base, Some(arguments)),
+        };
         self.typed.truncate(typed);
         self.references.truncate(references);
         for index in reported..self.diagnostics.len() {
@@ -5392,9 +5486,9 @@ impl Builder {
         self.elements[element].base = Some(base);
         // `extends C#(D)::Inner` names `Inner` read in the specialization
         // `C#(D)` (§8.25.1), as the declaration spelling of the type does.
-        self.elements[element].base_arguments = reference.map_or_else(Vec::new, |mut r| {
-            r.arguments.extend(scope_arguments);
-            r.arguments
+        self.elements[element].base_arguments = arguments.map_or_else(Vec::new, |mut own| {
+            own.extend(scope_arguments);
+            own
         });
     }
 
