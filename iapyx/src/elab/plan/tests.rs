@@ -922,7 +922,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
     let design = elaborate(files, None);
     let rendered = design.render_diagnostics();
     for (line, column, message) in [
-        (4, 17, "`Y` does not name a parameter"),
+        (4, 17, "`Y` is not a name this scope knows"),
         (5, 24, "`P` is used in its own definition"),
         (
             7,
@@ -1218,7 +1218,7 @@ fn defparam_rhs_errors_survive_the_second_pass() {
     assert_eq!(specparam_decimal(&design, "top", "D"), "2");
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("top.sv:7:18: error: `MISSING` does not name a parameter"),
+        rendered.contains("top.sv:7:18: error: `MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -1263,7 +1263,7 @@ fn a_constant_index_in_a_defparam_target_is_evaluated_where_it_is_written() {
     ));
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("`MISSING` does not name a parameter"),
+        rendered.contains("`MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -2954,7 +2954,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
-            "top.sv:1:56: error: `MISSING` does not name a parameter",
+            "top.sv:1:56: error: `MISSING` is not a name this scope knows",
         ),
     ] {
         let rendered = one(source);

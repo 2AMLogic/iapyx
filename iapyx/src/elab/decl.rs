@@ -1106,7 +1106,9 @@ impl RangeConstants<'_, '_> {
                     ))
                 })
             }
-            LexicalDeclaration::NonValue(_) => Some(super::plan::Declaration::Other),
+            LexicalDeclaration::NonValue(kind) => {
+                Some(super::plan::Declaration::NoValue(kind.value_error(name)))
+            }
         }
     }
 
@@ -1172,13 +1174,6 @@ impl RangeConstants<'_, '_> {
             .visible_declaration(self.ctx, name, self.at)
             .0
     }
-
-    /// The parameter a name denotes in the declaration's scope, with its
-    /// declared packed bounds and whether its type is two-state; reports
-    /// nothing.
-    fn parameter(&self, id: crate::design::ObjectId) -> Option<eval::Constant> {
-        constant_of(self.elaborator.design(), id)
-    }
 }
 
 /// The dimensions the array queries read of a parameter's type: the type's
@@ -1204,49 +1199,53 @@ fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
 }
 
 impl eval::Constants for RangeConstants<'_, '_> {
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        if self.is_defining(name) {
-            return None;
+    /// The constant a name denotes, read by the typing layer in the plan
+    /// scope, with what the blocks around the reference declare in front.
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<eval::Constant> {
+        let named = super::plan::name_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            path,
+            before,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            false,
+        );
+        let constant = named.constant();
+        self.elaborator.constant_functions.extend(named.ran);
+        for diagnostic in named.diagnostics {
+            // A construct elaboration does not read keeps its section; an
+            // error of the name is the range's or the parameter's.
+            if diagnostic.code == Code::Unsupported {
+                self.elaborator.hierarchy_diagnostic(&diagnostic);
+            } else {
+                let loc = diagnostic.loc.unwrap_or(self.at);
+                self.elaborator.error(self.code, loc, diagnostic.message);
+            }
         }
-        let LexicalDeclaration::Object(id) = self.declaration(name)? else {
-            return None;
-        };
-        self.parameter(id).map(|constant| constant.value)
+        constant
+    }
+
+    /// The value a parameter of this scope denotes, when the name is one;
+    /// reports nothing.
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        let mut ran = Vec::new();
+        let value = super::plan::lookup_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            name,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            false,
+            |function| ran.push(function),
+        );
+        self.elaborator.constant_functions.extend(ran);
+        value
     }
 
     fn has_value_name(&self, name: &str) -> bool {
         self.is_defining(name)
             || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
-    }
-
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
-        if self.is_defining(name) {
-            self.report(at, param::recursive_reference(identifier_key(name)));
-            return None;
-        }
-        let message = match self.declaration(name) {
-            Some(LexicalDeclaration::NonValue(kind)) => Some(kind.value_error(name)),
-            Some(LexicalDeclaration::Object(id)) => {
-                if let Some(constant) = self.parameter(id) {
-                    return Some(constant);
-                }
-                let object = self.elaborator.design().object(id);
-                // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
-                matches!(object.kind, ObjKind::Specparam { .. }).then(|| {
-                    let ordered = matches!(object.kind, ObjKind::Specparam { ordered: true, .. });
-                    super::plan::specparam_order_error(
-                        &object.name,
-                        ordered.then_some(object.loc),
-                        self.elaborator.loc(at),
-                    )
-                    .unwrap_or_else(|| crate::typing::specparam_read(name))
-                })
-            }
-            None => None,
-        }
-        .unwrap_or_else(|| format!("`{name}` does not name a constant in this scope"));
-        self.report(at, message);
-        None
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {

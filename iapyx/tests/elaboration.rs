@@ -4482,11 +4482,11 @@ fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
     for (program, error) in [
         (
             "module top; localparam int B = $bits(nope); endmodule\n",
-            "top.sv:1:38: `nope` does not name a parameter or a loop index variable in this scope",
+            "top.sv:1:38: `nope` is not a name this scope knows",
         ),
         (
             "module top; wire [$bits(nope)-1:0] w; endmodule\n",
-            "top.sv:1:25: `nope` does not name a constant in this scope",
+            "top.sv:1:25: `nope` is not a name this scope knows",
         ),
         (
             "module top; real r; localparam int B = $bits(r); endmodule\n",
@@ -4506,11 +4506,11 @@ fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
         ),
         (
             "module top; logic [4:0] v; localparam int BAD = v; endmodule\n",
-            "top.sv:1:49: `v` does not name a parameter or a loop index variable in this scope",
+            "top.sv:1:49: `v` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
         ),
         (
             "module top; logic [4:0] v; wire [v:0] w; endmodule\n",
-            "top.sv:1:34: `v` does not name a constant in this scope",
+            "top.sv:1:34: `v` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
         ),
     ] {
         let found = systemverilog(program);
@@ -7186,6 +7186,88 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
         assert!(
             !has(&errors, "is a hierarchical name"),
             "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// A name in a constant expression is the typing layer's reading of it, in
+/// every place elaboration reads one: a parameter value, a range bound, a
+/// generate condition, an instance override, a defparam value, a `$display`
+/// probe and a constant function's body. A name the scope does not know and
+/// a net or a variable (IEEE 1800-2017 §6.20.2: a constant expression reads
+/// the parameters, localparams, specparams and genvars of its scope, and the
+/// members of enums) are rejected in its words. An instance, a generate
+/// block, an event and a genvar outside its loop (§27.4) name something that
+/// is no value at all. A system task has none to give (§21.1), and a constant
+/// expression takes the value of a constant system function only.
+#[test]
+fn a_name_in_a_constant_expression_is_read_by_the_typing_layer() {
+    const VARIABLE: &str =
+        "is a variable: a constant expression may only read parameters, localparams, specparams, \
+         genvars and the members of enums";
+    const UNKNOWN: &str = "is not a name this scope knows";
+    const NO_VALUE: &str = "does not name a parameter or a loop index variable in this scope";
+    // The declarations every program of the loop stands in, before `items`.
+    const AROUND: &str = "module leaf #(parameter W = 1); endmodule\nmodule top;\n  \
+         if (1) begin : g wire w; end\n  leaf u2();\n";
+    for (declaration, name, message, in_function) in [
+        ("", "missing", format!("`missing` {UNKNOWN}"), true),
+        ("wire [7:0] w;", "w", format!("`w` {VARIABLE}"), true),
+        ("integer v;", "v", format!("`v` {VARIABLE}"), true),
+        ("event e;", "e", format!("`e` {NO_VALUE}"), false),
+        ("genvar i;", "i", format!("`i` {NO_VALUE}"), false),
+        ("", "g", format!("`g` {NO_VALUE}"), false),
+        ("", "u2", format!("`u2` {NO_VALUE}"), false),
+    ] {
+        let mut places = vec![
+            format!("localparam P = {name};"),
+            format!("wire [{name}:0] x;"),
+            format!("if ({name}) begin : h wire y; end"),
+            format!("leaf #(.W({name})) u3();"),
+            format!("leaf u4(); defparam u4.W = {name};"),
+        ];
+        if in_function {
+            places.push(format!(
+                "function automatic integer f(input integer a); return {name} + a; endfunction\n  \
+                 localparam P = f(1);"
+            ));
+        }
+        for items in places {
+            let found = systemverilog(&format!("{AROUND}  {declaration}\n  {items}\nendmodule\n"));
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                errors.iter().any(|error| error.contains(&message)),
+                "{declaration} `{name}` in `{items}`: `{message}` not in {errors:?}"
+            );
+        }
+        let probe = block_probe(&format!(
+            "{AROUND}  {declaration}\n  initial $display(\"%m %0d\", {name});\nendmodule"
+        ));
+        let error = probe.unwrap_err();
+        assert!(error.contains(&message), "{declaration} `{name}`: {error}");
+    }
+    for name in ["$display", "$time", "$nosuch"] {
+        let found = systemverilog(&format!(
+            "module top; localparam P = {name}; wire [{name}:0] w; if ({name}) begin : g wire y; end endmodule"
+        ));
+        let message = format!("`{name}` is not a constant system function");
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|error| error.contains(&message))
+                .count(),
+            3,
+            "{name}: {errors:?}"
+        );
+        // An error of the design, not a construct elaboration does not read.
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|diagnostic| matches!(diagnostic.code, Code::Parameter | Code::Range)),
+            "{name}: {}",
             found.render()
         );
     }
@@ -12415,7 +12497,7 @@ fn a_parameter_of_a_block_hides_an_enclosing_name_and_is_no_name_after_the_block
     ));
     assert_eq!(
         problems(&beside, Severity::Error),
-        ["top.v:7:20: `N` does not name a constant in this scope"]
+        ["top.v:7:20: `N` is not a name this scope knows"]
     );
     assert_eq!(beside.diagnostics[0].code, Code::Parameter);
     assert_eq!(beside.diagnostics.len(), 1);
@@ -12456,7 +12538,7 @@ fn a_parameter_of_a_block_reads_no_variable_and_no_specparam() {
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.v:5:20: `v` does not name a constant in this scope",
+            "top.v:5:20: `v` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
             "top.v:6:20: `T` is a specparam: its value is unavailable in this constant expression",
         ],
         "{}",
@@ -12817,7 +12899,7 @@ fn a_parameter_of_a_block_reads_the_names_declared_before_it() {
     ));
     assert_eq!(
         problems(&later, Severity::Error),
-        ["top.v:3:20: `B` does not name a constant in this scope"],
+        ["top.v:3:20: `B` is not a name this scope knows"],
         "{}",
         later.render()
     );
@@ -13273,6 +13355,29 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
     let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
     lines.sort();
     assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
+}
+
+#[test]
+fn a_display_probe_resolves_a_cast_width_in_its_procedural_block() {
+    let probe = |declaration| {
+        let source = format!(
+            r#"module top;
+                localparam W = 4;
+                initial begin : b
+                    {declaration}
+                    $display("%m %0d", W'(8'hAB));
+                end
+            endmodule"#
+        );
+        block_probe(&source)
+    };
+    assert_eq!(probe("localparam W = 2;").unwrap(), ["top.b 3"]);
+    assert!(probe("localparam W = MISSING;").is_err());
+    assert_eq!(
+        probe("integer W;").unwrap_err(),
+        "`W` is a variable: a constant expression may only read parameters, \
+         localparams, specparams, genvars and the members of enums"
+    );
 }
 
 /// The probe reads `$bits` of the bare name of a block variable alone: a
@@ -13732,7 +13837,7 @@ fn block_display_arguments_resolve_at_their_reference_position() {
         } else {
             assert!(lines
                 .unwrap_err()
-                .contains("`P` does not name a parameter or a specparam"));
+                .contains("`P` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"));
         }
     }
 }
@@ -14093,6 +14198,11 @@ const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
         "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
     ),
     (
+        "names_in",
+        "function automatic integer names_in(input integer k); return P * k + N + B + (S.len() << 8); \
+         endfunction",
+    ),
+    (
         "swap",
         "function automatic int swap(input logic [7:0] x); return {x[3:0], x[7:4]}; endfunction",
     ),
@@ -14150,16 +14260,12 @@ fn through_a_constant_function(
 
 /// The two constant evaluators give one value in every construct family
 /// where they agree (#511): elaboration, reading a `localparam`, and the
-/// typing layer, reading the same declaration into a scope. The families
-/// where they differ, with the clause each difference turns on, are the
-/// table of `docs/constant-evaluators.md`. A concatenation, a replication
-/// and the select after them (#519), a cast and `$signed` and `$unsigned`
-/// (#520) have no evaluator of elaboration's own any more: elaboration reads
-/// them through the typing layer's evaluator wherever it reads a constant,
-/// and a constant function runs in it, so each family is held to one value
-/// in both uses; this test reads them in a parameter, where a range bound, a
-/// condition and a probe read them the same way, and the casts and the
-/// signedness functions in a constant function as well.
+/// typing layer, reading the same declaration into a scope. Both read names
+/// (#514), concatenations and replications with selects (#519), casts and
+/// the signedness functions (#520) through the typing evaluator. The probes
+/// exercise these families in parameters and in constant functions with the
+/// parameters of the instance. See `docs/constant-evaluators.md` for the
+/// families where the evaluators differ.
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     use iapyx::typing::{Binding, Diagnostics, Evaluator};
@@ -14178,6 +14284,10 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             ],
         ),
         ("names", &["P", "N", "B", "S"]),
+        (
+            "names in a constant function",
+            &["names_in(2)", "names_in(P)"],
+        ),
         (
             "selects",
             &["V[2+:4]", "V[P-:4]", "B[9]", "A[P/2]", "X[3:0]", "V[X]"],
