@@ -1323,20 +1323,20 @@ impl eval::Constants for RangeConstants<'_, '_> {
         Some(self.read_method(node, want_value))
     }
 
-    fn concatenated(
+    fn typed_expression(
         &mut self,
         node: &SyntaxNode,
         target: Option<&crate::typing::DataType>,
         want_value: bool,
-    ) -> eval::Concatenated {
+    ) -> Option<eval::TypedExpression> {
         let result = self.read_expression(node, target, want_value);
-        eval::Concatenated {
+        Some(eval::TypedExpression {
             value: result.value,
             two_state: result.two_state,
-        }
+        })
     }
 
-    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
         let result = self.read_expression(node, None, want_value);
         eval::Called::from(eval::Concatenated {
             value: result.value,

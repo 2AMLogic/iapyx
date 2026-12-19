@@ -10307,6 +10307,130 @@ fn bit_query_typing_reports_invalid_calls() {
     }
 }
 
+/// A system function has no argument of a name: `list_of_arguments` gives
+/// the named form to a function or a task of the design alone (IEEE 1800-2017
+/// Annex A.8.2), and each bit-vector query takes one positional argument.
+/// Icarus Verilog 13.0 reports `` The system function `$countones` has no
+/// argument called `x`. `` and Verilator 5.050 a syntax error. The typing
+/// layer read a named argument silently; it refuses it as elaboration does,
+/// at the argument (#522).
+#[test]
+fn bit_query_typing_rejects_a_named_argument() {
+    let scope = scope_of_sv("localparam logic [7:0] V = 8'h42;");
+    for (expression, name) in [
+        ("$countones(.x(V))", "countones"),
+        ("$onehot(.x(V))", "onehot"),
+        ("$onehot0(.x(V))", "onehot0"),
+        ("$isunknown(.x(V))", "isunknown"),
+        ("$countbits(V, .mode('1))", "countbits"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            unsupported.message,
+            format!("a named argument to `${name}` is not supported yet"),
+            "{expression}"
+        );
+        // The range is the named argument alone.
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = unsupported.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert!(text.to_string().starts_with('.'), "{expression}: {text}");
+    }
+}
+
+/// A bit-vector query takes one argument, and a written one. The comma of
+/// `(v,)` is an omitted argument beside `v` (IEEE 1800-2017 Annex A.8.2):
+/// Icarus Verilog 13.0 reports `` The function $onehot0 has been called with
+/// missing/empty parameters. `` and Verilator 5.050 a syntax error. A data
+/// type keyword or a lone `null`, of the `chandle` type (§6.14), is no
+/// bit-stream expression: each reference refuses `$countones(int)`, Icarus
+/// Verilog 13.0 with `` Type names are not valid expressions here. ``.
+#[test]
+fn bit_query_typing_takes_one_written_argument() {
+    let scope = scope_of_sv("localparam logic [7:0] V = 8'h42;");
+    for expression in [
+        "$countones()",
+        "$countones(V,)",
+        "$countones(, V)",
+        "$countones(V, V)",
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message, "`$countones` takes one argument",
+            "{expression}"
+        );
+        // The range is the whole call.
+        assert_eq!(error.range, node.text_range(), "{expression}");
+    }
+    for (expression, message) in [
+        (
+            "$countones(int)",
+            "`$countones` requires a bit-stream expression",
+        ),
+        (
+            "$isunknown(null)",
+            "`$isunknown` requires a bit-stream expression",
+        ),
+        (
+            "$countbits(int, '1)",
+            "`$countbits` requires a bit-stream expression",
+        ),
+        (
+            "$countbits(V, int)",
+            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+        ),
+        (
+            "$countbits(V, null)",
+            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+        ),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        // The range is the argument alone.
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = error.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert!(
+            ["int", "null"].contains(&&*text.to_string()),
+            "{expression}: {text}"
+        );
+    }
+}
+
 /// `$countbits` counts the bits of a value that have one of the values its
 /// control bits name, `'0`, `'1`, `'x` and `'z`, and gives an `int` (IEEE
 /// 1800-2017 §20.9).
@@ -10352,7 +10476,7 @@ fn countbits_typing_reports_invalid_calls() {
         ("$countbits()", "takes a value and one or more control bits"),
         ("$countbits(v, , '1)", "takes no empty argument"),
         ("$countbits(v, '1,)", "takes no empty argument"),
-        ("$countbits(v, 0.5)", "needs an integral argument"),
+        ("$countbits(v, 0.5)", "requires a control bit"),
         ("$countbits(0.5, '1)", "requires a bit-stream expression"),
         (
             "$countbits(v, '1) with (item)",
@@ -10382,15 +10506,16 @@ fn countbits_typing_reports_invalid_calls() {
 
 /// Every control of `$countbits` is checked, whatever order the controls
 /// stand in: a control without a constant value leaves the result unknown
-/// and does not end the check of the rest.
+/// and does not end the check of the rest, and a real control is refused
+/// where it is written.
 #[test]
 fn countbits_typing_checks_every_control() {
     let scope = scope_of_sv("localparam logic [7:0] v = 8'h42; int idx;");
     for (expression, reason) in [
         ("$countbits(v, idx, missing)", "missing"),
         ("$countbits(v, missing, idx)", "missing"),
-        ("$countbits(v, idx, 1.5)", "needs an integral argument"),
-        ("$countbits(v, 1.5, idx)", "needs an integral argument"),
+        ("$countbits(v, idx, 1.5)", "requires a control bit"),
+        ("$countbits(v, 1.5, idx)", "requires a control bit"),
     ] {
         let mut diagnostics = Diagnostics::new();
         typed_sv_diags(&scope, expression, &mut diagnostics);
@@ -10404,6 +10529,45 @@ fn countbits_typing_checks_every_control() {
         );
     }
     assert_eq!(typed_sv(&scope, "$countbits(v, idx, '1)"), DataType::int());
+}
+
+/// A control of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
+/// 1800-2017 §20.9): a real or a string is none of them, an error at the
+/// control bit where it is written. Icarus Verilog 13.0 refuses the call and
+/// Verilator converts the real, the disagreement
+/// `docs/elaboration-coverage.md` records; the standard is with Icarus
+/// Verilog, so the typing layer reports it as elaboration does.
+#[test]
+fn countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control() {
+    let scope = scope_of_sv(
+        "localparam logic [7:0] v = 8'h42; localparam real R = 1.5; localparam string S = \"ab\";",
+    );
+    for (expression, control) in [
+        ("$countbits(v, 0.5)", "0.5"),
+        ("$countbits(v, R)", "R"),
+        ("$countbits(v, '1, S)", "S"),
+        ("$countbits(v, 2.5, '1)", "2.5"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message, "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+            "{expression}"
+        );
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = error.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert_eq!(text, control, "{expression}");
+    }
 }
 
 /// A string literal control reads by its low bit with or without
@@ -10672,6 +10836,50 @@ fn bit_query_typing_reports_a_real_operand_at_the_operand() {
             [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
         assert_eq!(text, operand, "{expression}");
     }
+}
+
+/// A parameter of the string type given to a bit-vector query is an error of
+/// the design at the operand (IEEE 1800-2017 §20.9, §11.4.14): the operand
+/// shall be of a fixed-size bit-stream type, and `string` is not one. A
+/// string literal stands for the unsigned constant it is (§5.9), and is
+/// read. Icarus Verilog 13.0 refuses each query and Verilator four of the
+/// five, as `docs/elaboration-coverage.md` records.
+#[test]
+fn bit_query_typing_reports_a_string_operand_at_the_operand() {
+    let scope = scope_of_sv("localparam string S = \"ab\";");
+    for (expression, name) in [
+        ("$countbits(S, '1)", "countbits"),
+        ("$countones(S)", "countones"),
+        ("$onehot(S)", "onehot"),
+        ("$onehot0(S)", "onehot0"),
+        ("$isunknown(S)", "isunknown"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"),
+            "{expression}"
+        );
+        let offset = node.text_range().start.as_usize();
+        let text = &node.text()
+            [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
+        assert_eq!(text, "S", "{expression}");
+    }
+    assert_eq!(eval_sv(&scope, "$countones(\"ab\")").to_i128(), Some(6));
 }
 
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
