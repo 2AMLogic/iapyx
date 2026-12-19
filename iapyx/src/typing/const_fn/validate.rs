@@ -89,16 +89,16 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check a constant call's operands. For a call that will not execute,
+/// Check a constant expression's operands. For a call that will not execute,
 /// also check its referenced bodies and defaults without running them.
-pub(super) fn call_tree(
-    call: &ast::Call,
+pub(super) fn constant_expression(
+    node: &SyntaxNode,
     site: &dyn Resolver,
     check_bodies: bool,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
-        vec![Visit::Node(call.syntax().clone(), Access::Constant)],
+        vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
         Some(&mut calls),

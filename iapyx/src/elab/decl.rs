@@ -1253,23 +1253,31 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
-    fn bit_vector_query(&mut self, call: &ast::Call, want_value: bool) -> Option<Value> {
-        let result = super::plan::system_function_resolved(
+    fn typed_expression(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Option<eval::TypedExpression> {
+        let result = super::plan::expression_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
-            call,
+            node,
+            target,
             want_value,
             self.reference_position(),
-            false,
-            // The evaluator uses the already lowered types of visible
-            // objects, as a constant function's does.
             &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
         );
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
-        Some(result.value)
+        Some(eval::TypedExpression {
+            value: result.value,
+            two_state: result.two_state,
+        })
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

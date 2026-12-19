@@ -178,23 +178,37 @@ impl Evaluator<'_> {
         call: &ast::Call,
         function: &ast::FunctionDecl,
     ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope, true)) {
+        if !self.check_constant_expression(call.syntax(), true) {
             return Self::poison();
         }
         self.call_function(call, function, false)
     }
 
-    /// A system function in a constant expression. Even where a known
-    /// condition leaves a value unused, its operands must be legal constant
-    /// expressions. A type query such as `$bits(v)` only needs `v`'s type.
-    pub(crate) fn constant_system_call(&mut self, call: &ast::Call, want: bool) -> Evaluated {
-        let evaluated = self.call(call, want);
-        if evaluated.ty != DataType::Error
-            && !self.check_call_bodies(validate::call_tree(call, self.scope, !want))
-        {
-            return Self::poison();
+    /// [`Self::type_of`] for an operand that a known condition leaves in a
+    /// conditional another layer reads (IEEE 1800-2017 §11.4.11): the
+    /// constant functions it calls are checked without running, as the
+    /// branches of a conditional this evaluator reads are.
+    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
+        let ty = self.type_of(operand);
+        if ty != DataType::Error && !self.check_constant_expression(operand, true) {
+            return DataType::Error;
         }
-        evaluated
+        ty
+    }
+
+    /// Check value reads, including those in skipped branches, while
+    /// permitting type-query operands to name variables. A skipped call's
+    /// body is checked without executing it.
+    pub(crate) fn check_constant_expression(
+        &mut self,
+        node: &SyntaxNode,
+        check_bodies: bool,
+    ) -> bool {
+        self.check_call_bodies(validate::constant_expression(
+            node,
+            self.scope,
+            check_bodies,
+        ))
     }
 
     /// The conditional has already typed both operands. Check the function

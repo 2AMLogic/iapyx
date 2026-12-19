@@ -22,10 +22,11 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
-use super::eval::{self, Constant, Constants, Dimensions};
+use super::eval::{self, Constant, Constants, Dimensions, TypedExpression};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{expression_resolved, render_path, Parameter, Plan, ScopeId};
+use crate::typing::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -181,7 +182,7 @@ struct Probe<'a> {
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
     /// A syntax-only variable's bounds can refer to earlier block variables.
     /// Resolve each declaration once during this probe.
-    variable_types: RefCell<HashMap<TextRange, crate::typing::DataType>>,
+    variable_types: RefCell<HashMap<TextRange, DataType>>,
     errors: Vec<String>,
 }
 
@@ -515,23 +516,29 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
-    fn bit_vector_query(
+    fn typed_expression(
         &mut self,
-        call: &iapyx_syntax::ast::Call,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
         want_value: bool,
-    ) -> Option<Value> {
-        Some(
-            super::hierarchy::const_fn::system_function_resolved(
-                self.design,
-                self.scope,
-                call,
-                want_value,
-                None,
-                false,
-                &|_| None,
-            )
-            .value,
-        )
+    ) -> Option<TypedExpression> {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does,
+        // which reads no specparam either.
+        let read = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            target,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Some(TypedExpression {
+            value: read.value,
+            two_state: read.two_state,
+        })
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -631,30 +638,30 @@ impl Constants for Probe<'_> {
         self.local_bits(node)
     }
 
-    fn bit_vector_query(
+    fn typed_expression(
         &mut self,
-        call: &iapyx_syntax::ast::Call,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
         want_value: bool,
-    ) -> Option<Value> {
-        // A name a block around the call declares is read as this probe
-        // reads it, and hides the parameter of the instance of that name.
-        let local = |name: &str| self.local_declaration(name, self.reference.start as usize);
-        let result = super::hierarchy::const_fn::system_function_resolved(
+    ) -> Option<TypedExpression> {
+        let read = expression_resolved(
             self.design,
             self.scope,
-            call,
+            node,
+            target,
             want_value,
             Some(self.reference),
+            &|name| self.local_declaration(name, self.reference.start as usize),
+            // A probe is a process expression: it reads the value of a specparam.
             true,
-            &local,
         );
-        self.errors.extend(
-            result
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.clone()),
-        );
-        Some(result.value)
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        Some(TypedExpression {
+            value: read.value,
+            two_state: read.two_state,
+        })
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

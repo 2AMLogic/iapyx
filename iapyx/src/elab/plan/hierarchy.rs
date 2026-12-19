@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Called, Constant, Constants};
+use super::eval::{self, Called, Constant, Constants, TypedExpression};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -450,10 +450,6 @@ impl Constants for Context<'_> {
         const_fn::operand_bits(self, node)
     }
 
-    fn bit_vector_query(&mut self, call: &ast::Call, want_value: bool) -> Option<Value> {
-        Some(const_fn::system_function(self, call, want_value))
-    }
-
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
         const_fn::call(self, node, call, name, true)
     }
@@ -465,6 +461,15 @@ impl Constants for Context<'_> {
         name: &str,
     ) -> Called {
         const_fn::call(self, node, call, name, false)
+    }
+
+    fn typed_expression(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Option<TypedExpression> {
+        Some(const_fn::expression(self, node, target, want_value))
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {
