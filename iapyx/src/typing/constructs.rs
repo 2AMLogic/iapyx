@@ -1298,7 +1298,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let (placed, _) = match self.placed_values(node, target, items, count) {
+        let placed = match self.placed_values(node, target, items, count) {
             Ok(placed) => placed,
             Err(reported) => return reported,
         };
@@ -1350,7 +1350,7 @@ impl Evaluator<'_> {
     /// The values of the positional assignment pattern at `node`, of
     /// `items`, for a value of `target` with `count` elements or members,
     /// or with as many as the pattern has values when `count` is `None`,
-    /// each with the entry it is written in, and their number: the entries
+    /// each with the entry it is written in: the entries
     /// in order, and a replication as many copies of each value of its list
     /// as its count (IEEE 1800-2017 §10.9). The counts are read before any
     /// value is, each as the count of a replicated concatenation is
@@ -1365,7 +1365,7 @@ impl Evaluator<'_> {
         target: &DataType,
         items: &'i [ast::PatternItem],
         count: Option<u128>,
-    ) -> Result<(Vec<Placed<'i>>, u128), Evaluated> {
+    ) -> Result<Vec<Placed<'i>>, Evaluated> {
         // The values are placed only once the pattern is known to have as
         // many as the target has slots: a replication may name more than
         // could be held.
@@ -1448,7 +1448,7 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Ok((placed, total))
+        Ok(placed)
     }
 
     /// The count of a replication of an assignment pattern (IEEE 1800-2017

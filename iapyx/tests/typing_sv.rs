@@ -14800,9 +14800,14 @@ fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
         ("q.delete();", "delete"),
         ("d.delete();", "delete"),
         ("void'(d.delete());", "delete"),
+        ("s.q.push_back(1);", "push_back"),
+        ("outer.s.q.pop_front();", "pop_front"),
     ] {
         let source = format!(
-            "module m; function automatic int f(); int d[]; int q[$]; {statement} return 1; endfunction \
+            "module m; typedef struct {{ int q[$]; int z; }} s_t; \
+             typedef struct {{ s_t s; }} outer_t; \
+             function automatic int f(); int d[]; int q[$]; s_t s; outer_t outer; \
+             {statement} return 1; endfunction \
              localparam int R = f(); endmodule"
         );
         let parse = Language::SystemVerilog.parse(&source);
@@ -14881,20 +14886,25 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
 fn queues_append_and_keep_their_bound_in_constant_functions() {
     let scope = scope_of_sv(
         "function automatic int full(); int q[$:1] = '{7, 8}; return 100 * q.size() + q[1]; endfunction \
+         function automatic int pattern_cut(); int q[$:1] = '{7, 8, 9}; return 100 * q.size() + q[1]; endfunction \
          function automatic int cut(); int u[$] = '{7, 8, 9}; int q[$:1]; q = u; \
            return 100 * q.size() + q[1]; endfunction \
          function automatic int appended(); int q[$] = '{7}; q[q.size()] = 8; \
            return 100 * q.size() + q[1]; endfunction \
          function automatic int bounded_append(); int q[$:1] = '{7, 8}; q[q.size()] = 9; \
            return 100 * q.size() + q[1]; endfunction \
+         function automatic int partial_append(); int q[$] = '{7}; q[1][3:0] = 4'h5; \
+           return 100 * q.size() + q[1]; endfunction \
          function automatic int dynamic_append(); int d[] = '{7}; d[d.size()] = 8; \
            return 100 * d.size() + d[1]; endfunction",
     );
     for (text, expected) in [
         ("full()", 208),
+        ("pattern_cut()", 208),
         ("cut()", 208),
         ("appended()", 208),
         ("bounded_append()", 208),
+        ("partial_append()", 100),
         ("dynamic_append()", 100),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");

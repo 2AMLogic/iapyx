@@ -1701,7 +1701,7 @@ impl Frame {
             return Ok(false);
         };
         let segments: Vec<String> = callee.segments().collect();
-        let [base, name, ..] = segments.as_slice() else {
+        let [base, _, ..] = segments.as_slice() else {
             return Ok(false);
         };
         if !matches!(
@@ -1723,8 +1723,9 @@ impl Frame {
         evaluator.diags.unsupported(
             method.text_range(),
             format!(
-                "the `{name}` method of a dynamic array or of a queue, \
-                 which writes it, in a constant function"
+                "the `{}` method of a dynamic array or of a queue, \
+                 which writes it, in a constant function",
+                method.text()
             ),
         );
         Ok(true)
@@ -1976,13 +1977,9 @@ impl Frame {
                     // The place just past the last element of a queue takes
                     // a new one.
                     if *position == elements.len() {
-                        if !path.bits.is_empty() {
-                            return Err(());
-                        }
                         elements.push(value.clone());
                         if let Some(size) = size {
-                            let mut grown = size.bits.saturating_add(value.stored_bits());
-                            grown = grown.max(size.bits);
+                            let grown = size.bits.saturating_add(value.stored_bits());
                             if let Err(message) = checked_total(grown, "the constant") {
                                 elements.pop();
                                 return fail(evaluator, range, message);

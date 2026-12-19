@@ -149,8 +149,9 @@ const PROBES: [Probe; 24] = [
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "associative arrays",
-        source: "localparam int A[*] = '{1, 2};",
+        construct: "an associative array element",
+        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§13.4",
