@@ -211,6 +211,42 @@ fn toolchain_is_pinned_to_stable_with_rustfmt_and_clippy() {
     assert_eq!(list(&toolchain, "components"), ["rustfmt", "clippy"]);
 }
 
+/// `docs/status.md` is regenerated after every push to `main`. It reaches
+/// `main` only through a pull request, so the job never gates a pull request
+/// or a merge group, it writes with the one permission its job declares, and
+/// the merge of its own report, which changes nothing but the report, must
+/// not run it again.
+#[test]
+fn the_pass_rate_report_is_regenerated_on_main_and_publishes_through_a_pull_request() {
+    if skipped() {
+        return;
+    }
+    let text = read(".github/workflows/status.yml");
+    let status = fields(&text, ':');
+    assert!(values(&status, "pull_request").is_empty());
+    assert!(values(&status, "merge_group").is_empty());
+    assert_eq!(values(&status, "workflow_dispatch"), [""]);
+    assert_eq!(list(&status, "branches"), ["main"]);
+    assert_eq!(list(&status, "paths-ignore"), ["docs/status.md"]);
+    assert_eq!(values(&status, "permissions"), ["", ""]);
+    assert_eq!(values(&status, "contents"), ["read", "write"]);
+    assert_eq!(values(&status, "cancel-in-progress"), ["false"]);
+    assert!(
+        values(&status, "run").contains(&"cargo build --workspace"),
+        "the workflow does not build iapyx"
+    );
+    for step in [
+        "tools/conformance/conformance fetch",
+        "tools/status/status --out docs/status.md",
+        "loom:review-requested",
+        "steps.report.outputs.moved == 'false'",
+        "git ls-remote --exit-code --heads origin refs/heads/status/report",
+        "git push origin --delete status/report",
+    ] {
+        assert!(text.contains(step), "the workflow has no `{step}`");
+    }
+}
+
 #[test]
 fn cargo_linters_exclude_the_vendored_trees() {
     if skipped() {

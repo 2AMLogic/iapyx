@@ -199,7 +199,10 @@ tools/conformance/conformance run --type preprocessing --name iapyx-preproc --st
 
 At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
 after fetching the suite. The same selection through `iverilog -E` and
-`verilator -E` passes 98 and 96.
+`verilator -E` passes 98 and 96. The pass rate of iapyx by clause, and its
+change from report to report, is kept in
+[`docs/status.md`](../../docs/status.md) by
+[`tools/status`](../status/README.md).
 
 ### Elaboration's tests
 
