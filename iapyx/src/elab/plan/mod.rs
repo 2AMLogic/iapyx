@@ -11,7 +11,8 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    call_resolved, data_type, expression_resolved, operand_bits_resolved, Declaration,
+    call_resolved, data_type, expression_resolved, lookup_resolved, name_resolved,
+    operand_bits_resolved, Declaration,
 };
 
 use std::collections::{BTreeMap, HashSet};
@@ -105,7 +106,6 @@ use crate::design::ParameterOrigin as Origin;
 pub struct Parameter {
     pub name: String,
     pub value: Value,
-    pub(super) packed_range: Option<(i128, i128)>,
     /// The parameter's type once its dimensions are read, which names the
     /// type of an array and of a type parameter.
     pub(super) ty: param::ResolvedType,
