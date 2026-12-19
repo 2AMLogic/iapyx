@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T06:13:09Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T09:43:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,15 +52,16 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#486**: A class that extends itself, or a cycle of extends clauses, is not reported (§8.13)
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054
+- **#499**: Use the shared oracle version flags for differential test banner logging
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#466**: feat(elab): declare block and for-header variables in their own scopes
-- **#482**: feat(typing): read the value of a dynamic array and of a queue
-- **#490**: fix(names): report a class extending itself or a class derived from it
+- **#493**: feat(names): check class member access and static method reads
+- **#498**: docs(typing): record the foreach divergence over a resized queue
 
 ## Approved (Awaiting Merge)
 
@@ -78,12 +79,13 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#486**: A class that extends itself, or a cycle of extends clauses, is not reported (§8.13) *(curated)*
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
 - **#481**: Retire the elaborator's second constant-expression evaluator in favour of the typing Evaluator *(hermit)* *(held)*
+- **#499**: Use the shared oracle version flags for differential test banner logging *(hermit)*
 
 ## Epics
 
@@ -102,11 +104,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
 | Curated | 4 |
-| Architect / Hermit proposals | 2 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
