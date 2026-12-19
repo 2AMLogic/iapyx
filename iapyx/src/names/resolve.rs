@@ -7263,12 +7263,12 @@ impl Builder {
         ) {
             return;
         }
-        let Some(owner) = self.scopes[declared.scope]
+        if !self.scopes[declared.scope]
             .element
-            .filter(|&element| self.elements[element].kind == ElementKind::Class)
-        else {
+            .is_some_and(|element| self.elements[element].kind == ElementKind::Class)
+        {
             return;
-        };
+        }
         // The classes that enclose the reference, innermost first.
         let mut classes = Vec::new();
         let mut at = Some(scope);
@@ -7297,14 +7297,8 @@ impl Builder {
         else {
             return;
         };
-        // The symbol names a declarator. Its enclosing declaration owns the qualifiers.
-        let range = self.symbols[symbol].node.text_range();
-        let is_static = self.elements[owner].node.descendants().any(|holder| {
-            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
-                && holder.text_range().contains(range.start)
-                && has_static_qualifier(&holder)
-        });
-        if is_static {
+        // The member is static by its declaration, which `is_static_member` reads.
+        if self.is_static_member(symbol) {
             return;
         }
         let class = self.elements[through].name.clone();
@@ -7559,6 +7553,9 @@ impl Builder {
         read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
+        // The path as written, with the parameter assignment of each class
+        // name, for what the scope operator reaches (§8.25.1).
+        let written = parsed.verbatim();
         // What the type parameters of the type of the value a member is
         // read through denote (§8.25); nothing for the first name, whose
         // declared type is read as written.
@@ -7645,6 +7642,7 @@ impl Builder {
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             let stepped = match link {
                 Link::Scope => {
+                    self.check_scope_prefix(&current, previous, file, &written, read_in.scope);
                     let qualifier = self.scope_qualifier(
                         current.clone(),
                         previous,
@@ -7652,7 +7650,7 @@ impl Builder {
                         read_in.scope,
                         &mut scope_arguments,
                     );
-                    self.step_scope(qualifier, segment, file, text)
+                    self.step_scope(qualifier, segment, file, &written, read_in.scope)
                 }
                 Link::Member => {
                     scope_arguments.clear();
@@ -9660,23 +9658,6 @@ impl Builder {
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Class =>
                 {
-                    // Outside a parameterized class and the declarations
-                    // of its methods outside it, the unadorned name of the
-                    // class is not a prefix of `::`: a specialization is
-                    // (§8.25.1).
-                    if !self.class_parameters(element).is_empty()
-                        && first.assignment.is_none()
-                        && !self.written_in_class(scope, file, &first.node, element)
-                    {
-                        self.error(
-                            file,
-                            first.node.text_range(),
-                            format!(
-                                "`{}` is a parameterized class; outside the class, `::` needs a specialization, `{}#()` or `{}#(...)` ({text})",
-                                first.text, first.text, first.text
-                            ),
-                        );
-                    }
                     Some(Cursor::Scope(self.elements[element].scope, None))
                 }
                 SymbolKind::Typedef {
@@ -9739,10 +9720,37 @@ impl Builder {
         }
     }
 
+    /// The classes a name at `node`, written in `scope`, is written in:
+    /// those whose scopes enclose it and, for the leading type or the body
+    /// of a method declared outside its class, those that enclose its
+    /// prototype (§8.24). The leading type of an external method is read in
+    /// the enclosing lexical scope, so the declaration's location
+    /// identifies that method.
+    fn enclosing_classes(&self, scope: ScopeId, file: FileId, node: &SyntaxNode) -> Vec<ElementId> {
+        let classes = |scope: ScopeId| {
+            std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                .filter(|&id| self.scopes[id].kind == ScopeKind::Class)
+                .filter_map(|id| self.scopes[id].element)
+                .collect::<Vec<_>>()
+        };
+        let mut found = classes(scope);
+        let outside = self
+            .out_of_block_bodies
+            .iter()
+            .find(|(_, (definition, defined_file, declared_in))| {
+                *declared_in == scope
+                    && *defined_file == file
+                    && definition.text_range().contains(node.text_range().start)
+            })
+            .map(|(&method, _)| method);
+        if let Some(method) = outside {
+            found.extend(classes(method));
+        }
+        found
+    }
+
     /// Whether a name is inside the class `element` or a declaration of
-    /// one of its methods outside the class (§8.25.1). The leading type of
-    /// an external method is read in the enclosing lexical scope (§8.24),
-    /// so use its declaration's location to identify that exception.
+    /// one of its methods outside the class (§8.25.1).
     fn written_in_class(
         &self,
         scope: ScopeId,
@@ -9750,20 +9758,117 @@ impl Builder {
         node: &SyntaxNode,
         element: ElementId,
     ) -> bool {
-        let in_class = |scope: ScopeId| {
-            std::iter::successors(Some(scope), |&id| self.scopes[id].parent).any(|id| {
-                self.scopes[id].kind == ScopeKind::Class && self.scopes[id].element == Some(element)
-            })
+        self.enclosing_classes(scope, file, node).contains(&element)
+    }
+
+    /// Whether `class` is `owner` or a class derived from it.
+    fn derives_from(&self, class: ElementId, owner: ElementId) -> bool {
+        let mut seen = BTreeSet::new();
+        std::iter::successors(Some(class), |&current| self.elements[current].base)
+            .any(|current| seen.insert(current) && current == owner)
+    }
+
+    /// The name before `::` names a parameterized class by its unadorned
+    /// name (IEEE 1800 §8.25.1): outside the class and the declarations of
+    /// its methods outside it, that name is not a prefix of `::`, wherever
+    /// in the name it is written, by a first name or after a package,
+    /// `$unit` or the class that declares it. A specialization, `C#()`, is
+    /// one, and a typedef of the class names its default specialization.
+    fn check_scope_prefix(
+        &mut self,
+        cursor: &Cursor,
+        qualifier: &Segment,
+        file: FileId,
+        text: &str,
+        written_in: ScopeId,
+    ) {
+        let Cursor::Scope(scope, _) = cursor else {
+            return;
         };
-        in_class(scope)
-            || self.out_of_block_bodies.iter().any(
-                |(&method, (definition, defined_file, declared_in))| {
-                    *declared_in == scope
-                        && *defined_file == file
-                        && definition.text_range().contains(node.text_range().start)
-                        && in_class(method)
-                },
-            )
+        if self.scopes[*scope].kind != ScopeKind::Class || qualifier.keyword.is_some() {
+            return;
+        }
+        let Some(element) = self.scopes[*scope].element else {
+            return;
+        };
+        if self.class_parameters(element).is_empty()
+            || qualifier.assignment.is_some()
+            || self.written_in_class(written_in, file, &qualifier.node, element)
+        {
+            return;
+        }
+        let name = &qualifier.text;
+        self.error(
+            file,
+            qualifier.node.text_range(),
+            format!(
+                "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)` ({text})"
+            ),
+        );
+    }
+
+    /// After the name of a class, `::` reaches a class parameter, a
+    /// typedef, a nested class and a static property, function or task
+    /// (IEEE 1800 §8.7, §8.10). A property or a method that is not static
+    /// is read or called on an object, so it is reported at the member
+    /// where the name is written outside the class that declares it and
+    /// the classes derived from it.
+    fn check_scope_member(
+        &mut self,
+        symbol: SymbolId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        written_in: ScopeId,
+    ) {
+        let declared = &self.symbols[symbol];
+        let Some(owner) = self.scopes[declared.scope]
+            .element
+            .filter(|&element| self.elements[element].kind == ElementKind::Class)
+        else {
+            return;
+        };
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) || self.is_static_member(symbol)
+            || self
+                .enclosing_classes(written_in, file, &segment.node)
+                .iter()
+                .any(|&class| self.derives_from(class, owner))
+        {
+            return;
+        }
+        let (what, how) = if declared.kind == SymbolKind::Var {
+            ("property", "read")
+        } else {
+            ("method", "called")
+        };
+        let member = segment.text.as_str();
+        let owner = self.elements[owner].name.clone();
+        self.error(
+            file,
+            segment.node.text_range(),
+            format!(
+                "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({text})"
+            ),
+        );
+    }
+
+    /// Whether a member of a class carries the class-item qualifier
+    /// `static` (§8.9, §8.10), not the lifetime of the same spelling
+    /// (§6.21). The symbol names a declarator; its enclosing declaration
+    /// owns the qualifiers.
+    fn is_static_member(&self, symbol: SymbolId) -> bool {
+        let Some(owner) = self.scopes[self.symbols[symbol].scope].element else {
+            return false;
+        };
+        let range = self.symbols[symbol].node.text_range();
+        self.elements[owner].node.descendants().any(|holder| {
+            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
+                && holder.text_range().contains(range.start)
+                && has_static_qualifier(&holder)
+        })
     }
 
     fn scope_member(
@@ -9849,6 +9954,7 @@ impl Builder {
         segment: &Segment,
         file: FileId,
         text: &str,
+        written_in: ScopeId,
     ) -> Option<Cursor> {
         match cursor {
             Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
@@ -9877,6 +9983,9 @@ impl Builder {
             }
             Cursor::Scope(scope, instance) => {
                 let symbol = self.scope_member(scope, segment, file, text)?;
+                if self.scopes[scope].kind == ScopeKind::Class {
+                    self.check_scope_member(symbol, segment, file, text, written_in);
+                }
                 if self.scopes[scope].kind == ScopeKind::Enum {
                     Some(Cursor::Member(symbol))
                 } else {

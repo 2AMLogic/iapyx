@@ -12292,6 +12292,270 @@ fn a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator
     );
 }
 
+// The rule holds wherever the name is written outside the class: after a
+// package, after `$unit` or after the class that declares a nested one
+// (§8.25.1). A typedef names the default specialization, as it does by a
+// first name, and the unadorned name is a type where no `::` follows.
+#[test]
+fn a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qualifier() {
+    let design = resolve(concat!(
+        "package pk;\n",
+        "  class C #(int p = 1); int own = C::p; endclass\n",
+        "  typedef C C_t;\n",
+        "endpackage\n",
+        "class Outer #(type T = int);\n",
+        "  class Inner #(int q = 2); int own = Inner::q; endclass\n",
+        "endclass\n",
+        "module top;\n",
+        "  int a = pk::C#()::p;\n",
+        "  int b = $unit::Outer#()::Inner#()::q;\n",
+        "  int c = pk::C_t::p;\n",
+        "  pk::C d;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let class = |name: &str| {
+        let id = design
+            .elements()
+            .iter()
+            .position(|element| element.name == name)
+            .unwrap_or_else(|| panic!("no class {name:?}"));
+        design.element_by_id(id).scope
+    };
+    let p = design.symbols_of(class("C"))["p"];
+    assert_eq!(target(&design, "pk::C#()::p"), Target::Symbol(p));
+    assert_eq!(target(&design, "pk::C_t::p"), Target::Symbol(p));
+    let inner = nested_class(&design, class("Outer"), "Inner");
+    let q = design.symbols_of(design.element_by_id(inner).scope)["q"];
+    assert_eq!(
+        target(&design, "$unit::Outer#()::Inner#()::q"),
+        Target::Symbol(q)
+    );
+    for (program, line, at, name) in [
+        (
+            concat!(
+                "package pk; class C #(int p = 1); endclass endpackage\n",
+                "module top;\n",
+                "  int a = pk::C::p;\n",
+                "endmodule\n",
+            ),
+            3,
+            "C::p",
+            "C",
+        ),
+        (
+            concat!(
+                "class C #(int p = 1); endclass\n",
+                "module top;\n",
+                "  int a = $unit::C::p;\n",
+                "endmodule\n",
+            ),
+            3,
+            "C::p",
+            "C",
+        ),
+        (
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass endclass\n",
+                "module top;\n",
+                "  int a = Outer::Inner::q;\n",
+                "endmodule\n",
+            ),
+            3,
+            "Inner::q",
+            "Inner",
+        ),
+        (
+            concat!(
+                "class Outer #(type T = int); class Inner #(int q = 2); endclass endclass\n",
+                "module top;\n",
+                "  int a = Outer#()::Inner::q;\n",
+                "endmodule\n",
+            ),
+            3,
+            "Inner::q",
+            "Inner",
+        ),
+        (
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass\n",
+                "module top; endmodule\n",
+            ),
+            2,
+            "Inner::q",
+            "Inner",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[
+                format!(
+                    "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)`"
+                )
+                .as_str(),
+            ],
+        );
+    }
+}
+
+// Outside the class, `::` after the name of a class reaches a class
+// parameter, a typedef, a nested class and a static property, function or
+// task (§8.7, §8.10). A property or a method that is not static belongs to
+// an object, so `D::x`, `D::f` and `D::t` are reported at the member,
+// through a typedef, a derived class and a qualifier as directly. The body
+// of a method declared outside the class is read in the class (§8.24), so
+// `F::x` there is not reported.
+#[test]
+fn a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_the_class() {
+    let classes = concat!(
+        "package pk;\n",
+        "  class D #(int p = 1);\n",
+        "    static int s = 1;\n",
+        "    int x = 2;\n",
+        "    static function int g(); return 3; endfunction\n",
+        "    function int f(); return 4; endfunction\n",
+        "    task t(); $display(\"t\"); endtask\n",
+        "    static task u(); $display(\"u\"); endtask\n",
+        "    typedef int T;\n",
+        "    class N; endclass\n",
+        "    function int own(); return D::s + D::g() + D::f(); endfunction\n",
+        "  endclass\n",
+        "endpackage\n",
+        "class E extends pk::D; endclass\n",
+        "class Outer;\n",
+        "  class Inner; function int f(); return 5; endfunction endclass\n",
+        "endclass\n",
+        "class F; int x; static int s = 6; extern function int f(); endclass\n",
+        "function int F::f(); return F::x; endfunction\n",
+        "class H; extern static function int g(); endclass\n",
+        "function int H::g(); return 7; endfunction\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top;\n  typedef pk::D#(2) D_t;\n  int a = pk::D#()::s + pk::D#()::p + D_t::s;\n  int b = E::s + E::p;\n  int c = pk::D#()::g() + D_t::g() + E::g();\n  int d = F::s;\n  int e = H::g();\n  initial pk::D#()::u();\n  pk::D#()::T v;\n  pk::D#()::N n;\n  $display(a, b, c, d, e, v, n);\nendmodule\n"
+    ));
+    clean(&design);
+    let class = |name: &str| {
+        let id = design
+            .elements()
+            .iter()
+            .position(|element| element.name == name)
+            .unwrap_or_else(|| panic!("no class {name:?}"));
+        design.element_by_id(id).scope
+    };
+    let d = class("D");
+    assert_eq!(
+        target(&design, "D::s"),
+        Target::Symbol(design.symbols_of(d)["s"])
+    );
+    assert_eq!(
+        target(&design, "pk::D#()::p"),
+        Target::Symbol(design.symbols_of(d)["p"])
+    );
+    assert_eq!(
+        target(&design, "D_t::s"),
+        Target::Symbol(design.symbols_of(d)["s"])
+    );
+    assert_eq!(
+        target(&design, "E::p"),
+        Target::Symbol(design.symbols_of(d)["p"])
+    );
+    let line = classes.lines().count() + 3;
+    let message = |member: &str, what: &str, owner: &str, how: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({text})"
+        )
+    };
+    for (statement, at, path, member, what, owner, how) in [
+        (
+            "int v = pk::D#()::x;",
+            "x;",
+            "pk::D#()::x",
+            "x",
+            "property",
+            "D",
+            "read",
+        ),
+        (
+            "int v = D_t::x;",
+            "x;",
+            "D_t::x",
+            "x",
+            "property",
+            "D",
+            "read",
+        ),
+        ("int v = E::x;", "x;", "E::x", "x", "property", "D", "read"),
+        (
+            "int v = pk::D#()::f();",
+            "f();",
+            "pk::D#()::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = D_t::f() + 1;",
+            "f()",
+            "D_t::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = E::f() + 1;",
+            "f()",
+            "E::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "initial pk::D#()::t();",
+            "t();",
+            "pk::D#()::t",
+            "t",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = Outer::Inner::f();",
+            "f();",
+            "Outer::Inner::f",
+            "f",
+            "method",
+            "Inner",
+            "called",
+        ),
+    ] {
+        error_at(
+            &format!("{classes}module top;\n  typedef pk::D#(2) D_t;\n  {statement}\nendmodule\n"),
+            line,
+            at,
+            &[message(member, what, owner, how, path).as_str()],
+        );
+    }
+    // A class does not hold an object of the class it declares either.
+    error_at(
+        concat!(
+            "class Outer; class Inner; function int f(); return 2; endfunction endclass\n",
+            "  function int g(); return Inner::f(); endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+        2,
+        "f()",
+        &[message("f", "method", "Inner", "called", "Inner::f").as_str()],
+    );
+}
+
 // The return type of an out-of-block method is read in the scope of its
 // declaration (§8.24), but the declaration is exempt from the requirement
 // to specialize a parameterized class before `::` (§8.25.1).

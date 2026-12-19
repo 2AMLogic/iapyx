@@ -112,6 +112,17 @@ pub(crate) fn parse(node: &SyntaxNode) -> Path {
 impl Path {
     /// The name as written, without white space.
     pub(crate) fn text(&self) -> String {
+        self.rendered(false)
+    }
+
+    /// The name as written, without white space and with the parameter
+    /// assignment of each class name, `C#(3)::p`, for a diagnostic that
+    /// quotes the name.
+    pub(crate) fn verbatim(&self) -> String {
+        self.rendered(true)
+    }
+
+    fn rendered(&self, assignments: bool) -> String {
         let mut text = String::new();
         for (index, segment) in self.segments.iter().enumerate() {
             if index > 0 {
@@ -121,6 +132,11 @@ impl Path {
                 });
             }
             text.push_str(&segment.text);
+            if assignments {
+                if let Some(assignment) = &segment.assignment {
+                    text.push_str(&assignment.text().replace(char::is_whitespace, ""));
+                }
+            }
             for select in &segment.selects {
                 text.push_str(
                     &select

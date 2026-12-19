@@ -101,9 +101,22 @@
 //! refuses the unadorned name of a class with no default specialization, a
 //! parameter the class does not declare, a local parameter overridden and a
 //! value given to a type parameter; the resolver agrees on each, which
-//! `parameterized_classes_agree_with_verilator` holds both to. The unadorned
-//! name before `::` outside the class (§8.25.1) it warns of and passes, so
-//! `name_resolution.rs` covers that rule alone.
+//! `parameterized_classes_agree_with_verilator` holds both to.
+//!
+//! The programs with `::` after the name of a class (IEEE 1800 §8.7,
+//! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
+//! warns of the unadorned name of a parameterized class before `::` and
+//! passes the program, so each program there is linted with
+//! `-Werror-NONSTD`, which makes that warning an error: it then refuses the
+//! name wherever it is written outside the class and accepts a
+//! specialization, a typedef and the name inside the class. It refuses a
+//! function or a task that is not static, called after `::` outside the
+//! class and the classes derived from it, and accepts a static property,
+//! function or task, a class parameter, a typedef and a nested class; the
+//! resolver agrees on each, which `the_scope_operator_after_a_class_name_agrees_with_verilator`
+//! holds both to. It passes a property that is not static, read after `::`
+//! outside the class, which belongs to an object (§8.7); the resolver
+//! reports it, and the same test holds each to its own verdict.
 //!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
@@ -3062,6 +3075,242 @@ fn parameterized_external_method_return_types_agree_with_verilator() {
         String::from_utf8_lossy(&linted.stderr)
     );
     assert_eq!(ours(program), Ok(Vec::new()));
+}
+
+/// What `::` reaches after the name of a class (IEEE 1800 §8.7, §8.10,
+/// §8.25.1). Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the
+/// one reference. It reports the unadorned name of a parameterized class
+/// before `::` as a `NONSTD` warning and passes the program, so each
+/// program is linted with `-Werror-NONSTD`, which makes that warning an
+/// error: it then refuses the name wherever it is written outside the
+/// class, by a first name, after a package, after `$unit` and after the
+/// class that declares a nested one, and it accepts a specialization, a
+/// typedef and the name inside the class. It refuses a function or a task
+/// that is not static, called after `::` outside the class and the classes
+/// derived from it, and it accepts a static property, function or task, a
+/// class parameter, a typedef and a nested class. It passes a property
+/// that is not static, read after `::` outside the class, which belongs to
+/// an object (§8.7): the resolver reports it, so that program holds each
+/// to its own verdict.
+#[test]
+fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class C #(int p = 1); int a = C::p; extern function int h(); endclass\n",
+        "function int C::h(); return C::p; endfunction\n",
+        "package pk; class C #(int p = 1); endclass typedef C C_t; endpackage\n",
+        "class Outer; class Inner #(int q = 2); int b = Inner::q; endclass\n",
+        "  class M; function int f(); return 6; endfunction endclass\n",
+        "  class N; static int s = 5; endclass\n",
+        "endclass\n",
+        "class D; static int s = 1; int x = 2; static function int g(); return 3; endfunction\n",
+        "  function int f(); return 4; endfunction task t(); $display(\"t\"); endtask\n",
+        "  typedef int T; class N; endclass\n",
+        "  function int own(); return D::f(); endfunction endclass\n",
+        "class SC #(int p = 1); static int s = p; static function int g(); return 3; endfunction\n",
+        "  function int f(); return 4; endfunction endclass\n",
+        "class E extends D; endclass\n",
+    );
+    let top = |body: &str| format!("{classes}module top;\n  {body}\nendmodule\n");
+    let bare = ["Reference to parameterized class without #()"];
+    let reported = ["is a parameterized class; outside the class, `::` needs a specialization"];
+    let programs: Vec<(&str, String, &[&str], &[&str])> = vec![
+        (
+            "bare_name_outside_the_class",
+            top("int v = C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_name_after_a_package",
+            top("int v = pk::C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_name_after_the_unit",
+            top("int v = $unit::C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_nested_class",
+            top("int v = Outer::Inner::q;"),
+            &bare,
+            &["`Inner` is a parameterized class"],
+        ),
+        (
+            "bare_nested_class_named_by_the_class_that_declares_it",
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &bare,
+            &["`Inner` is a parameterized class"],
+        ),
+        (
+            "specialization",
+            top("int v = C#(3)::p + pk::C#()::p + Outer#()::Inner#()::q;"),
+            &[],
+            &[],
+        ),
+        (
+            "typedef",
+            top("typedef C C_t; int v = C_t::p + pk::C_t::p;"),
+            &[],
+            &[],
+        ),
+        (
+            "bare_nested_class_named_inside_itself",
+            concat!(
+                "class Outer; class Inner #(int q = 2);\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &[],
+            &[],
+        ),
+        (
+            "static_members",
+            top("int v = D::s + E::s + Outer::N::s + D::g() + E::g();"),
+            &[],
+            &[],
+        ),
+        (
+            "static_members_through_a_typedef",
+            top("typedef D D_t; int v = D_t::s + D_t::g();"),
+            &[],
+            &[],
+        ),
+        (
+            "static_members_of_a_specialization",
+            top("int v = SC#()::s + SC#()::g() + SC#()::p;"),
+            &[],
+            &[],
+        ),
+        (
+            "typedef_and_nested_class",
+            top("D::T v; D::N n; Outer::M m;"),
+            &[],
+            &[],
+        ),
+        (
+            "function_outside_the_class",
+            top("int v = D::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "task_outside_the_class",
+            top("initial D::t();"),
+            &["Cannot call non-static member function 't' without object"],
+            &["`t` is a method of the class `D` that is not static"],
+        ),
+        (
+            "function_of_a_specialization",
+            top("int v = SC#()::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `SC` that is not static"],
+        ),
+        (
+            "function_through_a_typedef",
+            top("typedef D D_t; int v = D_t::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "inherited_function",
+            top("int v = E::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "function_of_a_nested_class",
+            top("int v = Outer::M::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `M` that is not static"],
+        ),
+        (
+            "function_of_a_nested_class_called_by_the_class_that_declares_it",
+            concat!(
+                "class Outer; class Inner; function int f(); return 2; endfunction endclass\n",
+                "  function int g(); return Inner::f(); endfunction\n",
+                "endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `Inner` that is not static"],
+        ),
+        (
+            "property_outside_the_class",
+            top("int v = D::x;"),
+            &[],
+            &["`x` is a property of the class `D` that is not static"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "scope-operator");
+    let mut failures = Vec::new();
+    for (index, (name, program, verilator_expected, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "-Werror-NONSTD",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        let as_expected = match &verdict {
+            Ok(()) => verilator_expected.is_empty(),
+            Err(diagnostics) => {
+                !verilator_expected.is_empty()
+                    && verilator_expected
+                        .iter()
+                        .all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
