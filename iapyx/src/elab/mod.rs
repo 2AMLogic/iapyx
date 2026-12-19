@@ -111,6 +111,8 @@ pub(crate) struct Ctx {
     pub instance: InstanceId,
     pub scope: ScopeId,
     plan_scope: plan::ScopeId,
+    /// Resolve variable references at their source position throughout a process.
+    in_process: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -853,6 +855,7 @@ impl Elaborator<'_> {
                         instance: parent.instance,
                         scope: block,
                         plan_scope: id,
+                        in_process: false,
                     },
                     None,
                 )
@@ -930,6 +933,7 @@ impl Elaborator<'_> {
                     instance,
                     scope: own_scope,
                     plan_scope: id,
+                    in_process: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1307,14 +1311,13 @@ impl Elaborator<'_> {
         name: &str,
         loc: Loc,
     ) -> (Option<LexicalDeclaration>, Option<Loc>) {
-        let procedural = self.block_scopes.contains(&ctx.scope);
         let mut later = None;
         let visible = self.declarations_named(ctx, name).find(|&declaration| {
             let LexicalDeclaration::Object(id) = declaration else {
                 return true;
             };
             let object = self.design().object(id);
-            if procedural
+            if ctx.in_process
                 && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
                 && object.loc.unit == loc.unit
                 && loc.start < object.loc.start

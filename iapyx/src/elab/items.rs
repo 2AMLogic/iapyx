@@ -160,6 +160,10 @@ impl Elaborator<'_> {
         else {
             return;
         };
+        let ctx = Ctx {
+            in_process: true,
+            ..ctx
+        };
         let body = match node
             .children()
             .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))

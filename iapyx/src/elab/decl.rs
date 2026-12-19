@@ -1085,10 +1085,7 @@ impl RangeConstants<'_, '_> {
     }
 
     fn reference_position(&self) -> Option<Loc> {
-        self.elaborator
-            .block_scopes
-            .contains(&self.ctx.scope)
-            .then_some(self.at)
+        self.ctx.in_process.then_some(self.at)
     }
 
     fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {

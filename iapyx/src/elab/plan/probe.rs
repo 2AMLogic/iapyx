@@ -55,7 +55,6 @@ impl Plan {
                         .iter()
                         .filter(|(block, _)| block.text_range().cover(at) == block.text_range())
                         .collect();
-                    let procedural = !around.is_empty();
                     let mut blocks = Vec::new();
                     for (block, label) in &around {
                         if let Some(name) = label.as_ref().and_then(SyntaxNode::first_token_text) {
@@ -97,7 +96,7 @@ impl Plan {
                         scope,
                         blocks,
                         locals,
-                        reference: procedural.then(|| super::loc(self.scopes[scope].file, at)),
+                        reference: super::loc(self.scopes[scope].file, at),
                         lowered: &lowered,
                         errors: Vec::new(),
                     };
@@ -174,7 +173,7 @@ struct Probe<'a> {
     /// that enclose the call, innermost first.
     locals: Vec<(TextRange, SyntaxNode)>,
     /// Source order applies in a procedural scope, as in expression lowering.
-    reference: Option<crate::design::Loc>,
+    reference: crate::design::Loc,
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
     errors: Vec<String>,
 }
@@ -476,12 +475,12 @@ impl Probe<'_> {
             return None;
         }
         let name = super::simple_name(name);
-        let reference = self.reference.map(|site| {
-            at.map_or(site, |node| {
-                super::loc(self.design.scopes[self.scope].file, node.text_range())
-            })
+        let reference = at.map_or(self.reference, |node| {
+            super::loc(self.design.scopes[self.scope].file, node.text_range())
         });
-        let (scope, declaration) = self.design.declaration_at(self.scope, &name, reference)?;
+        let (scope, declaration) =
+            self.design
+                .declaration_at(self.scope, &name, Some(reference))?;
         let scope = &self.design.scopes[scope];
         match declaration {
             Declaration::Index(value) => Some(Constant::index(value)),
@@ -541,7 +540,7 @@ impl Constants for Probe<'_> {
             Some(Local::Block) => false,
             None => self
                 .design
-                .declaration_at(self.scope, &super::simple_name(name), self.reference)
+                .declaration_at(self.scope, &super::simple_name(name), Some(self.reference))
                 .is_some_and(|(_, declaration)| declaration.is_value_name()),
         }
     }

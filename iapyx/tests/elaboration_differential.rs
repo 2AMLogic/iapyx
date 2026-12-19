@@ -4220,6 +4220,14 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
             Some("top.g.b 12"),
             "top.g.b 0",
         ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial $display("%m %0d", P);
+            int P; end"#,
+            "top.g 12",
+            Some("top.g 12"),
+            "top.g 0",
+        ),
     ]
     .into_iter()
     .enumerate()

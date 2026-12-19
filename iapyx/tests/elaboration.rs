@@ -12284,6 +12284,7 @@ fn block_display_arguments_resolve_at_their_reference_position() {
                 parameter P = 12;
                 if (1) begin : g
                     {before}
+                    initial $display("%m %0d", P);
                     initial begin : b
                         int v;
                         $display("%m %0d", P);
@@ -12294,20 +12295,22 @@ fn block_display_arguments_resolve_at_their_reference_position() {
         );
         let found = systemverilog(&source);
         assert!(found.diagnostics.is_empty(), "{}", found.render());
-        let reference = found
-            .design
-            .exprs()
-            .iter()
-            .find(|expr| expr.loc.start as usize == source.find(", P)").unwrap() + 2)
-            .unwrap();
-        assert!(matches!(reference.kind, ExprKind::Ref(id) if id == object(&found, path)));
+        for (offset, _) in source.match_indices(", P)") {
+            let reference = found
+                .design
+                .exprs()
+                .iter()
+                .find(|expr| expr.loc.start as usize == offset + 2)
+                .unwrap();
+            assert!(matches!(reference.kind, ExprKind::Ref(id) if id == object(&found, path)));
+        }
         let files = vec![SourceFile::new(
             "top.sv",
             Language::SystemVerilog.parse(&source),
         )];
         let lines = iapyx::elab::probe::lines(files, Some("top"));
         if before.is_empty() {
-            assert_eq!(lines.unwrap(), ["top.g.b 12"]);
+            assert_eq!(lines.unwrap(), ["top.g 12", "top.g.b 12"]);
         } else {
             assert!(lines
                 .unwrap_err()
@@ -12412,6 +12415,55 @@ fn disable_binds_to_the_nearest_canonical_block_label() {
         stmt(&found, stmt(&found, inner).children()[0]).kind,
         StmtKind::Disable { target: None, .. }
     ));
+}
+
+#[test]
+fn procedural_assignments_resolve_at_the_reference_position_with_or_without_a_block_label() {
+    for label in ["", ": b"] {
+        for (before, after, path) in [
+            ("logic [3:0] x;", "", "top.g.x"),
+            ("", "logic [3:0] x;", "top.x"),
+        ] {
+            let source = format!(
+                "module top;
+                    logic [15:0] x;
+                    if (1) begin : g
+                        {before}
+                        initial begin {label} x = 1; end
+                        {after}
+                    end
+                endmodule"
+            );
+            let found = systemverilog(&source);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            let mut ids = Vec::new();
+            references(&found, procedural(&found, "top", 0).1, &mut ids);
+            assert_eq!(ids, [object(&found, path)], "{source}");
+        }
+    }
+}
+
+#[test]
+fn procedural_reads_of_a_later_module_variable_point_to_its_declaration() {
+    for process in [
+        "initial begin y = x; end",
+        "initial begin : b y = x; end",
+        "always @(posedge x) y = 1;",
+    ] {
+        let source = format!("module top; int y; {process} logic [7:0] x; endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render());
+        };
+        assert_eq!(error.code, Code::Undeclared);
+        assert_eq!(error.message, "`x` is used before its declaration");
+        assert_eq!(error.loc.unwrap().start as usize, source.find('x').unwrap());
+        assert_eq!(
+            error.notes[0].loc.start as usize,
+            source.rfind('x').unwrap()
+        );
+        assert_eq!(error.severity, Severity::Error);
+    }
 }
 
 #[test]
