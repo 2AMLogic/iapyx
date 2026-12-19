@@ -261,7 +261,7 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
 constants and `foreach` loops of dynamic, associative and queue types,
-a range in an arm of `case ... inside` or a `case ... matches` statement in a constant function,
+a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{binary, run, scratch, write, COUNTER, HEAD, LOG};
+use common::{binary, run, write, Scratch, COUNTER, HEAD, LOG};
 use std::process::Command;
 
 #[test]
@@ -29,9 +29,9 @@ fn help_and_usage() {
 
 #[test]
 fn a_run_compared_with_itself_exits_zero() {
-    let dir = scratch("cli");
-    let vcd = write(&dir, "counter.vcd", &format!("{HEAD}{COUNTER}"));
-    let log = write(&dir, "counter.log", LOG);
+    let dir = Scratch::new("result-compare", "cli");
+    let vcd = write(dir.path(), "counter.vcd", &format!("{HEAD}{COUNTER}"));
+    let log = write(dir.path(), "counter.log", LOG);
     let out = run(&[
         "--vcd",
         vcd.to_str().unwrap(),
@@ -49,10 +49,10 @@ fn a_run_compared_with_itself_exits_zero() {
 
 #[test]
 fn a_perturbed_copy_exits_one_naming_the_signal_and_the_time() {
-    let dir = scratch("perturbed");
-    let reference = write(&dir, "reference.vcd", &format!("{HEAD}{COUNTER}"));
+    let dir = Scratch::new("result-compare", "perturbed");
+    let reference = write(dir.path(), "reference.vcd", &format!("{HEAD}{COUNTER}"));
     let perturbed = write(
-        &dir,
+        dir.path(),
         "perturbed.vcd",
         &format!("{HEAD}{}", COUNTER.replacen("b10 %", "b11 %", 1)),
     );
@@ -93,11 +93,11 @@ fn a_perturbed_copy_exits_one_naming_the_signal_and_the_time() {
 
 #[test]
 fn every_artifact_is_named_in_turn() {
-    let dir = scratch("artifacts");
-    let vcd = write(&dir, "counter.vcd", &format!("{HEAD}{COUNTER}"));
-    let reference = write(&dir, "reference.log", LOG);
+    let dir = Scratch::new("result-compare", "artifacts");
+    let vcd = write(dir.path(), "counter.vcd", &format!("{HEAD}{COUNTER}"));
+    let reference = write(dir.path(), "reference.log", LOG);
     let actual = write(
-        &dir,
+        dir.path(),
         "actual.log",
         &LOG.replace("q=6", "q=5")
             .replace("82000 (1ps)", "80000 (1ps)"),
@@ -144,16 +144,16 @@ fn every_artifact_is_named_in_turn() {
 
 #[test]
 fn an_unreadable_or_malformed_file_exits_two() {
-    let dir = scratch("unreadable");
-    let good = write(&dir, "counter.vcd", &format!("{HEAD}{COUNTER}"));
+    let dir = Scratch::new("result-compare", "unreadable");
+    let good = write(dir.path(), "counter.vcd", &format!("{HEAD}{COUNTER}"));
     let missing = run(&[
         "--vcd",
         good.to_str().unwrap(),
-        dir.join("missing.vcd").to_str().unwrap(),
+        dir.path().join("missing.vcd").to_str().unwrap(),
     ]);
     assert_eq!(missing.status, 2);
     assert!(missing.stderr.contains("missing.vcd"), "{}", missing.stderr);
-    let malformed = write(&dir, "malformed.vcd", "$timescale 1ps $end\n#0\n0!\n");
+    let malformed = write(dir.path(), "malformed.vcd", "$timescale 1ps $end\n#0\n0!\n");
     let out = run(&["--vcd", good.to_str().unwrap(), malformed.to_str().unwrap()]);
     assert_eq!(out.status, 2);
     assert!(
@@ -164,14 +164,14 @@ fn an_unreadable_or_malformed_file_exits_two() {
     let empty = run(&[
         "--vcd",
         good.to_str().unwrap(),
-        dir.join("empty.vcd").to_str().unwrap(),
+        dir.path().join("empty.vcd").to_str().unwrap(),
     ]);
     assert_eq!(empty.status, 2);
-    std::fs::write(dir.join("empty.vcd"), "").unwrap();
+    std::fs::write(dir.path().join("empty.vcd"), "").unwrap();
     let blank = run(&[
         "--vcd",
         good.to_str().unwrap(),
-        dir.join("empty.vcd").to_str().unwrap(),
+        dir.path().join("empty.vcd").to_str().unwrap(),
     ]);
     assert_eq!(blank.status, 2);
     assert!(blank.stderr.contains("$timescale"), "{}", blank.stderr);
@@ -179,8 +179,8 @@ fn an_unreadable_or_malformed_file_exits_two() {
 
 #[test]
 fn list_prints_the_signals_and_the_time_span() {
-    let dir = scratch("list");
-    let vcd = write(&dir, "counter.vcd", &format!("{HEAD}{COUNTER}"));
+    let dir = Scratch::new("result-compare", "list");
+    let vcd = write(dir.path(), "counter.vcd", &format!("{HEAD}{COUNTER}"));
     let out = run(&["--list", vcd.to_str().unwrap()]);
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert_eq!(
@@ -199,10 +199,10 @@ fn list_prints_the_signals_and_the_time_span() {
 
 #[test]
 fn the_options_select_the_signals_and_the_lines() {
-    let dir = scratch("options");
-    let reference = write(&dir, "reference.vcd", &format!("{HEAD}{COUNTER}"));
+    let dir = Scratch::new("result-compare", "options");
+    let reference = write(dir.path(), "reference.vcd", &format!("{HEAD}{COUNTER}"));
     let actual = write(
-        &dir,
+        dir.path(),
         "actual.vcd",
         &format!(
             "{}{COUNTER}",
@@ -230,8 +230,8 @@ fn the_options_select_the_signals_and_the_lines() {
         actual.to_str().unwrap(),
     ]);
     assert_eq!(common_only.status, 0, "{}", common_only.stdout);
-    let log = write(&dir, "a.log", "x 1\n");
-    let other = write(&dir, "b.log", "x 2\n");
+    let log = write(dir.path(), "a.log", "x 1\n");
+    let other = write(dir.path(), "b.log", "x 2\n");
     let kept = run(&[
         "--vcd",
         reference.to_str().unwrap(),

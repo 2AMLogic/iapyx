@@ -1,5 +1,10 @@
 #![allow(dead_code)]
 
+#[path = "../../../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+pub use oracle_scratch::Scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,12 +46,6 @@ b10 \"
 ";
 
 pub const LOG: &str = "start t=0\nq=6 at 82000 r=3.500000\nVCD info: dumpfile dump.vcd opened for output.\n../tb.v:15: $finish called at 82000 (1ps)\n";
-
-pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("result-compare-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a scratch directory");
-    dir
-}
 
 pub fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
