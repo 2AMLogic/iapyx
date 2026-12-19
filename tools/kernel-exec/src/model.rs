@@ -243,10 +243,10 @@ pub fn exec(body: &[Op], width: usize, state: &[Value], regs: &mut [Value], outs
                 regs[dst.0 as usize] = v;
             }
             Op::Mux { dst, sel, a, b } => {
-                let s = reg_value(regs, sel)[0];
-                let v = if s == ONE {
+                let condition = reg_value(regs, sel);
+                let v = if condition.contains(&ONE) {
                     reg_value(regs, a).clone()
-                } else if s == ZERO {
+                } else if known(condition) {
                     reg_value(regs, b).clone()
                 } else {
                     reg_value(regs, a)

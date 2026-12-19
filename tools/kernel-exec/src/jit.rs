@@ -22,6 +22,25 @@ impl Jit {
     }
 }
 
+/// Compute a byte displacement for a word in a two-dimensional row layout.
+/// Cranelift's load/store immediate is signed 32-bit, even on 64-bit hosts.
+fn displacement(
+    group: usize,
+    rows_per_group: usize,
+    row: usize,
+    nwords: usize,
+    word: usize,
+) -> Result<i32, String> {
+    group
+        .checked_mul(rows_per_group)
+        .and_then(|n| n.checked_add(row))
+        .and_then(|n| n.checked_mul(nwords))
+        .and_then(|n| n.checked_add(word))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()))
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| "native buffer displacement exceeds i32".into())
+}
+
 struct Emitter<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     vars: Vec<Variable>,
@@ -55,11 +74,6 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.ins().iconst(types::I64, v as i64)
     }
 
-    fn spread(&mut self, bit: Value) -> Value {
-        let b = self.b.ins().band(bit, self.one);
-        self.b.ins().isub(self.zero, b)
-    }
-
     fn bor(&mut self, a: Value, b: Value) -> Value {
         self.b.ins().bor(a, b)
     }
@@ -76,7 +90,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
         self.b.ins().bnot(a)
     }
 
-    fn emit(&mut self, op: &Op) {
+    fn emit(&mut self, op: &Op) -> Result<(), String> {
         match *op {
             Op::Const { dst, v, x } => {
                 for w in 0..self.nwords {
@@ -86,6 +100,8 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     };
                     let xv = self.iconst(xw);
                     let vv = self.iconst(vw);
+                    let xv = self.band(xv, self.valid_const);
+                    let vv = self.band(vv, self.valid_const);
                     self.set(dst, 0, w, xv);
                     self.set(dst, 1, w, vv);
                 }
@@ -93,13 +109,11 @@ impl<'a, 'b> Emitter<'a, 'b> {
             Op::Load { dst, var } => {
                 for w in 0..self.nwords {
                     for plane in 0..2 {
-                        let off = ((plane * self.nvars + var.0 as usize) * self.nwords + w) * 8;
-                        let v = self.b.ins().load(
-                            types::I64,
-                            MemFlagsData::trusted(),
-                            self.state,
-                            off as i32,
-                        );
+                        let off = displacement(plane, self.nvars, var.0 as usize, self.nwords, w)?;
+                        let v =
+                            self.b
+                                .ins()
+                                .load(types::I64, MemFlagsData::trusted(), self.state, off);
                         self.set(dst, plane, w, v);
                     }
                 }
@@ -248,12 +262,26 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 }
             }
             Op::Mux { dst, sel, a, b } => {
-                let sx0 = self.get(sel, 0, 0);
-                let sv0 = self.get(sel, 1, 0);
-                let (sx, sv) = match self.lanes {
-                    Lanes::One => (self.spread(sx0), self.spread(sv0)),
-                    Lanes::SixtyFour => (sx0, sv0),
-                };
+                let mut any_x = self.zero;
+                let mut any_one = self.zero;
+                for w in 0..self.nwords {
+                    let x = self.get(sel, 0, w);
+                    let v = self.get(sel, 1, w);
+                    let known = self.bnot(x);
+                    let one = self.band(known, v);
+                    any_x = self.bor(any_x, x);
+                    any_one = self.bor(any_one, one);
+                }
+                if self.lanes == Lanes::One {
+                    let has_x = self.b.ins().icmp(IntCC::NotEqual, any_x, self.zero);
+                    let has_one = self.b.ins().icmp(IntCC::NotEqual, any_one, self.zero);
+                    let all = self.iconst(u64::MAX);
+                    any_x = self.b.ins().select(has_x, all, self.zero);
+                    any_one = self.b.ins().select(has_one, all, self.zero);
+                }
+                let no_one = self.bnot(any_one);
+                let sx = self.band(any_x, no_one);
+                let sv = self.bor(any_one, sx);
                 let nsx = self.bnot(sx);
                 let nsv = self.bnot(sv);
                 for w in 0..self.nwords {
@@ -286,15 +314,16 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 for w in 0..self.nwords {
                     for plane in 0..2 {
                         let v = self.get(src, plane, w);
-                        let off = ((self.store_idx * 2 + plane) * self.nwords + w) * 8;
+                        let off = displacement(self.store_idx, 2, plane, self.nwords, w)?;
                         self.b
                             .ins()
-                            .store(MemFlagsData::trusted(), v, self.out, off as i32);
+                            .store(MemFlagsData::trusted(), v, self.out, off);
                     }
                 }
                 self.store_idx += 1;
             }
         }
+        Ok(())
     }
 }
 
@@ -361,7 +390,7 @@ pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String>
                     valid_const,
                 };
                 for op in &p.body {
-                    e.emit(op);
+                    e.emit(op)?;
                 }
             }
             b.ins().return_(&[]);
@@ -392,4 +421,36 @@ pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String>
         },
         start.elapsed(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displacement_checks_the_i32_boundary_and_size_overflow() {
+        let last_word = (i32::MAX as usize) / 8;
+        assert_eq!(displacement(1, last_word, 0, 1, 0), Ok(i32::MAX - 7));
+        assert!(displacement(1, last_word, 1, 1, 0).is_err());
+        assert!(displacement(usize::MAX, 2, 0, 1, 0).is_err());
+        assert!(displacement(1, usize::MAX, 1, 1, 0).is_err());
+        assert!(displacement(1, usize::MAX, 0, 64, 0).is_err());
+        assert!(displacement(1, usize::MAX, 0, 1, 0).is_err());
+        // The second plane of the first variable exceeds the boundary even
+        // with a valid variable index. The design requires no large allocation.
+        let design = Design {
+            width: 1,
+            nvars: last_word + 1,
+            processes: vec![crate::Process {
+                sens: vec![crate::Var(0)],
+                nregs: 1,
+                outs: vec![],
+                body: vec![Op::Load {
+                    dst: Reg(0),
+                    var: crate::Var(0),
+                }],
+            }],
+        };
+        assert!(matches!(compile(&design, Lanes::One), Err(e) if e.contains("displacement")));
+    }
 }

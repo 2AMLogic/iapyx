@@ -81,7 +81,7 @@ impl CEmitter {
             Op::Const { dst, v, x } => {
                 for w in 0..self.nwords {
                     let (xw, vw) = match self.lanes {
-                        Lanes::One => (x, v),
+                        Lanes::One => (x & self.valid(), v & self.valid()),
                         Lanes::SixtyFour => (crate::spread(x >> w), crate::spread(v >> w)),
                     };
                     let n = self.r(dst, 'x', w);
@@ -222,16 +222,31 @@ impl CEmitter {
             Op::Mux { dst, sel, a, b } => {
                 let sx = self.tmp();
                 let sv = self.tmp();
+                let mut xs = Vec::new();
+                let mut ones = Vec::new();
+                for w in 0..self.nwords {
+                    let x = self.r(sel, 'x', w);
+                    let v = self.r(sel, 'v', w);
+                    xs.push(x.clone());
+                    ones.push(format!("(~{x} & {v})"));
+                }
+                let any_x = self.tmp();
+                let any_one = self.tmp();
                 match self.lanes {
                     Lanes::One => {
-                        self.define(&sx, format!("UINT64_C(0) - ({} & 1)", self.r(sel, 'x', 0)));
-                        self.define(&sv, format!("UINT64_C(0) - ({} & 1)", self.r(sel, 'v', 0)));
+                        self.define(&any_x, format!("UINT64_C(0) - (({}) != 0)", xs.join(" | ")));
+                        self.define(
+                            &any_one,
+                            format!("UINT64_C(0) - (({}) != 0)", ones.join(" | ")),
+                        );
                     }
                     Lanes::SixtyFour => {
-                        self.define(&sx, self.r(sel, 'x', 0));
-                        self.define(&sv, self.r(sel, 'v', 0));
+                        self.define(&any_x, xs.join(" | "));
+                        self.define(&any_one, ones.join(" | "));
                     }
                 }
+                self.define(&sx, format!("{any_x} & ~{any_one}"));
+                self.define(&sv, format!("{any_one} | {sx}"));
                 for w in 0..self.nwords {
                     let (xa, va, xb, vb, xn, vn) = self.names(dst, a, b, w);
                     let ka = self.tmp();

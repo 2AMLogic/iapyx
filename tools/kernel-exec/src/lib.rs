@@ -399,8 +399,8 @@ pub fn exec_body(
         match *op {
             Op::Const { dst, v, x } => match lanes {
                 Lanes::One => {
-                    rx[at(dst, 0, nwords)] = x;
-                    rv[at(dst, 0, nwords)] = v;
+                    rx[at(dst, 0, nwords)] = x & valid;
+                    rv[at(dst, 0, nwords)] = v & valid;
                 }
                 Lanes::SixtyFour => {
                     for w in 0..nwords {
@@ -411,8 +411,8 @@ pub fn exec_body(
             },
             Op::Load { dst, var } => {
                 for w in 0..nwords {
-                    rx[at(dst, w, nwords)] = state[var.0 as usize * nwords + w];
-                    rv[at(dst, w, nwords)] = state[(nvars + var.0 as usize) * nwords + w];
+                    rx[at(dst, w, nwords)] = state[var.0 as usize * nwords + w] & valid;
+                    rv[at(dst, w, nwords)] = state[(nvars + var.0 as usize) * nwords + w] & valid;
                 }
             }
             Op::And { dst, a, b } => {
@@ -507,13 +507,24 @@ pub fn exec_body(
                 rv[at(dst, 0, nwords)] = v;
             }
             Op::Mux { dst, sel, a, b } => {
-                let (sx, sv) = match lanes {
+                // A condition is true if any bit is a known 1. If none
+                // is 1, any unknown bit makes the condition unknown.
+                let mut any_x = 0;
+                let mut any_one = 0;
+                for w in 0..nwords {
+                    let x = rx[at(sel, w, nwords)];
+                    any_x |= x;
+                    any_one |= !x & rv[at(sel, w, nwords)];
+                }
+                let (any_x, any_one) = match lanes {
                     Lanes::One => (
-                        spread(rx[at(sel, 0, nwords)]),
-                        spread(rv[at(sel, 0, nwords)]),
+                        spread(u64::from(any_x != 0)),
+                        spread(u64::from(any_one != 0)),
                     ),
-                    Lanes::SixtyFour => (rx[at(sel, 0, nwords)], rv[at(sel, 0, nwords)]),
+                    Lanes::SixtyFour => (any_x, any_one),
                 };
+                let sx = any_x & !any_one;
+                let sv = any_one | sx;
                 for w in 0..nwords {
                     let (x, v) = mux_planes(
                         rx[at(a, w, nwords)],
@@ -560,8 +571,8 @@ pub struct Engine {
     outs: Vec<(Vec<Var>, Vec<u64>)>,
     fanout: Vec<Vec<u32>>,
     active: Vec<u32>,
-    queued: Vec<bool>,
-    nba_vars: Vec<Var>,
+    queued: Vec<u64>,
+    nba_vars: Vec<(Var, u64)>,
     nba_vals: Vec<u64>,
     pub evaluations: u64,
     /// Update rounds over the engine's lifetime (reporting only).
@@ -602,7 +613,7 @@ impl Engine {
             outs,
             fanout,
             active: Vec::with_capacity(n),
-            queued: vec![false; n],
+            queued: vec![0; n],
             nba_vars: Vec::new(),
             nba_vals: Vec::new(),
             evaluations: 0,
@@ -653,6 +664,12 @@ impl Engine {
     pub fn set_state(&mut self, state: &[u64]) {
         assert_eq!(state.len(), self.state.len());
         self.state.copy_from_slice(state);
+        if self.lanes == Lanes::One {
+            let valid = mask(self.width);
+            for word in &mut self.state {
+                *word &= valid;
+            }
+        }
     }
 
     pub fn clock(&mut self) {
@@ -665,7 +682,7 @@ impl Engine {
         for w in 0..self.nwords {
             self.state[base + w] ^= toggle;
         }
-        self.wake(Var(0));
+        self.wake(Var(0), mask(self.lanes.count()));
     }
 
     pub fn run(&mut self, cycles: u64) {
@@ -675,16 +692,17 @@ impl Engine {
         }
     }
 
-    fn wake(&mut self, var: Var) {
+    fn wake(&mut self, var: Var, lanes: u64) {
         for &p in &self.fanout[var.0 as usize] {
-            if !self.queued[p as usize] {
-                self.queued[p as usize] = true;
+            let pending = &mut self.queued[p as usize];
+            if *pending == 0 {
                 self.active.push(p);
             }
+            *pending |= lanes;
         }
     }
 
-    fn eval(&mut self, p: usize) {
+    fn eval(&mut self, p: usize, lanes: u64) {
         if let Body::Native(f) = self.bodies[p] {
             let out = self.outs[p].1.as_mut_ptr();
             // SAFETY: `native` verified that the code's layout equals this
@@ -700,7 +718,7 @@ impl Engine {
         let nwords = self.nwords;
         let (vars, buf) = &self.outs[p];
         for (k, var) in vars.iter().enumerate() {
-            self.nba_vars.push(*var);
+            self.nba_vars.push((*var, lanes));
             let planes = &buf[k * 2 * nwords..(k + 1) * 2 * nwords];
             self.nba_vals.extend_from_slice(planes);
         }
@@ -710,8 +728,8 @@ impl Engine {
         self.slot_rounds = 0;
         loop {
             while let Some(p) = self.active.pop() {
-                self.queued[p as usize] = false;
-                self.eval(p as usize);
+                let lanes = std::mem::take(&mut self.queued[p as usize]);
+                self.eval(p as usize, lanes);
             }
             if self.nba_vars.is_empty() {
                 break;
@@ -722,20 +740,33 @@ impl Engine {
             let vars = std::mem::take(&mut self.nba_vars);
             let vals = std::mem::take(&mut self.nba_vals);
             let stride = 2 * self.nwords;
-            for (k, var) in vars.iter().enumerate() {
+            for (k, &(var, lanes)) in vars.iter().enumerate() {
                 let new = &vals[k * stride..(k + 1) * stride];
                 let (x, v) = new.split_at(self.nwords);
                 let bx = var.0 as usize * self.nwords;
                 let bv = self.nvars * self.nwords + bx;
-                let n = self.nwords;
-                let current = &mut self.state[bx..bx + n];
-                let changed_x = current != x;
-                current.copy_from_slice(x);
-                let current = &mut self.state[bv..bv + n];
-                let changed_v = current != v;
-                current.copy_from_slice(v);
-                if changed_x || changed_v {
-                    self.wake(*var);
+                // At one lane the mask is a single pending bit and every
+                // valid vector bit belongs to that lane. At 64 lanes each
+                // plane word is itself a lane mask.
+                let write_mask = match self.lanes {
+                    Lanes::One => mask(self.width),
+                    Lanes::SixtyFour => lanes,
+                };
+                let mut changed = 0;
+                for (base, plane) in [(bx, x), (bv, v)] {
+                    let current = &mut self.state[base..base + self.nwords];
+                    for (old, &new) in current.iter_mut().zip(plane) {
+                        let diff = (*old ^ new) & write_mask;
+                        *old ^= diff;
+                        changed |= diff;
+                    }
+                }
+                if changed != 0 {
+                    let changed_lanes = match self.lanes {
+                        Lanes::One => 1,
+                        Lanes::SixtyFour => changed,
+                    };
+                    self.wake(var, changed_lanes);
                 }
             }
         }

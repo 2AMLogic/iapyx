@@ -129,14 +129,22 @@ v_out = ~kd
 
 written into bit 0 with the other bits zero (`kd` and `ux` are one word per
 lane group in the batched layout, one boolean at one lane). So
-`2'b0x == 2'b10` is 0, `2'b0x == 2'b11` is X and `2'bz1 == 2'bz1` is X.
+`2'b0x == 2'b10` and `2'b0x == 2'b11` are 0, `2'b0x == 2'b01` is X,
+and `2'bz1 == 2'bz1` is X.
 Relational operators reduce to a subtraction's borrow chain plus the
 unknown test.
 
-The 4-state ternary `c ? a : b` is per bit: where `c` is 1 take `a`, where
-`c` is 0 take `b`, and where `c` is X take `a` if `a === b` at that bit,
-else X (IEEE 1364-2005 § 5 and IEEE 1800-2017 § 11: a condition that is
-unknown gives a bit-by-bit merge). A known selector passes the chosen
+The 4-state ternary `c ? a : b` first reduces the entire condition to
+truth per lane. If any digit is a known 1 the condition is true. If
+every digit is 0 it is false. Otherwise it is unknown. Thus `2'b10`
+and `2'b1x` select `a`, and `2'bz0` merges the arms. The reduction uses
+`any_one = OR(~xc & vc)` and `any_x = OR(xc)`, over the condition's bits
+within each lane. Its selector planes are `sx = any_x & ~any_one` and
+`sv = any_one | sx`. At one lane these are booleans broadcast across
+the value word; at 64 lanes each is a mask across the lane group.
+A true selector chooses `a`, a false selector chooses `b`, and an
+unknown selector merges each bit (IEEE 1364-2005 § 5 and IEEE
+1800-2017 § 11). A known selector passes the chosen
 arm's planes through unchanged, so a selected Z stays Z (`1'b1 ? 1'bz : 1'b0`
 is z). An unknown selector keeps a digit that both arms hold identically,
 Z included (`1'bx ? 1'bz : 1'bz` is z), and makes every other digit X. With
@@ -153,28 +161,33 @@ These formulas are the prototype's `*_planes` functions and its `Eq`
 reduction (`tools/kernel-exec/src/lib.rs`). The reference tests
 (`tools/kernel-exec/tests/reference.rs`) check them against a
 bit-at-a-time model on random four-state state, single-lane and 64-lane,
-and check `==` and `?:` directly on the cases above (a known mismatch
-beside an unknown digit, a selected Z, an unknown selector over equal Zs)
-on the interpreter, the JIT and the ahead-of-time path at both lane
-counts. The expected values are Icarus Verilog 13.0's.
+and check `==` and `?:` directly (a known mismatch beside an unknown
+digit, vector truth reduction, a selected Z, and an unknown selector
+over equal Zs) on the interpreter, the JIT and the ahead-of-time path
+at both lane counts. The expected values are Icarus Verilog 13.0's.
 
 ### 1.3 Width, sign and the two-state fast path
 
 - Vectors wider than 64 bits are several words per plane; nothing above
-  changes. The mask in `not` and in arithmetic keeps the upper bits of the
-  last word zero so that equality and change detection never see garbage.
+  changes. State and constant ingestion zero the padding bits in each
+  plane, and masks in `not` and arithmetic preserve that invariant so
+  equality and change detection only see valid bits.
 - Signed arithmetic is two's complement on the same bits; sign extension
   copies bit `w - 1`, which is one shift-and-mask per plane.
 - Real numbers, `shortreal`, `time`-as-real, strings, unpacked arrays,
   structures, unions, queues, associative arrays, class handles and the
   dynamic types are native Rust values beside the planes. Only the
   four-state integral types, and packed arrays of them, live in planes.
-- **Two-state fast path.** The two-state types (`bit`, `byte`,
-  `shortint`, `int`, `longint`) never hold X or Z, and for a four-state
-  variable the lowering proves per value whether `x` is always zero
-  (assigned only from two-state values and known constants). It then
-  emits a two-state instruction that never reads or writes the `x` plane.
-  Counters, addresses and most testbench variables are this case.
+- **Two-state fast path.** Two-state types (such as `bit` and packed
+  `bit` vectors) never hold X or Z. For a four-state variable, the
+  lowering must prove a known value on every path reaching a read,
+  including the initial value at time zero. For example, a variable
+  declared `logic q;` and assigned by `initial #1 q = 1'b1;` has an
+  unknown value until the assignment, despite its only assignment
+  being a known constant. When the proof
+  succeeds, lowering emits a two-state instruction that never reads
+  or writes the `x` plane. Initialized counters, addresses and other
+  provably known values are candidates.
 
 ### 1.4 Why not the alternatives
 
@@ -356,10 +369,15 @@ million processes and both cost a stack per process.
 
 ### 3.4 Wake-up: sensitivity compiled into fanout
 
-Elaboration resolves every sensitivity list and every implicit
-sensitivity (`always_comb` and continuous assignments are sensitive to
-everything they read) into a **fanout table**: for each variable, the
-list of processes that wake when it changes. Edge sensitivities (`posedge`, `negedge`, `edge`)
+Elaboration resolves every explicit and implicit sensitivity list into a
+**fanout table** that records the processes that wake when a variable
+changes. In particular, `always_comb` includes reads inside called
+functions, including module variables that are absent from the argument
+list. Its implicit sensitivity excludes local variables and expressions
+written by the block or its called functions (IEEE 1800-2017 § 9.2.2.2.1).
+`always @*` includes reads in its statement, including function call
+arguments, but does not extend sensitivity into the function body (§4.3).
+Edge sensitivities (`posedge`, `negedge`, `edge`)
 store the previous value plane of the variable and test the standard's
 transitions (IEEE 1800-2017 § 9.4.2): posedge is 0→1, 0→X, 0→Z, X→1 or
 Z→1; negedge is 1→0, 1→X, 1→Z, X→0 or Z→0. A change between X and Z is
@@ -369,8 +387,9 @@ S21).
 
 When a variable commits a new value, the kernel walks the variable's
 fanout list once and pushes each process that is not already pending.
-Deduplication is a bit per process. The queue is a deque so that the
-policy can push at either end: a last-in-first-out active region, a
+Deduplication uses a pending lane mask per process (one bit for a single
+lane). Each triggering change contributes its lanes to the mask. The queue
+is a deque so that the policy can push at either end: a last-in-first-out active region, a
 first-in-first-out one, or a priority by declaration order all reduce to
 which end a process is pushed to and in what order the fanout list is
 sorted. The scheduling specification (#20) decides the default; the
@@ -442,12 +461,17 @@ vector width in words. The tag is what the JIT specialises on.
   non-blocking update would show the old value until the update region
   (`docs/specs/scheduling.md`, S19). A net with several drivers also has its
   resolution step (§2.3) as a process.
-- `always_comb` is a process with an implicit sensitivity on everything
-  it reads, evaluated once at time zero so that outputs are consistent
-  before the first event (the standard requires it, IEEE 1800-2017 § 9).
+- `always_comb` uses the implicit sensitivity rules in §3.4, including
+  function-body reads subject to the stated exclusions. It is evaluated
+  once at time zero (IEEE 1800-2017 § 9).
 - `always_ff` and `always @(posedge …)` are edge-sensitive processes
   whose fanout entry carries the edge test.
-- `always @*` is `always_comb` without the time-zero pass.
+- `always @*` waits for a sensitivity event without a time-zero pass.
+  Its implicit sensitivity includes function arguments but excludes
+  additional variables read only inside a called function. For example,
+  if `f(arg)` reads a module variable, changing only that variable wakes
+  an `always_comb` using `f(arg)` while an `always @*` using that same
+  call waits for a change in an argument or another sensitive signal.
 - Functions are inlined when small and side-effect free, otherwise they
   become a shared segment reached by `Call`; tasks always do.
 - Generate loops are unrolled at elaboration; the instance graph has no
@@ -471,7 +495,8 @@ generator, or ahead-of-time compilation. They differ in two quantities:
 **start-up**, the time from "IR in hand" to "the first event can run",
 and **run speed**, the time per event. The prototype in
 `tools/kernel-exec/` measures both on the same design and the same
-scheduler.
+scheduler. The historical start-up intervals used for the table are
+defined individually in §5.3.
 
 ### 5.1 The prototype
 
@@ -503,7 +528,10 @@ scheduler.
   compiled for (lanes, width, state size, outputs per process); the engine
   refuses a mismatch, keeps the code alive as long as it can call it, and
   holds its state in a fixed-size buffer that callers can read but not
-  resize.
+  resize. The JIT checks byte-offset arithmetic and rejects any load or
+  store whose displacement exceeds the signed 32-bit immediate range.
+  The scheduler carries the triggering lane mask through each evaluation
+  and non-blocking commit (§7).
 - **What it leaves out.** Control flow, memory, calls, the VPI, waveform
   dumping, and seven of the nine scheduling regions. Its numbers bound
   the *evaluation* cost of a process, not the cost of a real design.
@@ -515,30 +543,44 @@ scheduler.
 | Hardware | Intel Xeon Platinum 8488C (Sapphire Rapids), KVM guest, 16 vCPUs, 61 GiB |
 | Threads | 1 (the benchmark is single-threaded) |
 | Host load | 1-minute load average 2.9 to 7.3 from other jobs during the runs |
-| Toolchain | rustc 1.100.0, Cranelift 0.138.1 (held by `Cargo.lock`), gcc 13.3.0 (`cc -O2`), Ubuntu 24.04, Linux 7.0.0 |
+| Toolchain | rustc 1.100.0, Cranelift 0.138.1 (from the historical lockfile), gcc 13.3.0 (`cc -O2`), Ubuntu 24.04, Linux 7.0.0 |
 | Repetitions | one run per cell; differences under about 10 % are within noise |
-| Prototype | As of the date below, before the `==` and `?:` corrections of the review of #47. Those add a known-mismatch term per word to the compare and remove two operations per word from the mux; the tables were not remeasured and the effect on them is unmeasured |
+| Revision | [`6f3eb97a7306dc4d79bf9ada5b2e80b672b8f4d4`](https://github.com/2AMLogic/iapyx/commit/6f3eb97a7306dc4d79bf9ada5b2e80b672b8f4d4), including its `Cargo.lock` and the original `prototypes/kernel-exec` path |
+| Prototype | Historical measurements before the operator, masked-commit, padding and native displacement corrections in #47. Their effects on timing have yet to be measured. |
 | Date | 2026-12-15 |
 
-Reproducing commands, from the repository root:
+To reproduce the historical table, use the measured revision in a
+separate checkout and run its locked benchmark with the toolchain above:
 
 ```
+git worktree add --detach ../iapyx-kernel-measurement 6f3eb97a7306dc4d79bf9ada5b2e80b672b8f4d4
+cd ../iapyx-kernel-measurement
 cargo run --locked --release -p kernel-exec-proto --features jit,aot --bin bench -- \
   --processes 64,512 --lanes 1,64 --evals 4000000 --repeats 1
 cargo run --locked --release -p kernel-exec-proto --features jit,aot --bin bench -- \
   --processes 4096 --lanes 1 --evals 6000000 --repeats 1
 ```
 
-`--locked` makes Cargo use the Cranelift 0.138.1 that `Cargo.lock` holds;
-a lock refreshed to 0.138.2 (as a plain `cargo update` would) is not the
-measured toolchain.
+The historical lockfile pins the Cranelift support crates to 0.138.1.
+The current lockfile includes some 0.138.2 support crates, and the
+current prototype has corrected semantics. The table reflects the
+original measurements only. The historical scheduler could commit
+non-triggered lanes, so the per-stimulus figures describe raw execution
+work in that prototype. Independent simulation throughput requires a
+measurement of the corrected scheduler.
 
 ### 5.3 Results
 
 `P` is the number of clocked processes; the design has `P + P/4`
-processes in total. *Build* is the start-up time from IR to runnable
-code. *Run* is the time per process evaluation; each evaluation covers
-all lanes.
+processes in total. Historical *Build* intervals differ by back end.
+The interpreter includes engine and scheduler construction and IR
+installation. JIT measures native compilation and finalization. AOT
+measures source emission, compilation and library loading. The native
+intervals exclude engine and scheduler construction. All three omit
+initial-state ingestion. The current benchmark times the full build,
+including scheduler construction and initial-state ingestion, for each
+back end. Historical *Run* is the time per group evaluation divided by
+the number of lanes for the ns-per-stimulus column.
 
 | lanes | P | backend | build | run (ns/evaluation) | ns per stimulus |
 |---:|---:|---|---:|---:|---:|
@@ -560,7 +602,11 @@ all lanes.
 
 ### 5.4 What the numbers say
 
-1. **Start-up.** The interpreter is ready in 0.3 to 0.4 µs per process:
+The following comparisons refer to the historical table and need
+remeasurement with the corrected prototype before setting performance
+targets.
+
+1. **Start-up.** Interpreter construction takes 0.3 to 0.4 µs per process:
    1.7 ms for 5 120 processes. The JIT costs 0.23 to 0.24 ms per process,
    single-threaded, so a design with 100 000 processes would take about
    24 s on one core and about 1.5 s on the 16 cores of this host if
@@ -611,9 +657,10 @@ all lanes.
 
 1. **Ship the interpreter as the first engine, with batching as the main
    speed lever.** It starts in microseconds, it is the reference the
-   other back ends are tested against, and at 64 lanes it delivers 5.5 to
-   10.4 ns per stimulus-evaluation on this prototype, which is where the
-   batched-regression target (100 times on a regression, README) is won.
+   other back ends are tested against. The historical 64-lane result of
+   5.5 to 10.4 ns per stimulus-evaluation motivates batching for the
+   batched-regression target (100 times on a regression, README).
+   Remeasure with masked commits before quantifying that speedup.
    The kernel is built so that the interpreter's bytecode is the IR of
    §4, so nothing is thrown away.
 2. **Add a Cranelift JIT as a second tier for single-lane runs, behind a
@@ -714,17 +761,18 @@ Three consequences:
   control- and logic-heavy RTL; the value library (#19) measures the
   operator throughput that decides how much less.
 
-What batching does not change: the scheduler. A process is evaluated for
-all 64 lanes at once when *any* lane's sensitivity fires; a lane whose
-inputs did not change is re-evaluated to the same value, which costs
-nothing visible but keeps every lane's outputs a function of its inputs.
-The proposed mechanism for divergence is a lane mask per segment (the
-instruction set gains a masked variant of `Store` and `NbaUpdate`), and
-lanes that diverge in time split the lane group into two groups, each
-with its own scheduler from then on. Which tests can
-share a lane group, how a testbench exposes independent tests, and the
-speedup model are the batching note (#28); this note fixes only the
-layout that note builds on.
+A process can be evaluated for all 64 lanes at once when any lane's
+sensitivity fires. The scheduler carries a pending lane mask per process,
+OR-ing the masks of all triggers before its evaluation. Each output
+update carries that mask. Only those lanes may be written, even when an
+untriggered lane's computed output would change. At commit, the OR of
+the changed bits across both planes produces the next triggering mask.
+The prototype implements these masked non-blocking commits. The engine
+also needs masked `Store` and `NbaUpdate` instructions, per
+[`docs/batching.md`](batching.md) §3.3. Lanes that diverge in time can
+split the lane group into two groups, each with its own scheduler.
+The batching note (#28) describes which tests can share a lane group,
+how a testbench exposes independent tests, and the speedup model.
 
 ## 8. Open questions, each with a recommendation
 

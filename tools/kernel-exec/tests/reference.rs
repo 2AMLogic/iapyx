@@ -241,6 +241,7 @@ fn eq_case(lanes: Lanes, engine_for: &dyn Fn(&Design, Lanes) -> Engine) -> Vec<(
 
 fn mux_case(
     lanes: Lanes,
+    width: usize,
     sel: (u64, u64),
     a: (u64, u64),
     b: (u64, u64),
@@ -274,16 +275,70 @@ fn mux_case(
             src: Reg(3),
         },
     ];
-    let design = op_design(1, body);
+    let design = op_design(width, body);
     let mut engine = engine_for(&design, lanes);
     engine.run(1);
     [0, lanes.count() - 1]
         .iter()
-        .map(|&l| digit(&engine, lanes, 1, 1, 0, l))
+        .map(|&l| digit(&engine, lanes, width, 1, 0, l))
         .collect()
 }
 
+fn check_mixed_vector_conditions(engine_for: &dyn Fn(&Design, Lanes) -> Engine) {
+    use kernel_exec_proto::{Reg, Var};
+    let design = op_design(
+        2,
+        vec![
+            Op::Load {
+                dst: Reg(0),
+                var: Var(1),
+            },
+            Op::Const {
+                dst: Reg(1),
+                v: 1,
+                x: 0,
+            },
+            Op::Const {
+                dst: Reg(2),
+                v: 0,
+                x: 0,
+            },
+            Op::Mux {
+                dst: Reg(3),
+                sel: Reg(0),
+                a: Reg(1),
+                b: Reg(2),
+            },
+            Op::Store {
+                var: Var(1),
+                src: Reg(3),
+            },
+        ],
+    );
+    let cases = [
+        (vec![model::ZERO, model::ONE], model::ONE),
+        (vec![model::X, model::ONE], model::ONE),
+        (vec![model::ZERO, model::Z], model::X),
+        (vec![model::ZERO, model::ZERO], model::ZERO),
+    ];
+    let initial = vec![
+        vec![vec![model::ZERO; 2]; 64],
+        (0..64)
+            .map(|lane| cases[lane % cases.len()].0.clone())
+            .collect(),
+    ];
+    let mut engine = engine_for(&design, Lanes::SixtyFour);
+    engine.set_state(&model::to_planes(&initial, Lanes::SixtyFour, 2));
+    engine.run(1);
+    let result = model::from_planes(engine.state(), Lanes::SixtyFour, 2, 2);
+    for (lane, val) in result[1].iter().enumerate() {
+        assert_eq!(*val, vec![cases[lane % cases.len()].1, model::ZERO]);
+    }
+    assert_eq!(result, run_model(&design, &initial, 1));
+}
+
 fn check_four_state_cases(engine_for: &dyn Fn(&Design, Lanes) -> Engine) {
+    check_mixed_vector_conditions(engine_for);
     const ZERO: (u64, u64) = (0, 0);
     const ONE: (u64, u64) = (0, 1);
     const X: (u64, u64) = (1, 1);
@@ -292,21 +347,29 @@ fn check_four_state_cases(engine_for: &dyn Fn(&Design, Lanes) -> Engine) {
         let want = |d| vec![d, d];
         // A known mismatch decides `==` even when another bit is unknown.
         assert_eq!(eq_case(lanes, engine_for), want(ZERO), "{lanes:?} eq");
+        // A vector condition is true if any digit is a known 1.
+        for (sel, expected) in [((0, 2), ONE), ((1, 3), ONE), ((2, 0), X)] {
+            assert_eq!(
+                mux_case(lanes, 2, sel, ONE, ZERO, engine_for),
+                want(expected),
+                "{lanes:?} vector selector {sel:?}"
+            );
+        }
         // A known select passes Z through.
         assert_eq!(
-            mux_case(lanes, ONE, Z, ZERO, engine_for),
+            mux_case(lanes, 1, ONE, Z, ZERO, engine_for),
             want(Z),
             "{lanes:?} 1 ? z : 0"
         );
         // An unknown select keeps a digit both arms agree on, Z included.
         assert_eq!(
-            mux_case(lanes, X, Z, Z, engine_for),
+            mux_case(lanes, 1, X, Z, Z, engine_for),
             want(Z),
             "{lanes:?} x ? z : z"
         );
         // ... and turns a disagreement into X.
         assert_eq!(
-            mux_case(lanes, X, Z, ZERO, engine_for),
+            mux_case(lanes, 1, X, Z, ZERO, engine_for),
             want(X),
             "{lanes:?} x ? z : 0"
         );
@@ -424,4 +487,189 @@ fn engine_refuses_native_code_for_another_layout() {
     assert!(Engine::native(&large, Lanes::One, jit.into_code()).is_err());
     let (jit, _) = kernel_exec_proto::jit::compile(&small, Lanes::One).expect("jit");
     assert!(Engine::native(&small, Lanes::SixtyFour, jit.into_code()).is_err());
+}
+
+// An NBA can wake a process for a subset of lanes; sensitivity to two
+// changing variables must union their masks and evaluate each lane once.
+fn check_masked_wakeups(engine_for: &dyn Fn(&Design, Lanes) -> Engine) {
+    use kernel_exec_proto::{Process, Reg, Var};
+    let design = Design {
+        width: 1,
+        nvars: 4,
+        processes: vec![
+            Process {
+                sens: vec![Var(0)],
+                nregs: 1,
+                outs: vec![Var(1), Var(2)],
+                body: vec![
+                    Op::Const {
+                        dst: Reg(0),
+                        x: 0,
+                        v: 0,
+                    },
+                    Op::Store {
+                        var: Var(1),
+                        src: Reg(0),
+                    },
+                    Op::Store {
+                        var: Var(2),
+                        src: Reg(0),
+                    },
+                ],
+            },
+            Process {
+                sens: vec![Var(1), Var(2)],
+                nregs: 2,
+                outs: vec![Var(3)],
+                body: vec![
+                    Op::Load {
+                        dst: Reg(0),
+                        var: Var(3),
+                    },
+                    Op::Not {
+                        dst: Reg(1),
+                        a: Reg(0),
+                    },
+                    Op::Store {
+                        var: Var(3),
+                        src: Reg(1),
+                    },
+                ],
+            },
+        ],
+    };
+    // s1 changes in lanes 0 and 1 (including an unknown-plane change);
+    // s2 changes in lanes 1 and 63. Only these three lanes may toggle q.
+    let initial = [0, 2, 0, 0, 0, 1, (1u64 << 63) | 2, 0];
+    let values = model::from_planes(&initial, Lanes::SixtyFour, 1, 4);
+    let mut engine = engine_for(&design, Lanes::SixtyFour);
+    engine.set_state(&initial);
+    engine.run(1);
+    assert_eq!(engine.state()[7], (1u64 << 63) | 3);
+    assert_eq!(engine.evaluations, 2);
+    let expected = run_model(&design, &values, 1);
+    assert_eq!(
+        engine.state(),
+        model::to_planes(&expected, Lanes::SixtyFour, 1)
+    );
+}
+
+fn check_padding(engine_for: &dyn Fn(&Design, Lanes) -> Engine) {
+    use kernel_exec_proto::{Reg, Var};
+    let design = op_design(
+        1,
+        vec![
+            Op::Load {
+                dst: Reg(0),
+                var: Var(1),
+            },
+            Op::Const {
+                dst: Reg(1),
+                x: !1,
+                v: u64::MAX,
+            },
+            Op::Eq {
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Op::Store {
+                var: Var(1),
+                src: Reg(2),
+            },
+        ],
+    );
+    let mut engine = engine_for(&design, Lanes::One);
+    engine.set_state(&[!1, !1, !1, u64::MAX]);
+    assert_eq!(engine.state(), &[0, 0, 0, 1]);
+    engine.run(1);
+    assert_eq!(engine.state(), &[0, 0, 1, 1]);
+}
+
+#[test]
+fn interpreter_masked_wakeups_and_padding() {
+    let build = |d: &Design, l| Engine::interpreter(d, l).0;
+    check_masked_wakeups(&build);
+    check_padding(&build);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_masked_wakeups_and_padding() {
+    let build = |d: &Design, l| {
+        let (jit, _) = kernel_exec_proto::jit::compile(d, l).expect("jit");
+        Engine::native(d, l, jit.into_code()).expect("layout")
+    };
+    check_masked_wakeups(&build);
+    check_padding(&build);
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn aot_masked_wakeups_and_padding() {
+    let build = |d: &Design, l| {
+        let (aot, _) = kernel_exec_proto::aot::compile(d, l).expect("aot");
+        Engine::native(d, l, aot.into_code()).expect("layout")
+    };
+    check_masked_wakeups(&build);
+    check_padding(&build);
+}
+
+#[test]
+fn batched_matches_independent_lanes_after_first_clock() {
+    let design = kernel_exec_proto::design(64, 1, 42);
+    let mut rng = Rng::new(7);
+    let width = design.width;
+    // Use the benchmark's random, unsettled starting state (one word
+    // per variable in the width-one batched layout).
+    let mut state = vec![0; 2 * design.nvars];
+    for v in &mut state[design.nvars..] {
+        rng.next_u64(); // The benchmark also draws a word for the zero x plane.
+        *v = rng.next_u64();
+    }
+    let initial = model::from_planes(&state, Lanes::SixtyFour, width, design.nvars);
+    let batched = run_interpreter(&design, Lanes::SixtyFour, &initial, 1);
+    let actual = model::from_planes(batched.state(), Lanes::SixtyFour, width, design.nvars);
+    let scalar = run_model(&design, &initial, 1);
+    for (var, (actual, scalar)) in actual.iter().zip(&scalar).enumerate() {
+        assert_eq!(actual, scalar, "scalar comparison for var={var}");
+    }
+    for lane in 0..64 {
+        let one: Vec<_> = initial.iter().map(|v| vec![v[lane].clone()]).collect();
+        let engine = run_interpreter(&design, Lanes::One, &one, 1);
+        let expected = model::from_planes(engine.state(), Lanes::One, width, design.nvars);
+        for var in 0..design.nvars {
+            assert_eq!(actual[var][lane], expected[var][0], "var={var} lane={lane}");
+        }
+    }
+}
+
+#[test]
+fn model_vector_condition_cases() {
+    use kernel_exec_proto::Reg;
+    for (sel, expected) in [
+        (vec![model::ZERO, model::ONE], model::ONE),
+        (vec![model::X, model::ONE], model::ONE),
+        (vec![model::ZERO, model::Z], model::X),
+    ] {
+        let mut regs = vec![
+            sel,
+            vec![model::ONE, model::ZERO],
+            vec![model::ZERO; 2],
+            vec![],
+        ];
+        model::exec(
+            &[Op::Mux {
+                dst: Reg(3),
+                sel: Reg(0),
+                a: Reg(1),
+                b: Reg(2),
+            }],
+            2,
+            &[],
+            &mut regs,
+            &mut [],
+        );
+        assert_eq!(regs[3], vec![expected, model::ZERO]);
+    }
 }

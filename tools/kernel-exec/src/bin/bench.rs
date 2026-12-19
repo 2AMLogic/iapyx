@@ -21,29 +21,30 @@ enum Built {
 }
 
 fn build(backend: &str, design: &Design, lanes: Lanes, state: &[u64]) -> (Built, Duration) {
-    match backend {
+    let start = Instant::now();
+    let built = match backend {
         "interpreter" => {
-            let (mut engine, t) = Engine::interpreter(design, lanes);
+            let (mut engine, _) = Engine::interpreter(design, lanes);
             engine.set_state(state);
-            (Built::Interp(engine), t)
+            Built::Interp(engine)
         }
         #[cfg(feature = "jit")]
         "jit" => {
-            let (jit, t) = kernel_exec_proto::jit::compile(design, lanes).expect("jit");
+            let (jit, _) = kernel_exec_proto::jit::compile(design, lanes).expect("jit");
             let mut engine = Engine::native(design, lanes, jit.into_code()).expect("jit layout");
             engine.set_state(state);
-            (Built::Jit(engine), t)
+            Built::Jit(engine)
         }
         #[cfg(feature = "aot")]
         "aot" => {
             let (aot, t) = kernel_exec_proto::aot::compile(design, lanes).expect("aot");
             let mut engine = Engine::native(design, lanes, aot.into_code()).expect("aot layout");
             engine.set_state(state);
-            let total = t.emit + t.cc + t.load;
-            (Built::Aot(engine, t), total)
+            Built::Aot(engine, t)
         }
         other => panic!("unknown backend {other}"),
-    }
+    };
+    (built, start.elapsed())
 }
 
 fn engine(b: &mut Built) -> &mut Engine {
@@ -64,15 +65,10 @@ fn random_state(design: &Design, lanes: Lanes, rng: &mut Rng) -> Vec<u64> {
             for w in 0..nwords {
                 let i = (plane * design.nvars + var) * nwords + w;
                 let v = rng.next_u64();
-                let x = 0u64;
-                s[i] = if var == 0 {
-                    if plane == 0 {
-                        0
-                    } else {
-                        v & kernel_exec_proto::mask(design.width)
-                    }
-                } else if plane == 0 {
-                    x
+                s[i] = if plane == 0 {
+                    0
+                } else if lanes == Lanes::One {
+                    v & kernel_exec_proto::mask(design.width)
                 } else {
                     v
                 };
