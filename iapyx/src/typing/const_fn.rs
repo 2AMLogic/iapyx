@@ -69,6 +69,9 @@ struct Frame {
 enum Local {
     FunctionResult(Binding, Option<AggregateSize>),
     Variable(Binding, Option<AggregateSize>),
+    /// A `const` variable of the function: read as a variable, never written,
+    /// not even by a pop an expression reads (IEEE 1800-2017 §6.20.6).
+    ReadOnly(Binding),
     /// A parameter, typedef or enum literal, available in later declarations.
     ConstantOrType(Binding),
 }
@@ -78,6 +81,7 @@ impl Local {
         match self {
             Self::FunctionResult(binding, _)
             | Self::Variable(binding, _)
+            | Self::ReadOnly(binding)
             | Self::ConstantOrType(binding) => binding,
         }
     }
@@ -107,11 +111,11 @@ impl Resolver for Locals<'_> {
         };
         let bindings = self.bindings.borrow();
         match bindings.get(identifier_key(name)) {
-            Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _))
-                if !self.read_values =>
-            {
-                binding.ty().cloned().map(Binding::variable)
-            }
+            Some(
+                Local::Variable(binding, _)
+                | Local::FunctionResult(binding, _)
+                | Local::ReadOnly(binding),
+            ) if !self.read_values => binding.ty().cloned().map(Binding::variable),
             Some(local) => Some(local.binding().clone()),
             None => self.parent.lookup(path),
         }
@@ -578,21 +582,21 @@ impl Evaluator<'_> {
                     Some(value) => Some(value.convert_to(&item_type)),
                     None => Value::initial(&item_type),
                 };
-                frame.bind(
-                    declared_name,
-                    Local::Variable(
-                        Binding::Value {
-                            ty: item_type.clone(),
-                            value: start,
-                        },
-                        None,
-                    ),
-                );
+                let binding = Binding::Value {
+                    ty: item_type.clone(),
+                    value: start,
+                };
+                // The initializer is stored as a write; a `const` variable
+                // is sealed after it.
+                frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if type_only {
                         frame.read_declarations(self, |inner| {
                             inner.check_assignment(&init, &item_type);
                         });
+                        if decl.is_const() {
+                            frame.seal(declared_name);
+                        }
                         continue;
                     }
                     // A later declaration can shadow a name used in this initializer.
@@ -606,6 +610,9 @@ impl Evaluator<'_> {
                             declared.syntax().text_range(),
                         )
                         .ok()?;
+                }
+                if decl.is_const() {
+                    frame.seal(declared_name);
                 }
             }
         }
@@ -632,6 +639,16 @@ impl Frame {
             .binding()
             .value()
             .cloned()
+    }
+
+    /// Makes the variable `name` a `const` one: it is read and no longer
+    /// written, not even by a pop an expression reads.
+    fn seal(&mut self, name: &str) {
+        let mut bindings = self.bindings.borrow_mut();
+        let key = identifier_key(name);
+        if let Some(Local::Variable(binding, _)) = bindings.remove(key) {
+            bindings.insert(key.to_owned(), Local::ReadOnly(binding));
+        }
     }
 
     fn bind(&mut self, name: &str, local: Local) {
@@ -999,15 +1016,17 @@ impl Frame {
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),
             };
+            let binding = Binding::Value {
+                ty: item_type,
+                value,
+            };
             self.bind(
                 name,
-                Local::Variable(
-                    Binding::Value {
-                        ty: item_type,
-                        value,
-                    },
-                    None,
-                ),
+                if decl.is_const() {
+                    Local::ReadOnly(binding)
+                } else {
+                    Local::Variable(binding, None)
+                },
             );
         }
         Ok(Flow::Next)
@@ -2114,6 +2133,9 @@ impl Frame {
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<Evaluated>, ()> {
+        if let Some(read) = self.read_only_pop(call) {
+            return Ok(Some(read));
+        }
         let Some(writing) = self.array_call(evaluator, call)? else {
             return Ok(None);
         };
@@ -2128,6 +2150,45 @@ impl Frame {
             .map(|array| array.element_type())
             .ok_or(())?;
         Ok(Some(Evaluated::new(element, popped)))
+    }
+
+    /// `q.pop_front()` or `q.pop_back()` of a `const` queue of the function,
+    /// read where an operand is evaluated without being run, as the argument
+    /// of `$bits` is for a string: the element the call names, the queue
+    /// untouched. A `const` variable is never written, and a pop a body
+    /// runs is rejected where the body is checked. `None` when the call is
+    /// no such pop.
+    fn read_only_pop(&self, call: &ast::Call) -> Option<Evaluated> {
+        let callee = call.callee()?;
+        let method = dotted_method_name(&callee)?;
+        let front = match identifier_key(method.first_token_text()?) {
+            "pop_front" => true,
+            "pop_back" => false,
+            _ => return None,
+        };
+        let segments: Vec<String> = callee.segments().collect();
+        let [base, _] = segments.as_slice() else {
+            return None;
+        };
+        let bindings = self.bindings.borrow();
+        let Some(Local::ReadOnly(Binding::Value { ty, value })) =
+            bindings.get(identifier_key(base))
+        else {
+            return None;
+        };
+        let element = ty.array()?.element_type();
+        let held = match value {
+            Some(Value::Array(elements)) => {
+                let at = if front {
+                    elements.first()
+                } else {
+                    elements.last()
+                };
+                at.cloned().or_else(|| Value::initial(&element))
+            }
+            _ => None,
+        };
+        Some(Evaluated::new(element, held))
     }
 
     /// What a call of a method that writes an array names (IEEE 1800-2017

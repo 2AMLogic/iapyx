@@ -433,6 +433,36 @@ pub const POP_OPERANDS: &str = r#"typedef struct { int q[$]; int z; } holder_t;
           q[2] += q.pop_back() + 1;
           return fold(q);
         endfunction
+        function automatic int or_skips_the_pop();
+          int q[$] = '{3, 7};
+          int x = 1 || q.pop_back();
+          return 10 * x + q.size();
+        endfunction
+        function automatic int and_skips_the_pop();
+          int q[$] = '{3, 7};
+          int x = 0 && q.pop_back();
+          return 10 * x + q.size();
+        endfunction
+        function automatic int or_reads_the_pop();
+          int q[$] = '{3, 7};
+          int x = 0 || q.pop_back();
+          return 10 * x + q.size();
+        endfunction
+        function automatic int and_reads_the_pop();
+          int q[$] = '{3, 7};
+          int x = 1 && q.pop_back();
+          return 10 * x + q.size();
+        endfunction
+        function automatic int index_of_the_same_queue();
+          int q[$] = '{1, 3, 7};
+          int x = q[q.pop_front()];
+          return x * 10 + q.size();
+        endfunction
+        function automatic int const_queue_in_a_query();
+          const string q[$] = '{"abc"};
+          int n = $bits(q.pop_front());
+          return n * 10 + q.size();
+        endfunction
         function automatic int compound_destination();
           int q[$] = '{1, 2, 3};
           int s = 10;

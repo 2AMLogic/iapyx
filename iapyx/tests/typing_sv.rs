@@ -16323,6 +16323,12 @@ fn a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written() {
         ("into_stale_slot()", 30124),
         ("into_stale_compound()", 30127),
         ("compound_destination()", 1620012),
+        ("or_skips_the_pop()", 12),
+        ("and_skips_the_pop()", 2),
+        ("or_reads_the_pop()", 11),
+        ("and_reads_the_pop()", 11),
+        ("index_of_the_same_queue()", 72),
+        ("const_queue_in_a_query()", 241),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }

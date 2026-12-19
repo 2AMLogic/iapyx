@@ -4969,6 +4969,11 @@ fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
         "into_stale_slot()",
         "into_stale_compound()",
         "compound_destination()",
+        "or_skips_the_pop()",
+        "and_skips_the_pop()",
+        "or_reads_the_pop()",
+        "and_reads_the_pop()",
+        "index_of_the_same_queue()",
     ]);
     let source = module(&fixture, &cases);
     let runtime = source

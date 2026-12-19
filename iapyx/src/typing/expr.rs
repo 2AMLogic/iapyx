@@ -1084,7 +1084,7 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
-        for step in value_selections(node, rest) {
+        for (child_index, step) in value_selections(node, rest).enumerate() {
             let child = match step {
                 Ok(child) => child,
                 Err((range, message)) => return self.error(range, message),
@@ -1092,7 +1092,8 @@ impl Evaluator<'_> {
             if before == Some(&child) {
                 break;
             }
-            let selected = self.select(&ty, value, &child, want);
+            let holder = (!is_type_binding && child_index == 0).then(|| &names[..len]);
+            let selected = self.select_of(&ty, value, holder, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -1188,6 +1189,22 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
+        self.select_of(ty, value, None, select, want)
+    }
+
+    /// [`Self::select`] of the value a name holds. An index that pops the
+    /// queue the name holds, as `q[q.pop_front()]`, is read before the
+    /// element is chosen, so the element is chosen from what the queue holds
+    /// after the pop, not from the value read before the index (IEEE
+    /// 1800-2017 §7.10.2, §11.3.6). `holder` names the variable to read again.
+    fn select_of(
+        &mut self,
+        ty: &DataType,
+        value: Option<Value>,
+        holder: Option<&[&str]>,
+        select: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
         // A name after a string, an enum value or an array is a method of
         // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
         if select.kind() == SyntaxKind::PATH_NAME
@@ -1212,6 +1229,7 @@ impl Evaluator<'_> {
                 Evaluated::new(ty, selected)
             }
             Ok(Selected::Element(position)) => {
+                let value = self.reread(holder, value, want);
                 let element = ty.array().expect("an array").element_type();
                 let selected = match value {
                     Some(Value::Array(elements)) => position
@@ -1230,6 +1248,7 @@ impl Evaluator<'_> {
             // default value of the element type (IEEE 1800-2017 §7.10.1,
             // §7.10.2).
             Ok(Selected::Last) => {
+                let value = self.reread(holder, value, want);
                 let element = ty.array().expect("a queue").element_type();
                 let selected = match value {
                     Some(Value::Array(elements)) => elements
@@ -1288,6 +1307,18 @@ impl Evaluator<'_> {
                 Evaluated::new(ty.clone(), selected.map(Value::Array))
             }
             Err(reported) => reported,
+        }
+    }
+
+    /// The value the variable `holder` names holds now, where a pop written
+    /// in the select may have changed it; `value` when no pop is read here.
+    fn reread(&self, holder: Option<&[&str]>, value: Option<Value>, want: bool) -> Option<Value> {
+        let Some(names) = holder.filter(|_| want && self.pops.is_some()) else {
+            return value;
+        };
+        match self.scope.lookup(names) {
+            Some(Binding::Value { value, .. }) => value,
+            _ => value,
         }
     }
 
