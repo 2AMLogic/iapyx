@@ -383,7 +383,7 @@ pub(super) fn nested_names(function: &ast::FunctionDecl) -> Vec<String> {
 
 /// The outermost expressions of a body that a type-only read can check: those
 /// that name nothing declared in a nested scope and hold no assignment
-/// pattern or type, whose type the context decides.
+/// pattern, `new` or type, whose type the context decides.
 pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) -> Vec<SyntaxNode> {
     let mut roots = Vec::new();
     let mut pending: Vec<SyntaxNode> = function
@@ -399,11 +399,13 @@ pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) 
             let held = std::iter::once(node.clone())
                 .chain(node.descendants())
                 .any(|inner| {
-                    matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
-                        || (inner.kind() == PATH_EXPR
-                            && inner.child_text(PATH_NAME).is_some_and(|name| {
-                                nested.iter().any(|n| n == identifier_key(name))
-                            }))
+                    matches!(
+                        inner.kind(),
+                        ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+                    ) || (inner.kind() == PATH_EXPR
+                        && inner
+                            .child_text(PATH_NAME)
+                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
                 });
             if !held {
                 roots.push(node);

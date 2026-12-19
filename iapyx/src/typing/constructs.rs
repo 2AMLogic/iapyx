@@ -488,6 +488,221 @@ impl Evaluator<'_> {
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
 
+    /// A `new [ size ] [ ( source ) ]` at the top of `expr`, through
+    /// grouping parentheses: a dynamic array of `size` elements in the
+    /// type its target gives (IEEE 1800-2017 §7.5.1). Each element is the
+    /// default value of the element type; a `source` that is an array the
+    /// target takes gives the new array its elements in order, and any
+    /// other `source` is the value of each element. `None` when `expr` is
+    /// no `new` with a size.
+    pub(crate) fn new_array(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Option<Evaluated> {
+        let mut expr = expr.clone();
+        let start_depth = self.spendings.depth.get();
+        for depth in start_depth..self.options.max_depth {
+            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
+                return None;
+            };
+            if node.kind() == SyntaxKind::PAREN_EXPR {
+                expr = ast::ParenExpr::from_syntax(node).inner()?;
+                continue;
+            }
+            let new = ast::NewExpr::cast(node)?;
+            let size = new.size()?;
+            self.spendings.depth.set(depth + 1);
+            let evaluated = self.new_elements(&new, &size, target, want);
+            self.spendings.depth.set(start_depth);
+            return Some(evaluated);
+        }
+        // Let ordinary evaluation report the depth limit.
+        None
+    }
+
+    /// The array `new` of `node` makes with the size in `brackets`, for a
+    /// target of `target` (IEEE 1800-2017 §7.5.1, §7.6): its type is the
+    /// target's, which shall be a dynamic array, and its value is read in
+    /// a constant function alone, `new` giving the array its elements at
+    /// run time. The size is a constant, known, nonnegative integer. The
+    /// value in parentheses is read once, and each element it gives is
+    /// charged.
+    fn new_elements(
+        &mut self,
+        node: &ast::NewExpr,
+        brackets: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let range = node.syntax().text_range();
+        let ty = match target {
+            Some(ty @ DataType::Array(array)) => {
+                if !matches!(array.dims.first(), Some(ArrayDimension::Dynamic)) {
+                    return self.error(
+                        range,
+                        format!(
+                            "`new` gives a dynamic array its elements, and the target has type `{ty}`"
+                        ),
+                    );
+                }
+                ty
+            }
+            Some(DataType::Error) => return Self::poison(),
+            Some(other) => {
+                return self.error(
+                    range,
+                    format!(
+                    "`new` gives a dynamic array its elements, and the target has type `{other}`"
+                ),
+                )
+            }
+            None => {
+                return self.unsupported(
+                    range,
+                    "a `new` expression that is not the whole of an initializer or of the \
+                     right-hand side of an assignment",
+                )
+            }
+        };
+        if want && !self.scope.is_constant_function() {
+            return self.error(
+                range,
+                "`new` gives a dynamic array its elements at run time, and a constant expression \
+                 outside a constant function cannot hold it",
+            );
+        }
+        let element = ty.array().expect("a dynamic array").element_type();
+        let Ok([count]) = <[SyntaxNode; 1]>::try_from(ast::exprs(brackets).collect::<Vec<_>>())
+        else {
+            return self.error(brackets.text_range(), "the size of `new` is one expression");
+        };
+        let size = match self.index_for(&count, want) {
+            Index::Known { number } => Some(number),
+            Index::Unknown if want => {
+                // A size that is known but past what an index can hold
+                // gives the array too many elements; one that is not known
+                // is an error of its own.
+                return match self.value_of_node(&count, SELF, true).value {
+                    Some(Value::Int(bits, _)) if bits.is_two_state() => {
+                        self.error(range, "the new array would have too many elements")
+                    }
+                    _ => self.error(
+                        count.text_range(),
+                        "the size of `new` shall be a known integer",
+                    ),
+                };
+            }
+            Index::Unknown => None,
+            Index::Broken => return Self::poison(),
+        };
+        if size.is_some_and(|size| size < 0) {
+            return self.error(
+                count.text_range(),
+                "the size of `new` shall not be negative",
+            );
+        }
+        // The value in parentheses gives the elements their values (§7.5.1).
+        let mut source = None;
+        if let Some(list) = node.args() {
+            let trailing = list.has_trailing_comma();
+            let args: Vec<ast::Arg> = list.args().collect();
+            if trailing
+                || args.len() > 1
+                || args
+                    .iter()
+                    .any(|arg| arg.is_empty() || arg.name().is_some())
+            {
+                return self.error(
+                    list.syntax().text_range(),
+                    "`new` takes at most one value in parentheses, the source of its elements",
+                );
+            }
+            if let Some(arg) = args.first() {
+                let at = arg.syntax().text_range();
+                let text = arg.syntax().text().to_owned();
+                let evaluated = self.argument(arg, SELF, want);
+                if evaluated.ty == DataType::Error {
+                    return Self::poison();
+                }
+                if want && evaluated.value.is_none() {
+                    return self.error(at, "the value in parentheses of `new` is not a constant");
+                }
+                // An array the target takes is copied, element by element
+                // (§7.6); any other value is the value of each element.
+                let array = evaluated.ty.array().is_some();
+                if array && ty.accepts_aggregate_assignment(&evaluated.ty) {
+                    if let Some(value) = &evaluated.value {
+                        if !value.fits(ty) {
+                            self.cannot_take(at, &text, &evaluated.ty, ty);
+                            return Self::poison();
+                        }
+                        let Value::Array(copied) = value else {
+                            return Self::poison();
+                        };
+                        source = Some(NewSource::Copied(
+                            copied
+                                .iter()
+                                .map(|value| value.convert_to(&element))
+                                .collect(),
+                        ));
+                    }
+                } else {
+                    if evaluated.incompatible_assignment(&element, want) {
+                        // An array of another element type is reported
+                        // against the array it was to give its elements.
+                        self.cannot_take(
+                            at,
+                            &text,
+                            &evaluated.ty,
+                            if array { ty } else { &element },
+                        );
+                        return Self::poison();
+                    }
+                    if let Some(value) = &evaluated.value {
+                        let converted = value.convert_to(&element);
+                        if !converted.fits(&element) {
+                            self.cannot_take(at, &text, &evaluated.ty, &element);
+                            return Self::poison();
+                        }
+                        source = Some(NewSource::Each(converted));
+                    }
+                }
+            }
+        }
+        let Some(size) = size else {
+            return Evaluated::new(ty.clone(), None);
+        };
+        if size > i128::from(MAX_WIDTH) {
+            return self.error(range, "the new array would have too many elements");
+        }
+        let Some(default) = Value::initial(&element) else {
+            return self.error(
+                range,
+                format!("`new` gives no value to an element of type `{element}`"),
+            );
+        };
+        let mut bits = 0u128;
+        let mut values = Vec::new();
+        for position in 0..size {
+            let value = match &source {
+                Some(NewSource::Copied(copied)) => copied
+                    .get(position as usize)
+                    .cloned()
+                    .unwrap_or_else(|| default.clone()),
+                Some(NewSource::Each(value)) => value.clone(),
+                None => default.clone(),
+            };
+            bits = bits.saturating_add(value.unaccounted_bits_of(&element, false));
+            if let Err(message) = checked_total(bits, "the constant") {
+                return self.error(range, message);
+            }
+            values.push(value);
+        }
+        Evaluated::new(ty.clone(), Some(Value::Array(values)))
+    }
+
     /// An assignment pattern `'{ ... }`, typed by the target an
     /// assignment-like context gives it: an initializer, or the element or
     /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
@@ -1562,6 +1777,14 @@ impl Evaluator<'_> {
 /// A pattern that gives some elements by position and others by key, which
 /// is not read.
 const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+
+/// What the value in parentheses after the size of a `new` gives the
+/// elements of the new array (IEEE 1800-2017 §7.5.1): the elements of a
+/// source array, in the element's type, or one value for each of them.
+enum NewSource {
+    Copied(Vec<Value>),
+    Each(Value),
+}
 
 /// The key of an element of an assignment pattern: what stands before its
 /// value (IEEE 1800-2017 §10.9.1).

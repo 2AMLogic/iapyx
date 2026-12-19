@@ -2038,6 +2038,7 @@ impl Frame {
         for part in &path.parts {
             current = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
+                (Part::Last(_), Value::Array(elements)) => elements.last_mut()?,
                 (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
                 _ => return None,
             };
@@ -2160,6 +2161,11 @@ impl Frame {
                     path.parts.push(part);
                     ty = element;
                 }
+                Selected::Last => {
+                    let element = ty.array().expect("a queue").element_type();
+                    path.parts.push(Part::Last(element.clone()));
+                    ty = element;
+                }
                 Selected::Member(index, member_type) => {
                     path.parts.push(Part::Member(index));
                     ty = member_type;
@@ -2171,6 +2177,7 @@ impl Frame {
             }
             reached = reached.and_then(|value| match (path.parts.last(), value) {
                 (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
+                (Some(Part::Last(_)), Value::Array(elements)) => elements.last(),
                 (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
                 _ => None,
             });
@@ -2184,7 +2191,9 @@ impl Frame {
     /// assignment may have shortened a queue the path goes through. An
     /// index at the end of a queue now appends, as the next index of a
     /// queue with room does, and one past it names no element (IEEE
-    /// 1800-2017 §7.10.1, §7.10.2).
+    /// 1800-2017 §7.10.1, §7.10.2). The `$` of a queue names the last
+    /// element it holds now, as Verilator 5.054 reads the left-hand side's
+    /// `$` after the right-hand side.
     fn refit(&self, name: &str, path: &mut Target) {
         let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
             return;
@@ -2215,6 +2224,19 @@ impl Frame {
                     }
                     *part = Part::Element(position);
                     reached = elements.get(position);
+                    ty = element;
+                }
+                Part::Last(element) => {
+                    let element = element.clone();
+                    let Some(Value::Array(elements)) = reached else {
+                        return;
+                    };
+                    // A queue that holds no element has none for `$` to name.
+                    *part = match elements.len().checked_sub(1) {
+                        Some(position) => Part::Element(position),
+                        None => Part::Missing(element.clone()),
+                    };
+                    reached = elements.last();
                     ty = element;
                 }
                 Part::Member(index) => {
@@ -2264,6 +2286,20 @@ impl Frame {
                 (Part::Element(position), Value::Array(elements)) => {
                     elements.get(*position).ok_or(())?
                 }
+                (Part::Last(ty), Value::Array(elements)) => match elements.last() {
+                    Some(last) => last,
+                    // A queue that holds no element has none for `$` to
+                    // name, and a read takes the default value (IEEE 1800-2017
+                    // §7.10.1).
+                    None => {
+                        initial = Value::initial(ty).ok_or_else(|| {
+                            evaluator
+                                .diags
+                                .error(range, "the array element has no default constant value")
+                        })?;
+                        &initial
+                    }
+                },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
@@ -2396,7 +2432,9 @@ impl Frame {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
                 Part::Append(_, ty) => Some(ty.clone()),
-                Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
+                Part::Element(_) | Part::Last(_) => {
+                    reached_ty.array().map(|array| array.element_type())
+                }
                 Part::Member(index) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
                     _ => None,
@@ -2435,6 +2473,12 @@ impl Frame {
                 (Part::Element(position), Value::Array(elements)) => {
                     elements.get_mut(*position).ok_or(())?
                 }
+                // A queue that holds no element has none for `$` to name,
+                // and the write gives none a value (IEEE 1800-2017 §7.10.1).
+                (Part::Last(_), Value::Array(elements)) => match elements.last_mut() {
+                    Some(last) => last,
+                    None => return Ok(Flow::Next),
+                },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
                 }
@@ -2634,6 +2678,11 @@ struct Target {
 enum Part {
     /// An existing element at its position in the unpacked array.
     Element(usize),
+    /// The last element the queue holds, the one its `$` names (IEEE
+    /// 1800-2017 §7.10.1), in the type of its element. It is read from what
+    /// the queue holds when the path is fitted and when the write is stored:
+    /// the right-hand side may have removed the element `$` named first.
+    Last(DataType),
     /// The next element of a queue with room to grow, at its evaluated index.
     Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.

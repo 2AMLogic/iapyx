@@ -275,6 +275,11 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+`new [ size ]` gives a dynamic array of the function as many elements as
+its size names, each the default value of its type, the elements of the
+array the value in parentheses names, or that value itself (IEEE 1800-2017
+§7.5.1); the size is a constant, known, nonnegative integer. `$` selects
+the last element of a queue, on either side of an assignment (§7.10.1).
 A `case` whose selector, or one of the expressions of an arm, is of the
 string type compares the selector with each of them in order by `==`, by
 their characters as `strings_equal` reads them, and runs the first arm
@@ -299,8 +304,9 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue), the values of associative arrays, `new` and
-`delete` of a dynamic array, the methods that write a queue, a `foreach`
+dynamic array or a queue), the values of associative arrays, a pop of a
+queue as an operand of a larger expression, `new` as an operand of an
+expression or as an argument of a call, a slice of a queue, a `foreach`
 over an associative array or over a dynamic array or a queue nested in
 another dimension, a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
