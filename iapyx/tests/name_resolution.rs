@@ -13393,6 +13393,216 @@ fn a_constructor_is_read_in_the_specialization_a_handle_gives_its_member() {
     );
 }
 
+/// A `new` written in a generic class constructs the class each
+/// specialization of it that the design uses gives the type parameter
+/// (IEEE 1800 §8.7, §8.18, §8.25). The default decides nothing it is not
+/// used for, a specialization whose class may be constructed does not hide
+/// one whose may not, and a class no specialization of which is used is not
+/// read.
+#[test]
+fn a_new_in_a_generic_class_is_read_in_each_specialization_the_design_uses() {
+    let classes =
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item = new;\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default cannot be constructed; the specialization used can.
+    clean(&resolve(&class(
+        "Hidden",
+        "Box#(Public) b = new; initial $display(b.item);",
+    )));
+    // A public default; the specialization used cannot.
+    error_at(
+        &class("Public", "Box#(Hidden) b = new; initial $display(b.item);"),
+        4,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "this `new` is written in the class `Box` (item = new)",
+        ],
+    );
+    // A `protected` constructor is called in a class that does not derive
+    // from its class nowhere else.
+    let protected = classes.replace("local function new", "protected function new");
+    error_at(
+        &format!("{protected}class Box #(type T=Public);\n  T item = new;\nendclass\nmodule top; Box#(Hidden) b = new; endmodule\n"),
+        4,
+        "new;",
+        &["`new` is `protected` in the class `Hidden`, so it is called in that class and in a class derived from it"],
+    );
+    // The default specialization, used by the name of the class, is read.
+    error_at(
+        &class("Hidden", "Box b = new;"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Several specializations, each legal.
+    let others = format!("{classes}class Other; function new(); endfunction endclass\n");
+    clean(&resolve(&format!(
+        "{others}class Box #(type T=Hidden);\n  T item = new;\nendclass\nmodule top; Box#(Public) a = new; Box#(Other) b = new; endmodule\n"
+    )));
+    // A specialization whose class may be constructed does not hide one
+    // whose may not.
+    error_at(
+        &class("Public", "Box#(Public) a = new; Box#(Hidden) b = new;"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Each class that may not be constructed from there is named.
+    let two = "class A; local function new(); endfunction endclass\nclass B; protected function new(); endfunction endclass\nclass Box #(type T=A);\n  T item = new;\nendclass\nmodule top; Box#(B) b = new; Box#(A) c = new; endmodule\n";
+    let design = resolve(two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for fragment in [
+        "t.sv:4:12: error: `new` is `local` in the class `A`",
+        "t.sv:4:12: error: `new` is `protected` in the class `B`",
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(fragment)),
+            "{reported:?}"
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("Hidden", "initial $display(1);")));
+    // Assigned by name in a method of the class.
+    let method = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item;\n  function void f(); item = new; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&method(
+        "Hidden",
+        "Box#(Public) b = new; initial b.f();",
+    )));
+    error_at(
+        &method("Public", "Box#(Hidden) b = new; initial b.f();"),
+        5,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`",
+            "this `new` is written in the class `Box` (item = new)",
+        ],
+    );
+}
+
+/// A member read through a value whose type a type parameter of the
+/// enclosing generic class gives is read in each specialization of the
+/// class that the design uses (IEEE 1800 §8.25, §8.18): it is reported at
+/// the member where a specialization's type lacks it or hides it, and the
+/// default decides nothing it is not used for.
+#[test]
+fn a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_design_uses() {
+    let classes =
+        "class Hidden; int only_hidden; endclass\nclass Public; int only_public; endclass\n";
+    let class = |default: &str, read: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item;\n  function void g(); {read} endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    let missing =
+        "`item` is a variable and has no member `only_public` where `T` is `Hidden` (item.only_public)";
+    // The default lacks the member; the specialization used has it.
+    clean(&resolve(&class(
+        "Hidden",
+        "item.only_public = 1;",
+        "Box#(Public) b = new; initial b.g();",
+    )));
+    // A public default; the specialization used lacks it.
+    error_at(
+        &class(
+            "Public",
+            "item.only_public = 1;",
+            "Box#(Hidden) b = new; initial b.g();",
+        ),
+        5,
+        "only_public",
+        &[missing],
+    );
+    // The default specialization, used by the name of the class, is read.
+    error_at(
+        &class(
+            "Hidden",
+            "item.only_public = 1;",
+            "Box b = new; initial b.g();",
+        ),
+        5,
+        "only_public",
+        &[missing],
+    );
+    // Several specializations, each legal; then one that is not among them.
+    let others = format!("{classes}class Other; int only_public; endclass\n");
+    let read = |top: &str| {
+        format!("{others}class Box #(type T=Hidden);\n  T item;\n  function void g(); item.only_public = 1; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&read(
+        "Box#(Public) a = new; Box#(Other) b = new; initial begin a.g(); b.g(); end",
+    )));
+    error_at(
+        &read("Box#(Public) a = new; Box#(Other) b = new; Box#(Hidden) c = new; initial begin a.g(); b.g(); c.g(); end"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // After `this`, and through a typedef of the parameter.
+    clean(&resolve(&class(
+        "Hidden",
+        "this.item.only_public = 1;",
+        "Box#(Public) b = new; initial b.g();",
+    )));
+    let typedef = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  typedef T Alias;\n  Alias item;\n  function void g(); item.only_public = 1; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&typedef(
+        "Hidden",
+        "Box#(Public) b = new; initial b.g();",
+    )));
+    error_at(
+        &typedef("Public", "Box#(Hidden) b = new; initial b.g();"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // A class nested in the generic one reads the specialization of it.
+    let nested = |default: &str, top: &str| {
+        format!("{classes}class Outer #(type T={default});\n  class Inner;\n    T item;\n    function void g(); item.only_public = 1; endfunction\n  endclass\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&nested(
+        "Hidden",
+        "Outer#(Public) o = new; initial $display(o);",
+    )));
+    error_at(
+        &nested("Public", "Outer#(Hidden) o = new; initial $display(o);"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class(
+        "Hidden",
+        "item.only_public = 1;",
+        "initial $display(1);",
+    )));
+    // A value of a built-in type has no member.
+    error_at(
+        "class C #(type T = int); T x; function int g(); return x.a; endfunction endclass\nmodule top; C#(bit [7:0]) a = new; initial $display(a.g()); endmodule\n",
+        1,
+        "a; endfunction",
+        &["`x` is a variable and has no member `a` where `T` is `bit [7:0]` (x.a)"],
+    );
+    // A member the default's class hides is read where the used
+    // specialization's class declares it for anyone, and one that class
+    // hides is reported.
+    let hidden = "class Hidden; local int x; endclass\nclass Public; int x; endclass\n";
+    clean(&resolve(&format!(
+        "{hidden}class Box #(type T=Hidden);\n  T item;\n  function void f(); item.x = 1; endfunction\nendclass\nmodule top; Box#(Public) b = new; initial b.f(); endmodule\n"
+    )));
+    let closed = "class Open; int x; endclass\nclass Closed; local int x; endclass\n";
+    error_at(
+        &format!("{closed}class Box #(type T=Open);\n  T item;\n  function void f(); item.x = 1; endfunction\nendclass\nmodule top; Box#(Closed) b = new; initial b.f(); endmodule\n"),
+        5,
+        "x = 1",
+        &["`x` is `local` in the class `Closed`, so it is read in that class alone, and this name is written in the class `Box` (item.x)"],
+    );
+}
+
 #[test]
 fn hidden_members_require_the_declaring_specialization() {
     for visibility in ["local", "protected"] {
@@ -14220,7 +14430,13 @@ fn a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_
         "endclass\n",
         "module top; C c; initial $display(c.f()); endmodule\n",
     ));
-    one_error(&design, &["`x` is a variable and has no member `q` (x.q)"]);
+    one_error(
+        &design,
+        &[
+            "`x` is a variable and has no member `q`",
+            "where `T` is `struct packed {int a;}` (x.q)",
+        ],
+    );
 }
 
 // A type is read again where it is first met: an `extends` clause binds

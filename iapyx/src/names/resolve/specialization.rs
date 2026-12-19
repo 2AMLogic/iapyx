@@ -3,8 +3,8 @@
 //! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, Builder, ClassArgument, ClassBindings, ElementId, ScopeId, SymbolId, SymbolKind,
-    TextRange, TypeName, TypeRef,
+    lookup, path, Builder, ClassArgument, ClassBindings, ElementId, FileId, ScopeId, ScopeKind,
+    SymbolId, SymbolKind, SyntaxNode, TextRange, TypeName, TypeRef,
 };
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
@@ -30,6 +30,39 @@ pub(in crate::names) struct ScopedMember {
     pub(super) path: String,
 }
 
+/// A member read through a value whose declared type a type parameter of a
+/// generic class enclosing the read gives (IEEE 1800 §8.25). Which class has
+/// the member, and which classes may read it, is known once the
+/// specializations of that class the design uses are.
+pub(in crate::names) struct DependentMember {
+    pub(super) range: TextRange,
+    pub(super) scope: ScopeId,
+    pub(super) file: FileId,
+    /// The member's name.
+    pub(super) node: SyntaxNode,
+    /// The value it is read through.
+    pub(super) handle: SymbolId,
+    pub(super) name: String,
+    pub(super) owner: String,
+    pub(super) what: String,
+    pub(super) call: bool,
+    pub(super) text: String,
+    /// The type parameters the declared type is read through.
+    pub(super) parameters: Vec<SymbolId>,
+}
+
+/// A `new` constructing the class a type parameter of a generic class
+/// enclosing it gives (IEEE 1800 §8.7, §8.25).
+pub(in crate::names) struct DependentNew {
+    pub(super) range: TextRange,
+    pub(super) scope: ScopeId,
+    pub(super) file: FileId,
+    pub(super) allocated: SyntaxNode,
+    /// The declaration, or the assigned value, whose type names the class.
+    pub(super) declared: SymbolId,
+    pub(super) text: String,
+}
+
 impl Builder {
     pub(super) fn in_generic_class(&self, scope: ScopeId) -> bool {
         self.lexical_classes(scope)
@@ -44,7 +77,8 @@ impl Builder {
 
     pub(super) fn check_specialized_receivers(&mut self) {
         let members = std::mem::take(&mut self.scoped_members);
-        if members.is_empty() {
+        if members.is_empty() && self.dependent_members.is_empty() && self.dependent_news.is_empty()
+        {
             return;
         }
         let mut incomplete = BTreeSet::new();
@@ -86,6 +120,7 @@ impl Builder {
                 self.error(at.file, member.range, message);
             }
         }
+        self.check_dependent_uses(&specializations);
         for class in incomplete {
             let declaration = &self.elements[class];
             self.error(declaration.file, declaration.node.text_range(), format!(
@@ -93,6 +128,230 @@ impl Builder {
                 declaration.name
             ));
         }
+    }
+
+    /// The type parameters of the generic classes enclosing `scope` that
+    /// decide what members a value of the type `reference` has: a type
+    /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
+    /// 1800 §8.25). A class named with an argument that depends on a
+    /// parameter has the same members whatever the argument gives.
+    pub(super) fn type_parameters_read(
+        &self,
+        reference: &TypeRef,
+        bindings: &[(SymbolId, ClassArgument)],
+        scope: ScopeId,
+        depth: usize,
+    ) -> Vec<SymbolId> {
+        if depth > 32 {
+            return Vec::new();
+        }
+        let TypeName::Symbol(named) = reference.name else {
+            return Vec::new();
+        };
+        match &self.symbols[named].kind {
+            SymbolKind::TypeParam { .. } => {
+                let given = reference
+                    .arguments
+                    .iter()
+                    .chain(bindings)
+                    .any(|(parameter, _)| *parameter == named);
+                let declared = self.symbols[named].scope;
+                let enclosing = self
+                    .lexical_classes(scope)
+                    .any(|class| self.elements[class].scope == declared);
+                if given || !enclosing {
+                    Vec::new()
+                } else {
+                    vec![named]
+                }
+            }
+            SymbolKind::Typedef { .. } => {
+                self.named_types.get(&named).map_or_else(Vec::new, |own| {
+                    self.type_parameters_read(own, bindings, scope, depth + 1)
+                })
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The specializations the design uses of the innermost class enclosing
+    /// `scope` that has any, among what `receiver_specializations` found.
+    fn used_specializations<'a>(
+        &self,
+        scope: ScopeId,
+        found: &'a BTreeMap<ElementId, Vec<ClassBindings>>,
+    ) -> &'a [ClassBindings] {
+        self.lexical_classes(scope)
+            .filter_map(|class| found.get(&class))
+            .find(|uses| !uses.is_empty())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Read each member whose type a type parameter gives, and each `new`
+    /// constructing one, in every specialization of the generic class it is
+    /// written in that the design uses. A specialization whose type lacks
+    /// the member or hides it is reported, once for each distinct report; a
+    /// class no specialization of which is used is not read.
+    fn check_dependent_uses(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+        for member in std::mem::take(&mut self.dependent_members).into_values() {
+            let mut reported = BTreeSet::new();
+            for enclosing in self.used_specializations(member.scope, found) {
+                if let Some(problem) = self.dependent_member_problem(&member, enclosing) {
+                    reported.insert(problem);
+                }
+            }
+            for problem in reported {
+                self.error(member.file, member.range, problem);
+            }
+        }
+        for new in std::mem::take(&mut self.dependent_news).into_values() {
+            let mut reported = BTreeSet::new();
+            for enclosing in self.used_specializations(new.scope, found) {
+                if let Some(problem) = self.dependent_new_problem(&new, enclosing) {
+                    reported.insert(problem);
+                }
+            }
+            for problem in reported {
+                self.error(new.file, new.range, problem);
+            }
+        }
+    }
+
+    /// What is wrong with reading `member` in the specialization
+    /// `enclosing` of the generic class it is written in: the type its type
+    /// parameter is given there lacks the member, or its class hides the
+    /// member from where the name is written (§8.18). `None` when that
+    /// specialization reads it.
+    fn dependent_member_problem(
+        &self,
+        member: &DependentMember,
+        enclosing: &ClassBindings,
+    ) -> Option<String> {
+        let reference = self.named_types.get(&member.handle)?;
+        let denoted = self.denoted(reference, enclosing);
+        let members = denoted
+            .as_ref()
+            .map(|(members, _)| *members)
+            .or(self.symbols[member.handle].members);
+        let coverage = self.coverage_level(member.handle);
+        let found = members.and_then(|members| self.member_in(members, &member.name));
+        match found {
+            Some(symbol) => self.hidden_member_problem(
+                symbol,
+                member,
+                denoted.as_ref()?.1.as_slice(),
+                enclosing,
+            ),
+            None if self.built_in_member(coverage, member.call, &member.name)
+                || (member.call && super::BUILTIN_METHODS.contains(&member.name.as_str())) =>
+            {
+                None
+            }
+            None => Some(self.missing_member(member, enclosing)),
+        }
+    }
+
+    /// The diagnostic of a member the type a specialization gives a type
+    /// parameter lacks, naming what each parameter the read depends on is
+    /// given there.
+    fn missing_member(&self, member: &DependentMember, enclosing: &ClassBindings) -> String {
+        let given: Vec<_> = member
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                let (_, argument) = enclosing.iter().find(|(id, _)| id == parameter)?;
+                let ClassArgument::Type(reference) = argument else {
+                    return None;
+                };
+                Some(format!(
+                    "`{}` is `{}`",
+                    self.symbols[*parameter].name,
+                    self.spelled_type(reference)?
+                ))
+            })
+            .collect();
+        let given = if given.is_empty() {
+            String::new()
+        } else {
+            format!(" where {}", given.join(" and "))
+        };
+        format!(
+            "`{}` is {} and has no member `{}`{given} ({})",
+            member.owner, member.what, member.name, member.text
+        )
+    }
+
+    /// How a type given to a type parameter is written.
+    fn spelled_type(&self, reference: &TypeRef) -> Option<String> {
+        match &reference.name {
+            TypeName::Symbol(named) => Some(self.symbols[*named].name.clone()),
+            TypeName::Inline { node, .. } => {
+                Some(node.text().split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+            TypeName::Resolved(ty) => Some(ty.to_string()),
+            TypeName::Unknown => None,
+        }
+    }
+
+    /// What §8.18 says of the class member `symbol` read by `member`, when
+    /// the class declaring it is the specialization `given` and the
+    /// accessing class the specialization `enclosing`: `None` where the name
+    /// may read it.
+    fn hidden_member_problem(
+        &self,
+        symbol: SymbolId,
+        member: &DependentMember,
+        given: &[(SymbolId, ClassArgument)],
+        enclosing: &ClassBindings,
+    ) -> Option<String> {
+        if self.scopes[self.symbols[symbol].scope].kind != ScopeKind::Class {
+            return None;
+        }
+        let qualifier = self
+            .member_qualifiers
+            .get(&symbol)
+            .and_then(|qualifiers| qualifiers.visibility)?;
+        let owner = self.scopes[self.symbols[symbol].scope].element?;
+        let read_in = self.enclosing_classes(member.scope, member.file, &member.node);
+        if self.may_read(&read_in, owner, qualifier) {
+            // A hidden member of a generic class is read in the accessing
+            // specialization alone (§8.25).
+            return (self.in_generic_class(self.elements[owner].scope)
+                && self.different_specializations(owner, enclosing, given, 0))
+            .then(|| {
+                format!(
+                    "`{}` is `{qualifier}` in the class `{}`, and this access selects a different specialization ({})",
+                    self.symbols[symbol].name,
+                    self.elements[owner].name,
+                    member.text
+                )
+            });
+        }
+        Some(self.hidden_member(symbol, owner, member.scope, &member.text))
+    }
+
+    /// What §8.18 says of a `new` in the specialization `enclosing` of the
+    /// generic class it is written in: `None` when the class it constructs
+    /// there may be constructed from where the `new` is written.
+    fn dependent_new_problem(
+        &self,
+        new: &DependentNew,
+        enclosing: &ClassBindings,
+    ) -> Option<String> {
+        let (class, _, qualifier, given) = self.hidden_constructor_of(new.declared, enclosing)?;
+        let scope = self.elements[class].scope;
+        let read_in = self.enclosing_classes(new.scope, new.file, &new.allocated);
+        if self.may_read(&read_in, class, qualifier) {
+            return (self.in_generic_class(scope)
+                && self.different_specializations(class, enclosing, &given, 0))
+            .then(|| {
+                format!(
+                    "`new` is `{qualifier}` in the class `{}`, and this access selects a different specialization (new)",
+                    self.elements[class].name
+                )
+            });
+        }
+        Some(self.hidden_constructor(new.scope, &new.text, class, qualifier))
     }
 
     /// Start with class uses outside generic classes. A use inside a generic

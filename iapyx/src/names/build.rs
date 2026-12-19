@@ -273,6 +273,13 @@ pub(crate) struct Builder {
     pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
+    /// Member reads through a value whose type a type parameter of an
+    /// enclosing generic class gives (§8.25), read once the specializations
+    /// the design uses are known.
+    pub(super) dependent_members: BTreeMap<resolve::Use, resolve::DependentMember>,
+    /// A `new` constructing the class a type parameter of an enclosing
+    /// generic class gives (§8.7, §8.25).
+    pub(super) dependent_news: BTreeMap<resolve::Use, resolve::DependentNew>,
     /// What the type of the handle a path's last member is read through gives
     /// the class parameters its declared type is written against, by the
     /// member's name (§8.25).
@@ -418,6 +425,8 @@ impl Builder {
             inline_aggregates: HashMap::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
+            dependent_members: BTreeMap::new(),
+            dependent_news: BTreeMap::new(),
             member_bindings: BTreeMap::new(),
             class_qualifiers: BTreeMap::new(),
             member_qualifiers: HashMap::new(),

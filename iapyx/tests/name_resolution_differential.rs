@@ -111,11 +111,11 @@
 //! resolver agrees on each, which
 //! `aggregates_given_to_type_parameters_agree_with_verilator` holds both
 //! to. It passes a method of the generic class that reads a member for a
-//! specialization giving the parameter an aggregate, where the resolver
-//! reads the method in the default specialization, and a member read
-//! through a type parameter of a module that an instantiation gives a
+//! specialization giving the parameter an aggregate, and the resolver reads
+//! the method in each specialization the design uses. It passes a member
+//! read through a type parameter of a module that an instantiation gives a
 //! typedef of a struct, where the resolver reads the class as it is
-//! written; the same test holds those programs each to its own verdict.
+//! written; the same test holds that program to its own verdict.
 //!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
@@ -142,8 +142,9 @@
 //! accepts the same programs, which `class_member_access_agrees_with_verilator`
 //! holds both to. Verilator 5.054 refuses a name written in a class nested
 //! in the declaring class beyond the first level of nesting; the resolver
-//! accepts it, and the same test holds those programs each to its own
-//! verdict.
+//! accepts it, and it passes a member that is `local` read through a value
+//! whose type a type parameter gives; the resolver refuses it (§8.18); the
+//! same test holds those programs each to its own verdict.
 //!
 //! The programs with a constructor declared `local` or `protected` that
 //! `new` or `new(...)` calls without naming its class (IEEE 1800 §8.7,
@@ -154,8 +155,11 @@
 //! it inside them. Both tools accept a shallow copy, `new handle`, which
 //! calls no constructor (§8.12). The member of a handle is read in the handle's
 //! specialization, and a `protected` constructor is held for the
-//! specialization the calling class extends (§8.25). The resolver agrees on
-//! all twenty-one programs, which `constructors_declared_local_or_protected_agree_with_verilator`
+//! specialization the calling class extends (§8.25). In a generic class the
+//! class a `new` constructs and the member a read finds are those of each
+//! specialization the design uses, and a class no specialization of which is
+//! used is not read. The resolver agrees on all thirty-two programs, which
+//! `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
@@ -3211,13 +3215,12 @@ fn parameterized_classes_agree_with_verilator() {
 /// declaration's are (§7.2, §7.3), and the names inside it are read where
 /// it is written; a member it does not declare is refused. Verilator 5.054
 /// is the one reference, Icarus Verilog 13.0 reading no class. It reads
-/// each member and refuses each name the resolver refuses. It passes a
-/// method of the generic class that reads a member for a specialization
-/// giving the parameter an aggregate, where the resolver reads the method
-/// in the default specialization, and a member read through a type
+/// each member and refuses each name the resolver refuses, a member a
+/// method of the generic class reads for a specialization giving the
+/// parameter an aggregate included. It passes a member read through a type
 /// parameter of a module that an instantiation gives a typedef of a struct,
-/// where the resolver reads the class as it is written: those programs each
-/// hold to their own verdict.
+/// where the resolver reads the class as it is written: that program holds
+/// to its own verdict.
 #[test]
 fn aggregates_given_to_type_parameters_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -3257,6 +3260,14 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
         (
             "member_through_the_default_aggregate_and_a_method_of_the_class",
             "module top; F f; initial $display(f.z.a, f.z.b, f.f()); endmodule\n",
+            &[],
+            &[],
+        ),
+        // The method is read in each specialization the design uses.
+        (
+            "member_through_the_aggregate_a_method_is_read_in",
+            "class G #(type T = int); T x; function int g(); return x.a; endfunction endclass\n\
+             module top; G #(struct packed {int a;}) s; initial $display(s.g()); endmodule\n",
             &[],
             &[],
         ),
@@ -3416,13 +3427,6 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             "module top; C #(bit [7:0]) a; initial $display(a.x.m); endmodule\n",
             &["Unsupported: Member call on object"],
             &["`x` is a variable and has no member `m` (a.x.m)"],
-        ),
-        (
-            "a_member_a_method_reads_for_a_specialization_that_gives_an_aggregate",
-            "class G #(type T = int); T x; function int g(); return x.a; endfunction endclass\n\
-             module top; G #(struct packed {int a;}) s; initial $display(s.g()); endmodule\n",
-            &[],
-            &["`x` is a variable and has no member `a` (x.a)"],
         ),
         (
             "a_member_read_through_a_type_parameter_of_a_module",
@@ -3787,7 +3791,10 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
 /// declares the member: the resolver reads it there at any depth of
 /// nesting, and lets a class nested in a derived class read what the
 /// derived class reads, where Verilator 5.054 refuses beyond the first
-/// level; those programs this test holds each to its own verdict. A `new`
+/// level; and where a member that is `local` is read through a value whose
+/// type a type parameter gives, which Verilator 5.054 passes and the
+/// resolver refuses (§8.18); those programs this test holds each to its own
+/// verdict. A `new`
 /// that calls a constructor declared `local` or `protected` is in
 /// `constructors_declared_local_or_protected_agree_with_verilator`.
 #[test]
@@ -4548,6 +4555,19 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         };
         programs.push((label, program, verdict));
     }
+    // Verilator 5.054 passes a hidden member read through a value whose
+    // type a type parameter gives. §8.18 holds there as through a handle of
+    // the class named directly.
+    programs.push((
+        "hidden_member_through_a_type_parameter",
+        concat!(
+            "class Closed; local int x; endclass\n",
+            "class Box #(type T = Closed); T item; function void f(); item.x = 1; endfunction endclass\n",
+            "module top; Box b = new; initial b.f(); endmodule\n",
+        )
+        .to_owned(),
+        (Vec::new(), vec![ours_hidden("x", "local", "Closed")]),
+    ));
     let work = Scratch::new("iapyx-names", "member-access");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
@@ -4599,7 +4619,13 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// derived class whose own constructor is implicit, a class that declares
 /// no constructor and one whose constructor anyone calls. Both tools accept
 /// a shallow copy in a declaration or an assignment, which calls no
-/// constructor (§8.12). The resolver agrees on all twenty-one programs.
+/// constructor (§8.12). In a generic class, the class a `new` constructs
+/// and the member a read finds are those of each specialization the design
+/// uses (§8.25): both accept a `new` and a member read that the default
+/// specialization would refuse, refuse them in a specialization that
+/// cannot construct the class or lacks the member, and say nothing of a
+/// class no specialization of which is used. The resolver agrees on all
+/// thirty-two programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -4813,6 +4839,135 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
                 vec![hidden("protected")],
                 vec!["different specialization".to_owned()],
             ),
+        ),
+        // The class a `new` in a generic class constructs is the one each
+        // specialization the design uses gives the type parameter (§8.25).
+        (
+            "new_in_a_generic_class_whose_default_cannot_be_constructed",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Hidden);\n  T item = new;\nendclass\n",
+                "module top; Box#(Public) b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "new_in_a_generic_class_whose_used_specialization_cannot_be_constructed",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Public);\n  T item = new;\nendclass\n",
+                "module top; Box#(Hidden) b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ),
+        (
+            "new_in_a_generic_class_whose_used_specialization_is_protected",
+            concat!(
+                "class Hidden; protected function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Public);\n  T item = new;\nendclass\n",
+                "module top; Box#(Hidden) b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("protected"), ours_hidden("protected", "Hidden")),
+        ),
+        (
+            "new_in_a_generic_class_read_in_the_default_specialization",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Hidden);\n  T item = new;\nendclass\n",
+                "module top; Box b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ),
+        (
+            "new_in_a_generic_class_among_several_specializations",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Public);\n  T item = new;\nendclass\n",
+                "module top; Box#(Public) a = new; Box#(Hidden) b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ),
+        (
+            "new_in_a_generic_class_with_several_legal_specializations",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Other; endclass\n",
+                "class Box #(type T=Hidden);\n  T item = new;\nendclass\n",
+                "module top; Box#(Public) a = new; Box#(Other) b = new; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "new_assigned_by_name_in_a_method_of_a_generic_class_accepted",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Hidden);\n  T item;\n  function void f(); item = new; endfunction\nendclass\n",
+                "module top; Box#(Public) b = new; initial b.f(); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "new_assigned_by_name_in_a_method_of_a_generic_class_refused",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Public);\n  T item;\n  function void f(); item = new; endfunction\nendclass\n",
+                "module top; Box#(Hidden) b = new; initial b.f(); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ),
+        // A member read through a value whose type the parameter gives is
+        // read in each specialization the design uses too.
+        (
+            "member_read_in_a_generic_class_whose_default_lacks_it",
+            concat!(
+                "class Hidden; int only_hidden; endclass\n",
+                "class Public; int only_public; endclass\n",
+                "class Box #(type T=Hidden);\n  T item;\n  function void g(); item.only_public = 1; endfunction\nendclass\n",
+                "module top; Box#(Public) b = new; initial b.g(); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "member_read_in_a_generic_class_whose_used_specialization_lacks_it",
+            concat!(
+                "class Hidden; int only_hidden; endclass\n",
+                "class Public; int only_public; endclass\n",
+                "class Box #(type T=Public);\n  T item;\n  function void g(); item.only_public = 1; endfunction\nendclass\n",
+                "module top; Box#(Hidden) b = new; initial b.g(); endmodule\n",
+            )
+            .to_owned(),
+            refused(
+                "Member 'only_public' not found in class 'Hidden'".to_owned(),
+                "`item` is a variable and has no member `only_public`".to_owned(),
+            ),
+        ),
+        (
+            "generic_class_no_specialization_of_which_is_used_is_not_read",
+            concat!(
+                "class Hidden; local function new(); int only_hidden; endfunction endclass\n",
+                "class Public; int only_public; endclass\n",
+                "class Box #(type T=Hidden);\n  T item = new;\n  function void g(); item.only_public = 1; endfunction\nendclass\n",
+                "module top; initial $display(\"x\"); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
         ),
     ];
     let work = Scratch::new("iapyx-names", "constructors");

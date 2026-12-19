@@ -15,7 +15,7 @@ use std::fmt;
 
 mod specialization;
 use specialization::MemberPrefix;
-pub(super) use specialization::ScopedMember;
+pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
@@ -6038,25 +6038,34 @@ impl Builder {
                 }
             }
         };
-        let Some(reference) = declared.and_then(|symbol| self.named_types.get(&symbol)) else {
+        let Some(reference) = declared
+            .and_then(|symbol| self.named_types.get(&symbol))
+            .cloned()
+        else {
             return;
         };
-        let Some((members, given)) = self.denoted(reference, &arguments) else {
-            return;
-        };
-        if self.scopes[members].kind != ScopeKind::Class {
+        // The class constructed depends on what a type parameter of the
+        // generic class is given (§8.25): the check waits for the
+        // specializations the design uses.
+        if !self
+            .type_parameters_read(&reference, &arguments, scope, 0)
+            .is_empty()
+        {
+            self.dependent_news.insert(
+                Use::at(file, &allocated),
+                DependentNew {
+                    range: new.text_range(),
+                    scope,
+                    file,
+                    allocated: allocated.clone(),
+                    declared: declared.expect("a declaration names the type"),
+                    text: Self::context_text(context),
+                },
+            );
             return;
         }
-        let Some(class) = self.scopes[members].element else {
-            return;
-        };
-        let Some(&constructor) = self.scopes[self.elements[class].scope].symbols.get("new") else {
-            return;
-        };
-        let Some(qualifier) = self
-            .member_qualifiers
-            .get(&constructor)
-            .and_then(|qualifiers| qualifiers.visibility)
+        let Some((class, constructor, qualifier, given)) =
+            declared.and_then(|symbol| self.hidden_constructor_of(symbol, &arguments))
         else {
             return;
         };
@@ -6083,27 +6092,102 @@ impl Builder {
             }
             return;
         }
-        let owner = &self.elements[class].name;
-        let allowed = if qualifier == "local" {
-            "in that class alone"
-        } else {
-            "in that class and in a class derived from it"
-        };
-        let written = self.where_written(scope);
-        let text: String = context
+        self.error(
+            file,
+            new.text_range(),
+            self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
+        );
+    }
+
+    /// The declaration or the assignment a `new` is written in, on one line.
+    fn context_text(context: &SyntaxNode) -> String {
+        context
             .text()
             .trim()
             .trim_end_matches(';')
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ");
-        self.error(
-            file,
-            new.text_range(),
-            format!(
-                "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
-            ),
-        );
+            .join(" ")
+    }
+
+    /// The class whose object a `new` in the context of the declared type
+    /// of `symbol` constructs, its constructor, the access qualifier of
+    /// that constructor and what the type parameters of the class denote
+    /// there, read against `arguments` (§8.7, §8.25). `None` when no class
+    /// is named, or its constructor is not declared `local` or `protected`.
+    fn hidden_constructor_of(
+        &self,
+        symbol: SymbolId,
+        arguments: &ClassBindings,
+    ) -> Option<(ElementId, SymbolId, &'static str, ClassBindings)> {
+        let reference = self.named_types.get(&symbol)?;
+        let (members, given) = self.denoted(reference, arguments)?;
+        if self.scopes[members].kind != ScopeKind::Class {
+            return None;
+        }
+        let class = self.scopes[members].element?;
+        let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
+        let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
+        Some((class, constructor, qualifier, given))
+    }
+
+    /// The diagnostic of a `new` written outside the classes that may call
+    /// the constructor of `class`, which is declared `qualifier` (§8.18).
+    fn hidden_constructor(
+        &self,
+        scope: ScopeId,
+        text: &str,
+        class: ElementId,
+        qualifier: &str,
+    ) -> String {
+        let owner = &self.elements[class].name;
+        let written = self.where_written(scope);
+        format!(
+            "`new` is `{qualifier}` in the class `{owner}`, so it is called {}, and this `new` is written in {written} ({text})",
+            Self::readers(qualifier)
+        )
+    }
+
+    /// Where a member declared `local`, or one declared `protected`, may be
+    /// read (§8.18).
+    fn readers(qualifier: &str) -> &'static str {
+        if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        }
+    }
+
+    /// Whether one of the classes `read_in` is `owner` or, for a member
+    /// declared `protected`, is derived from it (§8.18).
+    fn may_read(&self, read_in: &[ElementId], owner: ElementId, qualifier: &str) -> bool {
+        read_in.iter().any(|&class| {
+            class == owner || (qualifier == "protected" && self.derives_from(class, owner))
+        })
+    }
+
+    /// The diagnostic of the member `symbol`, which the class `owner`
+    /// declares `qualifier`, read by a name written in `scope` outside the
+    /// classes that may read it (§8.18).
+    fn hidden_member(
+        &self,
+        symbol: SymbolId,
+        owner: ElementId,
+        scope: ScopeId,
+        text: &str,
+    ) -> String {
+        let member = &self.symbols[symbol].name;
+        let owner_name = &self.elements[owner].name;
+        let qualifier = self
+            .member_qualifiers
+            .get(&symbol)
+            .and_then(|qualifiers| qualifiers.visibility)
+            .unwrap_or_default();
+        let written = self.where_written(scope);
+        format!(
+            "`{member}` is `{qualifier}` in the class `{owner_name}`, so it is read {}, and this name is written in {written} ({text})",
+            Self::readers(qualifier)
+        )
     }
 
     /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
@@ -8248,14 +8332,21 @@ impl Builder {
                             handle_arguments.clone(),
                         ))
                     };
-                    self.check_member_access(
-                        *member,
-                        read_in.scope,
-                        file,
-                        &segment.node,
-                        text,
-                        prefix,
-                    );
+                    // A held read is checked in each specialization the
+                    // design uses, not in the one written.
+                    if !self
+                        .dependent_members
+                        .contains_key(&Use::at(file, &segment.node))
+                    {
+                        self.check_member_access(
+                            *member,
+                            read_in.scope,
+                            file,
+                            &segment.node,
+                            text,
+                            prefix,
+                        );
+                    }
                 }
                 _ => handles.clear(),
             }
@@ -10676,21 +10767,8 @@ impl Builder {
             }
             return false;
         }
-        let member = &self.symbols[symbol].name;
-        let owner_name = &self.elements[owner].name;
-        let allowed = if qualifier == "local" {
-            "in that class alone"
-        } else {
-            "in that class and in a class derived from it"
-        };
-        let written = self.where_written(written_in);
-        self.error(
-            file,
-            node.text_range(),
-            format!(
-                "`{member}` is `{qualifier}` in the class `{owner_name}`, so it is read {allowed}, and this name is written in {written} ({text})"
-            ),
-        );
+        let message = self.hidden_member(symbol, owner, written_in, text);
+        self.error(file, node.text_range(), message);
         true
     }
 
@@ -11319,7 +11397,7 @@ impl Builder {
                 None
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
-                self.member_of_value(symbol, segment, file, text, is_call, bindings)
+                self.member_of_value(symbol, segment, file, text, is_call, bindings, written_in)
             }
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
@@ -11626,7 +11704,10 @@ impl Builder {
 
     /// A member of a value, through the type its declaration names, read
     /// in the specialization of its class that `bindings` denotes (IEEE
-    /// 1800 §8.25).
+    /// 1800 §8.25). What members the value has can depend on what a type
+    /// parameter of the generic class `written_in` is given: such a read
+    /// is held until the specializations the design uses are known.
+    #[allow(clippy::too_many_arguments)]
     fn member_of_value(
         &mut self,
         symbol: SymbolId,
@@ -11635,64 +11716,63 @@ impl Builder {
         text: &str,
         is_call: bool,
         bindings: &[(SymbolId, ClassArgument)],
+        written_in: ScopeId,
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
-        let kind = self.symbols[symbol]
-            .members
-            .map(|members| self.scopes[members].kind);
-        let members = self
+        let denoted = self
             .named_types
             .get(&symbol)
-            .and_then(|reference| self.denoted(reference, bindings))
+            .and_then(|reference| self.denoted(reference, bindings));
+        let members = denoted
             .map(|(members, _)| members)
             .or(self.symbols[symbol].members);
-        let coverage = match (kind, &self.symbols[symbol].kind) {
-            (Some(ScopeKind::Covergroup), _) | (_, SymbolKind::Covergroup) => {
-                Some(ScopeKind::Covergroup)
+        let coverage = self.coverage_level(symbol);
+        // What members the value has depends on what a type parameter of
+        // the generic class is given (§8.25): the read is held until the
+        // specializations the design uses are known.
+        let mut held = false;
+        if let Some(reference) = self
+            .named_types
+            .get(&symbol)
+            .filter(|_| self.wildcard_uses.is_none())
+        {
+            let parameters = self.type_parameters_read(reference, bindings, written_in, 0);
+            held = !parameters.is_empty();
+            if held {
+                self.dependent_members.insert(
+                    Use::at(file, &segment.node),
+                    DependentMember {
+                        range: segment.node.text_range(),
+                        scope: written_in,
+                        file,
+                        node: segment.node.clone(),
+                        handle: symbol,
+                        name: segment.text.clone(),
+                        owner: owner.clone(),
+                        what: what.to_owned(),
+                        call: is_call,
+                        text: text.to_owned(),
+                        parameters,
+                    },
+                );
             }
-            (Some(ScopeKind::Cross), _) | (_, SymbolKind::Cross) => Some(ScopeKind::Cross),
-            (Some(ScopeKind::Coverpoint), _) | (_, SymbolKind::Coverpoint) => {
-                Some(ScopeKind::Coverpoint)
-            }
-            _ => None,
-        };
-        let builtin = |name: &str| {
-            // `option` and `type_option` are built-in members of every
-            // covergroup, coverpoint and cross (§19.7), with the methods of
-            // Table 19-5.
-            (coverage.is_some() && matches!(name, "option" | "type_option"))
-                || (is_call
-                    && coverage.is_some_and(|level| {
-                        matches!(
-                            name,
-                            "get_coverage" | "get_inst_coverage" | "start" | "stop"
-                        ) || (level == ScopeKind::Covergroup
-                            && matches!(name, "sample" | "set_inst_name"))
-                    }))
-        };
-        let member = members.and_then(|members| {
-            match self.scopes[members].kind {
-                ScopeKind::Class => self.scopes[members]
-                    .element
-                    .and_then(|element| self.tables().class_member(element, &segment.text)),
-                // A covergroup value reaches its coverage items; its formal
-                // arguments are not reached through it (§19.3).
-                ScopeKind::Covergroup => self.scopes[members].coverage.get(&segment.text).copied(),
-                _ => self.scopes[members].symbols.get(&segment.text).copied(),
-            }
-        });
+        }
+        let member = members.and_then(|members| self.member_in(members, &segment.text));
         match member {
             Some(member) => Some(Cursor::Member(member)),
-            None if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
-                ("option" | "type_option", Some(level)) => {
-                    Some(Cursor::CoverageOption(segment.text == "type_option", level))
+            None if self.built_in_member(coverage, is_call, &segment.text) => {
+                match (segment.text.as_str(), coverage) {
+                    ("option" | "type_option", Some(level)) => {
+                        Some(Cursor::CoverageOption(segment.text == "type_option", level))
+                    }
+                    _ => Some(Cursor::Builtin),
                 }
-                _ => Some(Cursor::Builtin),
-            },
+            }
             None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
                 Some(Cursor::Builtin)
             }
+            None if held => None,
             None => {
                 self.error(
                     file,
@@ -11705,6 +11785,53 @@ impl Builder {
                 None
             }
         }
+    }
+
+    /// The member named `name` of what the scope `members` holds: a class
+    /// looks through its base classes (§8.25), a covergroup in its coverage
+    /// items, which its formal arguments are not reached through (§19.3),
+    /// and any other scope in its names.
+    fn member_in(&self, members: ScopeId, name: &str) -> Option<SymbolId> {
+        match self.scopes[members].kind {
+            ScopeKind::Class => self.scopes[members]
+                .element
+                .and_then(|element| self.tables().class_member(element, name)),
+            ScopeKind::Covergroup => self.scopes[members].coverage.get(name).copied(),
+            _ => self.scopes[members].symbols.get(name).copied(),
+        }
+    }
+
+    /// The coverage level of the members of the value `symbol`, when it is
+    /// a covergroup, a coverpoint or a cross (§19.7).
+    fn coverage_level(&self, symbol: SymbolId) -> Option<ScopeKind> {
+        let kind = self.symbols[symbol]
+            .members
+            .map(|members| self.scopes[members].kind);
+        match (kind, &self.symbols[symbol].kind) {
+            (Some(ScopeKind::Covergroup), _) | (_, SymbolKind::Covergroup) => {
+                Some(ScopeKind::Covergroup)
+            }
+            (Some(ScopeKind::Cross), _) | (_, SymbolKind::Cross) => Some(ScopeKind::Cross),
+            (Some(ScopeKind::Coverpoint), _) | (_, SymbolKind::Coverpoint) => {
+                Some(ScopeKind::Coverpoint)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is a member every value at a coverage `level` has:
+    /// the built-in structures of §19.7 and, for a call, the methods of
+    /// Table 19-5.
+    fn built_in_member(&self, coverage: Option<ScopeKind>, is_call: bool, name: &str) -> bool {
+        (coverage.is_some() && matches!(name, "option" | "type_option"))
+            || (is_call
+                && coverage.is_some_and(|level| {
+                    matches!(
+                        name,
+                        "get_coverage" | "get_inst_coverage" | "start" | "stop"
+                    ) || (level == ScopeKind::Covergroup
+                        && matches!(name, "sample" | "set_inst_name"))
+                }))
     }
 
     fn automatic_subprogram(&self, scope: ScopeId) -> bool {
