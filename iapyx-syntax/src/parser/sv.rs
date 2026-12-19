@@ -1870,7 +1870,12 @@ impl<'s> Parser<'s> {
         self.expect(LBRACE);
         loop {
             self.expr();
-            self.opt_with_clause();
+            if self.at(KW_with) && self.nth(1) == LBRACKET {
+                let range = self.start(WITH_CLAUSE);
+                self.bump();
+                self.select();
+                self.complete(range);
+            }
             if !self.eat(COMMA) {
                 break;
             }
@@ -1881,18 +1886,16 @@ impl<'s> Parser<'s> {
         self.leave();
     }
 
-    /// `with ( expression )` after an array method, `with [ expression ]`
-    /// in a streaming concatenation, or an inline randomization constraint
-    /// with an optional identifier list (§7.12.2, §11.4.14.2, §18.7).
-    pub(super) fn opt_with_clause(&mut self) {
-        if !self.at(KW_with) {
-            return;
+    /// Reads `with ( expression )` after an array method or an inline
+    /// randomization constraint with an optional identifier list (§7.12.2,
+    /// §18.7). A bracketed range belongs to the stream expression (§11.4.14.2).
+    pub(super) fn call_with_clause(&mut self) -> bool {
+        if !self.at(KW_with) || !matches!(self.nth(1), LPAREN | LBRACE) {
+            return false;
         }
         let mark = self.start(WITH_CLAUSE);
         self.bump();
-        if self.at(LBRACKET) {
-            self.select();
-        } else if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
+        if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
             self.bump();
             if !self.at(RPAREN) {
                 loop {
@@ -1910,6 +1913,7 @@ impl<'s> Parser<'s> {
             self.paren_expr();
         }
         self.complete(mark);
+        true
     }
 
     /// Whether `{` opens a streaming concatenation rather than a

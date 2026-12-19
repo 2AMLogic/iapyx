@@ -38,7 +38,11 @@
 //!
 //! The suite holds no chapter for checkers (§17), so the third test probes
 //! their forms by hand ([`CHECKER_PROBES`]): every probe parses here, and a
-//! probe a reference parses must.
+//! probe a reference parses must. It holds no test of a member, a method
+//! call or a select written after the argument list of a call either, so
+//! the fourth test probes those forms by hand ([`POST_CALL_PROBES`]): every
+//! probe parses here, Verilator reads each and Icarus Verilog refuses each
+//! at syntax, as `docs/syntax.md` records.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -1151,7 +1155,7 @@ const CHECKER_PROBES: &[(&str, &str)] = &[
     ),
 ];
 
-/// What a reference does with a checker probe.
+/// What a reference does with a probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Verdict {
     /// Parsed, and nothing reported.
@@ -1171,8 +1175,8 @@ impl Verdict {
     }
 }
 
-/// What Icarus Verilog does with a checker probe.
-fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+/// What Icarus Verilog does with a probe.
+fn probe_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     match sv_icarus(binary, scratch, file) {
         Outcome::Parses => Verdict::Clean,
         Outcome::SyntaxError => Verdict::SyntaxError,
@@ -1180,8 +1184,8 @@ fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     }
 }
 
-/// What Verilator does with a checker probe.
-fn checker_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+/// What Verilator does with a probe.
+fn probe_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     match sv_verilator_detailed(binary, scratch, file) {
         (Outcome::Parses, _) => Verdict::Clean,
         (Outcome::SyntaxError, _) => Verdict::SyntaxError,
@@ -1236,8 +1240,8 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
     for (index, (name, source)) in CHECKER_PROBES.iter().enumerate() {
         let file = scratch.path().join(format!("probe{index}.sv"));
         fs::write(&file, source).unwrap();
-        let icarus = checker_icarus(&iverilog, scratch.path(), &file);
-        let verilator = checker_verilator(&verilator, scratch.path(), &file);
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
         let _ = fs::remove_file(&file);
         eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
         if icarus.parsed() || verilator.parsed() {
@@ -1255,6 +1259,164 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
         "{} checker probes a reference parses did not parse:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+// ---- a member, a method call or a select after a call (§A.8.1) ---------------
+//
+// The suite holds no test of a member, a method call or a select written
+// after the argument list of a call either, so those forms are probed by
+// hand too. The references part on every one of them: Verilator reads the
+// form and Icarus Verilog reports a syntax error at it, so the grammar of
+// Annex A decides and Verilator is the reference for the forms, as
+// `docs/syntax.md` records. Each probe parses here, Verilator reads it and
+// Icarus Verilog refuses it at syntax; a reference that changes its verdict
+// moves the form out of that record.
+
+/// Probes of what follows the argument list of a call in IEEE 1800 (§A.8.1
+/// `primary`), each with what it exercises.
+const POST_CALL_PROBES: &[(&str, &str)] = &[
+    (
+        "a member of the result of a call",
+        "class C; int x; endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top; initial $display(make().x); endmodule\n",
+    ),
+    (
+        "a method called on the result of a call, a member of it selected, a \
+         method call selected, and the chain as a statement",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; function D f(input int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial begin\n\
+         $display(u.f(1).g(2));\n\
+         $display(u.f(3).z[1]);\n\
+         $display(u.f(5).g(6)[1]);\n\
+         u.f(7).g(8);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a select of the result of a call, in an expression and in the \
+         initializer of a net",
+        "module top;\n\
+         function int f(input int a); f = a; endfunction\n\
+         wire [3:0] w = f(32'hA5)[3:0];\n\
+         initial $display(f(32'hA5)[7:4]);\n\
+         endmodule\n",
+    ),
+    (
+        "a member named by a keyword",
+        "module top;\n\
+         typedef int q_t[$];\n\
+         function q_t bag(); bag = {1, 2}; endfunction\n\
+         initial $display(bag().unique);\n\
+         endmodule\n",
+    ),
+    (
+        "a `with` clause after a method called on the result of a call",
+        "module top;\n\
+         typedef int q_t[$];\n\
+         function q_t bag(); bag = {1, 2}; endfunction\n\
+         initial $display(bag().sum() with (item > 0));\n\
+         endmodule\n",
+    ),
+    (
+        "a select of the result of a system call",
+        "module top; int n; initial $display($clog2(n)[0]); endmodule\n",
+    ),
+    (
+        "a select of the result of a call through a package",
+        "package p; function int f(int x); return x; endfunction endpackage\n\
+         module top; initial $display(p::f(1)[3:0]); endmodule\n",
+    ),
+    (
+        "an enum method and an enum query called on the result of a call",
+        "typedef enum { A, B } e_t;\n\
+         module top;\n\
+         function e_t pick(); return B; endfunction\n\
+         initial begin\n\
+         $display(pick().next());\n\
+         $display(pick().num);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "an attribute instance before the argument list of a method called on \
+         the result of a call",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; function D f(input int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial $display(u.f(1).g (* keep *) (2));\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on the result of a call, as a sequence match item",
+        "class D; function void t(int x); endfunction endclass\n\
+         class C; function D f(); f = new; endfunction endclass\n\
+         module top;\n\
+         logic a, b, clk;\n\
+         C u;\n\
+         assert property (@(posedge clk) (a, u.f().t(2)) |-> b);\n\
+         endmodule\n",
+    ),
+    (
+        "a chain of calls",
+        "class C; int z[3]; function C f(int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial $display(u.f(1).f(2).z[1]);\n\
+         endmodule\n",
+    ),
+];
+
+#[test]
+fn every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in POST_CALL_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a member, a method call or a select after a call that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "post-call");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in POST_CALL_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a suffix after a call as `docs/syntax.md` \
+         records:\n{}",
+        moved.join("\n")
     );
 }
 
@@ -1401,7 +1563,7 @@ mod selected_binary {
 
         let source = dir.path().join("probe.sv");
         fs::write(&source, "checker c; endchecker").unwrap();
-        let lint = catch_unwind(|| super::checker_verilator(&missing, dir.path(), &source));
+        let lint = catch_unwind(|| super::probe_verilator(&missing, dir.path(), &source));
         assert_pin_diagnostic(
             lint,
             &format!("run {} on {}", missing.display(), source.display()),
