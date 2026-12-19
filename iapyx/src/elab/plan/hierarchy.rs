@@ -294,7 +294,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                     name: param.declared.name.clone(),
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
-                    packed_range: param.ty.range(),
                     ty: param.ty.clone(),
                     local: param.declared.local,
                     origin: param.origin,
@@ -389,7 +388,6 @@ impl Context<'_> {
                 return Some(Constant {
                     dimensions: ty.dimensions(&value),
                     value,
-                    range: ty.range(),
                     two_state: ty.two_state(),
                 });
             }
@@ -410,7 +408,6 @@ impl Context<'_> {
                     return Some(Constant {
                         dimensions: ty.dimensions(&value),
                         value,
-                        range: ty.range(),
                         two_state: ty.two_state(),
                     });
                 } else {
@@ -461,6 +458,13 @@ impl Constants for Context<'_> {
         name: &str,
     ) -> Called {
         const_fn::call(self, node, call, name, false)
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, of: eval::Base<'_>) -> Option<(Value, bool)> {
+        let (read, diagnostics, ran) = const_fn::selection(self, node, of).read();
+        self.builder.diagnostics.extend(diagnostics);
+        self.builder.ran.extend(ran);
+        Some(read)
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {

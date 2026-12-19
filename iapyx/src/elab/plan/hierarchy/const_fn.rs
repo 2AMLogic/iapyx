@@ -18,6 +18,7 @@ use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
+use super::super::eval::Base;
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
@@ -29,7 +30,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, Evaluator, Value as Typed};
+use crate::typing::{Diagnostics, Evaluator, Value as Typed, SELF};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -1077,35 +1078,7 @@ fn run(
             evaluator.constant_call_type(call, &function)
         }
     });
-    let mut reported: Vec<_> = diagnostics
-        .errors()
-        .iter()
-        .map(|diagnostic| {
-            Diagnostic::error(
-                Code::Parameter,
-                loc(file, diagnostic.range),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect();
-    reported.extend(evaluation.take_literal_diagnostics());
-    reported.extend(
-        diagnostics
-            .unsupported_constructs()
-            .iter()
-            .map(|diagnostic| {
-                let what = diagnostic
-                    .message
-                    .strip_suffix(" is not supported yet")
-                    .unwrap_or(&diagnostic.message);
-                Diagnostic::error(
-                    Code::Unsupported,
-                    loc(file, diagnostic.range),
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing)
-            }),
-    );
+    let mut reported = reported(file, &diagnostics, &evaluation);
     // Preparation needs the return shape for an untaken arm. Its default
     // supplies that shape without executing the body or its arguments.
     let value = if want_value || diagnostics.has_errors() {
@@ -1146,6 +1119,178 @@ fn run(
         dimensions,
         two_state: two_state.filter(|_| !matches!(value, Value::Error)),
         value,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// The diagnostics of the typing evaluator as the plan reports them: an
+/// error of a parameter, an unread construct of the typing section, and the
+/// escapes a literal writes that neither standard defines, once an occurrence.
+fn reported(file: usize, diagnostics: &Diagnostics, evaluation: &Evaluation) -> Vec<Diagnostic> {
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    reported
+}
+
+/// A select of a constant, as the typing layer's evaluator reads it over
+/// the elaboration scope (IEEE 1364-2005 §5.2; IEEE 1800-2017 §11.5.1).
+pub(in crate::elab) struct Selection {
+    /// The value, or [`Value::Error`] once a diagnostic is reported.
+    pub value: Value,
+    /// Whether the type of the value read is two-state (IEEE 1800-2017
+    /// §6.11.2); false once a diagnostic is reported.
+    pub two_state: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+impl Selection {
+    /// What the evaluator read: the value with the state of its type, the
+    /// diagnostics it reported and the functions it checked.
+    pub fn read(self) -> ((Value, bool), Vec<Diagnostic>, HashSet<Loc>) {
+        ((self.value, self.two_state), self.diagnostics, self.ran)
+    }
+}
+
+/// Where a constant expression of a finished plan stands.
+pub(in crate::elab) struct Site<'a> {
+    /// The position of the expression, where source order is enforced.
+    pub reference: Option<Loc>,
+    /// Whether the expression reads the value of a specparam, as the
+    /// expression of another specparam of its scope does (IEEE 1364-2005
+    /// §3.12) and a `$display` probe does.
+    pub in_specparam: bool,
+    /// A declaration of a procedural scope that the hierarchy does not hold.
+    pub declaration: &'a dyn Fn(&str) -> Option<Declaration>,
+}
+
+/// [`read_selection`] in the scopes being built. The diagnostics and the
+/// functions it checked are the caller's to record.
+pub(super) fn selection(cx: &mut Context<'_>, select: &SyntaxNode, base: Base<'_>) -> Selection {
+    let builder = RefCell::new(&mut *cx.builder);
+    let selection = read_selection(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+        },
+        cx.scope,
+        select,
+        base,
+    );
+    builder.into_inner();
+    selection
+}
+
+/// [`read_selection`] in a finished plan.
+pub(in crate::elab) fn selection_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    select: &SyntaxNode,
+    base: Base<'_>,
+    site: Site<'_>,
+) -> Selection {
+    read_selection(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration: site.declaration,
+            reference: site.reference,
+            in_specparam: site.in_specparam,
+        },
+        scope,
+        select,
+        base,
+    )
+}
+
+/// Reads `select` of `base` by the typing layer's evaluator. A path is read
+/// whole: the [`Resolver`] resolves its name and the evaluator applies each
+/// select of it. A vector the elaborator read, a concatenation or a
+/// replication, is selected as the unsigned vector it is (IEEE 1800-2017
+/// §11.4.12).
+fn read_selection(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    select: &SyntaxNode,
+    base: Base<'_>,
+) -> Selection {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated =
+        scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| match base {
+            Base::Path(node) => evaluator.value_of_node(node, SELF, true),
+            Base::Vector { bits, two_state } => evaluator.select(
+                &DataType::Vector(VectorType {
+                    element: if two_state {
+                        ElementType::Bit
+                    } else {
+                        ElementType::Logic
+                    },
+                    ..VectorType::of_width(bits.width(), Sign::Unsigned)
+                }),
+                Some(Typed::Int(bits.clone(), Sign::Unsigned)),
+                select,
+                true,
+            ),
+        });
+    let mut reported = reported(file, &diagnostics, &evaluation);
+    let value = if evaluated.ty == DataType::Error {
+        Value::Error
+    } else {
+        match evaluated.value.map(|value| value_of(&evaluated.ty, value)) {
+            Some(Ok(value)) => value,
+            Some(Err(what)) => {
+                reported.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        loc(file, select.text_range()),
+                        format!("not supported yet in a constant expression: {what}"),
+                    )
+                    .in_section(Section::Typing),
+                );
+                Value::Error
+            }
+            // A value the evaluator gave none of is a type, which it reported.
+            None => Value::Error,
+        }
+    };
+    let two_state =
+        !matches!(value, Value::Error) && evaluated.ty.is_integral() && evaluated.ty.is_two_state();
+    Selection {
+        value,
+        two_state,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }

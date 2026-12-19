@@ -1050,6 +1050,11 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
+        // A bit select leaves one bit, which no select reads again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1): a second
+        // select follows an element of an unpacked array, and a part select
+        // leaves a vector.
+        let mut bit = false;
         for step in value_selections(node, rest) {
             let child = match step {
                 Ok(child) => child,
@@ -1058,10 +1063,21 @@ impl Evaluator<'_> {
             if before == Some(&child) {
                 break;
             }
+            if bit && child.kind() == SyntaxKind::SELECT {
+                return self.error(
+                    child.text_range(),
+                    "a bit select reads one bit, which no select reads again",
+                );
+            }
+            let packed = ty.is_integral();
             let selected = self.select(&ty, value, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
+            bit = packed
+                && child.kind() == SyntaxKind::SELECT
+                && selected.ty.bit_width() == Some(1)
+                && selected.ty.packed_dims().is_empty();
             ty = selected.ty;
             value = selected.value;
         }

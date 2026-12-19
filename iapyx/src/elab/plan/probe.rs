@@ -21,10 +21,10 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Constant, Constants, Dimensions};
+use super::eval::{self, Base, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{render_path, Parameter, Plan, ScopeId, Site};
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -219,6 +219,17 @@ impl Probe<'_> {
     /// elaborated design that lowered the block once per instance (IEEE
     /// 1364-2005 §9.8.1). A design with an error reads none here.
     fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        self.lowered_parameter(block, name)
+            .map(|(constant, _)| constant)
+    }
+
+    /// [`Self::lowered_constant`], with the type the elaborated design
+    /// holds for the parameter, as the typing evaluator reads it.
+    fn lowered_parameter(
+        &self,
+        block: TextRange,
+        name: &str,
+    ) -> Option<(Constant, crate::typing::DataType)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -227,7 +238,26 @@ impl Probe<'_> {
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
         let design = &elaborated.design;
-        crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
+        let id = design.lookup(scope, name)?;
+        let ty = super::data_type(design.r#type(design.object(id).ty));
+        Some((crate::elab::decl::constant_of(design, id)?, ty))
+    }
+
+    /// A name the blocks around the call declare, as the typing evaluator
+    /// reads it: a block label hides the names of the scope, and a
+    /// parameter of a block is the one the instance gave it.
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        match self.local(name)? {
+            Local::Block => Some(Declaration::Other),
+            Local::Object { block, decl, .. } if decl.kind() == PARAM_DECL => {
+                let (constant, ty) = self.lowered_parameter(block, name)?;
+                Some(Declaration::LoweredConstant {
+                    ty,
+                    value: constant.value,
+                })
+            }
+            Local::Object { .. } => Some(Declaration::Other),
+        }
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -453,7 +483,6 @@ struct Reader<'a> {
 fn parameter(parameter: &Parameter) -> Constant {
     Constant {
         value: parameter.value.clone(),
-        range: parameter.packed_range,
         two_state: parameter.ty.two_state(),
         dimensions: parameter.ty.dimensions(&parameter.value),
     }
@@ -485,6 +514,24 @@ impl Constants for Reader<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, of: Base<'_>) -> Option<(Value, bool)> {
+        // The reader reports nothing, as it reports no name.
+        let read = super::selection_resolved(
+            self.design,
+            self.scope,
+            node,
+            of,
+            Site {
+                reference: None,
+                in_specparam: false,
+                declaration: &|_| None,
+            },
+        )
+        .read()
+        .0;
+        Some(read)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -531,7 +578,6 @@ impl Probe<'_> {
                         self.errors.push(error);
                         return Some(Constant {
                             value: Value::Error,
-                            range: None,
                             two_state: false,
                             dimensions: Dimensions::default(),
                         });
@@ -539,7 +585,6 @@ impl Probe<'_> {
                 }
                 Some(Constant {
                     value: specparam.value.clone(),
-                    range: specparam.ty.range(),
                     two_state: specparam.ty.two_state(),
                     dimensions: specparam.ty.dimensions(&specparam.value),
                 })
@@ -581,6 +626,29 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, of: Base<'_>) -> Option<(Value, bool)> {
+        let this: &Self = self;
+        let found = super::selection_resolved(
+            self.design,
+            self.scope,
+            node,
+            of,
+            Site {
+                reference: Some(self.reference),
+                // A probe reads the value of a specparam (IEEE 1364-2005 §17.1.1.2).
+                in_specparam: true,
+                declaration: &|name| this.site_declaration(name),
+            },
+        );
+        let (read, diagnostics, _) = found.read();
+        self.errors.extend(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        Some(read)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

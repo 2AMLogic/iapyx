@@ -2240,8 +2240,19 @@ impl Frame {
         let mut path = Target::default();
         let mut reached = self.binding(name).and_then(Binding::value);
         let mut in_new_element = false;
+        // A bit select leaves one bit, which no select writes again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
+        let mut bit = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
+            if bit && !member {
+                return report(
+                    evaluator,
+                    step.text_range(),
+                    "a bit select reads one bit, which no select writes again",
+                );
+            }
+            bit = false;
             if !member
                 && ty.array().is_some_and(|array| {
                     matches!(
@@ -2259,6 +2270,7 @@ impl Frame {
                 );
                 return Err(());
             }
+            let packed = ty.is_integral() && !member;
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
@@ -2270,6 +2282,9 @@ impl Frame {
                 .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
+                    bit = packed
+                        && selected_type.bit_width() == Some(1)
+                        && selected_type.packed_dims().is_empty();
                     path.bits.push(selection);
                     ty = selected_type;
                 }

@@ -1009,9 +1009,8 @@ struct RangeConstants<'a, 'plan> {
 }
 
 /// The parameter an object is, as a constant expression reads it: its
-/// value, its declared packed bounds, whether its type is two-state, and
-/// the dimensions the array queries read of its type. `None` for an
-/// object that is not a parameter.
+/// value, whether its type is two-state, and the dimensions the array
+/// queries read of its type. `None` for an object that is not a parameter.
 pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
@@ -1020,10 +1019,6 @@ pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Optio
     let ty = design.r#type(object.ty);
     let value = constant_value(design, ty, value.as_ref());
     Some(eval::Constant {
-        range: ty
-            .packed
-            .first()
-            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
         two_state: !ty.element.is_four_state(),
         dimensions: declared_dimensions(ty, &value),
         value,
@@ -1251,6 +1246,26 @@ impl eval::Constants for RangeConstants<'_, '_> {
         name: &str,
     ) -> eval::Called {
         self.read_function(call, name, false)
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, of: eval::Base<'_>) -> Option<(Value, bool)> {
+        let result = super::plan::selection_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            of,
+            super::plan::Site {
+                reference: self.reference_position(),
+                in_specparam: false,
+                declaration: &|name| self.site_declaration(name),
+            },
+        );
+        let (read, diagnostics, ran) = result.read();
+        self.elaborator.constant_functions.extend(ran);
+        for diagnostic in &diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        Some(read)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

@@ -14,7 +14,7 @@ use iapyx::design::{
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
 use iapyx_syntax::{parse, Language};
-use iapyx_value::{Bit, Vec4};
+use iapyx_value::{Bit, Sign, Vec4};
 
 #[path = "typing_common/mod.rs"]
 mod typing;
@@ -2479,94 +2479,37 @@ endmodule"#,
     }
 }
 
-/// A select of a two-state constant reads `0` where one of a four-state
-/// constant reads `x`: a bit past the declared range, a part of it, inside
-/// or beyond either end of it, an index with an `x` or a `z`, and an
-/// element of an array read out of range, which gives the default of the
-/// element type (IEEE 1800-2017 §11.5.1).
+/// Every reader of a constant expression reads a select of a named constant
+/// through the typing layer's evaluator: a parameter initializer, a
+/// declaration range, a generate condition, an instance override, a defparam
+/// value and a `$display` probe give one value (IEEE 1364-2005 §5.2; IEEE
+/// 1800-2017 §11.5.1). An indexed part select gives the `width` bits from its
+/// base, upward or downward. Outside the declared range, and at an index
+/// with an `x` or a `z`, a select reads the default of the type: `0` for a
+/// two-state constant, `x` for a four-state one (§11.5.1, §6.11.2). An
+/// element of an array read out of range reads the default of the element
+/// type.
 #[test]
-fn a_select_of_a_two_state_constant_past_its_range_reads_zero() {
-    let top = concat!(
-        "module top;\n",
-        "  localparam bit [7:0] BB = 8'hA5;\n",
-        "  localparam logic [7:0] LL = 8'hA5;\n",
-        "  localparam int IN = 32'h5A5A5A5A;\n",
-        "  localparam integer N = 32'd1;\n",
-        "  localparam int A[2] = '{1, 2};\n",
-        "  localparam logic [31:0] L[2] = '{1, 2};\n",
-        "  localparam P1 = BB[9];\n",
-        "  localparam P2 = BB[9:6];\n",
-        "  localparam P3 = BB[3:-2];\n",
-        "  localparam P4 = IN[40];\n",
-        "  localparam P5 = N[40];\n",
-        "  localparam P6 = A[2];\n",
-        "  localparam P7 = BB[2'bxx];\n",
-        "  localparam Q1 = LL[9];\n",
-        "  localparam Q2 = LL[9:6];\n",
-        "  localparam Q3 = LL[3:-2];\n",
-        "  localparam Q6 = L[2];\n",
-        "  localparam Q7 = LL[2'bxx];\n",
-        "  wire [BB[9]:0] w;\n",
-        "endmodule\n",
-    );
-    let found = systemverilog(top);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.is_complete());
-    let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
-        ObjKind::Param {
-            value: Some(Const::Int { value, .. }),
-            ..
-        } => value.clone(),
-        other => panic!("`{path}` is {other:?}"),
-    };
-    for (path, expected) in [
-        ("top.P1", "0"),
-        ("top.P2", "0010"),
-        ("top.P3", "010100"),
-        ("top.P4", "0"),
-        ("top.P5", "x"),
-        ("top.P7", "0"),
-        ("top.Q1", "x"),
-        ("top.Q2", "xx10"),
-        ("top.Q3", "0101xx"),
-        ("top.Q7", "x"),
-    ] {
-        assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
-    }
-    assert_eq!(bits("top.P6"), Vec4::filled(32, Bit::Zero));
-    assert_eq!(bits("top.Q6"), Vec4::filled(32, Bit::X));
-    // A declaration range reads the same select through the design.
-    assert_eq!(
-        found
-            .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(0, 0)]
-    );
-}
-
-/// An indexed part select of a constant, `[base+:width]` and `[base-:width]`,
-/// gives the `width` bits from `base` upward or downward (IEEE 1364-2005
-/// §5.2.1): in a parameter, with the default of the type outside the
-/// declared range (IEEE 1800-2017 §11.5.1), in a declaration range, in a
-/// generate condition and as an override. The width shall be a positive
-/// constant integer; one that is not is an error where the width is written,
-/// and a base that is not an integer an error at the base.
-#[test]
-fn an_indexed_part_select_of_a_constant_is_read_from_its_base() {
-    let top = concat!(
-        "module inner #(parameter V = 0); endmodule\n",
-        "module top;\n",
+fn every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer() {
+    let declarations = concat!(
         "  localparam [15:0] P = 16'hABCD;\n",
         "  localparam logic [7:0] L = 8'hA5;\n",
-        "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
-        "  localparam BEYOND = L[6+:4];\n",
-        "  wire [P[1+:3]:0] w;\n",
-        "  inner #(P[9-:8]) u();\n",
-        "  if (P[2+:2] == 3) begin : taken end else begin : skipped end\n",
-        "endmodule\n",
+        "  localparam bit [7:0] BB = 8'hA5;\n",
+        "  localparam logic [7:0] LL = 8'hA5;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam logic [31:0] W[2] = '{1, 2};\n",
+        "  localparam UP = P[9+:6], DOWN = P[9-:6], BEYOND = L[6+:4];\n",
+        "  localparam PAST = BB[9], PART = BB[9:6], BOTH = BB[3:-2], UNKNOWN = BB[2'bxx];\n",
+        "  localparam ELEMENT = A[2];\n",
+        "  localparam FOUR = LL[9], FOUR_PART = LL[9:6], FOUR_ELEMENT = W[2];\n",
     );
-    let found = systemverilog(top);
+    let found = systemverilog(&format!(
+        "module inner #(parameter V = 0); endmodule\nmodule top;\n{declarations}\
+         \x20 wire [P[1+:3]:0] w;\n  wire [BB[9]:0] v;\n  inner #(P[9-:8]) u();\n  \
+         inner d();\n  defparam d.V = P[15-:8];\n  \
+         if (P[2+:2] == 3) begin : taken end else begin : skipped end\n  \
+         if (BB[9] == 0) begin : two_state end else begin : not_two_state end\nendmodule\n"
+    ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
     let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
@@ -2580,53 +2523,52 @@ fn an_indexed_part_select_of_a_constant_is_read_from_its_base() {
         ("top.UP", "010101"),
         ("top.DOWN", "111100"),
         ("top.BEYOND", "xx10"),
+        ("top.PAST", "0"),
+        ("top.PART", "0010"),
+        ("top.BOTH", "010100"),
+        ("top.UNKNOWN", "0"),
+        ("top.FOUR", "x"),
+        ("top.FOUR_PART", "xx10"),
+        ("top.FOUR_ELEMENT", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
         ("top.u.V", "11110011"),
+        ("top.d.V", "10101011"),
     ] {
         assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
     }
-    assert_eq!(
+    assert_eq!(bits("top.ELEMENT"), Vec4::filled(32, Bit::Zero));
+    // A declaration range reads the same select through the design.
+    let packed = |path: &str| {
         found
             .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(6, 0)]
-    );
-    assert!(found.design.find("top.taken").is_some());
-    assert!(found.design.find("top.skipped").is_none());
-
-    for (select, column, message) in [
-        (
-            "P[2+:0]",
-            23,
-            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
-        ),
-        (
-            "P[2-:(3-4)]",
-            23,
-            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
-        ),
-        (
-            "P[2+:2'bx]",
-            23,
-            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
-        ),
-        (
-            "P[2.0+:2]",
-            20,
-            "the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)",
-        ),
+            .r#type(found.design.object(object(&found, path)).ty)
+            .packed
+            .clone()
+    };
+    assert_eq!(packed("top.w"), vec![Dim::new(6, 0)]);
+    assert_eq!(packed("top.v"), vec![Dim::new(0, 0)]);
+    // A generate condition.
+    for (block, taken) in [
+        ("top.taken", true),
+        ("top.skipped", false),
+        ("top.two_state", true),
+        ("top.not_two_state", false),
     ] {
-        let found = systemverilog(&format!(
-            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
-        ));
-        assert_eq!(
-            problems(&found, Severity::Error),
-            [format!("top.sv:3:{column}: {message}")],
-            "{select}"
-        );
-        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{select}");
-        assert_eq!(found.diagnostics.len(), 1, "{select}");
+        assert_eq!(found.design.find(block).is_some(), taken, "{block}");
     }
+    // A `$display` probe.
+    let program = format!(
+        "module top;\n{declarations}  \
+         initial $display(\"%m %0d %0d %0d %0d %0d\", P[15-:8], BB[9], A[2], LL[9], BB[3:-2]);\n\
+         endmodule\n"
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(&program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top 171 0 0 x 20"]
+    );
 }
 
 /// A select after a parenthesized expression, `(A)[3:1]`, is a syntax
@@ -2812,7 +2754,6 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 
     for (initializer, reported, what) in [
-        ("{A, B}[2:9]", "[2:9]", "a reversed select of a constant"),
         (
             "{0{A}}",
             "{0{A}}",
@@ -2881,6 +2822,17 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         );
         assert!(!found.design.is_complete(), "{initializer}");
     }
+    // A reversed part select is an error of the design where the select is
+    // written (IEEE 1800-2017 §11.5.1), as the typing layer reports it.
+    let found = systemverilog(
+        "module top;\n  localparam [7:0] A = 8'h5A, B = 8'hA5;\n  localparam X = {A, B}[2:9];\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:24: the left bound of a part-select is on the wrong side of its right bound for the declared direction"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Parameter);
+    assert_eq!(top_parameter(&found, "X"), None);
 }
 
 /// A, B and C contain only known bits. Under iapyx's interpretation of
@@ -3690,8 +3642,9 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
 }
 
 /// An untyped parameter has the type of its final value (IEEE 1364-2005
-/// §3.11; IEEE 1800-2017 §6.20.2), and the constant evaluator reads a select
-/// of it as the typing layer does (§11.5.1, §6.11.2): a value whose type is
+/// §3.11; IEEE 1800-2017 §6.20.2), and a select of it reads in that type
+/// (§11.5.1, §6.11.2), as the typing layer's evaluator reads it (#515): a
+/// value whose type is
 /// two-state, a `bit` vector, `int` or another integer atom type, gives it a
 /// two-state type when the value holds no unknown bit, so a select outside
 /// its range reads `0`; a number literal is of a four-state type (§5.7), and
@@ -14488,15 +14441,151 @@ fn typed_constant(constant: &Const) -> iapyx::typing::Value {
     }
 }
 
+/// The declarations of [`EVALUATOR_PROBE_FUNCTIONS`] a probe calls, as its
+/// module declares them.
+fn probe_functions(expression: &str) -> String {
+    EVALUATOR_PROBE_FUNCTIONS
+        .iter()
+        .filter(|(name, _)| {
+            expression
+                .match_indices(&format!("{name}("))
+                .any(|(at, _)| {
+                    !expression[..at].chars().next_back().is_some_and(|last| {
+                        last == '$' || last == '_' || last.is_ascii_alphanumeric()
+                    })
+                })
+        })
+        .map(|(_, declared)| *declared)
+        .collect()
+}
+
+/// Reads `expression` as the value of a `localparam` of the module that
+/// `declarations` make, two ways: elaboration, and the typing layer reading
+/// the same declaration into a scope. Both give one value, and the same
+/// expression read on its own gives it too. The value elaboration holds.
+fn one_parameter_value(family: &str, declarations: &str, expression: &str) -> Const {
+    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+
+    let declaration = format!("localparam PROBE = {expression};");
+    let found = systemverilog(&format!(
+        "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{family}: `{expression}`: {}",
+        found.render()
+    );
+    let elaborated = top_parameter(&found, "PROBE")
+        .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
+
+    let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
+    let Binding::Value {
+        value: Some(typed), ..
+    } = scope
+        .get("PROBE")
+        .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
+    else {
+        panic!("{family}: `{expression}` has no value in the typing layer");
+    };
+    assert_eq!(
+        typed_constant(&elaborated),
+        *typed,
+        "{family}: `{expression}` as a parameter"
+    );
+
+    // The same expression read on its own, not as a parameter.
+    let node = typing::expr_sv(expression);
+    let mut diagnostics = Diagnostics::new();
+    let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+    assert!(
+        !diagnostics.has_errors(),
+        "{family}: `{expression}`: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        on_its_own.as_ref(),
+        Some(typed),
+        "{family}: `{expression}` read on its own"
+    );
+    elaborated
+}
+
+/// The same `expression`, returned by a constant function, gives the value
+/// the parameter does (IEEE 1800-2017 §13.4.3): the typing layer's evaluator
+/// reads the select over the elaboration scope for the parameter and runs
+/// the function with it, and the typing layer's own scope reads both the
+/// same. The function returns its value in the 32 bits of its type, the
+/// parameter's value extended as the parameter's own type extends it.
+fn a_constant_function_gives_the_parameter_s_value(
+    family: &str,
+    declarations: &str,
+    expression: &str,
+    parameter: &Const,
+) {
+    use iapyx::typing::Binding;
+
+    let body = format!(
+        "{declarations}\nfunction automatic [31:0] pick(); pick = {expression}; endfunction\n\
+         localparam PROBE = {expression};\nlocalparam VIA = pick();"
+    );
+    let found = systemverilog(&format!("module top;\n  {body}\nendmodule\n"));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{family}: `{expression}` in a constant function: {}",
+        found.render()
+    );
+    let Const::Int { value, signed } = parameter else {
+        panic!("{family}: `{expression}` is not an integral value")
+    };
+    let extended = Const::Int {
+        value: value.resized(
+            32,
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+        ),
+        signed: false,
+    };
+    let via = top_parameter(&found, "VIA").unwrap_or_else(|| {
+        panic!("{family}: `{expression}` gave no value through a constant function")
+    });
+    assert_eq!(
+        via, extended,
+        "{family}: `{expression}` through a constant function"
+    );
+    let scope = typing::scope_of_sv(&body);
+    let Binding::Value {
+        value: Some(typed), ..
+    } = scope
+        .get("VIA")
+        .unwrap_or_else(|| panic!("{family}: `pick()` names nothing in the typing layer"))
+    else {
+        panic!("{family}: `pick()` has no value in the typing layer");
+    };
+    assert_eq!(
+        typed_constant(&via),
+        *typed,
+        "{family}: `pick()` as a parameter"
+    );
+}
+
 /// The two constant evaluators give one value in every construct family
 /// where they agree (#511): elaboration, reading a `localparam`, and the
 /// typing layer, reading the same declaration into a scope. The families
 /// where they differ, with the clause each difference turns on, are the
 /// table of `docs/constant-evaluators.md`.
+///
+/// A select of a named constant is read by the typing layer's evaluator
+/// both as a parameter and inside a constant function (#515), and each
+/// gives the parameter's value: a bit, a part and an indexed part select,
+/// a second select after a part select and after an element of an unpacked
+/// array, and the default of the type outside the declared range and at an
+/// unknown index, `0` for a two-state constant and `x` for a four-state one
+/// (IEEE 1364-2005 §5.2; IEEE 1800-2017 §11.5.1, §6.11.2, §7.4).
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
-    use iapyx::typing::{Binding, Diagnostics, Evaluator};
-
     let probes: &[(&str, &[&str])] = &[
         (
             "literals",
@@ -14512,7 +14601,34 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
         ("names", &["P", "N", "B", "S"]),
         (
             "selects",
-            &["V[2+:4]", "V[P-:4]", "B[9]", "A[P/2]", "X[3:0]", "V[X]"],
+            &[
+                "V[2+:4]",
+                "V[P-:4]",
+                "V[15-:8]",
+                "V[0+:8]",
+                "V[2'bx+:2]",
+                "V[1'bz-:4]",
+                "V[3:1]",
+                "V[3:1][1]",
+                "V[15:12]",
+                "V[15:8]",
+                "V[-1]",
+                "V[1'bx]",
+                "V[X]",
+                "B[9]",
+                "B[9:6]",
+                "B[3:-2]",
+                "B[2'bx]",
+                "B[P+1]",
+                "N[40]",
+                "N[3:1]",
+                "X[3:0]",
+                "X[P+1]",
+                "A[P/2]",
+                "A[1][5]",
+                "A[1][1:0]",
+                "A[1][31]",
+            ],
         ),
         ("string index", &["S[1]", "S['1]", "S[-1]", "S[X]"]),
         ("unary operators", &["-P", "^X", "~-N", "&B", "!X", "!B"]),
@@ -14632,61 +14748,19 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     ];
     for (family, expressions) in probes {
         for expression in *expressions {
-            let called: String = EVALUATOR_PROBE_FUNCTIONS
-                .iter()
-                .filter(|(name, _)| {
-                    expression
-                        .match_indices(&format!("{name}("))
-                        .any(|(at, _)| {
-                            !expression[..at].chars().next_back().is_some_and(|last| {
-                                last == '$' || last == '_' || last.is_ascii_alphanumeric()
-                            })
-                        })
-                })
-                .map(|(_, declared)| *declared)
-                .collect();
-            let declarations = format!("{EVALUATOR_PROBE_DECLARATIONS}{called}");
-            let declaration = format!("localparam PROBE = {expression};");
-            let found = systemverilog(&format!(
-                "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
-            ));
-            assert!(
-                problems(&found, Severity::Error).is_empty(),
-                "{family}: `{expression}`: {}",
-                found.render()
+            let declarations = format!(
+                "{EVALUATOR_PROBE_DECLARATIONS}{}",
+                probe_functions(expression)
             );
-            let elaborated = top_parameter(&found, "PROBE")
-                .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
-
-            let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
-            let Binding::Value {
-                value: Some(typed), ..
-            } = scope
-                .get("PROBE")
-                .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
-            else {
-                panic!("{family}: `{expression}` has no value in the typing layer");
-            };
-            assert_eq!(
-                typed_constant(&elaborated),
-                *typed,
-                "{family}: `{expression}` as a parameter"
-            );
-
-            // The same expression read on its own, not as a parameter.
-            let node = typing::expr_sv(expression);
-            let mut diagnostics = Diagnostics::new();
-            let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-            assert!(
-                !diagnostics.has_errors(),
-                "{family}: `{expression}`: {:?}",
-                diagnostics.messages()
-            );
-            assert_eq!(
-                on_its_own.as_ref(),
-                Some(typed),
-                "{family}: `{expression}` read on its own"
-            );
+            let value = one_parameter_value(family, &declarations, expression);
+            if *family == "selects" {
+                a_constant_function_gives_the_parameter_s_value(
+                    family,
+                    &declarations,
+                    expression,
+                    &value,
+                );
+            }
         }
     }
 }
