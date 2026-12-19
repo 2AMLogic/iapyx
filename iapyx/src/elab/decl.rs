@@ -1120,6 +1120,12 @@ impl RangeConstants<'_, '_> {
             self.reference_position(),
             &|name| self.site_declaration(name),
         );
+        self.recorded(result)
+    }
+
+    /// What the typing layer's evaluator read in the finished plan, with its
+    /// diagnostics reported and the functions it checked recorded.
+    fn recorded(&mut self, result: super::plan::CallResult) -> eval::Called {
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
@@ -1251,6 +1257,20 @@ impl eval::Constants for RangeConstants<'_, '_> {
         name: &str,
     ) -> eval::Called {
         self.read_function(call, name, false)
+    }
+
+    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::plan::expression_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            want_value,
+            self.reference_position(),
+            // The evaluator reads the already lowered types and values of
+            // the names a block around the expression declares.
+            &|name| self.site_declaration(name),
+        );
+        self.recorded(result)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

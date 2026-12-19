@@ -21,8 +21,8 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Constant, Constants, Dimensions};
-use super::hierarchy::const_fn::Declaration;
+use super::eval::{self, Called, Constant, Constants, Dimensions};
+use super::hierarchy::const_fn::{expression_resolved, CallResult, Declaration};
 use super::value::Value;
 use super::{render_path, Parameter, Plan, ScopeId};
 
@@ -215,10 +215,14 @@ impl Probe<'_> {
         })
     }
 
-    /// The value of a parameter a block around the call declares, from the
-    /// elaborated design that lowered the block once per instance (IEEE
-    /// 1364-2005 §9.8.1). A design with an error reads none here.
-    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+    /// The object `name` in the scope of the block `block` around the call,
+    /// from the elaborated design that lowered the block once per instance
+    /// (IEEE 1364-2005 §9.8.1). A design with an error reads none here.
+    fn lowered_object(
+        &self,
+        block: TextRange,
+        name: &str,
+    ) -> Option<(&Elaborated, crate::design::ObjectId)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -226,8 +230,35 @@ impl Probe<'_> {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
-        let design = &elaborated.design;
-        crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
+        Some((elaborated, elaborated.design.lookup(scope, name)?))
+    }
+
+    /// The value of a parameter a block around the call declares (IEEE
+    /// 1364-2005 §9.8.1).
+    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        let (lowered, id) = self.lowered_object(block, name)?;
+        crate::elab::decl::constant_of(&lowered.design, id)
+    }
+
+    /// What a name the blocks around the call declare is, as the typing
+    /// layer's resolver reads it: a parameter of a block gives the value the
+    /// block's instance gave it, and a variable or a block label hides the
+    /// name of the module without giving a constant.
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        match self.local(name)? {
+            Local::Block => Some(Declaration::Other),
+            Local::Object { block, decl, .. } => {
+                if decl.kind() != PARAM_DECL {
+                    return Some(Declaration::Other);
+                }
+                let (lowered, id) = self.lowered_object(block, name)?;
+                let object = lowered.design.object(id);
+                Some(Declaration::LoweredConstant {
+                    ty: super::data_type(lowered.design.r#type(object.ty)),
+                    value: crate::elab::decl::constant_of(&lowered.design, id)?.value,
+                })
+            }
+        }
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -474,6 +505,16 @@ impl Reader<'_> {
     }
 }
 
+/// A constant expression the typing layer's evaluator read in a finished
+/// plan, as the evaluator of a constant holds it.
+fn read(result: CallResult) -> Called {
+    Called {
+        value: result.value,
+        two_state: result.two_state,
+        dimensions: result.dimensions,
+    }
+}
+
 impl Constants for Reader<'_> {
     fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
         self.find(name)
@@ -485,6 +526,17 @@ impl Constants for Reader<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        read(expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            None,
+            &|_| None,
+        ))
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -581,6 +633,24 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        let result = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        read(result)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

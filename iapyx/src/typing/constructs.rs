@@ -128,12 +128,25 @@ impl Evaluator<'_> {
         };
         let inner = ast::ParenExpr::cast(expression.clone())
             .and_then(|paren| paren.inner())
-            .unwrap_or(expression);
+            .unwrap_or(expression.clone());
+        // The size of a size cast is read before its operand: one that is
+        // not a positive constant integer is an error at the size (IEEE
+        // 1800-2017 §6.24.1), and the operand is not read.
+        let size = match self.cast_size_written(cast) {
+            Some(size) => match self.cast_width(&size) {
+                Ok(width) => Some(width),
+                Err(reported) => return reported,
+            },
+            None => None,
+        };
         let typed = self.value_of_node(&inner, SELF, false);
         if typed.ty == DataType::Error {
             return Self::poison();
         }
-        let (cast_type, signing) = self.cast_type(node, &typed.ty);
+        let (cast_type, signing) = match self.cast_type(cast, &typed.ty, &expression, size) {
+            Ok(cast) => cast,
+            Err(reported) => return reported,
+        };
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -146,9 +159,22 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
-        // Streaming an aggregate into another type is not read yet; it
-        // would otherwise keep its aggregate value under the scalar type.
         if typed.ty.is_aggregate() {
+            // Streaming an aggregate into an integral type is not read yet;
+            // it would otherwise keep its aggregate value under the scalar
+            // type. A real type and the string type take no aggregate
+            // (IEEE 1800-2017 §6.24), as Verilator 5.054 refuses the cast:
+            // an error at the operand.
+            if cast_type.is_real() || cast_type == DataType::String {
+                return self.error(
+                    inner.text_range(),
+                    format!(
+                        "the operand of a cast to `{cast_type}` shall be an integral value, a \
+                         real or a string, and this is {}",
+                        typed.ty
+                    ),
+                );
+            }
             return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
@@ -178,7 +204,27 @@ impl Evaluator<'_> {
             });
             return Evaluated::new(cast_type, value).computed(two_state);
         }
-        let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+        // A cast to `string` gives a character for each byte that is not
+        // zero (IEEE 1800-2017 §6.16): a byte with an `x` or a `z` bit names
+        // no character, so it is an error at the operand.
+        if cast_type == DataType::String
+            && evaluated
+                .value
+                .as_ref()
+                .is_some_and(|value| matches!(value, Value::Int(bits, _) if !bits.is_two_state()))
+        {
+            return self.error(
+                inner.text_range(),
+                "the operand of a cast to `string` holds an `x` or a `z` bit, which names no character",
+            );
+        }
+        let value = evaluated.value.map(|value| {
+            if cast_type.is_real() {
+                value.cast_to_real(&cast_type)
+            } else {
+                value.convert_to(&cast_type)
+            }
+        });
         Evaluated::new(cast_type, value)
     }
 

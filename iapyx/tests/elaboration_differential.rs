@@ -3345,7 +3345,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
 /// §5.5.2; IEEE 1800-2017 §11.7), and a parameter of the `string` type is
 /// none. Icarus Verilog 13.0 refuses the call and Verilator 5.054 reads 0,
 /// which is the disagreement `elaboration-coverage.md` records. Elaboration
-/// refuses it at the argument.
+/// refuses it at the call, as the typing layer's evaluator reads it for it.
 #[test]
 fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it() {
     let references = references();
@@ -3368,7 +3368,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
     };
     assert!(
         error.contains(
-            "top.sv:3:26: error: `$signed` requires an integral argument, and this is a string"
+            "top.sv:3:18: error: `$signed` needs an integral argument, and this is a string"
         ),
         "{error}"
     );

@@ -565,6 +565,14 @@ impl Evaluator<'_> {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.countbits(call, &args, range, want)
+        } else if matches!(name, "signed" | "unsigned") {
+            // `$signed` and `$unsigned` are called by a bare identifier and
+            // take no `with` clause (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
+            // §11.7, Annex A.8.2).
+            if let Err(diagnostic) = BitQuery::validate_bare(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.dispatch(name, &args, range, want)
         } else {
             self.dispatch(name, &args, range, want)
         };
@@ -657,7 +665,8 @@ impl Evaluator<'_> {
     }
 
     /// `$signed(x)` and `$unsigned(x)`: the bits of `x` read with that
-    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2).
+    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2). The one
+    /// argument is given by position (IEEE 1800-2017 Annex A.8.2).
     fn sign_function(
         &mut self,
         name: &str,
@@ -665,9 +674,17 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if let Some(named) = args.iter().find(|argument| argument.name().is_some()) {
+            return self.error(
+                named.syntax().text_range(),
+                format!("`${name}` takes no named argument"),
+            );
+        }
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
+        // A type parameter used where a value would go is a type, not a value.
+        let evaluated = self.only_value(evaluated, range);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }

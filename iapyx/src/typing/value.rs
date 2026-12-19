@@ -350,6 +350,26 @@ impl Value {
         }
     }
 
+    /// The value a cast to a real type gives of this one (IEEE 1800-2017
+    /// §6.24.1): an integral value by its known bits, an `x` or a `z` reading
+    /// 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes, the unsigned
+    /// constant it stands for (IEEE 1364-2005 §2.6.1), as Icarus Verilog 13.0
+    /// and Verilator 5.054 read `real'(8'hx1)`, `real'(X)` and `real'(S)`.
+    /// Any other value is converted as an assignment converts it.
+    pub(crate) fn cast_to_real(&self, target: &DataType) -> Value {
+        match self {
+            Value::Int(bits, sign) if !bits.is_two_state() => {
+                Value::Int(collapse_unknown(bits), *sign).convert_to(target)
+            }
+            Value::Str(bytes) => Value::Int(
+                convert_string_bits(bytes, 8 * bytes.len().max(1) as u32),
+                Sign::Unsigned,
+            )
+            .convert_to(target),
+            other => other.convert_to(target),
+        }
+    }
+
     /// Whether the value is an aggregate: the elements of an unpacked
     /// array or the members of an unpacked struct.
     pub fn is_aggregate(&self) -> bool {
