@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of_sv, typed_sv,
-    typed_sv_diags,
+    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
+    typed_sv, typed_sv_diags,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -1956,6 +1956,111 @@ fn a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector() {
     }
 }
 
+/// A replication with a count of zero has no bits, and is legal only
+/// within a concatenation that has an operand of a positive size (IEEE
+/// 1800-2017 §11.4.12.1). There the concatenation ignores it: it gives the
+/// vector neither a width nor a state type, so a select reads `0` outside a
+/// vector of two-state operands and `x` outside a four-state one (§11.3.4,
+/// §11.5.1). Alone, alone in its own braces or in their parentheses, beside
+/// operands that are all ignored, and as the list a replication repeats, it
+/// is an error. Its own operands are still read, so a real among them is
+/// reported, and a select of it names no bit. Icarus Verilog 13.0 reads the
+/// concatenations with another operand and rejects the rest with
+/// `Concatenation repeat may not be zero in this context`; Verilator 5.054
+/// reads the same and rejects the rest with `Replication value of 0 is only
+/// legal under a concatenation`.
+#[test]
+fn a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size() {
+    let scope = scope_of_sv(
+        "localparam [7:0] u8 = 8'hA5; localparam [3:0] u4 = 4'h3; localparam bit [7:0] t8 = 8'hA5; \
+         parameter N = 0;",
+    );
+    for (expression, width, expected) in [
+        ("{ {0{u4}}, u8 }", 8, "10100101"),
+        ("{u8, {0{u4}} }", 8, "10100101"),
+        ("{ ({0{u4}}), u8 }", 8, "10100101"),
+        ("{ {N{u4}}, u8 }", 8, "10100101"),
+        ("{ {0{ {u4, u4} }}, u8 }", 8, "10100101"),
+        ("{2{ {0{u4}}, u8 }}", 16, "1010010110100101"),
+        ("{ {0{u4}}, {0{u4}}, u8, {0{u4}} }", 8, "10100101"),
+        (
+            "{3{ {0{u4}}, {0{u4}}, u8, {0{u4}} }}",
+            24,
+            "101001011010010110100101",
+        ),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            vector(
+                ElementType::Logic,
+                Sign::Unsigned,
+                &[Range::new(i128::from(width) - 1, 0)]
+            ),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            format!("{width}'b{expected}"),
+            "{expression}"
+        );
+    }
+    // Read the same in Verilog-2005.
+    let verilog =
+        scope_of("localparam [7:0] u8 = 8'hA5; localparam [3:0] u4 = 4'h3; parameter N = 0;");
+    for expression in ["{ {0{u4}}, u8 }", "{ {N{u4}}, u8 }"] {
+        assert_eq!(
+            eval(&verilog, expression).to_string(),
+            "8'b10100101",
+            "{expression}"
+        );
+    }
+
+    for (expression, expected) in [
+        ("{ {0{t8}}, t8 }[8]", "1'b0"),
+        ("{ {2{t8}}, t8 }[24]", "1'b0"),
+        ("{ {0{t8}}, u8 }[8]", "1'bx"),
+        ("{ {2{u8}}, t8 }[24]", "1'bx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    let alone = "a replication with a count of zero shall appear only in a concatenation with an \
+                 operand of a positive size";
+    for (expression, message) in [
+        ("{0{u4}}", "a replication count shall be positive"),
+        ("{ {0{u4}} }", alone),
+        ("{ ({0{u4}}) }", alone),
+        ("{ {0{u4}}, {0{u4}} }", alone),
+        ("{3{ {0{u4}} }}", alone),
+        ("{2{ {0{u4}}, {0{u4}} }}", alone),
+        (
+            "{ {0{1.5}}, 4'hF }",
+            "an operand of a concatenation shall be integral, and this is a real",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [message], "{expression}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{ {0{u4}}[3], 4'hF }", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(
+        diagnostics.unsupported_constructs()[0].message,
+        "a select of a replication with a zero count is not supported yet"
+    );
+}
+
 #[test]
 fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     let scope =
@@ -1988,9 +2093,10 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 }
 
 /// An operand of a concatenation that an operator, a conditional or a cast
-/// computes gives the vector the state type of its expression, as the
-/// constant evaluator of elaboration reads it (IEEE 1800-2017 §11.4.12,
-/// §11.5.1, §6.11.2), so the two layers read one select the same way. An
+/// computes gives the vector the state type of its expression (IEEE
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). The elaborator's constant
+/// evaluator reads the family through this evaluator (#519), so one
+/// reading serves both. An
 /// operator, a conditional (its predicate too) or a replication gives a
 /// two-state type to the vector when each of its operands does and its
 /// value holds no unknown bit. A data type cast uses the state of its type,
@@ -1999,9 +2105,9 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 /// concatenation is four-state whatever its digits (§5.7). Inside an
 /// operator it is two-state when its value holds no unknown bit. The first
 /// eight rows are those of the issue, for `localparam bit [7:0] A = 8'h5A,
-/// B = 8'hA5`, and
-/// `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it`
-/// reads them in a parameter.
+/// B = 8'hA5`; elaboration reads every row through this evaluator (#519),
+/// and `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+/// holds a parameter to it.
 #[test]
 fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
     let scope = scope_of_sv(
@@ -2142,8 +2248,8 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         // The arm a known condition leaves is typed and not run (IEEE
         // 1800-2017 §11.4.11), so an unknown bit that only its evaluation
         // would produce, in an operator, in a nested concatenation or in a
-        // call, is not seen. The elaborator reads the same rows, in
-        // `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`.
+        // call, is not seen. Elaboration reads these rows through this
+        // evaluator (#519).
         ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
         ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
         ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),

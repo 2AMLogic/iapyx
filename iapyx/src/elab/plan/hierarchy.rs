@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Called, Constant, Constants};
+use super::eval::{self, Called, Concatenated, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -465,6 +465,15 @@ impl Constants for Context<'_> {
 
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<Called> {
         Some(const_fn::string_method(self, node, want_value))
+    }
+
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        const_fn::expression(self, node, target, want_value)
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {
