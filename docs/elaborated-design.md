@@ -137,6 +137,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A rejected reference connection has no storage owner. A port of the
   header that nothing declares is reported. A concatenated port
   expression is reported as unread.
+  An input declared in an ANSI-style module header can have a default,
+  such as `input logic [7:0] a = D` (IEEE 1800 §23.2.2.4). An instance
+  that leaves the input unconnected takes that default. Elaboration
+  treats a root input as unconnected. It checks the default as a constant
+  expression using the instance's parameter values even when an actual
+  supplies the value. An unconnected net port gets a continuous assignment,
+  and an unconnected variable port gets an initializer.
+  If `.*` finds no matching name, binding reports the missing name and
+  the unconnected input retains its default assignment.
 - **Connections.** Connections bind by order or by name; `.name` stands
   for `.name(name)` and `.name()` connects nothing; `.*` connects every
   port left to the object of its name (IEEE 1800 clause 23). More
