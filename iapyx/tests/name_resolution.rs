@@ -13136,4 +13136,273 @@ fn nested_and_enclosing_classes_can_specialize_the_same_base_independently() {
     }
 }
 
+// ---- a base class named through a typedef (§6.18, §8.26)
+
+/// The element named `name`, wherever it is declared.
+fn named_element(design: &Design, name: &str) -> usize {
+    design
+        .elements()
+        .iter()
+        .position(|element| element.name == name)
+        .unwrap_or_else(|| panic!("no element {name:?}"))
+}
+
+#[test]
+fn a_class_extends_a_typedef_of_a_class_type() {
+    // A typedef of a class type is another name of that type (§6.18), so
+    // the base an `extends` clause names through one is the class it names
+    // (§8.26): by its simple name, through another typedef, as a nested
+    // class and through its package.
+    let head = concat!(
+        "class D; int m; static int s; endclass\n",
+        "class C; class Inner; int r; endclass endclass\n",
+        "package p; class P; int q; endclass typedef P B; endpackage\n",
+    );
+    for (alias, clause, base, member) in [
+        ("typedef D B;\n", "class X extends B;", "D", "m"),
+        (
+            "typedef D A; typedef A B;\n",
+            "class X extends B;",
+            "D",
+            "m",
+        ),
+        ("typedef C::Inner B;\n", "class X extends B;", "Inner", "r"),
+        ("", "class X extends p::B;", "P", "q"),
+    ] {
+        let program = format!(
+            "{head}{alias}{clause} function int f(); return {member} + super.{member}; endfunction endclass\n\
+             class Y extends X; endclass\n\
+             module top; X v; Y w; initial $display(v.{member}, w.{member}, v.f()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let derived = named_element(&design, "X");
+        let base = named_element(&design, base);
+        assert_eq!(
+            design.element_by_id(derived).base,
+            Some(base),
+            "{alias}{clause}"
+        );
+        assert_eq!(
+            design.element_by_id(named_element(&design, "Y")).base,
+            Some(derived),
+            "{alias}{clause}"
+        );
+        let members = design.symbols_of(design.element_by_id(base).scope);
+        for path in [format!("v.{member}"), format!("w.{member}")] {
+            assert_eq!(
+                target(&design, &path),
+                Target::Member(members[member]),
+                "{alias}{clause}: {path}"
+            );
+        }
+        // The inherited member is read by name and through `super` in the
+        // derived class as well.
+        assert_eq!(
+            target(&design, member),
+            Target::Symbol(members[member]),
+            "{alias}{clause}: {member}"
+        );
+        assert_eq!(
+            target(&design, &format!("super.{member}")),
+            Target::Symbol(members[member]),
+            "{alias}{clause}: super.{member}"
+        );
+    }
+    // A static property of the base is reached through the derived class.
+    let design = resolve(concat!(
+        "class D; static int s; endclass\n",
+        "typedef D B;\n",
+        "class X extends B; endclass\n",
+        "module top; initial $display(X::s); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "X::s"),
+        Target::Symbol(
+            design.symbols_of(design.element_by_id(named_element(&design, "D")).scope)["s"]
+        )
+    );
+    // The typedef and the derived class declared in a module, where the
+    // class is declared beside them or brought in by a wildcard import.
+    for (head, class) in [
+        ("module holder;\n", "class D; int m; endclass\n"),
+        (
+            "package q; class D; int m; endclass endpackage\nmodule holder; import q::*;\n",
+            "",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{head}{class}\
+             typedef D B;\n\
+             class X extends B; int q; endclass\n\
+             X v;\n\
+             initial $display(v.m, v.q);\n\
+             endmodule\n\
+             module top; holder u(); endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(
+            design.element_by_id(named_element(&design, "X")).base,
+            Some(named_element(&design, "D")),
+            "{head}"
+        );
+    }
+    // A class of a package extends a typedef of the package.
+    let design = resolve(concat!(
+        "package p;\n",
+        "  class D; int m; endclass\n",
+        "  typedef D B;\n",
+        "  class X extends B; int q; endclass\n",
+        "endpackage\n",
+        "module top; p::X v; initial $display(v.m, v.q); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        design.element_by_id(named_element(&design, "X")).base,
+        Some(named_element(&design, "D"))
+    );
+    // A type the base declares is one the derived class declares with, and
+    // a typedef the base declares names a base class in its turn.
+    let design = resolve(concat!(
+        "class D2; int r; endclass\n",
+        "class D; typedef int T; typedef D2 U; endclass\n",
+        "typedef D B;\n",
+        "class X extends B; T v; endclass\n",
+        "class Y extends X::U; endclass\n",
+        "module top; X x; Y y; initial $display(x.v, y.r);\n",
+    ));
+    clean(&design);
+    let d = design.element_by_id(named_element(&design, "D")).scope;
+    assert_eq!(
+        target(&design, "T"),
+        Target::Symbol(design.symbols_of(d)["T"])
+    );
+    assert_eq!(
+        target(&design, "X::U"),
+        Target::Symbol(design.symbols_of(d)["U"])
+    );
+    assert_eq!(
+        design.element_by_id(named_element(&design, "Y")).base,
+        Some(named_element(&design, "D2"))
+    );
+    assert_eq!(
+        target(&design, "y.r"),
+        Target::Member(
+            design.symbols_of(design.element_by_id(named_element(&design, "D2")).scope)["r"]
+        )
+    );
+}
+
+#[test]
+fn a_class_extends_a_typedef_of_a_specialization() {
+    // `typedef C#(D) B` names the specialization `C#(D)` (§6.18, §8.25), so
+    // a class extending `B` inherits it: a member of a value whose type is
+    // `T` is read in `D`, and one only the default `E` declares is reported
+    // (§8.26). Each read selects `m` and rejects `n`.
+    for (alias, clause) in [
+        ("typedef C#(D) B;\n", "class X extends B; endclass\n"),
+        (
+            "typedef C#(D) A; typedef A B;\n",
+            "class X extends B; endclass\n",
+        ),
+        (
+            "package p; typedef C#(D) B; endpackage\n",
+            "class X extends p::B; endclass\n",
+        ),
+        // A typedef of a parameterized class, named through the
+        // specialization that gives its type parameter a class.
+        (
+            "class Outer #(type U = D); typedef C#(U) B; endclass\n",
+            "class X extends Outer#(D)::B; endclass\n",
+        ),
+    ] {
+        let classes = format!("{SPECIALIZED}{alias}{clause}class Y extends X; endclass\n");
+        let module = "module top; X v; Y w;";
+        clean(&resolve(&format!(
+            "{classes}{module} initial $display(v.x.m, w.x.m, v.s.m, X::s.m, Y::s.m); endmodule\n"
+        )));
+        for member in ["v.x.n", "w.x.n", "v.s.n", "X::s.n", "Y::s.n"] {
+            let errors = reported(&format!(
+                "{classes}{module} initial $display({member}); endmodule\n"
+            ));
+            assert_eq!(errors.len(), 1, "{alias}{clause}{member}: {errors:?}");
+            assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+        }
+    }
+    // A nested class of a specialization, named through a typedef.
+    let classes = format!(
+        "{SPECIALIZED_BASE}class C #(type T = E); class Inner; T x; endclass endclass\n\
+         typedef C#(D)::Inner B;\nclass X extends B; endclass\n"
+    );
+    clean(&resolve(&format!(
+        "{classes}module top; X v; initial $display(v.x.m); endmodule\n"
+    )));
+    let errors = reported(&format!(
+        "{classes}module top; X v; initial $display(v.x.n); endmodule\n"
+    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("no member `n`"), "{errors:?}");
+}
+
+#[test]
+fn a_nested_class_extends_a_typedef_in_the_specialization_of_its_outer_class() {
+    // A typedef declared in a parameterized class names a type of each
+    // specialization of that class (§8.25.1), so a nested class extending
+    // it inherits the one its outer class is given (§8.23, §8.26).
+    let classes = "class Outer #(type U = D); typedef C#(U) B; class Inner extends B; endclass Inner i; endclass ";
+    let top = format!("{SPECIALIZED}{classes}module top; Outer#(D) a; Outer#(E) b;");
+    for (value, member) in [("a.i.x", "m"), ("b.i.x", "n")] {
+        clean(&resolve(&format!(
+            "{top} initial $display({value}.{member}); endmodule\n"
+        )));
+    }
+    for (value, member) in [("a.i.x", "n"), ("b.i.x", "m")] {
+        let errors = reported(&format!(
+            "{top} initial $display({value}.{member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{value}.{member}: {errors:?}");
+        assert!(
+            errors[0].contains(&format!("no member `{member}`")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended() {
+    // `extends` takes a class type (§8.26). A typedef names the type it is
+    // declared with (§6.18), and when that is no class the clause is
+    // reported at the name it writes.
+    for (alias, clause, line, name) in [
+        ("typedef int B;\n", "class X extends B; endclass", 2, "B"),
+        (
+            "typedef struct { int q; } B;\n",
+            "class X extends B; endclass",
+            2,
+            "B",
+        ),
+        (
+            "typedef int A;\ntypedef A B;\n",
+            "class X extends B; endclass",
+            3,
+            "B",
+        ),
+        (
+            "package p; typedef int B; endpackage\n",
+            "class X extends p::B; endclass",
+            2,
+            "p::B",
+        ),
+    ] {
+        let program = format!("{alias}{clause}\nmodule top; initial $display(1); endmodule\n");
+        error_at(
+            &program,
+            line,
+            name,
+            &[&format!("`{name}` is not a class and cannot be extended")],
+        );
+    }
+}
+
 const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";
