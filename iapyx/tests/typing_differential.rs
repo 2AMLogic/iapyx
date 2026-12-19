@@ -22,7 +22,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 use common::read;
 use iapyx::typing::{
@@ -43,7 +42,7 @@ mod oracle_scratch;
 #[path = "../../tools/oracle/verilator.rs"]
 mod oracle_verilator;
 
-use oracle_pin::have_reference;
+use oracle_pin::{have_reference, version_banner};
 use oracle_scratch::Scratch;
 
 /// A deterministic generator so a failing run can be repeated.
@@ -1160,22 +1159,6 @@ fn compare(
         ));
     }
     (mismatches, checked)
-}
-
-fn version(binary: &str, arg: &str) -> String {
-    Command::new(binary)
-        .arg(arg)
-        .output()
-        .ok()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("unknown")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
@@ -3413,7 +3396,7 @@ fn constant_expressions_match_icarus_verilog() {
     let source = module(&VERILOG, &cases);
     let output = run_iverilog(&dir, "four", &source);
     let (mismatches, checked) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
-    eprintln!("iverilog: {}", version("iverilog", "-V"));
+    eprintln!("iverilog: {}", version_banner("iverilog"));
     eprintln!(
         "{checked} four-state expressions checked against Icarus Verilog, {} mismatches",
         mismatches.len()
@@ -3439,8 +3422,8 @@ fn known_expressions_match_both_references() {
         return;
     }
     let dir = Scratch::new("iapyx-typing-differential", "known");
-    eprintln!("iverilog: {}", version("iverilog", "-V"));
-    eprintln!("verilator: {}", version("verilator", "--version"));
+    eprintln!("iverilog: {}", version_banner("iverilog"));
+    eprintln!("verilator: {}", version_banner("verilator"));
     let mut mismatches = Vec::new();
     let mut comparisons = 0;
     let mut distinct = 0;
