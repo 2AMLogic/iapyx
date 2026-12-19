@@ -18,13 +18,14 @@ use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
     PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
-use iapyx_syntax::{SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
 use super::eval::{self, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
 use super::{render_path, Parameter, Plan, ScopeId};
+use crate::typing::data_type::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -103,7 +104,7 @@ impl Plan {
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
-                        argument.string().map(|token| cx.string(token.text()))
+                        argument.string().map(|token| cx.format(token.text()))
                     }) else {
                         continue;
                     };
@@ -399,16 +400,22 @@ impl Probe<'_> {
         path
     }
 
-    fn string(&mut self, literal: &str) -> Vec<u8> {
+    /// The bytes of a `$display` format, which is text and not a constant
+    /// expression; an escape it does not define is an error of the probe.
+    fn format(&mut self, literal: &str) -> Vec<u8> {
         let read = iapyx_syntax::string::unescape(literal);
         self.errors
             .extend(read.undefined.iter().map(|escape| escape.message()));
         read.bytes
     }
 
+    /// The value of an argument: a string literal is the string it writes,
+    /// read by the typing layer's evaluator; any other expression is a
+    /// constant expression.
     fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return Some(Value::Str(self.string(token.text())));
+            return self
+                .evaluate_literal(SyntaxElement::Token(token.clone()), Some(&DataType::String));
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);
@@ -485,6 +492,15 @@ impl Constants for Reader<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        element: SyntaxElement,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = super::evaluate_literal_resolved(self.design, self.scope, element, target);
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -581,6 +597,20 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        element: SyntaxElement,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = super::evaluate_literal_resolved(self.design, self.scope, element, target);
+        self.errors.extend(
+            read.diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

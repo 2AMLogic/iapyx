@@ -152,7 +152,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   extended with zeros, or with `x` or `z` when its leftmost digit is one
   of them, and truncated to its size; an unsized one is at least 32 bits;
   `?` is `z`. An unbased unsized literal keeps its fill bit for
-  context-dependent extension (IEEE 1800 §5.7.1). A string's escape
+  context-dependent extension (IEEE 1800 §5.7.1). In a constant expression
+  the typing layer's evaluator reads the literal, for the plan and for a
+  constant function: an unsized decimal is 32 signed bits whatever its
+  value (IEEE 1364-2005 §5.4.1, Table 5-22), and a time literal is a real
+  in the unit of the scale of time of its module (IEEE 1800 §5.8). A
+  string's escape
   sequences are read by one reader, `iapyx_syntax::string::unescape`,
   which the typing layer, expression elaboration, the plan's constant
   evaluation and the preprocessor's `` `elsif `` expression all use, so no

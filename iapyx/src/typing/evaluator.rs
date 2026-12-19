@@ -328,6 +328,27 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
+    /// [`Self::evaluate`] of a string literal, which stands as a token in
+    /// the expression that holds it: an unsigned constant of eight bits a
+    /// character (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), converted to
+    /// `target` as an assignment converts it.
+    pub(crate) fn evaluate_token(
+        &mut self,
+        token: &SyntaxToken,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let context = target.map_or(SELF, Context::of_target);
+        let result = self.token(token, context);
+        let Some(target) = target else {
+            return result.value;
+        };
+        if result.incompatible_assignment(target, true) {
+            self.cannot_take(token.text_range(), token.text(), &result.ty, target);
+            return None;
+        }
+        result.value.map(|value| value.convert_to(target))
+    }
+
     /// Types `expr` as the right-hand side of an assignment to `target`
     /// without asking for a value: an initializer of a variable or a net is
     /// not a constant expression, so only its type is checked. An assignment

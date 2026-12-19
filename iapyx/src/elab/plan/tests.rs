@@ -555,8 +555,9 @@ fn a_based_literal_keeps_its_size_its_sign_and_the_bits_of_its_digits() {
 
 #[test]
 fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
-    // The lexer ends the digits of `8'hg` before the `g`, so the evaluator
-    // reads a based number without digits.
+    // The lexer ends the digits of `8'hg` before the `g`, so the typing
+    // layer's evaluator, the one reader of a literal, reads a based number
+    // without digits (IEEE 1364-2005 §2.5.1) and reports it.
     let design = design(concat!(
         "module top;\n",
         "  localparam P = 8'hg;\n",
@@ -564,9 +565,10 @@ fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
     ));
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.lines().any(|line| line.starts_with(
-            "top.sv:2:18: error: not supported yet in a constant expression: a based number without digits"
-        )),
+        rendered
+            .lines()
+            .any(|line| line
+                .starts_with("top.sv:2:18: error: a digit is not one of the number's base")),
         "{rendered}"
     );
     assert_eq!(
@@ -576,6 +578,129 @@ fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
             .value,
         Value::Error
     );
+}
+
+/// An unsized decimal literal is 32 bits and signed, whatever its value,
+/// so one past 32 bits keeps its low 32 bits: IEEE 1364-2005 §5.4.1,
+/// Table 5-22, gives an unsized constant number the bit length of an
+/// integer, and §4.8.1 reads a simple decimal number as signed. Elaboration
+/// reads the literal as the typing layer does. The references disagree,
+/// measured on 2026-12-19 for `parameter PROBE = <literal>` printed with
+/// `%0d` and `$bits`: Icarus Verilog 13.0 keeps a clear sign bit (33, 34, 34
+/// and 85 bits, printing the value); Verilator 5.054 widens only past
+/// 2^32 - 1 (32 bits and -2147483648; 33 bits and -4294967296). Both print
+/// 32 for `$clog2(4294967296)`. The disagreement is recorded in
+/// `docs/elaboration-coverage.md`.
+#[test]
+fn an_unsized_decimal_literal_is_32_signed_bits_whatever_its_value() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam A = 2147483648;\n",
+        "  localparam B = 4294967296;\n",
+        "  localparam C = 4294967296 + 1;\n",
+        "  localparam D = 9999999999999999999999999;\n",
+        "  localparam E = $clog2(4294967296);\n",
+        "  localparam [63:0] F = 4294967296;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("A", "-2147483648"),
+        ("B", "0"),
+        ("C", "1"),
+        ("D", "1241513983"),
+        ("E", "0"),
+        ("F", "0"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    let scope = design.find("top").unwrap();
+    for name in ["A", "B", "C", "D"] {
+        match &design.parameter(scope, name).unwrap().value {
+            Value::Int(bits, iapyx_value::Sign::Signed) => assert_eq!(bits.width(), 32, "{name}"),
+            value => panic!("`{name}` is {value:?}"),
+        }
+    }
+}
+
+/// No clause limits the width of a based number, so `4097'd1` is read with
+/// its 4097 bits (IEEE 1800-2017 §5.7.1), up to the widest value the typing
+/// layer reads. Icarus Verilog 13.0 and Verilator 5.054 both print 4097 for
+/// `$bits(4097'd1)`, measured on 2026-12-19.
+#[test]
+fn a_based_number_wider_than_4096_bits_is_read_with_its_bits() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [4096:0] P = 4097'd1;\n",
+        "  localparam W = $bits(4097'd1);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top", "W"), "4097");
+    assert_eq!(
+        binary(&design, "top", "P"),
+        format!("{}1", "0".repeat(4096))
+    );
+}
+
+/// A time literal is read where a constant expression stands, as the typing
+/// layer reads it (IEEE 1800-2017 §5.8): a real in the unit of the scale of
+/// time of its module, rounded to the precision; a parameter of an integer
+/// type takes it rounded again. With a declared scale, Icarus Verilog 13.0
+/// and Verilator 5.054 print the same integers for `parameter P = 1ns`,
+/// `1.5ns`, `2.5ps` and `10ns` at `1ns / 1ps` (1, 2, 0 and 10), measured on
+/// 2026-12-19. A scope that declares no scale takes iapyx's default,
+/// `1ns / 1ps`; the references take their own, which the standard leaves to
+/// the tool, and the disagreement is recorded in `docs/elaboration-coverage.md`.
+#[test]
+fn a_time_literal_is_read_in_the_scale_of_time_of_its_module() {
+    let design = design(concat!(
+        "`timescale 1ns / 1ps\n",
+        "module top;\n",
+        "  localparam A = 1ns;\n",
+        "  localparam B = 1.5ns;\n",
+        "  localparam C = 2.5ps;\n",
+        "  localparam D = 10ns;\n",
+        "  localparam time T = 1.5ns;\n",
+        "  localparam real R = 10ns;\n",
+        "  if (1ns) begin : yes initial $display(\"%m\"); end else begin : no initial $display(\"%m\"); end\n",
+        "  if (0.004ps) begin : never initial $display(\"%m\"); end\n",
+        "endmodule\n",
+        "`timescale 10ns / 1ns\n",
+        "module ten; localparam U = 10ns; localparam time H = 15ns; endmodule\n",
+        "`resetall\n",
+        "module plain; localparam N = 1ns; endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let real = |path: &str, name: &str| {
+        design
+            .parameter(design.find(path).unwrap(), name)
+            .unwrap()
+            .value
+            .clone()
+    };
+    // `2.5ps` is three precision units, rounded half away from zero.
+    for (name, value) in [("A", 1.0), ("B", 1.5), ("C", 0.003), ("D", 10.0)] {
+        assert_eq!(real("top", name), Value::Real(value), "{name}");
+    }
+    assert_eq!(decimal(&design, "top", "T"), "2");
+    assert_eq!(decimal(&design, "top", "R"), "10");
+    assert_eq!(real("ten", "U"), Value::Real(1.0));
+    assert_eq!(decimal(&design, "ten", "H"), "2");
+    assert_eq!(real("plain", "N"), Value::Real(1.0));
+    assert_eq!(design.probe_lines().unwrap(), ["top.yes"]);
 }
 
 #[test]

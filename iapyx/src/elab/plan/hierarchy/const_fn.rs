@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
-use iapyx_syntax::{SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
@@ -903,6 +903,137 @@ pub(in crate::elab) fn operand_bits_resolved(
         node,
         report,
     )
+}
+
+/// A literal read through the typing layer's evaluator in a scope of the
+/// hierarchy: its value, and the diagnostics of the read.
+pub(in crate::elab) struct LiteralResult {
+    pub value: Value,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A number literal's node or a string literal's token in the scopes being
+/// built, read as [`read_literal`] reads one, with its diagnostics recorded
+/// in the builder.
+pub(super) fn evaluate_literal(
+    cx: &mut Context<'_>,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> Value {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_literal(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+        },
+        cx.scope,
+        element,
+        target,
+    );
+    builder.into_inner().diagnostics.extend(result.diagnostics);
+    result.value
+}
+
+/// [`evaluate_literal`] in a finished plan.
+pub(in crate::elab) fn evaluate_literal_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    read_literal(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: false,
+        },
+        scope,
+        element,
+        target,
+    )
+}
+
+/// A literal of the number, string and unbased family, read by the typing
+/// layer's evaluator over the scope `id`: the one reader of a literal
+/// (IEEE 1364-2005 §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9). With a
+/// `target`, the literal is converted to it as an assignment converts a
+/// value: an unbased literal takes the target's width (§5.7.1), and a string
+/// literal is the string it writes. A time literal is scaled to the module's
+/// scale of time (§5.8). An escape a string literal writes that neither
+/// standard defines is reported once an occurrence (IEEE 1364-2005 §2.6.1;
+/// IEEE 1800-2017 §5.9.2).
+fn read_literal(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let read = scopes.with_evaluator(
+        id,
+        &evaluation,
+        &mut diagnostics,
+        |evaluator| match &element {
+            SyntaxElement::Node(node) => evaluator.evaluate(node, target),
+            SyntaxElement::Token(token) => evaluator.evaluate_token(token, target),
+        },
+    );
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    let value = match read {
+        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
+        Some(Typed::Real(real)) => Value::Real(real),
+        Some(Typed::Str(bytes)) => Value::Str(bytes),
+        Some(Typed::Array(_) | Typed::Struct(_)) => unreachable!("a literal is no aggregate"),
+        None => {
+            if reported.is_empty() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(file, element.text_range()),
+                    "the literal cannot be read in a constant expression".to_owned(),
+                ));
+            }
+            Value::Error
+        }
+    };
+    LiteralResult {
+        value,
+        diagnostics: reported,
+    }
 }
 
 /// The width of the type of a `$bits` operand that names a declaration
