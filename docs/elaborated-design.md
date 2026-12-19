@@ -208,8 +208,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   it is still read for its diagnostics and for the width and the signedness
   of the result. A parameter with no written type has the state of its
   value's type (IEEE 1800 §6.20.2), two-state when that type is and the
-  value holds no unknown bit, and four-state otherwise. The typing layer
-  reads the same operands by the same rule, which
+  value holds no unknown bit, and four-state otherwise. A concatenation, a
+  replication and the select after them are read by the typing layer's
+  evaluator wherever elaboration reads a constant, by the rule
   [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
   states. Icarus Verilog 13.0 reads `x` for an out-of-range
   select of a two-state named constant too, and Verilator 5.054 stops with
@@ -405,7 +406,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a hierarchical name from a member select (§23.7): where it is a constant
   of the scope, the path selects a member of it or calls a method on it,
   which is reported as not elaborated yet, as a name that `::` qualifies
-  with a package or a class scope is. With the pinned references, both
+  with a package or a class scope is. Within a concatenation, a
+  replication or the select after them, which the typing layer reads for
+  elaboration (#519), the name is refused in that layer's words: `u.W` and
+  `g.G` as a variable a constant expression may not read, `top.P0` as a
+  name in another scope that is not elaborated yet. With the pinned
+  references, both
   refuse a parameter value that reads a hierarchical name; Icarus Verilog
   13.0 refuses it in a range bound and a generate condition too, where
   Verilator 5.054 reads an upward one, and reads a call through a

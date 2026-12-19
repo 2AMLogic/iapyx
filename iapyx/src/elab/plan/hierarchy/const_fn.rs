@@ -905,137 +905,6 @@ pub(in crate::elab) fn operand_bits_resolved(
     )
 }
 
-/// A literal read through the typing layer's evaluator in a scope of the
-/// hierarchy: its value, and the diagnostics of the read.
-pub(in crate::elab) struct LiteralResult {
-    pub value: Value,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-/// A number literal's node or a string literal's token in the scopes being
-/// built, read as [`read_literal`] reads one, with its diagnostics recorded
-/// in the builder.
-pub(super) fn evaluate_literal(
-    cx: &mut Context<'_>,
-    element: SyntaxElement,
-    target: Option<&DataType>,
-) -> Value {
-    let builder = RefCell::new(&mut *cx.builder);
-    let result = read_literal(
-        Scopes {
-            plan: cx.design,
-            building: Some(&builder),
-            site_declaration: &|_| None,
-            reference: None,
-            in_specparam: cx.in_specparam,
-        },
-        cx.scope,
-        element,
-        target,
-    );
-    builder.into_inner().diagnostics.extend(result.diagnostics);
-    result.value
-}
-
-/// [`evaluate_literal`] in a finished plan.
-pub(in crate::elab) fn evaluate_literal_resolved(
-    plan: &Plan,
-    scope: ScopeId,
-    element: SyntaxElement,
-    target: Option<&DataType>,
-) -> LiteralResult {
-    read_literal(
-        Scopes {
-            plan,
-            building: None,
-            site_declaration: &|_| None,
-            reference: None,
-            in_specparam: false,
-        },
-        scope,
-        element,
-        target,
-    )
-}
-
-/// A literal of the number, string and unbased family, read by the typing
-/// layer's evaluator over the scope `id`: the one reader of a literal
-/// (IEEE 1364-2005 §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9). With a
-/// `target`, the literal is converted to it as an assignment converts a
-/// value: an unbased literal takes the target's width (§5.7.1), and a string
-/// literal is the string it writes. A time literal is scaled to the module's
-/// scale of time (§5.8). An escape a string literal writes that neither
-/// standard defines is reported once an occurrence (IEEE 1364-2005 §2.6.1;
-/// IEEE 1800-2017 §5.9.2).
-fn read_literal(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    element: SyntaxElement,
-    target: Option<&DataType>,
-) -> LiteralResult {
-    let file = scopes.with_scope(id, |scope| scope.file);
-    let evaluation = Evaluation::default();
-    let mut diagnostics = Diagnostics::new();
-    let read = scopes.with_evaluator(
-        id,
-        &evaluation,
-        &mut diagnostics,
-        |evaluator| match &element {
-            SyntaxElement::Node(node) => evaluator.evaluate(node, target),
-            SyntaxElement::Token(token) => evaluator.evaluate_token(token, target),
-        },
-    );
-    let mut reported: Vec<_> = diagnostics
-        .errors()
-        .iter()
-        .map(|diagnostic| {
-            Diagnostic::error(
-                Code::Parameter,
-                loc(file, diagnostic.range),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect();
-    reported.extend(evaluation.take_literal_diagnostics());
-    reported.extend(
-        diagnostics
-            .unsupported_constructs()
-            .iter()
-            .map(|diagnostic| {
-                let what = diagnostic
-                    .message
-                    .strip_suffix(" is not supported yet")
-                    .unwrap_or(&diagnostic.message);
-                Diagnostic::error(
-                    Code::Unsupported,
-                    loc(file, diagnostic.range),
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing)
-            }),
-    );
-    let value = match read {
-        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
-        Some(Typed::Real(real)) => Value::Real(real),
-        Some(Typed::Str(bytes)) => Value::Str(bytes),
-        Some(Typed::Array(_) | Typed::Struct(_)) => unreachable!("a literal is no aggregate"),
-        None => {
-            if reported.is_empty() {
-                reported.push(Diagnostic::error(
-                    Code::Parameter,
-                    loc(file, element.text_range()),
-                    "the literal cannot be read in a constant expression".to_owned(),
-                ));
-            }
-            Value::Error
-        }
-    };
-    LiteralResult {
-        value,
-        diagnostics: reported,
-    }
-}
-
 /// The width of the type of a `$bits` operand that names a declaration
 /// whose value a constant expression does not read and whose type the
 /// typing layer resolves: a specparam, a net or a variable (IEEE 1800-2017
@@ -1154,6 +1023,292 @@ pub(in crate::elab) fn call_resolved(
     )
 }
 
+/// The diagnostics of one read through the typing layer, as elaboration
+/// reports them: an error of the language under `Code::Parameter`, an
+/// escape a string literal writes that no standard defines under
+/// `Code::Literal`, and a construct iapyx does not read yet under
+/// `Code::Unsupported`.
+fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> Vec<Diagnostic> {
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    reported
+}
+
+/// A literal read through the typing layer's evaluator in a scope of the
+/// hierarchy: its value, and the diagnostics of the read.
+pub(in crate::elab) struct LiteralResult {
+    pub value: Value,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A number literal's node or a string literal's token in the scopes being
+/// built, read as [`read_literal`] reads one, with its diagnostics recorded
+/// in the builder.
+pub(super) fn evaluate_literal(
+    cx: &mut Context<'_>,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> Value {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_literal(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+        },
+        cx.scope,
+        element,
+        target,
+    );
+    builder.into_inner().diagnostics.extend(result.diagnostics);
+    result.value
+}
+
+/// [`evaluate_literal`] in a finished plan.
+pub(in crate::elab) fn evaluate_literal_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    read_literal(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: false,
+        },
+        scope,
+        element,
+        target,
+    )
+}
+
+/// A literal of the number, string and unbased family, read by the typing
+/// layer's evaluator over the scope `id`: the one reader of a literal
+/// (IEEE 1364-2005 §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9). With a
+/// `target`, the literal is converted to it as an assignment converts a
+/// value: an unbased literal takes the target's width (§5.7.1), and a string
+/// literal is the string it writes. A time literal is scaled to the module's
+/// scale of time (§5.8). An escape a string literal writes that neither
+/// standard defines is reported once an occurrence (IEEE 1364-2005 §2.6.1;
+/// IEEE 1800-2017 §5.9.2).
+fn read_literal(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    element: SyntaxElement,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let read = scopes.with_evaluator(
+        id,
+        &evaluation,
+        &mut diagnostics,
+        |evaluator| match &element {
+            SyntaxElement::Node(node) => evaluator.evaluate(node, target),
+            SyntaxElement::Token(token) => evaluator.evaluate_token(token, target),
+        },
+    );
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let value = match read {
+        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
+        Some(Typed::Real(real)) => Value::Real(real),
+        Some(Typed::Str(bytes)) => Value::Str(bytes),
+        Some(Typed::Array(_) | Typed::Struct(_)) => unreachable!("a literal is no aggregate"),
+        None => {
+            if reported.is_empty() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(file, element.text_range()),
+                    "the literal cannot be read in a constant expression".to_owned(),
+                ));
+            }
+            Value::Error
+        }
+    };
+    LiteralResult {
+        value,
+        diagnostics: reported,
+    }
+}
+
+/// An expression read through the typing layer over the elaboration scope:
+/// its value, whether a two-state type gives the expression, or the target
+/// it was read in, and its diagnostics and the declarations it checked.
+pub(in crate::elab) struct ExpressionResult {
+    pub value: Value,
+    pub two_state: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+/// A concatenation, a replication or the select after one, read in the
+/// scopes being built through the typing layer: what the constant evaluator
+/// asks of the scope (`Constants::concatenated`).
+pub(super) fn expression(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+) -> super::Concatenated {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        in_specparam: cx.in_specparam,
+    };
+    let result = read(scopes, cx.scope, node, target, want_value);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Concatenated {
+        value: result.value,
+        two_state: result.two_state,
+    }
+}
+
+/// [`expression`] in a finished plan. `site_declaration` names what the
+/// procedural declarations around the expression stand for, and a specparam
+/// gives its value only where `in_specparam` is set.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::elab) fn expression_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
+) -> ExpressionResult {
+    read(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam,
+        },
+        scope,
+        node,
+        target,
+        want_value,
+    )
+}
+
+/// A concatenation, a replication or the select after one (IEEE 1800-2017
+/// §11.4.12, Annex A.8.1), evaluated by the typing layer's evaluator over
+/// the scope `id`. With a `target`, the type of the parameter the
+/// expression initializes, the value is converted to it as an assignment
+/// converts it (§6.20.2), and a string it cannot take is an error there.
+/// Without one, the type of the expression is read first, without its
+/// value: a parameter with no written type takes that type from the
+/// expression (§6.20.2), where the state its evaluation gives it is
+/// another. Where `want_value` is clear, the expression stands in a branch
+/// a known condition leaves (§11.4.11): it is typed and not evaluated, the
+/// constant functions it calls are checked without running, it gives the
+/// initial value of its type, and that walk's reports are kept. Otherwise a
+/// second walk reads the value; it reports what the first did again, so the
+/// first walk's reports are not kept.
+fn read(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+) -> ExpressionResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
+        scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
+            evaluator.evaluate(node, target)
+        })
+    };
+    let mut diagnostics = Diagnostics::new();
+    let (ty, value) = match target {
+        // The value stands in the type of the target.
+        Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
+        None if !want_value => {
+            let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+                evaluator.type_of_untaken(node)
+            });
+            let value = Typed::initial(&ty);
+            (ty, value)
+        }
+        None => {
+            let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
+                evaluator.type_of(node)
+            });
+            (ty, evaluate(&mut diagnostics, None))
+        }
+    };
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let value = match value {
+        Some(value) => value_of(&ty, value).unwrap_or_else(|what| {
+            reported.push(
+                Diagnostic::error(
+                    Code::Unsupported,
+                    location,
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing),
+            );
+            Value::Error
+        }),
+        None => {
+            if !diagnostics.has_errors() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    location,
+                    format!("`{}` gave no value", node.text()),
+                ));
+            }
+            Value::Error
+        }
+    };
+    ExpressionResult {
+        value,
+        two_state: ty.is_integral() && ty.is_two_state(),
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
 fn run(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1208,35 +1363,7 @@ fn run(
             evaluator.constant_call_type(call, &function)
         }
     });
-    let mut reported: Vec<_> = diagnostics
-        .errors()
-        .iter()
-        .map(|diagnostic| {
-            Diagnostic::error(
-                Code::Parameter,
-                loc(file, diagnostic.range),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect();
-    reported.extend(evaluation.take_literal_diagnostics());
-    reported.extend(
-        diagnostics
-            .unsupported_constructs()
-            .iter()
-            .map(|diagnostic| {
-                let what = diagnostic
-                    .message
-                    .strip_suffix(" is not supported yet")
-                    .unwrap_or(&diagnostic.message);
-                Diagnostic::error(
-                    Code::Unsupported,
-                    loc(file, diagnostic.range),
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing)
-            }),
-    );
+    let mut reported = reports(file, &evaluation, &diagnostics);
     // Preparation needs the return shape for an untaken arm. Its default
     // supplies that shape without executing the body or its arguments.
     let value = if want_value || diagnostics.has_errors() {
