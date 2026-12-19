@@ -205,15 +205,25 @@ fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
     }
 }
 
-/// The `$` of an index that is more than `$` alone, as `q[$ - 1]`: `$`
-/// names the last element of a queue and is no operand (IEEE 1800-2017
-/// §7.10.1).
-fn dollar_inside(expr: &SyntaxNode) -> Option<TextRange> {
-    last_index(expr).is_none().then(|| {
-        expr.descendant_tokens()
-            .find(|token| token.kind() == SyntaxKind::DOLLAR)
-            .map(|token| token.text_range())
-    })?
+/// Finds a `$` used as an operand in the current index, as in `q[$ - 1]`.
+/// A nested select resolves its own `$` against the queue it reads.
+fn dollar_operand(expr: &SyntaxNode) -> Option<TextRange> {
+    let mut levels = vec![expr.children_with_tokens()];
+    while let Some(children) = levels.last_mut() {
+        match children.next() {
+            Some(SyntaxElement::Node(node)) if node.kind() != SyntaxKind::SELECT => {
+                levels.push(node.children_with_tokens());
+            }
+            Some(SyntaxElement::Token(token)) if token.kind() == SyntaxKind::DOLLAR => {
+                return Some(token.text_range());
+            }
+            Some(_) => {}
+            None => {
+                levels.pop();
+            }
+        }
+    }
+    None
 }
 
 /// Where a packed selection reads or writes, and how to read its bits.
@@ -508,7 +518,7 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own, from an operand.
     pub(crate) fn index_element(&mut self, node: &SyntaxElement) -> Index {
-        self.index_element_for(node, true).unwrap_or_else(|| {
+        self.index_element_for(node, true).unwrap_or_else(|_| {
             self.diags
                 .error(node.text_range(), "the number is too large for an index");
             Index::Broken
@@ -633,47 +643,49 @@ impl Evaluator<'_> {
             );
             return Index::Broken;
         }
-        self.index_of(evaluated, &element, true).unwrap_or_else(|| {
-            self.diags
-                .error(node.text_range(), "the number is too large for an index");
-            Index::Broken
-        })
+        self.index_of(evaluated, &element, true)
+            .unwrap_or_else(|_| {
+                self.diags
+                    .error(node.text_range(), "the number is too large for an index");
+                Index::Broken
+            })
     }
 
     /// Reads a constant index expression from an operand: an index to
-    /// select with, or `None` for a known number outside i128.
-    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Option<Index> {
+    /// select with, or the nearest i128 endpoint on overflow.
+    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Result<Index, i128> {
         let evaluated = self.eval_element(node, SELF, want);
         self.index_of(evaluated, node, want)
     }
 
-    /// The index a read expression names. A known number outside i128
-    /// returns None so a selection can read its default, while a declaration
-    /// can diagnose an unrepresentable bound.
+    /// The index a read expression names. An error carries the nearest
+    /// i128 endpoint for a known number outside the representable range.
+    /// A queue slice can clip that endpoint to its range, an element select
+    /// can read its default, and a declaration can diagnose the overflow.
     fn index_of(
         &mut self,
         evaluated: Evaluated,
         node: &SyntaxElement,
         want: bool,
-    ) -> Option<Index> {
+    ) -> Result<Index, i128> {
         if evaluated.ty == DataType::Error {
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         }
         if !evaluated.ty.is_integral() {
             self.diags.error(
                 node.text_range(),
                 format!("`{}` is not an integer", evaluated.ty),
             );
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         }
         let Some(value) = evaluated.value else {
-            return Some(if want { Index::Broken } else { Index::Unknown });
+            return Ok(if want { Index::Broken } else { Index::Unknown });
         };
         let Value::Int(bits, sign) = value else {
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         };
         if !bits.is_two_state() {
-            return Some(Index::Unknown);
+            return Ok(Index::Unknown);
         }
         let width = bits.width();
         let extension = if sign.is_signed() && width > 0 {
@@ -682,10 +694,18 @@ impl Evaluator<'_> {
             Bit::Zero
         };
         if (127..width).any(|bit| bits.bit(bit) != extension) {
-            return None;
+            return Err(if extension == Bit::One {
+                i128::MIN
+            } else {
+                i128::MAX
+            });
         }
-        let number = bits.resized(128, sign).to_u128()? as i128;
-        Some(Index::Known { number })
+        Ok(match bits.resized(128, sign).to_u128() {
+            Some(number) => Index::Known {
+                number: number as i128,
+            },
+            None => Index::Unknown,
+        })
     }
 
     // ---- leaves ---------------------------------------------------------------
@@ -1245,17 +1265,17 @@ impl Evaluator<'_> {
         if last_index(expr).is_some() {
             return Ok(Bound::Last);
         }
-        if let Some(dollar) = dollar_inside(expr) {
+        if let Some(dollar) = dollar_operand(expr) {
             return Err(self.unsupported(dollar, "`$` as an expression"));
         }
-        match self.index_for(expr, want) {
-            Index::Known { number } => Ok(Bound::Known(number)),
-            Index::Unknown if !want => Ok(Bound::Unknown),
-            Index::Unknown => Err(self.error(
+        match self.index_element_for(&SyntaxElement::Node(expr.clone()), want) {
+            Ok(Index::Known { number }) | Err(number) => Ok(Bound::Known(number)),
+            Ok(Index::Unknown) if !want => Ok(Bound::Unknown),
+            Ok(Index::Unknown) => Err(self.error(
                 expr.text_range(),
                 "a bound of a slice of a queue shall be a known integer",
             )),
-            Index::Broken => Err(Self::poison()),
+            Ok(Index::Broken) => Err(Self::poison()),
         }
     }
 
@@ -1322,7 +1342,7 @@ impl Evaluator<'_> {
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
-            if let Some(dollar) = dollar_inside(&exprs[0]) {
+            if let Some(dollar) = dollar_operand(&exprs[0]) {
                 return Err(self.unsupported(dollar, "`$` as an expression"));
             }
             let position = match self.index_for(&exprs[0], want) {

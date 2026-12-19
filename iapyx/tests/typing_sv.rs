@@ -16906,6 +16906,40 @@ fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
     }
 }
 
+#[test]
+fn dollar_in_a_nested_select_reads_its_own_queue() {
+    let scope = scope_of_sv(
+        "localparam int Q[$] = '{3, 7, 9}; localparam int I[$] = '{0, 1}; \
+         localparam int A[0:2] = '{10, 20, 30};",
+    );
+    for (text, expected) in [
+        ("Q[I[$]]", 7),
+        ("A[I[$] + 1]", 30),
+        ("Q[I[$]:$][0]", 7),
+        ("Q[0:I[$]].size()", 2),
+        ("Q[I[$:$][0]]", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    let high = "129'h1_00000000_00000000_00000000_00000000";
+    let low = "-130'sh1_00000000_00000000_00000000_00000000";
+    for (bounds, expected) in [
+        (format!("0:{high}"), 3),
+        (format!("{high}:$"), 0),
+        (format!("{low}:$"), 3),
+        (format!("0:{low}"), 0),
+        (format!("{low}:{high}"), 3),
+    ] {
+        let text = format!("Q[{bounds}].size()");
+        assert_eq!(eval_sv(&scope, &text).to_i128(), Some(expected), "{text}");
+    }
+}
+
 /// What breaks the rule of a slice is reported where it is written (IEEE
 /// 1800-2017 §7.10.1, §11.5.1): a bound that is not a known integer at the
 /// bound, the first of the two being read first; a slice of a dynamic array
@@ -16951,6 +16985,11 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
         ),
         (
             "b = q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[q[$ - 1]:$];",
             "$",
             "`$` as an expression is not supported yet",
         ),
