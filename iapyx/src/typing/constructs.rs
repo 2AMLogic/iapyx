@@ -538,19 +538,34 @@ impl Evaluator<'_> {
                         Ok(false) => self.positional_pattern(
                             pattern,
                             target,
-                            count,
+                            Some(count),
                             std::iter::repeat(&element),
                             &items,
                             want,
                         ),
                     }
                 }
-                Some(ArrayDimension::Dynamic) => self.unsupported(
-                    node.text_range(),
-                    "an assignment pattern for a dynamic array",
-                ),
-                Some(ArrayDimension::Queue { .. }) => {
-                    self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                // A dynamic array or a queue takes as many elements as a
+                // positional pattern has values (IEEE 1800-2017 §10.9,
+                // §7.5.1, §7.10.1). A keyed pattern names its elements by
+                // index, and the array has no range to place them in.
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    let element = array.element_type();
+                    match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => self.unsupported(
+                            node.text_range(),
+                            "a keyed assignment pattern for a dynamic array or a queue",
+                        ),
+                        Ok(false) => self.positional_pattern(
+                            pattern,
+                            target,
+                            None,
+                            std::iter::repeat(&element),
+                            &items,
+                            want,
+                        ),
+                    }
                 }
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => self
                     .unsupported(
@@ -567,7 +582,7 @@ impl Evaluator<'_> {
                 Ok(false) => self.positional_pattern(
                     pattern,
                     target,
-                    record.members.len() as u128,
+                    Some(record.members.len() as u128),
                     record.members.iter().map(|member| &member.ty),
                     &items,
                     want,
@@ -588,7 +603,7 @@ impl Evaluator<'_> {
                             self.positional_pattern(
                                 pattern,
                                 target,
-                                count,
+                                Some(count),
                                 std::iter::repeat(&element),
                                 &items,
                                 want,
@@ -1266,7 +1281,8 @@ impl Evaluator<'_> {
     }
 
     /// A positional assignment pattern at `pattern` for a value of
-    /// `target` with `count` elements or members: one value per element or
+    /// `target` with `count` elements or members, or with as many as the
+    /// pattern has values when `count` is `None`: one value per element or
     /// member from `items`, in order, each typed as `parts` gives it (IEEE
     /// 1800-2017 §10.9). A replication `N { value, ... }` gives the values
     /// of its list `N` times over, where it stands. Each value is read once
@@ -1276,16 +1292,30 @@ impl Evaluator<'_> {
         &mut self,
         pattern: &ast::AssignPattern,
         target: &DataType,
-        count: u128,
+        count: Option<u128>,
         parts: impl Iterator<Item = &'a DataType>,
         items: &[ast::PatternItem],
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let placed = match self.placed_values(node, target, items, count) {
+        let (placed, values) = match self.placed_values(node, target, items, count) {
             Ok(placed) => placed,
             Err(reported) => return reported,
         };
+        // A bounded queue holds no more elements than its bound (IEEE
+        // 1800-2017 §7.10.3).
+        if let DataType::Array(array) = target {
+            if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
+                if i128::try_from(values).is_ok_and(|values| values > *bound) {
+                    return self.error(
+                        node.text_range(),
+                        format!(
+                            "the assignment pattern has {values} values, and `{target}` holds at most {bound}"
+                        ),
+                    );
+                }
+            }
+        }
         let declared_bits = target.value_bits();
         let mut bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
@@ -1320,22 +1350,23 @@ impl Evaluator<'_> {
 
     /// The values of the positional assignment pattern at `node`, of
     /// `items`, for a value of `target` with `count` elements or members,
-    /// each with the entry it is written in: the entries in order, and a
-    /// replication as many copies of each value of its list as its count
-    /// (IEEE 1800-2017 §10.9). The counts are read before any value is,
-    /// each as the count of a replicated concatenation is (§11.4.12): a
-    /// constant, known, nonnegative integer, and one that is not is an
-    /// error at the count. A count of zero gives no value where another
-    /// entry gives one, and is an error at the replication otherwise. A
-    /// pattern with other than `count` values is an error at the pattern.
-    /// `Err` is what was reported.
+    /// or with as many as the pattern has values when `count` is `None`,
+    /// each with the entry it is written in, and their number: the entries
+    /// in order, and a replication as many copies of each value of its list
+    /// as its count (IEEE 1800-2017 §10.9). The counts are read before any
+    /// value is, each as the count of a replicated concatenation is
+    /// (§11.4.12): a constant, known, nonnegative integer, and one that is
+    /// not is an error at the count. A count of zero gives no value where
+    /// another entry gives one, and is an error at the replication
+    /// otherwise. A pattern with other than `count` values is an error at
+    /// the pattern. `Err` is what was reported.
     fn placed_values<'i>(
         &mut self,
         node: &SyntaxNode,
         target: &DataType,
         items: &'i [ast::PatternItem],
-        count: u128,
-    ) -> Result<Vec<Placed<'i>>, Evaluated> {
+        count: Option<u128>,
+    ) -> Result<(Vec<Placed<'i>>, u128), Evaluated> {
         // The values are placed only once the pattern is known to have as
         // many as the target has slots: a replication may name more than
         // could be held.
@@ -1381,7 +1412,7 @@ impl Evaluator<'_> {
         if let Some(at) = zero.filter(|_| total == 0) {
             return Err(self.error(at.text_range(), "a replication count shall be positive"));
         }
-        if total != count {
+        if count.is_some_and(|count| count != total) {
             let values = total;
             let members = matches!(target, DataType::Struct(_));
             return Err(self.error(
@@ -1389,14 +1420,14 @@ impl Evaluator<'_> {
                 format!(
                     "the assignment pattern has {values} value{}, and `{target}` has {} {}",
                     if values == 1 { "" } else { "s" },
-                    count,
+                    count.unwrap_or_default(),
                     if members { "members" } else { "elements" },
                 ),
             ));
         }
         // Every value is held, so the count is bounded as the bits of a
         // constant are.
-        if count > u128::from(MAX_WIDTH) {
+        if total > u128::from(MAX_WIDTH) {
             return Err(self.error(
                 node.text_range(),
                 "the assignment pattern has too many values",
@@ -1418,7 +1449,7 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Ok(placed)
+        Ok((placed, total))
     }
 
     /// The count of a replication of an assignment pattern (IEEE 1800-2017

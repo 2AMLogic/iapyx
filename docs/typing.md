@@ -31,7 +31,7 @@ things from here:
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, and `size` of a dynamic array or of a queue. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -114,7 +114,10 @@ A constant of an unpacked array type is a `Value::Array` of its elements, in
 the order of the outermost range from its left bound on; an element that
 has a range of its own is an array of its own. A constant of an unpacked
 struct type is a `Value::Struct` of its members, in the order of the
-declaration. A packed struct or union is an integral value as before.
+declaration. A packed struct or union is an integral value as before. A
+constant of a dynamic array or a queue type is a `Value::Array` of the
+elements it holds, none until a pattern or an assignment gives it some
+(IEEE 1800-2017 §7.5.1, §7.10.1).
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
@@ -128,7 +131,9 @@ or each bit of the atom, the parts assembled into one packed value. A keyed
 pattern gives a fixed-size unpacked array
 the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
-entry names. The declared element type applies to every entry, including
+entry names. For a dynamic array or a queue a positional pattern gives as
+many elements as the pattern has values, and the empty pattern `'{}`
+none; a keyed pattern for one of the two is not read. The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
 (§10.8). A key must be a known constant within the declared range. An
@@ -188,8 +193,12 @@ into it. For `typedef struct { int x; byte y; } inner_t;` and
 member is `(7, 0)`.
 
 An index of an array constant picks the element at the position the index
-has in the declared range. A member of a struct constant is the value
-stored for it. An index outside the range, or one with an `x` or a `z`,
+has in the declared range. For a dynamic array or a queue the index counts
+from 0, an index past the elements it holds gives the same default value
+of the element type (§7.5.1, §7.10.1), and a write through it in a constant
+function stores nothing. `size` gives the number of elements a dynamic
+array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
+member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
@@ -262,9 +271,11 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select), patterns,
-constants and `foreach` loops of dynamic, associative and queue types,
-a `case ... matches` statement in a constant function,
+values without, a type key written with a select, a keyed pattern for a
+dynamic array or a queue), the values of associative arrays, `new` and
+`delete` of a dynamic array, the methods that write a queue, a `foreach`
+over an associative array or over a dynamic array or a queue nested in
+another dimension, a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 

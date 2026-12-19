@@ -933,6 +933,9 @@ impl Frame {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
                     }
+                    if self.array_method(evaluator, &call)? {
+                        return Err(());
+                    }
                 }
                 let name = task
                     .syntax()
@@ -957,6 +960,9 @@ impl Frame {
                 if let Some(call) = void_call(statement) {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
+                    }
+                    if self.array_method(evaluator, &call)? {
+                        return Err(());
                     }
                 }
                 evaluator
@@ -1097,12 +1103,41 @@ impl Frame {
             };
             match dimensions.get(index) {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
-                Some(Iterated::Values(kind)) => {
+                // The elements a dynamic array or a queue holds are read
+                // from its value when the loop starts (IEEE 1800-2017
+                // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
+                // loop variable of their own only when the dimension is the
+                // first the loop variables name.
+                Some(Iterated::Values(Values::Associative)) => {
                     evaluator.diags.unsupported(
                         variable.text_range(),
-                        format!("`foreach` over a {kind} in a constant function"),
+                        "`foreach` over an associative array in a constant function",
                     );
                     return Err(());
+                }
+                Some(Iterated::Values(kind)) => {
+                    let value = if index == 0 {
+                        self.value_of(evaluator, path.syntax(), None).ok()
+                    } else {
+                        None
+                    };
+                    let Some(Value::Array(elements)) = value else {
+                        evaluator.diags.unsupported(
+                            variable.text_range(),
+                            format!(
+                                "`foreach` over a {kind}, nested in another dimension of its array, \
+                                 in a constant function"
+                            ),
+                        );
+                        return Err(());
+                    };
+                    if elements.is_empty() {
+                        return Ok(Flow::Next);
+                    }
+                    slots.push(Slot::Variable(
+                        variable,
+                        Range::new(0, elements.len() as i128 - 1),
+                    ));
                 }
                 None => {
                     // What has no dimension for its loop variable: the array
@@ -1648,12 +1683,55 @@ impl Frame {
             .map(|_| Some(Flow::Next))
     }
 
+    /// A statement that calls a method of a dynamic array or of a queue
+    /// on a variable of the function (IEEE 1800-2017 §7.5.4, §7.10.2). The
+    /// methods that write the array are not read here; `size`, the one that
+    /// gives a value, is read where its value is. Reports the call as
+    /// unsupported and gives `Ok(true)`; `Ok(false)` when the call is none.
+    fn array_method(&self, evaluator: &mut Evaluator<'_>, call: &ast::Call) -> Result<bool, ()> {
+        let Some(callee) = call.callee() else {
+            return Ok(false);
+        };
+        let Some(method) = dotted_method_name(&callee) else {
+            return Ok(false);
+        };
+        let segments: Vec<String> = callee.segments().collect();
+        let [base, name, ..] = segments.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.bindings.get(identifier_key(base)),
+            Some(Local::Variable(..) | Local::FunctionResult(..))
+        ) {
+            return Ok(false);
+        }
+        let steps = value_selections(callee.syntax(), 1)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|(range, message)| evaluator.diags.error(range, message))?;
+        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
+        if !matches!(
+            ty.array().and_then(|array| array.dims.first()),
+            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
+        ) {
+            return Ok(false);
+        }
+        evaluator.diags.unsupported(
+            method.text_range(),
+            format!(
+                "the `{name}` method of a dynamic array or of a queue, \
+                 which writes it, in a constant function"
+            ),
+        );
+        Ok(true)
+    }
+
     /// Resolve each select and each member name once, using the type the
     /// ones before it give: an element of an unpacked array, a member of a
     /// struct, then the bits of the integral value they lead to. A member of
     /// a packed struct is a part select of its bits. An index outside the
-    /// declared range, or one with an `x` or a `z`, names no element, and
-    /// the target reaches none.
+    /// declared range, past the elements a dynamic array or a queue holds,
+    /// or one with an `x` or a `z`, names no element, and the target reaches
+    /// none.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1662,16 +1740,26 @@ impl Frame {
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Target::default();
+        // The value the parts so far reach: an index of a dynamic array or a
+        // queue names an element only while the value holds one there (IEEE
+        // 1800-2017 §7.5.1, §7.10.1).
+        let mut reached = self.binding(name).and_then(Binding::value);
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if !member
                 && ty.array().is_some_and(|array| {
-                    !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                    matches!(
+                        array.dims.first(),
+                        Some(ArrayDimension::Any | ArrayDimension::Associative(_))
+                    )
                 })
             {
                 evaluator.diags.unsupported(
                     step.text_range(),
-                    format!("an element write to the non-fixed array `{name}` of type `{ty}` in a constant function"),
+                    format!(
+                        "an element write to the associative array `{name}` of type `{ty}` \
+                         in a constant function"
+                    ),
                 );
                 return Err(());
             }
@@ -1690,6 +1778,16 @@ impl Frame {
                     ty = selected_type;
                 }
                 Selected::Element(position) => {
+                    let unfixed = matches!(
+                        ty.array().and_then(|array| array.dims.first()),
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
+                    );
+                    let position = match (position, reached) {
+                        (Some(position), Some(Value::Array(elements))) if unfixed => {
+                            (position < elements.len()).then_some(position)
+                        }
+                        (position, _) => position,
+                    };
                     path.parts.push(Part::Element(position));
                     ty = ty.array().expect("an array").element_type();
                 }
@@ -1702,6 +1800,13 @@ impl Frame {
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
             }
+            reached = reached.and_then(|value| match (path.parts.last(), value) {
+                (Some(Part::Element(Some(position))), Value::Array(elements)) => {
+                    elements.get(*position)
+                }
+                (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
+                _ => None,
+            });
         }
         Ok((ty, path))
     }
@@ -1968,9 +2073,28 @@ enum Iterated {
     /// A fixed number of elements, from the left bound of the range to its
     /// right bound.
     Fixed(Range),
-    /// As many elements as the array holds, which a constant function does
-    /// not read: `[]`, `[$]` or `[*]`.
-    Values(&'static str),
+    /// As many elements as the array holds: `[]`, `[$]` or `[*]` (IEEE
+    /// 1800-2017 §12.7.5).
+    Values(Values),
+}
+
+/// An array whose elements are counted, not declared: a dynamic array, a
+/// queue or an associative array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Values {
+    Dynamic,
+    Queue,
+    Associative,
+}
+
+impl std::fmt::Display for Values {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dynamic => "dynamic array",
+            Self::Queue => "queue",
+            Self::Associative => "associative array",
+        })
+    }
 }
 
 /// The dimensions a `foreach` over a value of `ty` iterates, outermost
@@ -1984,10 +2108,10 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
     while let DataType::Array(array) = base {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
             ArrayDimension::Fixed(range) => Iterated::Fixed(*range),
-            ArrayDimension::Dynamic => Iterated::Values("dynamic array"),
-            ArrayDimension::Queue { .. } => Iterated::Values("queue"),
+            ArrayDimension::Dynamic => Iterated::Values(Values::Dynamic),
+            ArrayDimension::Queue { .. } => Iterated::Values(Values::Queue),
             ArrayDimension::Any | ArrayDimension::Associative(_) => {
-                Iterated::Values("associative array")
+                Iterated::Values(Values::Associative)
             }
         }));
         base = &array.element;

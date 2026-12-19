@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 27] = [
+const PROBES: [Probe; 24] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -92,13 +92,8 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§10.9",
-        construct: "dynamic array",
-        source: "localparam int A[] = '{1, 2};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "queue",
-        source: "localparam int A[$] = '{1, 2};",
+        construct: "keyed",
+        source: "localparam int A[] = '{0: 1, default: 0};",
     },
     Probe {
         section: "§10.9",
@@ -142,33 +137,20 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "a dynamic array element",
-        source: "function automatic int f(); int d[]; d[0] = 5; return 1; endfunction \
+        construct: "delete",
+        source: "function automatic int f(); int d[]; d.delete(); return 1; endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "an associative array element",
-        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+        construct: "push_back",
+        source: "function automatic int f(); int q[$]; q.push_back(1); return 1; endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "a queue element",
-        source: "function automatic int f(); int q[$]; q[0] = 5; return 1; endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.5, §7.8, §7.10",
-        construct: "foreach",
-        source: "function automatic int f(); int q[$]; int n = 0; foreach (q[i]) n++; return 1; endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§13.4",
-        construct: "foreach",
-        source: "function automatic int f(); int d[]; int n = 0; foreach (d[i]) n++; return 1; endfunction \
-                 localparam P = f();",
+        construct: "associative arrays",
+        source: "localparam int A[*] = '{1, 2};",
     },
     Probe {
         section: "§13.4",

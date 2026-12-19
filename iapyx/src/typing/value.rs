@@ -316,11 +316,26 @@ impl Value {
             Value::Str(_) => target.bit_width().is_some() || *target == DataType::String,
             Value::Array(elements) => match target {
                 DataType::Array(array) => {
-                    let Some(ArrayDimension::Fixed(range)) = array.dims.first() else {
-                        return false;
-                    };
-                    if range.checked_len() != Some(elements.len() as u128) {
-                        return false;
+                    let count = u128::try_from(elements.len()).ok();
+                    match array.dims.first() {
+                        Some(ArrayDimension::Fixed(range)) => {
+                            if range.checked_len() != count {
+                                return false;
+                            }
+                        }
+                        // A dynamic array or a queue holds any number of
+                        // elements (IEEE 1800-2017 §7.5, §7.10); a queue
+                        // no more than its bound.
+                        Some(ArrayDimension::Dynamic) => {}
+                        Some(ArrayDimension::Queue { bound }) => {
+                            if bound.is_some_and(|bound| {
+                                u128::try_from(bound)
+                                    .is_ok_and(|bound| count.is_some_and(|count| count > bound))
+                            }) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                     let element = array.element_type();
                     elements.iter().all(|value| value.fits(&element))
@@ -344,8 +359,9 @@ impl Value {
 
     /// The default value of a type (IEEE 1800-2017 Table 6-7): `x` in a
     /// four-state integral type, `0` in a two-state one, 0.0 in a real, the
-    /// empty string, and an aggregate of the defaults of its parts. `None`
-    /// where no value of the type is read: a type that is none, or an
+    /// empty string, and an aggregate of the defaults of its parts; a
+    /// dynamic array and a queue hold no element. `None` where no value of
+    /// the type is read: a type that is none, an associative array, or an
     /// aggregate wider than [`MAX_WIDTH`], which is not allocated.
     pub(crate) fn initial(ty: &DataType) -> Option<Value> {
         if let Some(width) = ty.bit_width() {
@@ -361,7 +377,10 @@ impl Value {
                 union: false,
                 ..
             }) => {
-                if ty.value_bits()? > u128::from(MAX_WIDTH) {
+                if ty
+                    .value_bits()
+                    .is_some_and(|bits| bits > u128::from(MAX_WIDTH))
+                {
                     return None;
                 }
                 match ty {
@@ -370,6 +389,12 @@ impl Value {
                             Value::initial(&array.element_type())?;
                             usize::try_from(range.checked_len()?).ok()?
                         ])),
+                        // A dynamic array or a queue that nothing has given
+                        // an element holds none (IEEE 1800-2017 §7.5.1,
+                        // §7.10.1).
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                            Some(Value::Array(Vec::new()))
+                        }
                         _ => None,
                     },
                     DataType::Struct(record) => Some(Value::Struct(
@@ -923,13 +948,31 @@ mod tests {
                 Value::real(0.0),
             ]))
         );
-        assert_eq!(
-            Value::initial(&DataType::Array(ArrayType {
+        // A dynamic array and a queue that nothing has given an element
+        // hold none, and an associative array is not read.
+        let dynamic = |dims| {
+            DataType::Array(ArrayType {
                 element: Box::new(DataType::int()),
-                dims: vec![ArrayDimension::Dynamic],
-            })),
-            None
+                dims,
+            })
+        };
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Dynamic])),
+            Some(Value::Array(Vec::new()))
         );
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Queue { bound: None }])),
+            Some(Value::Array(Vec::new()))
+        );
+        assert_eq!(Value::initial(&dynamic(vec![ArrayDimension::Any])), None);
+        // Any number of elements takes a dynamic array or a queue, a
+        // bounded queue no more than its bound, and a fixed array its own.
+        let elements = |count: usize| Value::Array(vec![Value::int(0, 32, Sign::Signed); count]);
+        assert!(elements(3).fits(&dynamic(vec![ArrayDimension::Dynamic])));
+        assert!(elements(0).fits(&dynamic(vec![ArrayDimension::Queue { bound: None }])));
+        assert!(elements(2).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(2) }])));
+        assert!(!elements(3).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(2) }])));
+        assert!(!elements(3).fits(&dynamic(vec![ArrayDimension::Any])));
         // An aggregate wider than the widest vector is not allocated.
         assert_eq!(
             Value::initial(&DataType::Array(ArrayType {
