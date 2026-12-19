@@ -7996,6 +7996,20 @@ impl Builder {
                         (!current_specialization).then_some(scope_arguments.as_slice()),
                     );
                     if let Some(class) = class {
+                        if self.wildcard_uses.is_none() && !current_specialization {
+                            if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
+                                self.class_qualifiers.insert(
+                                    Use::at(file, &previous.node),
+                                    (
+                                        read_in.scope,
+                                        TypeRef {
+                                            name: TypeName::Symbol(symbol),
+                                            arguments: scope_arguments.clone(),
+                                        },
+                                    ),
+                                );
+                            }
+                        }
                         self.bind_base_parameters(class, &mut scope_arguments, 0);
                     }
                     stepped
@@ -10572,15 +10586,6 @@ impl Builder {
                 self.class_type_reference(read_in, file, &name.node, Some(assignment), symbol)
             {
                 arguments.extend(reference.arguments);
-                if self.wildcard_uses.is_none() && !self.in_generic_class(read_in) {
-                    self.class_qualifiers.insert(
-                        Use::at(file, &name.node),
-                        TypeRef {
-                            name: TypeName::Symbol(symbol),
-                            arguments: arguments.clone(),
-                        },
-                    );
-                }
             }
         }
         Cursor::Scope(class, instance)
@@ -11320,7 +11325,7 @@ impl Builder {
                 );
                 return ty;
             }
-            TypeName::Unknown => return reference.clone(),
+            TypeName::Unknown | TypeName::Resolved(_) => return reference.clone(),
         };
         match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => {

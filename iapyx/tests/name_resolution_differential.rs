@@ -4188,6 +4188,35 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         );
         programs.push((label, program, verdict));
     }
+    let forward =
+        "class Forward #(int Q); static function int go(); return C#(Q)::f(); endfunction endclass";
+    let leaf = "module leaf #(int Q=2); initial $display(C#(Q)::f()); endmodule";
+    for (label, caller, top, allowed) in [
+        (
+            "class_forwards_same",
+            forward,
+            "initial $display(Forward#(2)::go());",
+            true,
+        ),
+        (
+            "class_forwards_other",
+            forward,
+            "initial $display(Forward#(1)::go());",
+            false,
+        ),
+        ("module_forwards_same", leaf, "leaf #(2) u();", true),
+        ("module_forwards_other", leaf, "leaf #(1) u();", false),
+    ] {
+        let program = format!(
+            "class C #(int P); local static int s; static function int f(); return C#(2)::s; endfunction endclass\n{caller}\nmodule top; {top} endmodule"
+        );
+        let verdict = if allowed {
+            accepted.clone()
+        } else {
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C"))
+        };
+        programs.push((label, program, verdict));
+    }
     let work = Scratch::new("iapyx-names", "member-access");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()

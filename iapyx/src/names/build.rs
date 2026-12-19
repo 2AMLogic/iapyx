@@ -70,7 +70,12 @@ pub(super) struct TypeRef {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TypeName {
     Symbol(SymbolId),
-    Inline { scope: ScopeId, node: SyntaxNode },
+    Inline {
+        scope: ScopeId,
+        node: SyntaxNode,
+    },
+    /// The concrete type of a parameter in an elaborated module instance.
+    Resolved(Box<crate::typing::DataType>),
     Unknown,
 }
 
@@ -252,8 +257,8 @@ pub(crate) struct Builder {
     /// a value whose type is a type parameter is read in the specialization
     /// of the parameterized class (IEEE 1800 §8.25).
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
-    /// Class specializations used directly as scope qualifiers.
-    pub(super) class_qualifiers: BTreeMap<resolve::Use, TypeRef>,
+    /// Class qualifiers and the scope in which their arguments are written.
+    pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,

@@ -13183,6 +13183,95 @@ module top; initial $display(D::f()); endmodule"
     );
 }
 
+#[test]
+fn hidden_members_use_the_specialization_forwarded_by_each_caller() {
+    let class = "class C #(int P); local static int s;
+  static function int f(); return C#(2)::s; endfunction
+endclass";
+    let forward =
+        "class Forward #(int Q); static function int go(); return C#(Q)::f(); endfunction endclass";
+    for (caller, matching, mixed) in [
+        (
+            forward,
+            "initial $display(Forward#(2)::go());",
+            "initial $display(Forward#(2)::go(), Forward#(1)::go());",
+        ),
+        (
+            "module leaf #(int Q = 1); initial $display(C#(Q)::f()); endmodule",
+            "leaf #(2) a();",
+            "leaf #(2) a(); leaf #(1) b();",
+        ),
+    ] {
+        let program = |uses: &str| format!("{class}\n{caller}\nmodule top; {uses} endmodule");
+        clean(&resolve(&program(matching)));
+        error_at(
+            &program(mixed),
+            2,
+            "s;",
+            &[
+                "`s` is `local` in the class `C`",
+                "different specialization",
+            ],
+        );
+    }
+    // A parameter can travel through both kinds of caller, with an expression
+    // and an override at different sites along the way.
+    let through_both = |q| {
+        format!("{class}\n{forward}\nmodule leaf #(int Q=0); initial $display(Forward#(Q+1)::go()); endmodule\nmodule top; leaf #(.Q({q})) u(); endmodule")
+    };
+    clean(&resolve(&through_both(1)));
+    error_at(
+        &through_both(0),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let generated = |n| {
+        format!("{class}\nmodule leaf #(int N=1); for (genvar i=0; i<N; i++) begin : g initial $display(C#(2-i)::f()); end endmodule\nmodule top; leaf #({n}) u(); endmodule")
+    };
+    clean(&resolve(&generated(1)));
+    error_at(
+        &generated(2),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let inherited = |q| {
+        format!("{class}\n{forward}\nclass D extends Forward#({q}); endclass\nmodule top; initial $display(D::go()); endmodule")
+    };
+    clean(&resolve(&inherited(2)));
+    error_at(
+        &inherited(1),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    // An unused generic caller supplies no receiver for its body.
+    clean(&resolve(&format!(
+        "{class}\n{forward}\nmodule top; endmodule"
+    )));
+}
+
+#[test]
+fn module_type_parameters_forward_the_elaborated_type() {
+    let program = |argument| {
+        format!(
+            "class C #(type T); local static int s;
+  static function int f(); return C#(int)::s; endfunction
+endclass
+module leaf #(type Q = bit); initial $display(C#(Q)::f()); endmodule
+module top; leaf #({argument}) u(); endmodule"
+        )
+    };
+    clean(&resolve(&program("int")));
+    error_at(
+        &program("bit"),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+}
+
 // A static method has no object of its class, so a property or a method of
 // the class that is not static is read or called through an object only
 // (§8.10): by name, after `::`, after `this` and after `super`, the member

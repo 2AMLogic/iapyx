@@ -4,13 +4,17 @@
 
 use super::{
     lookup, path, Builder, ClassArgument, ClassBindings, ElementId, ScopeId, SymbolId, SymbolKind,
-    TextRange, TypeName,
+    TextRange, TypeName, TypeRef,
 };
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
 use iapyx_syntax::SyntaxKind::*;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+// Recursive qualifiers can produce an unbounded sequence of distinct classes.
+// Independent uses and acyclic forwarding chains do not consume this budget.
+const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
 
 pub(super) enum MemberPrefix {
     Class(ElementId, ClassBindings),
@@ -43,31 +47,8 @@ impl Builder {
         if members.is_empty() {
             return;
         }
-        let receivers: BTreeSet<_> = members.values().map(|member| member.receiver).collect();
-        let mut specializations: BTreeMap<ElementId, Vec<ClassBindings>> = BTreeMap::new();
-        // A member declaration inside a generic class is a template. Its
-        // unbound parameters do not establish a concrete receiver.
-        let declarations = self
-            .named_types
-            .iter()
-            .filter(|(id, _)| !self.in_generic_class(self.symbols[**id].scope))
-            .map(|(_, ty)| ty);
-        for reference in declarations.chain(self.class_qualifiers.values()) {
-            let Some((scope, args)) = self.denoted(reference, &[]) else {
-                continue;
-            };
-            let Some(class) = self.scopes[scope].element else {
-                continue;
-            };
-            for &receiver in &receivers {
-                if self.derives_from(class, receiver) {
-                    specializations
-                        .entry(receiver)
-                        .or_default()
-                        .push(self.specialization_bindings(class, &args, &[]));
-                }
-            }
-        }
+        let mut incomplete = BTreeSet::new();
+        let specializations = self.receiver_specializations(&mut incomplete);
         for (at, member) in members {
             let owner = self.scopes[self.symbols[member.symbol].scope]
                 .element
@@ -79,13 +60,18 @@ impl Builder {
                     })
             };
             let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
-                mismatch(&self.specialization_bindings(member.receiver, &[], &[]))
+                self.instance_parameter_bindings(self.elements[member.receiver].scope)
+                    .into_iter()
+                    .any(|enclosing| {
+                        mismatch(&self.specialization_bindings(member.receiver, &[], &enclosing))
+                    })
             } else {
                 specializations
                     .get(&member.receiver)
                     .is_some_and(|uses| uses.iter().any(|args| mismatch(args)))
             };
             if mismatch {
+                incomplete.remove(&member.receiver);
                 let name = &self.symbols[member.symbol].name;
                 let class = &self.elements[owner].name;
                 let path = member.path;
@@ -100,6 +86,164 @@ impl Builder {
                 self.error(at.file, member.range, message);
             }
         }
+        for class in incomplete {
+            let declaration = &self.elements[class];
+            self.error(declaration.file, declaration.node.text_range(), format!(
+                "cannot finish checking member access in class `{}`: recursive class references exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations",
+                declaration.name
+            ));
+        }
+    }
+
+    /// Start with class uses outside generic classes. A use inside a generic
+    /// class only becomes a receiver once the caller supplies its arguments.
+    fn receiver_specializations(
+        &self,
+        incomplete: &mut BTreeSet<ElementId>,
+    ) -> BTreeMap<ElementId, Vec<ClassBindings>> {
+        let declarations = self
+            .named_types
+            .iter()
+            .filter(|(id, _)| !matches!(self.symbols[**id].kind, SymbolKind::TypeParam { .. }))
+            .map(|(&id, ty)| (self.symbols[id].scope, ty));
+        let qualifiers = self
+            .class_qualifiers
+            .values()
+            .map(|(scope, ty)| (*scope, ty));
+        let mut roots: BTreeMap<ScopeId, Vec<&TypeRef>> = BTreeMap::new();
+        let mut dependent: BTreeMap<ElementId, Vec<&TypeRef>> = BTreeMap::new();
+        for (scope, ty) in declarations.chain(qualifiers) {
+            if ty.symbol().is_none() {
+                continue;
+            }
+            if let Some(caller) = self
+                .lexical_classes(scope)
+                .next()
+                .filter(|_| self.in_generic_class(scope))
+            {
+                dependent.entry(caller).or_default().push(ty);
+            } else {
+                roots.entry(scope).or_default().push(ty);
+            }
+        }
+
+        let mut pending = VecDeque::new();
+        for (scope, uses) in roots {
+            for enclosing in self.instance_parameter_bindings(scope) {
+                for ty in &uses {
+                    if let Some(receiver) = self.concrete_receiver(ty, &enclosing) {
+                        pending.push_back((receiver, pending.len(), Vec::new()));
+                    }
+                }
+            }
+        }
+        let mut found: BTreeMap<ElementId, Vec<ClassBindings>> = BTreeMap::new();
+        let mut recursive_expansions = BTreeMap::new();
+        while let Some(((class, bindings), root, callers)) = pending.pop_front() {
+            // The inherited body sees the bindings supplied by 'extends'.
+            let mut bases = BTreeSet::new();
+            let mut current = Some(class);
+            while let Some(caller) = current {
+                if !bases.insert(caller) {
+                    break;
+                }
+                let contexts = found.entry(caller).or_default();
+                current = self.elements[caller].base;
+                if contexts.contains(&bindings) {
+                    continue;
+                }
+                contexts.push(bindings.clone());
+                let Some(uses) = dependent.get(&caller) else {
+                    continue;
+                };
+                // A recursive qualifier such as C#(P+1) can introduce an
+                // unbounded set of receivers. Bound only recursive expansion,
+                // so even a long chain of distinct forwarding classes is read.
+                if callers.contains(&caller) {
+                    let count = recursive_expansions.entry((root, caller)).or_insert(0);
+                    if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
+                        incomplete.insert(caller);
+                        continue;
+                    }
+                    *count += 1;
+                }
+                let mut path = callers.clone();
+                path.push(caller);
+                for ty in uses {
+                    if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
+                        pending.push_back((receiver, root, path.clone()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn concrete_receiver(
+        &self,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> Option<(ElementId, ClassBindings)> {
+        let (scope, args) = self.denoted(reference, enclosing)?;
+        let class = self.scopes[scope].element?;
+        Some((class, self.specialization_bindings(class, &args, enclosing)))
+    }
+
+    /// Module parameter overrides have already been evaluated by elaboration,
+    /// including when an instance forwards a parameter of its own parent.
+    fn instance_parameter_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
+        // A nonparameterized class declared in a module reads the enclosing
+        // instance's parameters too. Its class body has no instance site.
+        let scope = self
+            .lexical_classes(scope)
+            .last()
+            .and_then(|class| self.scopes[self.elements[class].scope].parent)
+            .unwrap_or(scope);
+        let Some(plan) = &self.plan else {
+            return vec![Vec::new()];
+        };
+        let Some(element) = self
+            .element_of(scope)
+            .filter(|&id| self.elements[id].kind.is_instantiated())
+        else {
+            return vec![Vec::new()];
+        };
+        let module = self.elements[element].scope;
+        let generates: HashMap<_, _> =
+            std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                .take_while(|&id| id != module)
+                .filter_map(|id| Some((*self.generate_sources.get(&id)?, id)))
+                .collect();
+        let mut contexts = Vec::new();
+        for &site in self.sites(scope) {
+            for id in self.plan_scopes_in(plan, site, scope) {
+                let mut bindings = Vec::new();
+                for (construct, name, value) in plan.enclosing_parameters(id) {
+                    let lexical = match construct {
+                        Some(range) => match generates.get(&range) {
+                            Some(&scope) => scope,
+                            None => continue,
+                        },
+                        None => module,
+                    };
+                    let Ok((symbol, _)) = lookup(&self.tables(), lexical, name, None) else {
+                        continue;
+                    };
+                    let arg = match value {
+                        Binding::Type(ty) => ClassArgument::Type(TypeRef {
+                            name: TypeName::Resolved(Box::new(ty)),
+                            arguments: Vec::new(),
+                        }),
+                        value => ClassArgument::Constant(value),
+                    };
+                    bindings.push((symbol, arg));
+                }
+                if !contexts.contains(&bindings) {
+                    contexts.push(bindings);
+                }
+            }
+        }
+        contexts
     }
 
     /// Evaluate the qualifier in the accessing specialization. Each handle
@@ -123,7 +267,7 @@ impl Builder {
                     };
                     let (scope, args) = self.denoted(reference, &enclosing)?;
                     if let Some(class) = self.scopes[scope].element {
-                        enclosing = self.specialization_bindings(class, &args, &[]);
+                        enclosing = self.specialization_bindings(class, &args, &enclosing);
                     }
                 }
                 Some(enclosing)
@@ -138,7 +282,18 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
     ) -> ClassBindings {
         let classes: Vec<_> = self.lexical_classes(self.elements[class].scope).collect();
-        let mut bindings = Vec::new();
+        // Retain parameters captured by a class declared inside a module.
+        let outer = classes
+            .last()
+            .and_then(|&outer| self.scopes[self.elements[outer].scope].parent);
+        let mut bindings: ClassBindings = enclosing
+            .iter()
+            .filter(|(id, _)| {
+                std::iter::successors(outer, |&scope| self.scopes[scope].parent)
+                    .any(|scope| scope == self.symbols[*id].scope)
+            })
+            .cloned()
+            .collect();
         for &declared in classes.iter().rev() {
             self.bind_parameters(declared, given, enclosing, &mut bindings);
         }
@@ -225,8 +380,11 @@ impl Builder {
                     let right = self.specialization_bindings(*class, &b.arguments, &[]);
                     self.different_specializations(*class, &left, &right, depth)
                 }
-                (TypeName::Inline { .. }, TypeName::Inline { .. }) => {
-                    let (Some(left), Some(right)) = (self.inline_type(a), self.inline_type(b))
+                (
+                    TypeName::Inline { .. } | TypeName::Resolved(_),
+                    TypeName::Inline { .. } | TypeName::Resolved(_),
+                ) => {
+                    let (Some(left), Some(right)) = (self.concrete_type(a), self.concrete_type(b))
                     else {
                         return false;
                     };
@@ -237,13 +395,13 @@ impl Builder {
                     }
                     !left.matches_type(&right)
                 }
-                (TypeName::Symbol(id), TypeName::Inline { .. }) => {
+                (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_)) => {
                     matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                        && self.inline_type(b).is_some()
+                        && self.concrete_type(b).is_some()
                 }
-                (TypeName::Inline { .. }, TypeName::Symbol(id)) => {
+                (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id)) => {
                     matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                        && self.inline_type(a).is_some()
+                        && self.concrete_type(a).is_some()
                 }
                 _ => false,
             },
@@ -251,9 +409,11 @@ impl Builder {
         }
     }
 
-    fn inline_type(&self, reference: &super::TypeRef) -> Option<DataType> {
-        let TypeName::Inline { scope, node } = &reference.name else {
-            return None;
+    fn concrete_type(&self, reference: &TypeRef) -> Option<DataType> {
+        let (scope, node) = match &reference.name {
+            TypeName::Inline { scope, node } => (scope, node),
+            TypeName::Resolved(ty) => return Some((**ty).clone()),
+            _ => return None,
         };
         let reader = ArgumentScope {
             builder: self,

@@ -748,7 +748,9 @@ A method of `C#(1)` can read a hidden member of `C#(P)` when its parameter
 `P` is 1. Both tools report the same access to `C#(2)`, through either a
 class qualifier or a handle. A class extending `B#(1)` can read a
 `protected` member of that base specialization. Both tools report a read
-of the same member through `B#(2)`.
+of the same member through `B#(2)`. When a generic class or a module instance
+forwards its parameter `Q` to `C#(Q)::f()`, both tools permit a read of
+`C#(2)::s` inside `f` for `Q = 2` and report the local member for `Q = 1`.
 
 Verilator 5.054 and the resolver disagree in seven programs, where the
 resolver keeps its reading of IEEE 1800-2017 and
