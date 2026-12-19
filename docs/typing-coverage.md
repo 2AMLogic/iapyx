@@ -1907,10 +1907,10 @@ a constant of either type:
 | `q.push_back(1)`, `d.delete()` | not measured | reads them at run time | unsupported at the method |
 
 `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
-compares 17 calls with Verilator 5.054 alone, at run time there and as
-constants here. The values of a constant of either type, the bound of a
-bounded queue and the errors are checked against the standard in
-`tests/typing_sv.rs::dynamic_arrays_and_queues_have_values` alone.
+compares 21 calls with Verilator alone (pinned to 5.054 in CI), at run
+time there and as constants here. The values of module-scope constants
+of either type, larger bounds and diagnostics are checked against the
+standard by the rule tests in `tests/typing_sv.rs`.
 
 ## How the table is kept true
 
@@ -1986,7 +1986,12 @@ bounded queue and the errors are checked against the standard in
   and a queue in a constant function, made 17 comparisons with zero
   mismatches, with Verilator 5.054 alone and at run time: Icarus Verilog
   13.0 aborts on an assertion where it runs them, and neither reference
-  reads a parameter of either type.
+  reads a parameter of either type. Four more calls now exercise compound
+  assignment and increment at the end of empty and full queues. With local
+  Verilator 5.050, 20 of the 21 calls match, including all four new ones;
+  `bounded_cut()` gives 100 there and 208 in iapyx and the pinned 5.054
+  run on the earlier fixture. The reproducing command for this fixture is
+  `cargo test -p iapyx --test typing_differential dynamic_arrays_and_queues_match_verilator_at_runtime`.
 - On 2026-12-19, `cases_inside_match_verilator` matched Verilator 5.054
   on 21 calls of a `case ... inside` in a constant function whose arms hold
   values, with the other 31 tests of `typing_differential` passing with the

@@ -23,7 +23,8 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    dotted_method_name, putc, string_byte, string_written, writes_array, writing_method, Method,
+    deferred_array_method, dotted_method_name, method_of, putc, string_byte, string_written,
+    writing_method, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -933,7 +934,17 @@ impl Frame {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if self.array_method(evaluator, &call)? {
+                    if let Some(callee) = call.callee() {
+                        if self.array_method(evaluator, &callee)? {
+                            return Err(());
+                        }
+                    }
+                } else if let Some(callee) = task
+                    .syntax()
+                    .child_node(SyntaxKind::PATH_EXPR)
+                    .and_then(ast::PathExpr::cast)
+                {
+                    if self.array_method(evaluator, &callee)? {
                         return Err(());
                     }
                 }
@@ -961,8 +972,10 @@ impl Frame {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if self.array_method(evaluator, &call)? {
-                        return Err(());
+                    if let Some(callee) = call.callee() {
+                        if self.array_method(evaluator, &callee)? {
+                            return Err(());
+                        }
                     }
                 }
                 evaluator
@@ -1599,7 +1612,7 @@ impl Frame {
         let reaches = path.reaches();
         let new = if let Some(operator) = operator {
             let current = if reaches {
-                self.selected_value(evaluator, &name, &path, range)?
+                self.selected_value(evaluator, &name, &ty, &path, range)?
             } else if let Some(default) = Value::initial(&ty) {
                 // An invalid array index reads the element type's default.
                 default
@@ -1679,7 +1692,7 @@ impl Frame {
         if !path.reaches() {
             return Ok(Some(Flow::Next));
         }
-        let current = self.selected_value(evaluator, &name, &path, at)?;
+        let current = self.selected_value(evaluator, &name, &ty, &path, at)?;
         let Value::Str(bytes) = &current else {
             return Err(());
         };
@@ -1688,16 +1701,14 @@ impl Frame {
             .map(|_| Some(Flow::Next))
     }
 
-    /// A statement that calls a method of a dynamic array or of a queue
-    /// on a variable of the function (IEEE 1800-2017 §7.5.4, §7.10.2). The
-    /// methods that write the array are not read here; `size`, the one that
-    /// gives a value, is read where its value is. Reports the call as
-    /// unsupported and gives `Ok(true)`; `Ok(false)` when the call is none.
-    fn array_method(&self, evaluator: &mut Evaluator<'_>, call: &ast::Call) -> Result<bool, ()> {
-        let Some(callee) = call.callee() else {
-            return Ok(false);
-        };
-        let Some(method) = dotted_method_name(&callee) else {
+    /// Reports a deferred or invalid method in a statement on a local
+    /// array. Supported methods fall through to the ordinary call handling.
+    fn array_method(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<bool, ()> {
+        let Some(method) = dotted_method_name(callee) else {
             return Ok(false);
         };
         let segments: Vec<String> = callee.segments().collect();
@@ -1714,23 +1725,18 @@ impl Frame {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
         let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
-        if !matches!(
-            ty.array().and_then(|array| array.dims.first()),
-            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-        ) || !writes_array(&ty, method.text())
-        {
-            // Not a method that writes the array: the call is read, or
-            // reported, where its name is looked up.
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        if ty.array().is_none() || method_of(&ty, text).is_some() {
             return Ok(false);
         }
-        evaluator.diags.unsupported(
-            method.text_range(),
-            format!(
-                "the `{}` method of a dynamic array or of a queue, \
-                 which writes it, in a constant function",
-                method.text()
-            ),
-        );
+        if let Some(construct) = deferred_array_method(&ty, text) {
+            evaluator.diags.unsupported(method.text_range(), construct);
+        } else {
+            evaluator.diags.error(
+                method.text_range(),
+                format!("`{text}` is not a method of a value of type `{ty}`"),
+            );
+        }
         Ok(true)
     }
 
@@ -1805,8 +1811,8 @@ impl Frame {
                     );
                     let position = match (position, reached) {
                         (Some(position), Some(Value::Array(elements))) if unfixed => {
-                            (position < elements.len() || (appends && position == elements.len()))
-                                .then_some(position)
+                            path.append = appends && position == elements.len();
+                            (position < elements.len() || path.append).then_some(position)
                         }
                         (position, _) => position,
                     };
@@ -1837,9 +1843,17 @@ impl Frame {
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
+        ty: &DataType,
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
+        if path.append {
+            return Value::initial(ty).ok_or_else(|| {
+                evaluator
+                    .diags
+                    .error(range, "the queue element has no default constant value");
+            });
+        }
         let Some(mut value) = self.binding(name).and_then(Binding::value) else {
             return report(
                 evaluator,
@@ -1892,7 +1906,7 @@ impl Frame {
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
-            .then(|| self.selected_value(evaluator, &name, &path, range))
+            .then(|| self.selected_value(evaluator, &name, &ty, &path, range))
             .transpose()?;
         let one = reaches.then(|| Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned));
         let new = evaluator.assignment_operator(
@@ -1985,15 +1999,16 @@ impl Frame {
                     // The place just past the last element of a queue takes
                     // a new one.
                     if *position == elements.len() {
-                        elements.push(value.clone());
                         if let Some(size) = size {
-                            let grown = size.bits.saturating_add(value.stored_bits());
+                            let grown = size
+                                .bits
+                                .saturating_add(value.unaccounted_bits(size.declared));
                             if let Err(message) = checked_total(grown, "the constant") {
-                                elements.pop();
                                 return fail(evaluator, range, message);
                             }
                             size.bits = grown;
                         }
+                        elements.push(value);
                         return Ok(Flow::Next);
                     }
                     elements.get_mut(*position).ok_or(())?
@@ -2035,31 +2050,25 @@ fn reached_len(value: &Option<&Value>) -> Option<usize> {
     }
 }
 
-/// The declared width of an aggregate plus the string payload it holds.
+/// The width reserved for an aggregate and its stored payload.
 struct AggregateSize {
     bits: u128,
-    /// A known declared width already counts one byte for each string.
-    included_bytes: usize,
+    /// Whether a declared width was reserved.
+    declared: bool,
 }
 
 impl AggregateSize {
     fn of(ty: &DataType, value: &Value) -> Self {
         let declared = ty.value_bits();
-        let included_bytes = usize::from(declared.is_some());
         Self {
-            // A variable-size aggregate has no declared width: count what it
-            // stores.
-            bits: match declared {
-                Some(declared) => declared + value.additional_string_bits(included_bytes),
-                None => value.stored_bits(),
-            },
-            included_bytes,
+            bits: declared.unwrap_or(0) + value.unaccounted_bits(declared.is_some()),
+            declared: declared.is_some(),
         }
     }
 
     fn replace(&mut self, old: &Value, new: &Value) -> Result<(), String> {
-        let retained = self.bits - old.additional_string_bits(self.included_bytes);
-        let bits = retained + new.additional_string_bits(self.included_bytes);
+        let retained = self.bits - old.unaccounted_bits(self.declared);
+        let bits = retained + new.unaccounted_bits(self.declared);
         checked_total(bits, "the constant")?;
         self.bits = bits;
         Ok(())
@@ -2194,6 +2203,8 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
+    /// The last select writes a new element at the end of a queue.
+    append: bool,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

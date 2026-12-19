@@ -796,20 +796,16 @@ impl Evaluator<'_> {
         }
         Some(match method_of(&receiver.ty, text) {
             Some(found) => self.method_call(receiver, found, &method, Some(call), want),
-            None if writes_array(&receiver.ty, text) => self.unsupported(
-                method.text_range(),
-                format!(
-                    "the `{text}` method of a dynamic array or of a queue, \
-                     which writes it, in a constant function"
+            None => match deferred_array_method(&receiver.ty, text) {
+                Some(construct) => self.unsupported(method.text_range(), construct),
+                None => self.error(
+                    method.text_range(),
+                    format!(
+                        "`{text}` is not a method of a value of type `{}`",
+                        receiver.ty
+                    ),
                 ),
-            ),
-            None => self.error(
-                method.text_range(),
-                format!(
-                    "`{text}` is not a method of a value of type `{}`",
-                    receiver.ty
-                ),
-            ),
+            },
         })
     }
 
@@ -824,6 +820,9 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let text = identifier_key(name.first_token_text().unwrap_or_default());
         let Some(found) = method_of(ty, text) else {
+            if let Some(construct) = deferred_array_method(ty, text) {
+                return self.unsupported(name.text_range(), construct);
+            }
             return self.error(
                 name.text_range(),
                 format!("a value of type `{ty}` has no method `{text}`"),
@@ -833,29 +832,48 @@ impl Evaluator<'_> {
     }
 }
 
-/// Whether `name` is a built-in method that writes a dynamic array or a
-/// queue (IEEE 1800-2017 §7.5.4, §7.10.2, §7.12): valid, but not yet read.
-pub(super) fn writes_array(ty: &DataType, name: &str) -> bool {
-    matches!(
-        ty,
-        DataType::Array(array)
+/// The diagnostic for an array method that exists on this receiver but is
+/// not yet evaluated (IEEE 1800-2017 §7.5, §7.8, §7.10, §7.12).
+pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String> {
+    let dimension = ty.array()?.dims.first()?;
+    let receiver = match dimension {
+        ArrayDimension::Dynamic => "a dynamic array",
+        ArrayDimension::Queue { .. } => "a queue",
+        ArrayDimension::Fixed(_) => "a fixed-size array",
+        ArrayDimension::Any | ArrayDimension::Associative(_) => "an associative array",
+    };
+    let writes = match name {
+        "delete" if !matches!(dimension, ArrayDimension::Fixed(_)) => true,
+        "insert" | "push_front" | "push_back" | "pop_front" | "pop_back"
+            if matches!(dimension, ArrayDimension::Queue { .. }) =>
+        {
+            true
+        }
+        "reverse" | "sort" | "rsort" | "shuffle"
+            if !matches!(
+                dimension,
+                ArrayDimension::Any | ArrayDimension::Associative(_)
+            ) =>
+        {
+            true
+        }
+        "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
+        | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
+        | "unique_index" => false,
+        "num" | "size" | "exists" | "first" | "last" | "next" | "prev"
             if matches!(
-                array.dims.first(),
-                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-            )
-    ) && matches!(
-        name,
-        "delete"
-            | "insert"
-            | "push_front"
-            | "push_back"
-            | "pop_front"
-            | "pop_back"
-            | "reverse"
-            | "sort"
-            | "rsort"
-            | "shuffle"
-    )
+                dimension,
+                ArrayDimension::Any | ArrayDimension::Associative(_)
+            ) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    let action = if writes { ", which writes it," } else { "" };
+    Some(format!(
+        "the `{name}` method of {receiver}{action} in a constant function"
+    ))
 }
 
 /// The final dot name of a path, if it can name a method.

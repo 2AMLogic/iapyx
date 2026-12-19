@@ -4507,6 +4507,26 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         q[q.size()] = 8;
                         return 100 * q.size() + q[1];
                       endfunction
+                      function automatic int compound_append();
+                        int q[$];
+                        q[q.size()] += 4;
+                        return 100 * q.size() + q[0];
+                      endfunction
+                      function automatic int increment_append();
+                        int q[$];
+                        q[q.size()]++;
+                        return 100 * q.size() + q[0];
+                      endfunction
+                      function automatic int bounded_compound();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()] += 4;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_increment();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()]++;
+                        return 100 * q.size() + q[1];
+                      endfunction
                       function automatic int bounded_full();
                         int q[$:1] = '{7, 8};
                         return 100 * q.size() + q[1];
@@ -4529,6 +4549,10 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
                       endfunction"#,
     };
     let cases = cases_of(&[
+        "compound_append()",
+        "increment_append()",
+        "bounded_compound()",
+        "bounded_increment()",
         "appended()",
         "bounded_full()",
         "bounded_cut()",

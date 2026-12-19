@@ -126,15 +126,18 @@ impl Value {
         std::str::from_utf8(self.as_bytes()?).ok()
     }
 
-    /// The string payload beyond the bytes per string already counted by
-    /// the caller's width estimate, including strings in aggregate members.
-    pub(crate) fn additional_string_bits(&self, included_bytes: usize) -> u128 {
+    /// The part of the value's width not already reserved by a declared
+    /// width. Without one, every stored bit counts; otherwise only the
+    /// string payload beyond the reserved byte per string counts.
+    pub(crate) fn unaccounted_bits(&self, declared: bool) -> u128 {
+        if !declared {
+            return self.stored_bits();
+        }
         match self {
-            Value::Str(bytes) => bytes.len().saturating_sub(included_bytes) as u128 * 8,
-            Value::Array(parts) | Value::Struct(parts) => parts
-                .iter()
-                .map(|part| part.additional_string_bits(included_bytes))
-                .sum(),
+            Value::Str(bytes) => bytes.len().saturating_sub(1) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => {
+                parts.iter().map(|part| part.unaccounted_bits(true)).sum()
+            }
             Value::Int(_, _) | Value::Real(_) => 0,
         }
     }
@@ -267,7 +270,7 @@ impl Value {
                     // index (IEEE 1800-2017 §7.10.3).
                     let kept = match array.dims.first() {
                         Some(ArrayDimension::Queue { bound: Some(bound) }) => {
-                            usize::try_from(*bound).map_or(0, |bound| bound.saturating_add(1))
+                            ArrayDimension::bounded_queue_capacity(*bound)
                         }
                         _ => usize::MAX,
                     };
@@ -395,7 +398,8 @@ impl Value {
             }) => {
                 if ty
                     .value_bits()
-                    .is_some_and(|bits| bits > u128::from(MAX_WIDTH))
+                    .or_else(|| initial_stored_bits(ty))
+                    .is_none_or(|bits| bits > u128::from(MAX_WIDTH))
                     || allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH))
                 {
                     return None;
@@ -434,6 +438,30 @@ impl Value {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
             Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => false,
         }
+    }
+}
+
+/// The stored width of an initializer whose type has no declared width.
+/// A variable-size dimension starts empty; every fixed part still counts.
+fn initial_stored_bits(ty: &DataType) -> Option<u128> {
+    match ty {
+        DataType::Real(_) => Some(64),
+        DataType::Array(array) => match array.dims.first()? {
+            ArrayDimension::Fixed(range) => range
+                .checked_len()?
+                .checked_mul(initial_stored_bits(&array.element_type())?),
+            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Some(0),
+            _ => None,
+        },
+        DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            members,
+            ..
+        }) => members.iter().try_fold(0u128, |total, member| {
+            total.checked_add(initial_stored_bits(&member.ty)?)
+        }),
+        _ => ty.value_bits(),
     }
 }
 

@@ -14832,8 +14832,12 @@ fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
         assert_eq!(
             unsupported.message,
             format!(
-                "the `{method}` method of a dynamic array or of a queue, \
-                 which writes it, in a constant function is not supported yet"
+                "the `{method}` method of {}, which writes it, in a constant function is not supported yet",
+                if statement.starts_with("d.") || statement.starts_with("void'(d.") {
+                    "a dynamic array"
+                } else {
+                    "a queue"
+                }
             ),
             "{source}"
         );
@@ -15026,5 +15030,201 @@ fn variable_size_aggregates_count_against_the_width_limit() {
             scope.add_item(&item, &mut diagnostics);
         }
         assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
+    }
+}
+
+/// A read of the next queue slot for a compound assignment or increment
+/// uses the element's default, and the subsequent write appends when there
+/// is room (§7.10.2).
+#[test]
+fn queue_append_operators_read_the_default_element() {
+    let scope = scope_of_sv(
+        "function automatic int compound(); int q[$]; q[q.size()] += 4;
+           return 100 * q.size() + q[0]; endfunction
+         function automatic int increment(); int q[$]; q[q.size()]++;
+           return 100 * q.size() + q[0]; endfunction
+         function automatic int bounded(); int q[$:1] = '{7};
+           q[q.size()] += 4; q[q.size()]++; q[q.size()] += 9;
+           return 100 * q.size() + q[1]; endfunction
+         function automatic int decrement(); int q[$]; q[0]--;
+           return 100 * q.size() + q[0]; endfunction",
+    );
+    for (text, expected) in [
+        ("compound()", 104),
+        ("increment()", 101),
+        ("bounded()", 204),
+        ("decrement()", 99),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn large_queue_bounds_keep_representable_elements() {
+    let scope = scope_of_sv(
+        "function automatic int f(); int q[$:65'h10000000000000000] = '{7, 8};
+           int u[$] = '{9, 10}; int n = q.size() * 100 + q[1];
+           q = u; q[q.size()] = 11;
+           return n * 1000 + 100 * q.size() + q[2]; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(208311));
+}
+
+#[test]
+fn replacement_of_a_nested_queue_updates_the_width_budget() {
+    let scope = scope_of_sv(
+        "typedef logic [65535:0] word_t;
+         typedef struct { word_t q[$]; } s_t;
+         function automatic int shrink(); s_t s; word_t w = '0;
+           for (int i = 0; i < 16; i++) s.q[i] = w;
+           s.q = '{}; s.q[0] = w;
+           return s.q.size(); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "shrink()").to_i128(), Some(1));
+
+    let declarations = "typedef logic [65535:0] word_t;
+         typedef struct { word_t q[$]; } s_t;
+         function automatic int f(); s_t s; word_t w = '0;
+           s.q[0] = w; s.q = '{16{w}}; s.q[16] = w;
+           return s.q.size(); endfunction";
+    let source = format!("module m; {declarations} localparam int R = f(); endmodule");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
+#[test]
+fn keyed_patterns_charge_variable_size_children() {
+    for declaration in [
+        "s_t s = '{a:u, b:u};",
+        "s_t s = '{default:u};",
+        "s_t s = '{queue_t:u};",
+        "queue_t a[2] = '{0:u, 1:u};",
+        "queue_t a[2] = '{default:u};",
+        "queue_t a[2] = '{queue_t:u};",
+        "row_t a[2] = '{queue_t:u, default:'0};",
+    ] {
+        let source = format!(
+            "module m; typedef logic [65535:0] word_t;
+             typedef word_t queue_t[$]; typedef struct {{ queue_t a; queue_t b; }} s_t;
+             typedef struct {{ queue_t q; int n; }} row_t;
+             function automatic int f(); word_t w = '0; queue_t u = '{{9{{w}}}};
+             {declaration} return 1; endfunction
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{declaration}"
+        );
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|d| d.message.contains("the widest a value may be")),
+            "{declaration}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
+fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
+    let source = "module m; typedef struct { bit [65535:0] w; int q[$]; } s_t;
+         function automatic int f(); s_t a[17]; return a[0].w[0]; endfunction
+         function automatic int g(); s_t a[16]; return a[0].w[0]; endfunction
+         localparam int R = f(); localparam int S = g(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert_eq!(
+        scope
+            .get("S")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(0)
+    );
+}
+
+#[test]
+fn array_method_diagnostics_depend_on_the_receiver_and_name() {
+    for (body, method, unsupported) in [
+        ("return q.pop_front;", "pop_front", true),
+        ("return s.q.pop_front;", "pop_front", true),
+        ("q.pop_front; return 1;", "pop_front", true),
+        ("return q.sum();", "sum", true),
+        ("return d.sum;", "sum", true),
+        ("return a.sum();", "sum", true),
+        ("q.sum(); return 1;", "sum", true),
+        ("return d.pop_front();", "pop_front", false),
+        ("return d.pop_front;", "pop_front", false),
+        ("d.push_back(1); return 1;", "push_back", false),
+        ("q.bogus(); return 1;", "bogus", false),
+        ("return a.size();", "size", false),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; }} s_t;
+             function automatic int f(); int q[$]; int d[]; int a[2]; s_t s;
+             {body} endfunction localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let diagnostic = if unsupported {
+            assert!(
+                diagnostics.errors().is_empty(),
+                "{body}: {:?}",
+                diagnostics.all()
+            );
+            let [diagnostic] = diagnostics.unsupported_constructs() else {
+                panic!("{body}: {:?}", diagnostics.all());
+            };
+            diagnostic
+        } else {
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{body}: {:?}",
+                diagnostics.all()
+            );
+            let [diagnostic] = diagnostics.errors() else {
+                panic!("{body}: {:?}", diagnostics.all());
+            };
+            diagnostic
+        };
+        assert!(
+            diagnostic.message.contains(method),
+            "{body}: {diagnostic:?}"
+        );
+        let (start, end) = diagnostic.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
     }
 }

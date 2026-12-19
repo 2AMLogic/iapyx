@@ -386,6 +386,12 @@ pub enum ArrayDimension {
 }
 
 impl ArrayDimension {
+    /// A bounded queue's bound is its last index. A bound beyond the
+    /// host's index range can retain every representable element.
+    pub(super) fn bounded_queue_capacity(bound: i128) -> usize {
+        bound.saturating_add(1).clamp(0, usize::MAX as i128) as usize
+    }
+
     fn matches_dimension(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Associative(a), Self::Associative(b)) => a.matches_type(b),

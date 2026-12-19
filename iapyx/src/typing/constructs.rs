@@ -764,7 +764,7 @@ impl Evaluator<'_> {
                 }
             };
             if let Some(value) = value {
-                bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
+                bits += value.unaccounted_bits(keyed.declared) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
@@ -857,8 +857,7 @@ impl Evaluator<'_> {
             for (ty, indices) in &groups {
                 match keyed.cache.read(self, item, ty, want) {
                     Ok(Some(value)) => {
-                        bits += value.additional_string_bits(keyed.included_bytes)
-                            * indices.len() as u128;
+                        bits += value.unaccounted_bits(keyed.declared) * indices.len() as u128;
                         given.push((indices, value.clone()));
                     }
                     Ok(None) => {}
@@ -917,7 +916,7 @@ impl Evaluator<'_> {
             target: target.clone(),
             bits,
             // The declared width already reserves one byte for each string.
-            included_bytes: usize::from(declared_bits.is_some()),
+            declared: declared_bits.is_some(),
         };
         for item in items {
             match key_of(item) {
@@ -943,7 +942,7 @@ impl Evaluator<'_> {
                     }
                     keyed.named[slot] = true;
                     if let Some(value) = evaluated.value {
-                        keyed.bits += value.additional_string_bits(keyed.included_bytes);
+                        keyed.bits += value.unaccounted_bits(keyed.declared);
                         if let Err(message) = checked_total(keyed.bits, "the constant") {
                             return Err(self.error(node.text_range(), message));
                         }
@@ -990,8 +989,7 @@ impl Evaluator<'_> {
                 keyed.named[slot] = true;
             }
             if let Some(value) = value {
-                keyed.bits +=
-                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
+                keyed.bits += value.unaccounted_bits(keyed.declared) * of_type.len() as u128;
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
                     return Err(self.error(node.text_range(), message));
                 }
@@ -1052,7 +1050,7 @@ impl Evaluator<'_> {
             typed: &keyed.typed,
             default,
             bits: keyed.bits,
-            included_bytes: keyed.included_bytes,
+            declared: keyed.declared,
             cache: &mut keyed.cache,
         };
         let mut rest = Vec::new();
@@ -1227,7 +1225,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<Value>, Evaluated> {
         let value = keys.cache.read(self, item, ty, want)?;
         if let Some(value) = value {
-            keys.bits += value.additional_string_bits(keys.included_bytes);
+            keys.bits += value.unaccounted_bits(keys.declared);
             if let Err(message) = checked_total(keys.bits, "the constant") {
                 return Err(self.error(node.text_range(), message));
             }
@@ -1310,7 +1308,7 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), message);
         }
         // The declared width already reserves one byte for each string.
-        let included_bytes = usize::from(declared_bits.is_some());
+        let declared = declared_bits.is_some();
         let mut copies = EntryCache::default();
         let mut values = Vec::new();
         for (placed, part) in placed.iter().zip(parts) {
@@ -1325,11 +1323,7 @@ impl Evaluator<'_> {
                 return value;
             }
             if let Some(value) = value.value {
-                bits = bits.saturating_add(if declared_bits.is_some() {
-                    value.additional_string_bits(included_bytes)
-                } else {
-                    value.stored_bits()
-                });
+                bits = bits.saturating_add(value.unaccounted_bits(declared));
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
@@ -1340,7 +1334,7 @@ impl Evaluator<'_> {
         // them (IEEE 1800-2017 §7.10.3).
         if let DataType::Array(array) = target {
             if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
-                values.truncate(usize::try_from(*bound).map_or(0, |b| b.saturating_add(1)));
+                values.truncate(ArrayDimension::bounded_queue_capacity(*bound));
             }
         }
         let values = want.then_some(values);
@@ -1669,11 +1663,10 @@ struct Keyed<'a> {
     cache: EntryCache<'a>,
     /// The type the pattern gives a value to.
     target: DataType,
-    /// The bits of the constant so far: its declared width and the bytes of
-    /// the strings beyond one that each explicit entry gives.
+    /// The width reserved so far, including each entry's unaccounted bits.
     bits: u128,
-    /// The bytes of each string its declared width already counts.
-    included_bytes: usize,
+    /// Whether the declared width was reserved before reading the entries.
+    declared: bool,
 }
 
 impl Keyed<'_> {
@@ -1809,11 +1802,10 @@ struct Keys<'k, 'i> {
     /// Type keys in source order.
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
-    /// The bits of the constant so far: its declared width and the bytes of
-    /// the strings beyond one that each value read gives.
+    /// The width reserved so far, including each entry's unaccounted bits.
     bits: u128,
-    /// The bytes of each string its declared width already counts.
-    included_bytes: usize,
+    /// Whether the declared width was reserved before reading the entries.
+    declared: bool,
     cache: &'k mut EntryCache<'i>,
 }
 
