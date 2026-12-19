@@ -22,7 +22,7 @@ syntax, so running one never looks at the text it came from.
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
-| scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
@@ -383,6 +383,29 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.
+- **Hierarchical names in constant expressions.** No constant expression
+  reads a hierarchical name: a value parameter takes none, in its
+  declaration, in an instance override and in a defparam value (IEEE
+  1800-2017 §6.20.2); the operands of a constant expression are the ones
+  §11.2.1 lists, and none of them is a hierarchical reference, so a range
+  bound, a generate condition, a case item and a loop limit refuse one as
+  well; and a constant function contains none (§13.4.3). Elaboration
+  computes parameter values before it resolves hierarchical names
+  (§23.10.4). The name is an error of the design where it stands, read
+  downward `u.W`, upward `top.P0` or into a generate block `g.G`, and so is
+  a call of a function through one, `u.f(1)`; until 2026-12-19 each was
+  reported as not elaborated yet. A parameter read by its simple name from
+  an enclosing scope is no hierarchical name, and a defparam names its
+  target through the hierarchy (§23.10.1). The first name of the path tells
+  a hierarchical name from a member select (§23.7): where it is a constant
+  of the scope, the path selects a member of it or calls a method on it,
+  which is reported as not elaborated yet, as a name that `::` qualifies
+  with a package or a class scope is. With the pinned references, both
+  refuse a parameter value that reads a hierarchical name; Icarus Verilog
+  13.0 refuses it in a range bound and a generate condition too, where
+  Verilator 5.054 reads an upward one, and reads a call through a
+  hierarchy, where Verilator 5.054 refuses it
+  ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every
@@ -415,8 +438,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reported at each assignment in the written body, even when no instance
   reaches it, a program follows its extern declaration, or the program
   is nested inside a module or interface.
-  `PATHPULSE$` specparams and specparams in specify blocks receive
-  unsupported diagnostics.
+  A specparam a specify block declares is one of the instance too, with
+  those of the body, and a specify block that declares nothing else is read
+  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
+  path, a system timing check and a pulse style declaration are reported
+  where each stands, and a `PATHPULSE$` specparam, whose pulse limits
+  nothing reads, with them. A specify block inside a generate block, in an
+  interface and in a program is an error of the design at its keyword,
+  reported once with its definition, as a specparam is in each (IEEE
+  1364-2005 A.1.4; IEEE 1800 A.1.4, A.1.6 and A.1.7); one written directly
+  in a generate region belongs to the module, as a specparam of one does.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -450,6 +481,58 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   whether it is written as a literal or named by a parameter.
   [The reference results](elaboration-coverage.md#where-the-references-disagree)
   cover both forms and an integral match before a later real item.
+- **Declarations in blocks and in the header of a `for`.** A named block
+  opens a scope, and so does a block without a name that declares
+  something; its variables and its events declare there, a statement of the
+  block or of a block inside it names the nearest declaration, and the
+  names are not names after the block (IEEE 1364-2005 §9.8.1; IEEE 1800
+  §9.8.1). A label before `begin` or `fork` names the block (IEEE 1800
+  §9.3.5). A closing label must match the opening name. A label before a
+  statement such as `for` or `if` names an enclosing block that `disable`
+  can target. The hierarchical path and `%m` include that label. An
+  unnamed `begin` or `fork` with no declarations leaves labels inside it
+  in the enclosing scope. For example, a block
+  named `body` inside the loop `loop_label` has the path
+  `top.loop_label.body`. A block
+  label shares the namespace of its
+  declaring scope; a duplicate is reported at the later declaration with
+  a note at the first. A `disable` uses the nearest declared label and
+  canonical identifier. Range expressions and constant-function arguments
+  in procedural declarations and arguments to a display probe follow the
+  same source-order visibility as ordinary references. Event declaration
+  initializers produce an unsupported diagnostic at the initializer. A static block variable's declaration assignment
+  initializes it once, before the processes start, as one at the module
+  level does (IEEE 1800 clause 6;
+  [scheduling.md](specs/scheduling.md) §S4). A block variable inheriting an
+  automatic module lifetime is reported as unsupported at its declaration
+  (IEEE 1800 §6.21). A `for` header that declares
+  opens a scope without a name for the loop, and each initializer is the
+  blocking assignment it stands for, the first statement of the loop, made
+  on each entry (IEEE 1800 §12.7.1). A variable of a scope without a name, a
+  loop's or a block's, is named through the `unnamedblk<n>` segment of that
+  scope (for example, `top.unnamedblk1.i`). Numbering skips names already
+  declared in the enclosing named scope, including declarations later in the
+  source. The design and its display probes use the same segments, and
+  `Design::find` resolves each variable's path. A `parameter` or a
+  `localparam` declared in a block is an object of the scope of the block,
+  a `Param` with its value and its type, as a parameter of a module is an
+  object of the scope of the instance (IEEE 1364-2005 §9.8.1; IEEE 1800
+  §9.8.1, §6.20.1). Its value is a constant expression read in the scope of
+  the block, once per instance and once per iteration of a generate loop
+  that holds the block: a parameter of an enclosing block, of a generate
+  block or of the instance gives a name, a constant function may be called,
+  and a variable of the block can supply its type to a width query such
+  as `$bits(data[3:0])`. A value parameter takes an expression. Only a
+  type parameter can take a data type as its initializer. A value parameter
+  takes its declared type or infers one from its value. Its name hides a
+  parameter of an enclosing scope, is no name after the block, and no instance
+  override reaches it; a `defparam` that names it is refused. Read as
+  Verilog-2005, a declaration assignment in a block and a declaration in a
+  block without a name are errors where they stand; Icarus Verilog 13.0
+  makes each for a variable, and reads a `localparam` of a block without a
+  name.
+  [The reference results](elaboration-coverage.md#where-the-references-disagree)
+  record what Verilator 5.054 and Icarus Verilog 13.0 do with each.
 
 ## What is reported
 

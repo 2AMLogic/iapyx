@@ -1014,6 +1014,23 @@ impl AstNode for Stmt {
 }
 
 impl Stmt {
+    /// The explicit block, or the implicit sequential block around a
+    /// labeled statement (IEEE 1800 §9.3.5).
+    pub fn block_scope(&self) -> Option<(&SyntaxNode, Option<SyntaxNode>)> {
+        let prefix = self.node.child_node(NAME);
+        let block = match self.kind() {
+            StmtKind::Seq(block) => block.syntax(),
+            StmtKind::Par(block) => block.syntax(),
+            _ => return prefix.map(|label| (&self.node, Some(label))),
+        };
+        Some((block, prefix.or_else(|| block.child_node(NAME))))
+    }
+
+    /// The name of the block opened by this statement, when it has one.
+    pub fn block_label(&self) -> Option<SyntaxNode> {
+        self.block_scope()?.1
+    }
+
     /// What the statement does.
     pub fn kind(&self) -> &StmtKind {
         &self.kind
@@ -1813,6 +1830,16 @@ impl SpecparamAssign {
     /// The pulse limits of a `PATHPULSE$` specparam, when it has them.
     pub fn pulse_control(&self) -> Option<PulseControl> {
         PulseControl::cast(self.0.child_node(PULSE_CONTROL)?)
+    }
+
+    /// Whether the name is a `PATHPULSE$` one: the pulse limits of a path,
+    /// written with parentheses or as a single value, the global limit of
+    /// IEEE 1800-2017 §30.7.1.
+    pub fn is_pulse_limit(&self) -> bool {
+        self.pulse_control().is_some()
+            || self
+                .name()
+                .is_some_and(|name| name.starts_with("PATHPULSE$"))
     }
 }
 

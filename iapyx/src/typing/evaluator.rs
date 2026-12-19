@@ -305,11 +305,15 @@ impl<'a> Evaluator<'a> {
     /// expression is evaluated in the width of the target and its value is
     /// converted to the target's type, as an assignment does (§5.4.1); with
     /// none, on its own. An assignment pattern at the top of `expr` takes
-    /// `target` for its type (IEEE 1800-2017 §10.9). `None` when the
-    /// expression is not constant, reports a diagnostic or is a value that
-    /// cannot be assigned to the target.
+    /// `target` for its type (IEEE 1800-2017 §10.9), and so does a `new`
+    /// with a size at its top (§7.5.1). `None` when the expression is not
+    /// constant, reports a diagnostic or is a value that cannot be assigned
+    /// to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
         if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
+            return evaluated.value;
+        }
+        if let Some(evaluated) = self.new_array(expr, target, true) {
             return evaluated.value;
         }
         let context = target.map_or(SELF, Context::of_target);
@@ -328,9 +332,13 @@ impl<'a> Evaluator<'a> {
     /// without asking for a value: an initializer of a variable or a net is
     /// not a constant expression, so only its type is checked. An assignment
     /// pattern at its top has its elements typed one by one, in the types
-    /// the target declares for them.
+    /// the target declares for them, and a `new` with a size at its top
+    /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
         if self.assignment_pattern(expr, Some(target), false).is_some() {
+            return;
+        }
+        if self.new_array(expr, Some(target), false).is_some() {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
@@ -340,7 +348,13 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Report an incompatible assignment at its right-hand side.
-    fn cannot_take(&mut self, range: TextRange, text: &str, from: &DataType, target: &DataType) {
+    pub(crate) fn cannot_take(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        from: &DataType,
+        target: &DataType,
+    ) {
         self.diags.error(
             range,
             format!("`{text}` is a value of type `{from}`, and the target has type `{target}`"),

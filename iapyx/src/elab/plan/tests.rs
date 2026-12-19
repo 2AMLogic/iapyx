@@ -109,6 +109,53 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
 }
 
 #[test]
+fn a_specparam_of_a_specify_block_is_read_in_each_instance() {
+    let design = design(concat!(
+        "module leaf #(parameter W = 4)(input a, output b);\n",
+        "  specparam body = W + 1;\n",
+        "  localparam L = 3;\n",
+        "  specify\n",
+        "    specparam t = body * 2;\n",
+        "    specparam [W - 1:0] k = L;\n",
+        "    (a => b) = t;\n",
+        "  endspecify\n",
+        "  assign b = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a(); leaf #(6) b();\n",
+        "  generate specify specparam d = 5; endspecify endgenerate\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (path, name, value) in [
+        ("top.a", "t", "10"),
+        ("top.b", "t", "14"),
+        ("top.a", "k", "3"),
+        ("top.b", "k", "3"),
+        ("top", "d", "5"),
+    ] {
+        assert_eq!(
+            specparam_decimal(&design, path, name),
+            value,
+            "{path}.{name}"
+        );
+    }
+    // The range is the instance's too.
+    for (path, range) in [("top.a", Some((3, 0))), ("top.b", Some((5, 0)))] {
+        let scope = design.find(path).expect("the scope");
+        assert_eq!(
+            design.specparam(scope, "k").expect("`k`").ty.range(),
+            range,
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn specparam_initializers_use_earlier_values_in_size_queries_and_escaped_names() {
     let design = design(concat!(
         "module top;\n",
@@ -906,7 +953,8 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         (
             15,
             17,
-            "not supported yet in a constant expression: a hierarchical or scoped name",
+            "`top.X` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)",
         ),
         (
             16,
@@ -1166,16 +1214,14 @@ fn defparam_rhs_errors_survive_the_second_pass() {
     ));
     assert_eq!(decimal(&design, "top.u", "A"), "5");
     assert_eq!(decimal(&design, "top.u", "B"), "3");
+    // A specify block that declares a specparam and nothing else is read.
+    assert_eq!(specparam_decimal(&design, "top", "D"), "2");
     let rendered = design.render_diagnostics();
     assert!(
         rendered.contains("top.sv:7:18: error: `MISSING` does not name a parameter"),
         "{rendered}"
     );
-    assert!(
-        rendered.contains("top.sv:8:3: error: not supported yet: a specify block"),
-        "{rendered}"
-    );
-    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
 }
 
 #[test]

@@ -35,6 +35,8 @@ pub mod types;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::typing::scope::identifier_key;
+
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
@@ -379,6 +381,9 @@ pub enum ObjKind {
     /// check its value; no parameter takes its value from it.
     Specparam {
         value: Option<Const>,
+        /// Whether its references must follow its declaration: not so for
+        /// one a specify block declares (IEEE 1800-2017 §6.20.5).
+        ordered: bool,
     },
     Event,
 }
@@ -471,6 +476,7 @@ pub struct Design {
     defs: Vec<Def>,
     instances: Vec<Instance>,
     scopes: Vec<Scope>,
+    block_segments: HashMap<ScopeId, usize>,
     objects: Vec<Object>,
     types: Vec<Type>,
     exprs: Vec<Expr>,
@@ -499,6 +505,7 @@ impl Builder {
                 defs: Vec::new(),
                 instances: Vec::new(),
                 scopes: Vec::new(),
+                block_segments: HashMap::new(),
                 objects: Vec::new(),
                 types: Vec::new(),
                 exprs: Vec::new(),
@@ -530,9 +537,13 @@ impl Builder {
         id
     }
 
+    pub fn set_block_segment(&mut self, scope: ScopeId, ordinal: usize) {
+        self.design.block_segments.insert(scope, ordinal);
+    }
+
     pub fn add_object(&mut self, object: Object) -> ObjectId {
         let id = ObjectId::from(self.design.objects.len() as u32);
-        let key = (object.scope, Box::from(object.name.as_str()));
+        let key = (object.scope, Box::from(identifier_key(&object.name)));
         self.design.names.insert(key, id);
         self.design.scopes[object.scope.index()].objects.push(id);
         self.design.objects.push(object);
@@ -750,7 +761,9 @@ impl Design {
 
     /// The object a scope declares under a name.
     pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<ObjectId> {
-        self.names.get(&(scope, Box::from(name))).copied()
+        self.names
+            .get(&(scope, Box::from(identifier_key(name))))
+            .copied()
     }
 
     /// Where a location of the design sits in the original sources.
@@ -776,10 +789,25 @@ impl Design {
     }
 
     /// The hierarchical name of an instance, generate, or procedural scope.
+    /// A scope without a name, the scope of a loop's variables, is no
+    /// segment of a path, unless two scopes of one name would then share a
+    /// path: IEEE 1800 §9.3.5 gives a block without a name no name, so the
+    /// named blocks of two such blocks are told apart by `unnamedblk<n>`,
+    /// the block that holds the second, where the first keeps the plain
+    /// path.
     pub fn scope_path(&self, scope: ScopeId) -> String {
         let found = self.scope(scope);
+        if found.name.is_empty() {
+            return match found.parent {
+                Some(parent) => self.scope_path(parent),
+                None => self.instance_path(found.instance),
+            };
+        }
         if let Some(parent) = found.parent {
             let mut path = self.scope_path(parent);
+            if let Some(n) = self.block_segments.get(&scope) {
+                path.push_str(&format!(".unnamedblk{n}"));
+            }
             path.push('.');
             Self::write_path_name(&mut path, &found.name);
             path
@@ -788,10 +816,24 @@ impl Design {
         }
     }
 
-    /// The hierarchical name of an object, through its enclosing scopes.
+    /// The path of what a scope holds: the path of a scope with a name, and
+    /// for one without, the path of the scope around it with the
+    /// `unnamedblk<n>` segment both references make up for it, so two blocks
+    /// without a name do not share one.
+    fn container_path(&self, scope: ScopeId) -> String {
+        let mut path = self.scope_path(scope);
+        if self.scope(scope).name.is_empty() {
+            path.push_str(&format!(".unnamedblk{}", self.block_segments[&scope]));
+        }
+        path
+    }
+
+    /// The hierarchical name of an object, through its enclosing scopes. A
+    /// variable of a scope without a name, a block's or a loop's, is named
+    /// through the `unnamedblk<n>` segment of that scope.
     pub fn object_path(&self, object: ObjectId) -> String {
         let object = self.object(object);
-        let mut path = self.scope_path(object.scope);
+        let mut path = self.container_path(object.scope);
         path.push('.');
         Self::write_path_name(&mut path, &object.name);
         path
@@ -799,16 +841,40 @@ impl Design {
 
     /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
-        let segments: Vec<String> = path_segments(path)?
-            .iter()
-            .map(PathSegment::local_name)
-            .collect();
+        let segments = path_segments(path)?;
+        self.find_by_walk(&segments)
+            .or_else(|| self.find_by_path(&segments))
+    }
+
+    /// Finds a scope or an object by the path `scope_path` writes for it
+    /// when a segment names a block without a name, which the walk of
+    /// `find_by_walk` does not take.
+    fn find_by_path(&self, wanted: &[PathSegment<'_>]) -> Option<Found> {
+        let (last, parent) = wanted.split_last()?;
+        for (index, scope) in self.scopes.iter().enumerate() {
+            let id = ScopeId::from(index as u32);
+            let named = !scope.name.is_empty();
+            let holder = self.container_path(id);
+            let segments = path_segments(&holder)?;
+            if named && segments == wanted {
+                return Some(Found::Scope(id));
+            }
+            if last.index.is_none() && segments == parent {
+                if let Some(object) = self.lookup(id, last.identifier) {
+                    return Some(Found::Object(object));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_by_walk(&self, segments: &[PathSegment<'_>]) -> Option<Found> {
         let (first, rest) = segments.split_first()?;
         let root = self
             .roots
             .iter()
             .copied()
-            .find(|root| self.instance(*root).name == *first)?;
+            .find(|root| first.matches_local_name(&self.instance(*root).name))?;
         let mut found = Found::Instance(root);
         for (index, segment) in rest.iter().enumerate() {
             let scope = match found {
@@ -822,21 +888,39 @@ impl Design {
                 .copied()
                 .find(|child| {
                     let child = self.instance(*child);
-                    child.parent_scope == Some(scope) && child.name == *segment
+                    child.parent_scope == Some(scope) && segment.matches_local_name(&child.name)
                 })
             {
                 found = Found::Instance(child);
-            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(_, candidate)| {
-                candidate.parent == Some(scope) && candidate.name == *segment
+            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(id, candidate)| {
+                // A scope without a name is no segment of a path, so what
+                // it holds is named through the scope around it, as
+                // `scope_path` writes it. Of several of one name the one
+                // that owns the plain path is the one this path names.
+                segment.matches_local_name(&candidate.name)
+                    && self.named_parent(candidate.parent) == Some(scope)
+                    && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
             }) {
                 found = Found::Scope(ScopeId::from(id as u32));
-            } else if index + 1 == rest.len() {
-                return self.lookup(scope, segment).map(Found::Object);
+            } else if index + 1 == rest.len() && segment.index.is_none() {
+                return self.lookup(scope, segment.identifier).map(Found::Object);
             } else {
                 return None;
             }
         }
         Some(found)
+    }
+
+    /// The nearest scope with a name, from `scope` outward.
+    fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
+        while let Some(id) = scope {
+            let found = self.scope(id);
+            if !found.name.is_empty() {
+                return Some(id);
+            }
+            scope = found.parent;
+        }
+        None
     }
 
     fn write_path_name(path: &mut String, name: &str) {
@@ -1356,32 +1440,21 @@ pub(crate) struct PathSegment<'a> {
     pub(crate) index: Option<i128>,
 }
 
-impl PathSegment<'_> {
-    /// The name an instance or a scope is stored under: an escaped name and
-    /// the index of an element of its instance array are separated by one
-    /// space.
-    fn local_name(&self) -> String {
-        match self.index {
-            Some(index) => {
-                let separator = if self.identifier.starts_with('\\') {
-                    " "
-                } else {
-                    ""
-                };
-                format!("{}{separator}[{index}]", self.identifier)
-            }
-            None => self.identifier.to_owned(),
-        }
+impl PartialEq for PathSegment<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && identifier_key(self.identifier) == identifier_key(other.identifier)
     }
 }
 
-/// The names of a hierarchical path, split at the dots that are not inside
-/// an escaped identifier. An escaped identifier starts with a backslash and
-/// ends at white space, which is not part of its name (IEEE 1364-2005
-/// §2.7.1).
-pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
-    let mut segments = Vec::new();
-    loop {
+impl<'a> PathSegment<'a> {
+    fn matches_local_name(&self, name: &str) -> bool {
+        PathSegment::parse(name)
+            .is_some_and(|(candidate, rest)| rest.is_empty() && *self == candidate)
+    }
+
+    /// Reads one identifier and its optional index, leaving the next dot.
+    fn parse(path: &'a str) -> Option<(Self, &'a str)> {
         let boundary = if path.starts_with('\\') {
             path.find(char::is_whitespace)
         } else {
@@ -1398,7 +1471,17 @@ pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
         } else {
             (None, rest)
         };
-        segments.push(PathSegment { identifier, index });
+        Some((Self { identifier, index }, rest))
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside
+/// an escaped identifier (IEEE 1364-2005 §2.7.1).
+pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
+    let mut segments = Vec::new();
+    loop {
+        let (segment, rest) = PathSegment::parse(path)?;
+        segments.push(segment);
         if rest.is_empty() {
             return Some(segments);
         }

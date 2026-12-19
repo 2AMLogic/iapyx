@@ -9,7 +9,7 @@ use super::{Ctx, DefId, Elaborator};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
     GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
-    Section, Strength,
+    Section, StmtId, Strength,
 };
 
 impl Elaborator<'_> {
@@ -115,6 +115,31 @@ impl Elaborator<'_> {
         }
     }
 
+    /// The blocking assignment the initializer of a `for` header's
+    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1). `None`
+    /// for an item the declaration does not initialize.
+    pub(crate) fn header_initializer(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
+        let value = ast::exprs(item).next()?;
+        let name = item.child_node(NAME)?;
+        let object = name
+            .first_token_text()
+            .and_then(|name| self.lookup(ctx, name))?;
+        let target = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc: self.loc(&name),
+        });
+        let rhs = self.lower_expr(ctx, &value);
+        Some(self.builder.add_stmt(crate::design::Stmt {
+            kind: crate::design::StmtKind::Assign {
+                blocking: true,
+                lhs: target,
+                rhs,
+                control: None,
+            },
+            loc: self.loc(item),
+        }))
+    }
+
     /// A procedural process: an `initial`, a `final` or an `always`
     /// construct, with the delay or event control that opens it (IEEE
     /// 1364-2005 clause 9; IEEE 1800 §9.2).
@@ -134,6 +159,10 @@ impl Elaborator<'_> {
             .find(|child| matches!(child.kind(), STMT | NULL_STMT))
         else {
             return;
+        };
+        let ctx = Ctx {
+            in_process: true,
+            ..ctx
         };
         let body = match node
             .children()
@@ -199,7 +228,7 @@ impl Elaborator<'_> {
                     .map(|target| {
                         let expr = self.lvalue(ctx, &target, true);
                         if index == 0 {
-                            self.check_specparam_target(expr);
+                            self.check_writable_target(expr);
                         }
                         expr
                     });
@@ -339,7 +368,7 @@ impl Elaborator<'_> {
                 None => None,
             };
             if let Some(expr) = expr {
-                if driven && self.check_specparam_target(expr) && !self.is_lvalue(expr) {
+                if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
                     let name = ports[index].name.clone();
                     let text = self.design().expr_text(expr);
                     let at = self.design().expr(expr).loc;
@@ -364,7 +393,7 @@ impl Elaborator<'_> {
                         loc,
                     });
                     if port.direction.is_some_and(Direction::is_driven) {
-                        self.check_specparam_target(expr);
+                        self.check_writable_target(expr);
                     }
                     found[index] = Some(expr);
                     located[index] = Some(loc);
@@ -562,7 +591,7 @@ impl Elaborator<'_> {
                 | GateKind::Rtranif1 => index < 2,
                 _ => output,
             };
-            let writable = !driven || self.check_specparam_target(expr);
+            let writable = !driven || self.check_writable_target(expr);
             if output && writable && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(

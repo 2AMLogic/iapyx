@@ -133,10 +133,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "variables",
-            SV(concat!(
+            SV_UNREAD(concat!(
                 "module top; reg r; reg [3:0] v; integer i; real x; time t; realtime rt;\n",
                 "  logic l; bit b; byte by; shortint si; int n; longint li; shortreal sr; string s;\n",
-                "  reg [3:0] init = 4'd3; integer count = 0;\n",
+                "  reg [3:0] init = 4'd3; integer count = 0; event src, e = src;\n",
                 "endmodule\n",
             )),
         ),
@@ -280,7 +280,11 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "local_declarations",
             SV_UNREAD(concat!(
-                "module top; initial begin : b integer i; for (int j = 0; j < 2; j++) ; end\n",
+                "module automatic top;\n",
+                "  initial begin : b\n",
+                "    localparam p = 1;\n",
+                "    int i;\n",
+                "  end\n",
                 "endmodule\n",
             )),
         ),

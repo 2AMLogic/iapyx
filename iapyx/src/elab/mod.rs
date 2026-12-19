@@ -111,6 +111,38 @@ pub(crate) struct Ctx {
     pub instance: InstanceId,
     pub scope: ScopeId,
     plan_scope: plan::ScopeId,
+    /// Resolve variable references at their source position throughout a process.
+    in_process: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LexicalDeclaration {
+    Object(ObjectId),
+    NonValue(NonValueName),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonValueName {
+    Block(Loc),
+    GenerateBlock,
+    Instance,
+    Genvar,
+}
+
+impl NonValueName {
+    fn value_error(self, name: &str) -> String {
+        let kind = match self {
+            Self::Block(_) => return block_value_error(name),
+            Self::GenerateBlock => "a generate block",
+            Self::Instance => "an instance",
+            Self::Genvar => "a genvar outside its generate loop",
+        };
+        format!("`{name}` names {kind} and cannot be used as a value")
+    }
+}
+
+fn block_value_error(name: &str) -> String {
+    format!("`{name}` names a block and cannot be used as a value")
 }
 
 /// The state of the directives that apply where a construct stands.
@@ -147,7 +179,6 @@ pub(crate) struct Elaborator<'a> {
     modules: Vec<Option<ModuleDecl>>,
     unit_directives: UnitDirectives,
     units: Vec<UnitDirectives>,
-    child_names: HashMap<ScopeId, Vec<String>>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -155,7 +186,13 @@ pub(crate) struct Elaborator<'a> {
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
-    blocks: Vec<(String, StmtId)>,
+    blocks: Vec<(Loc, StmtId)>,
+    /// Block labels and hierarchy declarations indexed in their declaring scope.
+    non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
+    /// The scopes a block or a `for` header opens: what a declaration range
+    /// reads before it reads the scopes of the plan.
+    block_scopes: std::collections::HashSet<ScopeId>,
+    procedural_blocks: ProceduralBlocks,
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
@@ -167,14 +204,27 @@ pub(crate) struct Elaborator<'a> {
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
+    lower(&plan::build(files, top)).0
+}
+
+#[derive(Default)]
+struct ProceduralBlock {
+    /// Absent inside a statement visited only by syntax-based probes.
+    scope: Option<ScopeId>,
+    /// The anonymous path segment for this block or its objects, if needed.
+    segment: Option<usize>,
+}
+
+type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
+
+fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
     let mut sources = Sources::new();
-    for file in &files {
+    for file in &hierarchy.files {
         sources.add(file.source());
     }
-    let hierarchy = plan::build(files, top);
     let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
-        hierarchy: &hierarchy,
+        hierarchy,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -182,19 +232,24 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         modules: Vec::new(),
         unit_directives: UnitDirectives::default(),
         units: Vec::new(),
-        child_names: HashMap::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
+        non_value_names: HashMap::new(),
+        block_scopes: std::collections::HashSet::new(),
+        procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
         constant_functions,
         function_declarations: Vec::new(),
     };
     elaborator.run();
-    Elaborated {
-        design: elaborator.builder.finish(),
-        diagnostics: elaborator.diagnostics,
-    }
+    (
+        Elaborated {
+            design: elaborator.builder.finish(),
+            diagnostics: elaborator.diagnostics,
+        },
+        elaborator.procedural_blocks,
+    )
 }
 
 /// Renders the hierarchy differential tests' display probes.
@@ -265,7 +320,8 @@ impl Elaborator<'_> {
 
     fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
         if diagnostic.code == Code::Duplicate {
-            // Definition lowering reports duplicates with a note at the first definition.
+            // Lowering reports duplicate definitions and block labels with
+            // a note at the earlier declaration.
             return;
         }
         match (diagnostic.code, diagnostic.section, diagnostic.loc) {
@@ -535,15 +591,25 @@ impl Elaborator<'_> {
             match item {
                 Item::Generate(region) => {
                     for item in region.items() {
-                        specparams_in(item.syntax(), false, &mut found);
+                        specify_items_in(item.syntax(), false, &mut found);
                     }
                 }
-                Item::GenerateConstruct(node) => specparams_in(&node, true, &mut found),
+                Item::GenerateConstruct(node) => specify_items_in(&node, true, &mut found),
                 _ => {}
             }
         }
-        for assign in found.iter().flat_map(|decl| decl.assignments()) {
-            self.specparam_in_generate_block(self.loc(assign.syntax()));
+        for item in found {
+            match item {
+                Item::Specify(block) => {
+                    self.specify_in_generate_block(self.word_loc(block.syntax()))
+                }
+                Item::Specparam(decl) => {
+                    for assign in decl.assignments() {
+                        self.specparam_in_generate_block(self.loc(assign.syntax()));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -555,11 +621,23 @@ impl Elaborator<'_> {
         );
     }
 
+    /// A specify block inside a generate block, at its keyword. No item of a
+    /// generate block is one (IEEE 1364-2005 A.1.4 and A.4.2; IEEE 1800
+    /// A.1.4 and A.4.2), and both references refuse it, as they refuse a
+    /// specparam there.
+    fn specify_in_generate_block(&mut self, loc: Loc) {
+        self.report(
+            Diagnostic::error(Code::Parameter, loc, SPECIFY_IN_GENERATE_BLOCK.to_owned())
+                .in_section(Section::Specify),
+        );
+    }
+
     /// The specparams an interface or a program declares in its body, or
-    /// directly in a generate region of it, whose items are the body's own.
-    /// Only a module is a root, so a definition no instance reaches is never
-    /// lowered: its specparams are reported with the definition instead, at
-    /// each assignment, once. One inside a generate block is
+    /// directly in a generate region of it, whose items are the body's own,
+    /// and a specify block it declares there. Only a module is a root, so a
+    /// definition no instance reaches is never lowered: its specparams and
+    /// its specify blocks are reported with the definition instead, each
+    /// once. A specparam inside a generate block is
     /// [`Self::specparams_in_generate_blocks`]'s.
     fn specparams_in_interface_or_program(&mut self, definition: &ModuleDecl, outside: &str) {
         let items = definition.items().flat_map(|item| match item {
@@ -567,10 +645,16 @@ impl Elaborator<'_> {
             item => vec![ast::GenerateKind::Item(item)],
         });
         for item in items {
-            if let ast::GenerateKind::Item(Item::Specparam(decl)) = item {
-                for assign in decl.assignments() {
-                    self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
+            match item {
+                ast::GenerateKind::Item(Item::Specparam(decl)) => {
+                    for assign in decl.assignments() {
+                        self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
+                    }
                 }
+                ast::GenerateKind::Item(Item::Specify(block)) => {
+                    self.specify_in_interface_or_program(self.word_loc(block.syntax()), outside);
+                }
+                _ => {}
             }
         }
     }
@@ -588,8 +672,24 @@ impl Elaborator<'_> {
         );
     }
 
+    /// A specify block declared in an interface or in a program, at its
+    /// keyword. A specify block is an item of a module alone (IEEE 1364-2005
+    /// A.1.4; IEEE 1800 A.1.4), and no item of an interface or of a program
+    /// is one (IEEE 1800 A.1.6 and A.1.7).
+    fn specify_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
+        self.report(
+            Diagnostic::error(
+                Code::Parameter,
+                loc,
+                specify_block_outside_a_module_message(outside),
+            )
+            .in_section(Section::Specify),
+        );
+    }
+
     /// Whether the scope an instance's items are lowered in is that of an
-    /// interface or of a program: what a specparam may not be declared in.
+    /// interface or of a program: what neither a specparam nor a specify
+    /// block may be declared in.
     fn specparam_outside_module(&self, ctx: Ctx) -> Option<&'static str> {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
         let definition = match &scope.kind {
@@ -799,6 +899,7 @@ impl Elaborator<'_> {
                         instance: parent.instance,
                         scope: block,
                         plan_scope: id,
+                        in_process: false,
                     },
                     None,
                 )
@@ -876,6 +977,7 @@ impl Elaborator<'_> {
                     instance,
                     scope: own_scope,
                     plan_scope: id,
+                    in_process: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -886,18 +988,11 @@ impl Elaborator<'_> {
             }
         };
         let unit = self.unit;
-        self.child_names.insert(
-            ctx.scope,
-            scope
-                .children
-                .iter()
-                .filter_map(|&id| {
-                    let child = &hierarchy.scopes[id];
-                    matches!(child.kind, plan::ScopeKind::Instance { .. })
-                        .then(|| child.name.clone())
-                })
-                .collect(),
-        );
+        self.non_value_names
+            .insert(ctx.scope, hierarchy.hierarchy_names(id));
+        for process in &scope.processes {
+            self.declare_block_names(ctx.scope, process);
+        }
         if let plan::ScopeKind::Generate {
             genvar: Some((name, value)),
             ..
@@ -953,7 +1048,10 @@ impl Elaborator<'_> {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
                     ty,
-                    kind: ObjKind::Specparam { value },
+                    kind: ObjKind::Specparam {
+                        value,
+                        ordered: !specparam.declared.in_specify,
+                    },
                     port: None,
                     implicit: false,
                     net: None,
@@ -1021,6 +1119,24 @@ impl Elaborator<'_> {
         for child in children {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
+        }
+        if !scope.processes.is_empty() {
+            // Port connections and continuous assignments can have introduced
+            // implicit nets. Reserve their names along with explicit declarations.
+            let design = self.design();
+            let objects = design
+                .scope(ctx.scope)
+                .objects
+                .iter()
+                .map(|&id| design.object(id).name.as_str());
+            let segments = hierarchy.block_segments(id, objects);
+            for (range, n) in segments {
+                let block = self.procedural_blocks.entry((id, range)).or_default();
+                block.segment = Some(n);
+                if let Some(scope) = block.scope {
+                    self.builder.set_block_segment(scope, n);
+                }
+            }
         }
     }
 
@@ -1182,20 +1298,103 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
-    /// The object a scope, or one that encloses it, declares under a
-    /// name.
+    /// Objects, block labels and hierarchy names share a namespace. Resolve
+    /// the nearest declaration before checking its use.
+    fn declarations_named<'s>(
+        &'s self,
+        ctx: Ctx,
+        name: &'s str,
+    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
+        let design = self.design();
+        let key = crate::typing::scope::identifier_key(name);
+        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
+            move |scope| {
+                design
+                    .lookup(scope, name)
+                    .map(LexicalDeclaration::Object)
+                    .or_else(|| {
+                        self.non_value_names
+                            .get(&scope)?
+                            .get(key)
+                            .copied()
+                            .map(LexicalDeclaration::NonValue)
+                    })
+            },
+        )
+    }
+
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
-        let canonical = plan::simple_name(name);
-        let mut scope = Some(ctx.scope);
-        while let Some(current) = scope {
-            if let Some(found) = self
-                .design()
-                .lookup(current, name)
-                .or_else(|| self.design().lookup(current, &canonical))
-            {
-                return Some(found);
+        match self.declarations_named(ctx, name).next()? {
+            LexicalDeclaration::Object(id) => Some(id),
+            LexicalDeclaration::NonValue(_) => None,
+        }
+    }
+
+    fn referenced_object(
+        &mut self,
+        declaration: LexicalDeclaration,
+        name: &str,
+        loc: Loc,
+    ) -> Option<ObjectId> {
+        match declaration {
+            LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
+            LexicalDeclaration::NonValue(kind) => {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Undeclared, loc, kind.value_error(name));
+                if let NonValueName::Block(declared) = kind {
+                    diagnostic = diagnostic.with_note(declared, "block declared here");
+                }
+                self.report(diagnostic);
+                None
             }
-            scope = self.design().scope(current).parent;
+        }
+    }
+
+    /// A later variable cannot hide an earlier, enclosing declaration at
+    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    fn visible_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
+        let mut later = None;
+        let visible = self.declarations_named(ctx, name).find(|&declaration| {
+            let LexicalDeclaration::Object(id) = declaration else {
+                return true;
+            };
+            let object = self.design().object(id);
+            if ctx.in_process
+                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && object.loc.unit == loc.unit
+                && loc.start < object.loc.start
+            {
+                later.get_or_insert(object.loc);
+                return false;
+            }
+            true
+        });
+        (visible, later)
+    }
+
+    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let (visible, later) = self.visible_declaration(ctx, name, loc);
+        if let Some(declaration) = visible {
+            return self.referenced_object(declaration, name, loc);
+        }
+        if let Some(declaration) = later {
+            self.report(
+                Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` is used before its declaration"),
+                )
+                .with_note(declaration, "declared here"),
+            );
+        } else if self.is_module_scope(ctx, name) {
+            self.unsupported(Section::Names, loc, "a reference to a module scope");
+        } else {
+            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         }
         None
     }
@@ -1209,9 +1408,10 @@ impl Elaborator<'_> {
             if instance.name == name
                 || self.design().def(instance.def).name == name
                 || self
-                    .child_names
+                    .non_value_names
                     .get(&id)
-                    .is_some_and(|children| children.iter().any(|child| child == name))
+                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    == Some(&NonValueName::Instance)
             {
                 return true;
             }
@@ -1222,20 +1422,20 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        if let Some(id) = self.lookup(ctx, name) {
-            if self.check_reference_order(id, loc) {
-                return Some(id);
-            }
-        } else {
-            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        let declaration = self.declarations_named(ctx, name).next();
+        if let Some(declaration) = declaration {
+            return self.referenced_object(declaration, name, loc);
         }
+        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         None
     }
 
     fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
         let object = self.design().object(id);
-        if matches!(object.kind, ObjKind::Specparam { .. }) {
-            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+        if let ObjKind::Specparam { ordered, .. } = object.kind {
+            if let Some(message) =
+                plan::specparam_order_error(&object.name, ordered.then_some(object.loc), loc)
+            {
                 self.error(Code::Parameter, loc, message);
                 return false;
             }
@@ -1247,11 +1447,7 @@ impl Elaborator<'_> {
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
-            self.design()
-                .lookup(scope, &plan::simple_name(&name))
-                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
-        }) {
+        if let Some(previous) = self.design().lookup(scope, &name) {
             let previous = self.design().object(previous);
             // Constants are lowered before other objects, even if they appear later.
             let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
@@ -1316,7 +1512,9 @@ impl Elaborator<'_> {
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
         let loc = self.loc(node);
         let simple = expr::simple_name(node);
-        if implicit && simple.is_some_and(|name| self.lookup(ctx, name).is_none()) {
+        if implicit
+            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+        {
             let name = simple.unwrap_or_default();
             return match self.implicit_net(ctx, name, loc) {
                 Some(object) => self.builder.add_expr(crate::design::Expr {
@@ -1336,12 +1534,12 @@ impl Elaborator<'_> {
         implicit: bool,
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
-        self.check_specparam_target(expr);
+        self.check_writable_target(expr);
         expr
     }
 
-    /// Checks the written objects of a target. Select operands can still read specparams.
-    fn check_specparam_target(&mut self, expr: ExprId) -> bool {
+    /// Checks the written objects of a target. Select operands may still read constants.
+    fn check_writable_target(&mut self, expr: ExprId) -> bool {
         let mut pending = vec![expr];
         let mut writable = true;
         while let Some(id) = pending.pop() {
@@ -1349,12 +1547,15 @@ impl Elaborator<'_> {
             match &expr.kind {
                 ExprKind::Ref(id) => {
                     let object = self.design().object(*id);
-                    if matches!(object.kind, ObjKind::Specparam { .. }) {
-                        let message =
-                            format!("`{}` is a specparam and cannot be written", object.name);
-                        self.error(Code::Assignment, expr.loc, message);
-                        writable = false;
-                    }
+                    let kind = match object.kind {
+                        ObjKind::Param { local: true, .. } => "localparam",
+                        ObjKind::Param { .. } => "parameter",
+                        ObjKind::Specparam { .. } => "specparam",
+                        _ => continue,
+                    };
+                    let message = format!("`{}` is a {kind} and cannot be written", object.name);
+                    self.error(Code::Assignment, expr.loc, message);
+                    writable = false;
                 }
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
@@ -1414,7 +1615,7 @@ impl Elaborator<'_> {
             | Item::Genvar(_) => {}
             Item::Function(_) => self.function_declarations.push(loc),
             Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
-            Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
+            Item::Specify(block) => self.specify_block(ctx, &block),
             Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
@@ -1443,7 +1644,7 @@ impl Elaborator<'_> {
                     .iter()
                     .any(|specparam| specparam.declared.decl == *assign.syntax())
             })
-            .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
+            .map(|assign| (assign.syntax().clone(), assign.is_pulse_limit()))
             .collect();
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
         let outside = if in_generate {
@@ -1461,6 +1662,45 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
             }
         }
+    }
+
+    /// A specify block (IEEE 1364-2005 clause 14; IEEE 1800 clause 30 and
+    /// clause 31). A specparam it declares is one of the instance, as a
+    /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+    /// A path, a system timing check and a pulse style declaration are not
+    /// read yet, each reported where it stands. Inside a generate block, in
+    /// an interface and in a program the block is an error of the design,
+    /// which the definition reported at its keyword; nothing it holds is
+    /// reported again.
+    fn specify_block(&mut self, ctx: Ctx, block: &ast::SpecifyBlock) {
+        if self.specify_block_misplaced(ctx) {
+            return;
+        }
+        for item in block.items() {
+            let loc = self.word_loc(item.syntax());
+            match item.kind() {
+                ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+                ast::SpecifyKind::Path(_) => {
+                    self.unsupported(Section::Specify, loc, "a path declaration")
+                }
+                ast::SpecifyKind::Pulse(_) => {
+                    self.unsupported(Section::Specify, loc, "a pulse style declaration")
+                }
+                ast::SpecifyKind::Check(_) => {
+                    self.unsupported(Section::Specify, loc, "a system timing check")
+                }
+                ast::SpecifyKind::Error(_) => {}
+            }
+        }
+    }
+
+    /// Whether the scope a specify block stands in is no place for one: a
+    /// generate block, an interface or a program.
+    fn specify_block_misplaced(&self, ctx: Ctx) -> bool {
+        matches!(
+            self.hierarchy.scopes[ctx.plan_scope].kind,
+            plan::ScopeKind::Generate { .. }
+        ) || self.specparam_outside_module(ctx).is_some()
     }
 
     /// An item elaboration does not read, under its section.
@@ -1511,6 +1751,21 @@ const SPECPARAM_IN_GENERATE_BLOCK: &str =
                                            a specparam is declared in the body of a module or in a \
                                            specify block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
 
+const SPECIFY_IN_GENERATE_BLOCK: &str =
+    "a specify block may not be declared inside a generate block: a specify block is an item \
+     of a module (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.4.2)";
+
+/// The rule a specify block declared in an interface or in a program breaks:
+/// a specify block is an item of a module (IEEE 1364-2005 A.1.4; IEEE 1800
+/// A.1.4), and Annex A.1.6 and A.1.7 give no item of an interface or of a
+/// program one.
+fn specify_block_outside_a_module_message(outside: &str) -> String {
+    format!(
+        "a specify block may not be declared in {outside}: a specify block is an item of a \
+         module (IEEE 1800 A.1.4, A.1.6, A.1.7)"
+    )
+}
+
 /// The rule a specparam declared in an interface or in a program breaks:
 /// IEEE 1800 §6.20.5 and its Table 6-11 declare a specparam in the body of
 /// a module or in a specify block, and Annex A.1.6 and A.1.7 give no item of
@@ -1522,13 +1777,14 @@ fn specparam_outside_a_module_message(outside: &str) -> String {
     )
 }
 
-/// The specparam declarations inside the generate blocks a node holds:
-/// each branch of a conditional, each arm of a case, the body of a loop and
-/// each item of a block, the ones an instance takes and the ones it does
-/// not. A specparam is inside a generate block once a construct or a block
-/// is entered; an item a generate region holds directly belongs to the
-/// body around it, where a specparam is declared.
-fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::SpecparamDecl>) {
+/// The specparam declarations and the specify blocks inside the generate
+/// blocks a node holds: each branch of a conditional, each arm of a case,
+/// the body of a loop and each item of a block, the ones an instance takes
+/// and the ones it does not. Either is inside a generate block once a
+/// construct or a block is entered; an item a generate region holds directly
+/// belongs to the body around it, where a specparam and a specify block are
+/// declared.
+fn specify_items_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<Item>) {
     match node.kind() {
         GENERATE_IF => {
             let generate = ast::GenerateIf::from_syntax(node.clone());
@@ -1536,7 +1792,7 @@ fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::Specpar
                 .into_iter()
                 .flatten()
             {
-                specparams_in(item.syntax(), true, found);
+                specify_items_in(item.syntax(), true, found);
             }
         }
         GENERATE_CASE => {
@@ -1545,29 +1801,37 @@ fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::Specpar
                 .arms()
                 .filter_map(|arm| arm.child_node(GENERATE_ITEM))
             {
-                specparams_in(&item, true, found);
+                specify_items_in(&item, true, found);
             }
         }
         GENERATE_FOR => {
             let generate = ast::GenerateFor::from_syntax(node.clone());
             if let Some(body) = generate.body() {
-                specparams_in(&body, true, found);
+                specify_items_in(&body, true, found);
             }
         }
         GENERATE_BLOCK => {
             for item in ast::GenerateBlock::from_syntax(node.clone()).items() {
-                specparams_in(item.syntax(), true, found);
+                specify_items_in(item.syntax(), true, found);
             }
         }
         GENERATE_ITEM => match ast::GenerateItem::from_syntax(node.clone()).kind() {
-            ast::GenerateKind::If(generate) => specparams_in(generate.syntax(), true, found),
-            ast::GenerateKind::Case(generate) => specparams_in(generate.syntax(), true, found),
-            ast::GenerateKind::For(generate) => specparams_in(generate.syntax(), true, found),
-            ast::GenerateKind::Block(block) => specparams_in(block.syntax(), true, found),
+            ast::GenerateKind::If(generate) => specify_items_in(generate.syntax(), true, found),
+            ast::GenerateKind::Case(generate) => specify_items_in(generate.syntax(), true, found),
+            ast::GenerateKind::For(generate) => specify_items_in(generate.syntax(), true, found),
+            ast::GenerateKind::Block(block) => specify_items_in(block.syntax(), true, found),
             ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
-                specparams_in(&inner, true, found)
+                specify_items_in(&inner, true, found)
             }
-            ast::GenerateKind::Item(Item::Specparam(decl)) if in_block => found.push(decl),
+            // A generate region inside a generate block is still inside it.
+            ast::GenerateKind::Item(Item::Generate(region)) => {
+                for item in region.items() {
+                    specify_items_in(item.syntax(), in_block, found);
+                }
+            }
+            ast::GenerateKind::Item(item @ (Item::Specparam(_) | Item::Specify(_))) if in_block => {
+                found.push(item)
+            }
             ast::GenerateKind::Item(_) | ast::GenerateKind::CheckerItem(_) => {}
         },
         _ => {}

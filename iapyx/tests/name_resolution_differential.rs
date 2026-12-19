@@ -767,6 +767,87 @@ fn ours(program: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Whether the verdict of a reference on a program is what is expected of
+/// it: a program it accepts has no diagnostic expected, and one it refuses
+/// has every expected fragment in its diagnostics.
+fn verdict_as_expected<S: AsRef<str>>(verdict: &Result<(), String>, expected: &[S]) -> bool {
+    match verdict {
+        Ok(()) => expected.is_empty(),
+        Err(diagnostics) => {
+            !expected.is_empty()
+                && expected
+                    .iter()
+                    .all(|fragment| diagnostics.contains(fragment.as_ref()))
+        }
+    }
+}
+
+/// Whether what name resolution says of a program is what is expected of
+/// it: one diagnostic per expected fragment, each containing its fragment,
+/// and never a parser error.
+fn ours_as_expected<S: AsRef<str>>(ours: &Result<Vec<String>, String>, expected: &[S]) -> bool {
+    match ours {
+        Ok(diagnostics) => {
+            diagnostics.len() == expected.len()
+                && expected.iter().all(|fragment| {
+                    diagnostics
+                        .iter()
+                        .any(|line| line.contains(fragment.as_ref()))
+                })
+        }
+        Err(_) => false,
+    }
+}
+
+/// With neither simulator: a reference's verdict is as expected when an
+/// accepted program has no fragment expected and a refused one has every
+/// fragment expected in its diagnostics, and nothing else is as expected.
+#[test]
+fn a_verdict_is_as_expected_only_when_it_says_what_is_expected_of_it() {
+    let refused = Err("error: 'f' is a method of the class that is not static".to_owned());
+    let none: &[&str] = &[];
+    assert!(verdict_as_expected(&Ok(()), none));
+    assert!(!verdict_as_expected(&Ok(()), &["not static"]));
+    assert!(!verdict_as_expected(&refused, none));
+    assert!(verdict_as_expected(&refused, &["not static"]));
+    assert!(!verdict_as_expected(&refused, &["local"]));
+    assert!(verdict_as_expected(&refused, &["error", "not static"]));
+    assert!(!verdict_as_expected(&refused, &["error", "local"]));
+    let owned = ["error".to_owned(), "not static".to_owned()];
+    assert!(verdict_as_expected(&refused, &owned));
+}
+
+/// With neither simulator: what name resolution says of a program is as
+/// expected when it reports one diagnostic per expected fragment, each
+/// containing its fragment, and nothing else is, a parser error included.
+#[test]
+fn ours_is_as_expected_only_when_each_diagnostic_is_one_expected_fragment() {
+    let x = "top.sv:1:1: error: `x`";
+    let y = "top.sv:2:1: error: `y`";
+    let reported = |lines: &[&str]| {
+        Ok(lines
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect::<Vec<String>>())
+    };
+    let error = Err("the parser reports: top.sv:1:1: error: unexpected token".to_owned());
+    let none: &[&str] = &[];
+    assert!(ours_as_expected(&reported(&[]), none));
+    assert!(!ours_as_expected(&reported(&[y]), none));
+    assert!(!ours_as_expected(&reported(&[]), &["`x`"]));
+    assert!(ours_as_expected(&reported(&[x]), &["`x`"]));
+    assert!(!ours_as_expected(&reported(&[y]), &["`x`"]));
+    assert!(ours_as_expected(&reported(&[x, y]), &["`x`", "`y`"]));
+    assert!(!ours_as_expected(&reported(&[x, y]), &["`y`", "`z`"]));
+    assert!(!ours_as_expected(&reported(&[x, y]), &["`x`"]));
+    assert!(!ours_as_expected(&reported(&[x]), &["`x`", "`y`"]));
+    assert!(!ours_as_expected(&error, none));
+    assert!(!ours_as_expected(&error, &["`x`"]));
+    let owned = ["`x`".to_owned(), "`y`".to_owned()];
+    assert!(ours_as_expected(&reported(&[x, y]), &owned));
+}
+
 #[test]
 fn the_references_and_iapyx_accept_the_same_names() {
     let references = references();
@@ -2808,13 +2889,7 @@ fn out_of_block_methods_agree_with_verilator() {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let verdict = verilator(&source);
-        let as_expected = match &verdict {
-            Ok(()) => errors.is_empty(),
-            Err(diagnostics) => {
-                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
+        if !verdict_as_expected(&verdict, errors) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
@@ -3105,26 +3180,11 @@ fn parameterized_classes_agree_with_verilator() {
         fs::write(&source, &program).expect("the source");
         let ours = ours(&program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let verdict = verilator(&source);
-        let as_expected = match &verdict {
-            Ok(()) => errors.is_empty(),
-            Err(diagnostics) => {
-                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
+        if !verdict_as_expected(&verdict, errors) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
@@ -3674,16 +3734,7 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let linted = Command::new("verilator")
@@ -3703,16 +3754,7 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
         } else {
             Err(String::from_utf8_lossy(&linted.stderr).into_owned())
         };
-        let as_expected = match &verdict {
-            Ok(()) => verilator_expected.is_empty(),
-            Err(diagnostics) => {
-                !verilator_expected.is_empty()
-                    && verilator_expected
-                        .iter()
-                        .all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
+        if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
@@ -4501,16 +4543,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let linted = Command::new("verilator")
@@ -4529,16 +4562,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         } else {
             Err(String::from_utf8_lossy(&linted.stderr).into_owned())
         };
-        let as_expected = match &verdict {
-            Ok(()) => verilator_expected.is_empty(),
-            Err(diagnostics) => {
-                !verilator_expected.is_empty()
-                    && verilator_expected
-                        .iter()
-                        .all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
+        if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
@@ -6561,26 +6585,11 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let verdict = verilator(&source);
-        let as_expected = match &verdict {
-            Ok(()) => errors.is_empty(),
-            Err(diagnostics) => {
-                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
+        if !verdict_as_expected(&verdict, errors) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));

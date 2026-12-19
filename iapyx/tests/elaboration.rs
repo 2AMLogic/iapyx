@@ -3402,6 +3402,118 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
     );
 }
 
+/// A `new` in a body a call does not run is typed against the left-hand side
+/// it is assigned to (IEEE 1800-2017 §7.5.1), as it is when the call runs.
+#[test]
+fn an_untaken_constant_call_types_a_new_against_its_target() {
+    use iapyx::typing::{Binding, Diagnostics, MapScope, Value};
+
+    let target = "`new` gives a dynamic array its elements";
+    let size = "`real` is not an integer";
+    for (body, error) in [
+        ("int x; x = new[2];", Some(target)),
+        ("int x[]; begin int x; x = new[2]; end", Some(target)),
+        ("begin int x = new[2]; end", Some(target)),
+        ("int d[]; begin real n; d = new[n]; end", Some(size)),
+        (
+            "int d[]; for (real n = 0; n < 1; n++) d = new[n];",
+            Some(size),
+        ),
+        ("int x; begin int x[] = new[2]; x = (new[3]); end", None),
+        ("real n; int d[]; begin int n; d = new[n]; end", None),
+        (
+            "real n; int d[]; begin int n; d = new[n]; end d = new[n];",
+            Some(size),
+        ),
+        ("real i; int d[], a[2]; foreach (a[i]) d = new[i];", None),
+        ("int d[]; while (1) d = new[40000000];", None),
+    ] {
+        let source = format!(
+            "module top; function automatic int f(); {body} return 5; endfunction
+             localparam int P = 0 ? f() : 7; endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let value = scope
+            .get("P")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        let found = systemverilog(&source);
+        if let Some(error) = error {
+            assert_eq!(value, None, "{body}");
+            assert!(
+                diagnostics.messages().iter().any(|m| m.contains(error)),
+                "{body}: {diagnostics:?}"
+            );
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|m| m.contains(error)),
+                "{body}: {}",
+                found.render()
+            );
+        } else {
+            assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+            assert_eq!(value, Some(7), "{body}");
+            assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+            assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+        }
+    }
+}
+
+/// A `new` in a body that an `if` statement skips is typed against its
+/// target, as it is in the operand a `?:` skips (IEEE 1800-2017 §7.5.1),
+/// and the skipped function does not run.
+#[test]
+fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
+    use iapyx::typing::{Binding, Diagnostics, MapScope, Value};
+
+    let target = "`new` gives a dynamic array its elements";
+    for (statements, error) in [
+        ("if (take) return f(); return 7;", true),
+        ("if (take) return 3; else return f();", true),
+        ("return take ? f() : 7;", true),
+        // A valid body that would never finish if it ran.
+        ("if (take) return g(); return 7;", false),
+    ] {
+        let source = format!(
+            "module top;
+               function automatic int f(); int x; x = new[2]; return 5; endfunction
+               function automatic int g(); while (1) ; return 5; endfunction
+               function automatic int choose(input int take); {statements} endfunction
+               localparam int R = choose({argument});
+             endmodule",
+            argument = if statements.contains("else") { 1 } else { 0 }
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let value = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        if error {
+            assert_eq!(value, None, "{statements}");
+            assert!(
+                diagnostics.messages().iter().any(|m| m.contains(target)),
+                "{statements}: {diagnostics:?}"
+            );
+        } else {
+            assert_eq!(value, Some(7), "{statements}");
+            assert!(diagnostics.is_empty(), "{statements}: {diagnostics:?}");
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;
@@ -3703,6 +3815,7 @@ fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
         {
             ObjKind::Specparam {
                 value: Some(Const::Int { value, .. }),
+                ..
             } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{name}"),
             other => panic!("`top.{name}` is {other:?}"),
         }
@@ -4155,7 +4268,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; endspecify\n",
+        "  specify specparam t = 1; (x => y) = t; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -4165,12 +4278,13 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
         "    wait_order(x, y); randcase 1: ; endcase\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
-        "    begin : blk integer i; end\n",
+        "    begin : blk localparam lp = 1; end\n",
         "  end\n",
         "  initial unique if (x) ;\n",
         "  initial #1ns x = 1;\n",
         "endmodule\n",
         "module other; parameter p = 1; endmodule\n",
+        "module automatic auto; initial begin : blk int v; end endmodule\n",
     ));
     let errors = problems(&found, Severity::Error);
     assert!(
@@ -4269,7 +4383,7 @@ fn a_specparam_declaration_is_read_with_its_value() {
     assert!(found.design.is_complete());
     let design = &found.design;
     let specparam = |path: &str| match &design.object(object(&found, path)).kind {
-        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        ObjKind::Specparam { value, .. } => (value.clone(), design.object(object(&found, path)).ty),
         kind => panic!("`{path}` is {kind:?}, not a specparam"),
     };
     assert_eq!(specparam("top.delay").0, Some(Const::int(50, 32, true)));
@@ -5576,7 +5690,7 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
         found.render()
     );
     match &found.design.object(object(&found, "top.rise")).kind {
-        ObjKind::Specparam { value } => {
+        ObjKind::Specparam { value, .. } => {
             assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
         }
         kind => panic!("`rise` is {kind:?}, not a specparam"),
@@ -5603,9 +5717,625 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
     assert_eq!(refers(&found, *value), "rise");
 }
 
-/// A specparam is declared in the body of a module or in a specify block
-/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
-/// block is one. A specparam inside a conditional, a case or a loop
+/// A specparam declared in a specify block is a specparam of the instance,
+/// as one of the module body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5):
+/// it is declared with its value in each instance, takes the type of its
+/// expression or of the range its declaration writes, reads the parameters,
+/// the localparams and the specparams of the instance, and a delay reads it.
+/// A specify block that declares specparams and nothing else is read whole,
+/// in the body of a module and written directly in a generate region, in
+/// either language. Icarus Verilog 13.0 reads the region too, where Verilator
+/// 5.054 refuses it (`elaboration_differential.rs`).
+#[test]
+fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 4)(input a, output wire b);\n",
+        "  specparam body = W + 1;\n",
+        "  localparam L = 3;\n",
+        "  specify\n",
+        "    specparam rise = body * 2, fall = 1.5;\n",
+        "    specparam [W - 1:0] k = L;\n",
+        "  endspecify\n",
+        "  assign #rise b = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf one(.a(1'b0), .b());\n",
+        "  leaf #(.W(6)) two(.a(1'b0), .b());\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let specparam = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Specparam { value, .. } => (value.clone(), design.object(object(&found, path)).ty),
+        kind => panic!("`{path}` is {kind:?}, not a specparam"),
+    };
+    for (name, rise) in [("top.one", 10), ("top.two", 14)] {
+        assert_eq!(
+            specparam(&format!("{name}.rise")).0,
+            Some(Const::int(rise, 32, true)),
+            "{name}"
+        );
+        let (fall, ty) = specparam(&format!("{name}.fall"));
+        assert_eq!(fall, Some(Const::Real(1.5)), "{name}");
+        assert_eq!(design.r#type(ty).element, Element::Real, "{name}");
+        // The names are those of the instance, after the constants of its body.
+        let declared: Vec<String> = names(&found, name)
+            .into_iter()
+            .filter(|declared| ["body", "L", "rise", "fall", "k"].contains(&declared.as_str()))
+            .collect();
+        assert_eq!(declared, ["body", "L", "rise", "fall", "k"], "{name}");
+        // The delay of the continuous assignment reads the specparam.
+        let delays: Vec<iapyx::design::Delay> = design
+            .processes_of(instance(&found, name))
+            .filter_map(|process| match &design.process(process).kind {
+                ProcessKind::Continuous {
+                    delay: Some(delay), ..
+                } => Some(delay.clone()),
+                _ => None,
+            })
+            .collect();
+        let [delay] = delays.as_slice() else {
+            panic!(
+                "one continuous assignment with a delay:\n{}",
+                found.render()
+            )
+        };
+        assert_eq!(refers(&found, delay.values[0]), "rise", "{name}");
+    }
+    let (k, ty) = specparam("top.one.k");
+    assert_eq!(k, Some(Const::int(3, 4, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [3:0]");
+    let (k, ty) = specparam("top.two.k");
+    assert_eq!(k, Some(Const::int(3, 6, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [5:0]");
+    // Verilog-2005 declares them the same way (IEEE 1364-2005 §3.12), and a
+    // specify block written directly in a generate region belongs to the
+    // module, as a specparam of one does.
+    for program in [
+        "module top; wire w; specify specparam d = 5; endspecify assign #d w = 1; endmodule\n",
+        "module top; wire w; generate specify specparam d = 5; endspecify endgenerate assign #d w = 1; endmodule\n",
+    ] {
+        let found = plain(program);
+        assert!(found.diagnostics.is_empty(), "{program}\n{}", found.render());
+        assert!(found.design.is_complete(), "{program}");
+        match &found.design.object(object(&found, "top.d")).kind {
+            ObjKind::Specparam { value, .. } => {
+                assert_eq!(value, &Some(Const::int(5, 32, true)), "{program}")
+            }
+            kind => panic!("`d` is {kind:?}, not a specparam"),
+        }
+    }
+}
+
+/// A specify block declares more than specparams. A path, a system timing
+/// check and a pulse style declaration are not read yet, and each is
+/// reported where it stands, as a `PATHPULSE$` specparam is, with the section
+/// of the specify blocks; the rest of the block and of the design is read.
+#[test]
+fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
+    let found = systemverilog(concat!(
+        "module top(input a, b, output wire y);\n",
+        "  specify\n",
+        "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+        "    (a => y) = t;\n",
+        "    if (b) (a => y) = t;\n",
+        "    (b *> y) = (1, 2);\n",
+        "    $setup(a, posedge b, t);\n",
+        "    $hold(posedge b, a, t);\n",
+        "    pulsestyle_onevent y;\n",
+        "    showcancelled y;\n",
+        "  endspecify\n",
+        "  assign y = a & b;\n",
+        "endmodule\n",
+    ));
+    let section =
+        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+    let unread: Vec<String> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+        .map(|diagnostic| {
+            let position = found
+                .design
+                .position(diagnostic.loc.expect("a location"))
+                .expect("a position in the file");
+            assert_eq!(diagnostic.section, Some(Section::Specify));
+            format!("{position}: {}", diagnostic.message.replace(section, ""))
+        })
+        .collect();
+    assert_eq!(
+        unread,
+        [
+            "top.sv:3:22: a `PATHPULSE$` specparam",
+            "top.sv:4:5: a path declaration",
+            "top.sv:5:5: a path declaration",
+            "top.sv:6:5: a path declaration",
+            "top.sv:7:5: a system timing check",
+            "top.sv:8:5: a system timing check",
+            "top.sv:9:5: a pulse style declaration",
+            "top.sv:10:5: a pulse style declaration",
+        ]
+        .map(str::to_owned),
+        "{}",
+        found.render()
+    );
+    // Every error is one of these.
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        unread.len(),
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+    match &found.design.object(object(&found, "top.t")).kind {
+        ObjKind::Specparam { value, .. } => assert_eq!(value, &Some(Const::int(1, 32, true))),
+        kind => panic!("`t` is {kind:?}, not a specparam"),
+    }
+}
+
+/// A specparam of a specify block shares the namespace of the module with
+/// the specparams of its body, and gives a parameter, a range bound and a
+/// generate condition no value, as one of the body does: a second
+/// declaration of its name is an error at the later one, and a constant
+/// expression that reads it is an error at the read, as Verilator 5.054
+/// refuses it where Icarus Verilog 13.0 warns
+/// (`elaboration_differential.rs`).
+#[test]
+fn a_specparam_of_a_specify_block_shares_the_namespace_and_gives_no_constant_a_value() {
+    const READ: &str = "is a specparam: its value is unavailable in this constant expression";
+    let found = systemverilog(concat!(
+        "module top(input a, output wire y);\n",
+        "  specify\n",
+        "    specparam t = 1;\n",
+        "    (a => y) = t;\n",
+        "  endspecify\n",
+        "  localparam K = t;\n",
+        "  wire [t - 1:0] w;\n",
+        "  if (t) begin : g wire v; end\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+    ));
+    let mut reads: Vec<String> = problems(&found, Severity::Error)
+        .into_iter()
+        .filter(|error| error.contains(READ))
+        .collect();
+    reads.sort();
+    assert_eq!(
+        reads,
+        [
+            format!("top.sv:6:18: `t` {READ}"),
+            format!("top.sv:7:9: `t` {READ}"),
+            format!("top.sv:8:7: `t` {READ}"),
+        ],
+        "{}",
+        found.render()
+    );
+    // The name is the module's: declared twice, in the body and in a specify
+    // block, or as a net and in a specify block, the later one is the error,
+    // at the name `@` marks.
+    for marked in [
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  specparam t = 1;\n",
+            "  specify specparam @t = 2; endspecify\n",
+            "  assign y = a;\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  wire t;\n",
+            "  specify specparam @t = 2; endspecify\n",
+            "  assign y = a & ~t;\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  specify specparam t = 2; endspecify\n",
+            "  wire @t;\n",
+            "  assign y = a & ~t;\n",
+            "endmodule\n",
+        ),
+    ] {
+        let at = marked.find('@').unwrap();
+        let program = marked.replace('@', "");
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let found = systemverilog(&program);
+        let twice: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|error| error.contains("is declared twice"))
+            .collect();
+        assert_eq!(
+            twice,
+            [format!(
+                "top.sv:{line}:{column}: `t` is declared twice in one scope"
+            )],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// A specify block is an item of a module (IEEE 1364-2005 A.1.4; IEEE 1800
+/// A.1.4), and no item of a generate block is one: the items of a block are
+/// `module_or_generate_item`s. A specify block inside a conditional, a case
+/// or a loop generate block, a loop nested in a conditional included, is an
+/// error at its keyword in both languages, reported once with its
+/// definition, in a branch no instance takes and in a module no instance
+/// reaches too, as Icarus Verilog 13.0 and Verilator 5.054 refuse it. The
+/// specparam it holds adds no report, and the specify block of the module
+/// body in the same design is read.
+#[test]
+fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specify block may not be declared inside a generate block: a specify block \
+                        is an item of a module (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.4.2)";
+    // A program without its `@`, and the `line:column` where the `@` stood.
+    fn unmark(program: &str) -> (String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        (program.replace('@', ""), format!("{line}:{column}"))
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+        ),
+        ("top.sv", systemverilog, ("", "")),
+    ] {
+        for block in [
+            "    if (1) begin : g @specify specparam d = 7; (a => b) = d; endspecify wire w; end\n",
+            "    case (1) 1: begin : c @specify specparam d = 7; endspecify end default: begin wire v; end endcase\n",
+            "    genvar i; for (i = 0; i < 2; i = i + 1) begin : l @specify specparam d = 7; endspecify end\n",
+            "    genvar i; if (1) begin : g for (i = 0; i < 1; i = i + 1) begin : l @specify specparam d = 7; endspecify end end\n",
+        ] {
+            let (program, at) = unmark(&format!(
+                concat!(
+                    "module top(input a, output wire b);\n",
+                    "  specparam rise = 1;\n",
+                    "  specify specparam inner = 2; endspecify\n",
+                    "{}{}    if (1) begin : h wire v; end\n{}",
+                    "  wire w;\n",
+                    "  assign #rise w = 1;\n",
+                    "  assign b = ~a;\n",
+                    "endmodule\n",
+                ),
+                region.0,
+                block,
+                region.1,
+            ));
+            let found = read(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{at}: {RULE}")],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+            let diagnostic = &found.diagnostics[0];
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            // The error stands at the keyword.
+            assert_eq!(
+                found
+                    .design
+                    .sources()
+                    .text(diagnostic.loc.expect("a location"))
+                    .unwrap_or_default(),
+                "specify",
+                "{program}"
+            );
+            assert!(found.unsupported().next().is_none(), "{program}\n{}", found.render());
+            assert!(found.has_errors(), "{program}");
+            // The control: the specparams of the module body and of its
+            // specify block are declared with their values, and the delay of
+            // the assignment reads one.
+            for (path, value) in [("top.rise", 1), ("top.inner", 2)] {
+                match &found.design.object(object(&found, path)).kind {
+                    ObjKind::Specparam { value: found, .. } => {
+                        assert_eq!(found, &Some(Const::int(value, 32, true)), "{program}")
+                    }
+                    kind => panic!("`{path}` is {kind:?}, not a specparam"),
+                }
+            }
+            let delays: Vec<iapyx::design::Delay> = found
+                .design
+                .processes_of(instance(&found, "top"))
+                .filter_map(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous {
+                        delay: Some(delay),
+                        ..
+                    } => Some(delay.clone()),
+                    _ => None,
+                })
+                .collect();
+            let [delay] = delays.as_slice() else {
+                panic!("one continuous assignment with a delay:\n{}", found.render())
+            };
+            assert_eq!(refers(&found, delay.values[0]), "rise", "{program}");
+        }
+    }
+    // The rule is about where the block is written, whichever instance
+    // reaches its definition: one in a branch no instance takes, and one in
+    // a module no instance reaches, are refused as well.
+    for marked in [
+        concat!(
+            "module top;\n",
+            "  if (0) begin : h @specify specparam d = 7; endspecify end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module leaf; if (1) begin : g @specify specparam d = 7; endspecify end endmodule\n",
+            "module top; if (0) begin : h leaf u(); end endmodule\n",
+        ),
+    ] {
+        let (program, at) = unmark(marked);
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{at}: {RULE}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Parameter));
+    }
+}
+
+/// A specify block is inside a generate block wherever a generate region
+/// stands between: a region nested in a block does not hide it, whichever
+/// branch the condition takes. Icarus Verilog 13.0 refuses the block and
+/// Verilator 5.054 refuses the nested region.
+#[test]
+fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
+    for condition in ["1", "0"] {
+        let program = format!(
+            "module top; if ({condition}) begin : g generate specify specparam d=2; endspecify endgenerate end endmodule\n"
+        );
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            errors[0].contains("a specify block may not be declared inside a generate block"),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(errors[0].starts_with("top.sv:1:"), "{errors:?}");
+    }
+}
+
+/// A specparam a specify block declares binds no order: a delay, a process
+/// or a width that reads it may stand before the block (IEEE 1800-2017
+/// §6.20.5 asks for the declaration first only of a specparam outside a
+/// specify block). A specparam of the body still must come first.
+#[test]
+fn a_specparam_of_a_specify_block_may_be_read_before_the_block() {
+    for statement in [
+        "wire w; assign #D w=1;",
+        "wire #D w;",
+        "wire w; not #(D) gate1(w, 1'b0);",
+        "initial #D $display(1);",
+        "initial $display(D);",
+        "wire w; assign #(D, D) w=1;",
+        "leaf #(.K(1)) u(.x(1'b0)); wire w; assign #D w=1;",
+    ] {
+        let program = format!(
+            "module top;\n{statement}\nspecify specparam D=2; endspecify\nendmodule\nmodule leaf #(parameter K=1)(input wire x); endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .all(|error| !error.contains("before its specparam declaration")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(!found.has_errors(), "{program}\n{}", found.render());
+    }
+    // The control: the body's own specparam still must come first.
+    let found = systemverilog("module top; wire w; assign #D w=1; specparam D=2; endmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:29: `D` is used before its specparam declaration"],
+        "{}",
+        found.render()
+    );
+}
+
+/// The scalar `PATHPULSE$` specparam is the global pulse limit (IEEE
+/// 1800-2017 §30.7.1): it is reported at its name, alone and beside a path.
+#[test]
+fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
+    for (program, expected) in [
+        (
+            "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
+            vec!["top.sv:1:31: a `PATHPULSE$` specparam"],
+        ),
+        (
+            "module top(input a, output y);\nspecify\nspecparam PATHPULSE$ = 3;\n(a => y) = 1;\nendspecify\nendmodule\n",
+            vec!["top.sv:3:11: a `PATHPULSE$` specparam", "top.sv:4:1: a path declaration"],
+        ),
+        (
+            "module top; specparam PATHPULSE$a$b = 3; endmodule\n",
+            vec!["top.sv:1:23: a `PATHPULSE$` specparam"],
+        ),
+    ] {
+        let found = systemverilog(program);
+        let section =
+            " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+        let reported: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .map(|error| error.replace(section, ""))
+            .collect();
+        assert_eq!(reported, expected, "{program}\n{}", found.render());
+        assert!(
+            found
+                .design
+                .objects()
+                .iter()
+                .all(|object| !object.name.starts_with("PATHPULSE$")),
+            "{program}"
+        );
+    }
+}
+
+/// A specify block is an item of a module (IEEE 1364-2005 A.1.4; IEEE 1800
+/// A.1.4), and no item of an interface or of a program is one (IEEE 1800
+/// A.1.6 and A.1.7). One declared there is an error of the design at its
+/// keyword, reported once with its definition, in a definition no instance
+/// reaches too, directly in a generate region of either, and a program that
+/// follows its extern declaration or is nested in a module or an interface.
+/// Verilator 5.054 refuses it in each; Icarus Verilog 13.0 refuses it in an
+/// interface and reads it in a program, where the standard is with Verilator
+/// (`elaboration_differential.rs`). The specparam it holds adds no report.
+#[test]
+fn a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
+    const RULE: &str =
+        "a specify block may not be declared in {}: a specify block is an item of a \
+                        module (IEEE 1800 A.1.4, A.1.6, A.1.7)";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood: the keyword of a specify block.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = program.to_owned();
+        let mut marks = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find('@') {
+            let at = from + at;
+            let before = &text[..at];
+            marks.push(format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                at - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            ));
+            text.remove(at);
+            from = at;
+        }
+        (text, marks)
+    }
+    let rule = |kind: &str| RULE.replace("{}", kind);
+    // Each program with an `@` before the keyword of each specify block, and
+    // the kind of definition it is declared in.
+    for (marked, kind) in [
+        (
+            concat!(
+                "interface itf; logic a, b; @specify specparam d = 5; (a => b) = d; endspecify endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg(input logic a, output logic b); @specify specparam d = 5; (a => b) = d; endspecify endprogram\n",
+                "module top; logic a, b; pg p(.a(a), .b(b)); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "extern program p();\n",
+                "program p(); @specify specparam d = 1; endspecify endprogram\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "module top; specparam legal = 1;\n",
+                "  program p; @specify specparam d = 1; endspecify endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  program p; generate @specify specparam d = 1; endspecify endgenerate endprogram\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; @specify specparam d = 5; endspecify @specify specparam e = 6; endspecify endinterface\n",
+                "module top; wire w; endmodule\n",
+            ),
+            "an interface",
+        ),
+    ] {
+        let (program, marks) = unmark(marked);
+        let found = systemverilog(&program);
+        let expected: Vec<String> = marks.iter().map(|at| format!("top.sv:{at}: {}", rule(kind))).collect();
+        let mine: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|error| error.contains("a specify block may not be declared"))
+            .collect();
+        assert_eq!(mine, expected, "{program}\n{}", found.render());
+        // Not a gap: one error of the design per block, at its keyword, and
+        // nothing of the block is reported as a construct not elaborated yet.
+        let reported: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("a specify block may not be declared"))
+            .collect();
+        assert_eq!(reported.len(), marks.len(), "{program}\n{}", found.render());
+        for (diagnostic, at) in reported.iter().zip(&marks) {
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            let text = found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("a location"))
+                .unwrap_or_default();
+            assert!(text.starts_with("specify"), "{program} at {at}: the error is at `{text}`");
+        }
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+                .all(|diagnostic| !diagnostic.message.contains("specify")
+                    && !diagnostic.message.contains("specparam")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{program}");
+    }
+    // The control: a module with a specify block, an interface and a program
+    // without one report nothing of the kind.
+    let found = systemverilog(concat!(
+        "interface itf; logic [7:0] bus; endinterface\n",
+        "program pg; initial $display(\"pg\"); endprogram\n",
+        "module top;\n",
+        "  specify specparam rise = 1; endspecify\n",
+        "  itf i();\n",
+        "  pg p();\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.ends_with("is not elaborated yet")),
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.rise")).kind {
+        ObjKind::Specparam { value, .. } => {
+            assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`rise` is {kind:?}, not a specparam"),
+    }
+}
 /// generate block, a loop nested in a conditional included, is an error at
 /// its declaration in both languages, as Icarus Verilog 13.0 and Verilator
 /// 5.054 refuse it, and so is one in a branch or a module no instance
@@ -5672,7 +6402,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
             // The control: the specparam of the module body is declared
             // with its value, and the delay of the assignment reads it.
             match &found.design.object(object(&found, "top.rise")).kind {
-                ObjKind::Specparam { value } => {
+                ObjKind::Specparam { value, .. } => {
                     assert_eq!(value, &Some(Const::int(1, 32, true)), "{program}")
                 }
                 kind => panic!("`rise` is {kind:?}, not a specparam"),
@@ -5752,7 +6482,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
     match &found.design.object(object(&found, "top.d")).kind {
-        ObjKind::Specparam { value } => {
+        ObjKind::Specparam { value, .. } => {
             assert_eq!(value, &Some(Const::int(5, 32, true)), "{}", found.render())
         }
         kind => panic!("`d` is {kind:?}, not a specparam"),
@@ -6487,8 +7217,10 @@ fn constant_functions_use_the_effective_time_scale_of_their_module() {
 }
 
 /// What a constant call, the function or its body gets wrong is reported
-/// where it stands, and the design is not complete (IEEE 1364-2005
-/// §10.3.5; IEEE 1800 §13.4).
+/// where it stands, and no parameter takes a value from a call that failed
+/// (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4). A call through a hierarchy is
+/// an error of the design (§6.20.2), not an unread construct, so the design
+/// is complete and reported with errors.
 #[test]
 fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     let found = systemverilog(concat!(
@@ -6558,7 +7290,8 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:7:18: a call through a hierarchical name (`u`) in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+            "top.sv:7:18: `u.timed` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)"
         ),
         "{}",
         found.render()
@@ -6572,7 +7305,8 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
         found.render()
     );
     assert_eq!(errors.len(), 7, "{}", found.render());
-    assert!(!found.design.is_complete());
+    assert!(found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     for parameter in ["a", "b", "c", "d", "e", "f", "g"] {
         assert!(
             matches!(
@@ -6584,6 +7318,348 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
             ),
             "`{parameter}` takes no value from a call that failed"
         );
+    }
+}
+
+/// A hierarchical name is no operand of a constant expression: a value
+/// parameter takes none (IEEE 1800-2017 §6.20.2), the operands of a constant
+/// expression are the ones §11.2.1 lists, and elaboration computes parameter
+/// values before it resolves hierarchical names (§23.10.4). Icarus Verilog
+/// 13.0 refuses the name in Verilog-2005 text with the same rule. A
+/// parameter value, a range bound, a generate condition and item, an
+/// instance override, a defparam value and a call through a hierarchy each
+/// report the name where it stands. A parameter read by its simple name, an
+/// upward simple name from a generate block, and a defparam that names its
+/// target through the hierarchy (§23.10.1) are unchanged, and a method call
+/// on a constant of the scope and a name a package qualifies are not taken
+/// for a hierarchical name.
+#[test]
+fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
+    const RULE: &str = "is a hierarchical name: a constant expression reads none \
+                        (IEEE 1800-2017 §6.20.2, §11.2.1)";
+    // A program without its `@`, the `line:column` where the `@` stood and
+    // the dotted name it marked.
+    fn unmark(program: &str) -> (String, String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let rest = &program[at + 1..];
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(rest.len());
+        (
+            program.replace('@', ""),
+            format!("{line}:{column}"),
+            rest[..end].to_owned(),
+        )
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region, loop_header) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+            "genvar i; for (i = 0; i < @top.P0; i = i + 1) begin : l wire w; end\n",
+        ),
+        (
+            "top.sv",
+            systemverilog,
+            ("", ""),
+            "for (genvar i = 0; i < @top.P0; i = i + 1) begin : l wire w; end\n",
+        ),
+    ] {
+        let (open, close) = region;
+        let module =
+            |items: String| format!("module top;\n  parameter P0 = 3;\n{items}endmodule\n");
+        // What follows the rule for a program: nothing; the code of a range
+        // bound, which every bound takes that cannot be evaluated; the
+        // lowering of an instance override's expression after the plan has
+        // read it, as for a name that resolves to nothing; or the function
+        // a call through a hierarchy left uncalled, an unread declaration.
+        #[derive(Clone, Copy)]
+        enum After {
+            Nothing,
+            Range,
+            Lowered,
+            Uncalled,
+        }
+        let programs = [
+            (After::Nothing, module(format!(
+                "{open}  if (1) begin : g localparam G = 1; wire w; end\n{close}  localparam T = @g.G;\n"
+            ))),
+            (After::Nothing, module(format!(
+                "{open}  if (1) begin : g localparam U = @top.P0; wire w; end\n{close}"
+            ))),
+            (After::Range, module("  wire [@top.P0:0] w;\n".to_owned())),
+            (After::Nothing, module(format!(
+                "{open}  if (@top.P0 > 2) begin : g wire w; end\n{close}"
+            ))),
+            (After::Nothing, module(format!(
+                "{open}  case (P0) @top.P0: begin : g wire w; end default: begin : d wire v; end endcase\n{close}"
+            ))),
+            (After::Nothing, module(format!("{open}  {loop_header}{close}"))),
+            (
+                After::Nothing,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  localparam T = @u.W;\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Lowered,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf #(.W(@u.W)) u2();\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Lowered,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf #(@u.W) u2();\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Nothing,
+                concat!(
+                    "module leaf #(parameter W = 8);\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf #(.W(4)) u();\n",
+                    "  leaf u2();\n",
+                    "  defparam u2.W = @u.W;\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Uncalled,
+                concat!(
+                    "module leaf;\n",
+                    "  function integer f(input integer a); f = a + 1; endfunction\n",
+                    "endmodule\n",
+                    "module top;\n",
+                    "  leaf u();\n",
+                    "  localparam T = @u.f(1);\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+            (
+                After::Nothing,
+                concat!(
+                    "module top;\n",
+                    "  parameter P0 = 3;\n",
+                    "  initial begin : b\n",
+                    "    localparam N = @top.P0;\n",
+                    "  end\n",
+                    "endmodule\n",
+                )
+                .to_owned(),
+            ),
+        ];
+        for (after, marked) in programs {
+            let (program, at, name) = unmark(&marked);
+            let found = read(&program);
+            let (code, next, unread): (_, Option<String>, Option<Section>) = match after {
+                After::Nothing => (Code::Parameter, None, None),
+                After::Range => (Code::Range, None, None),
+                After::Lowered => (
+                    Code::Parameter,
+                    Some(format!(
+                        "{file}:{at}: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 \
+                         clause 23) is not elaborated yet"
+                    )),
+                    Some(Section::Names),
+                ),
+                After::Uncalled => (
+                    Code::Parameter,
+                    Some(format!(
+                        "{file}:2:3: a function declaration (IEEE 1364-2005 clause 10; IEEE 1800 \
+                         clause 13) is not elaborated yet"
+                    )),
+                    Some(Section::TasksFunctions),
+                ),
+            };
+            let mut expected = vec![format!("{file}:{at}: `{name}` {RULE}")];
+            expected.extend(next);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            let Some(diagnostic) = found.diagnostics.first() else {
+                panic!("{program}\n{}", found.render())
+            };
+            assert_eq!(diagnostic.code, code, "{program}");
+            assert_eq!(
+                found.unsupported().collect::<Vec<_>>(),
+                unread.into_iter().collect::<Vec<_>>(),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+        // The control: the parameters read by their simple names, from the
+        // module and from a generate block, and a defparam that names its
+        // target through the hierarchy.
+        let found = read(&format!(
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  localparam T = P0;\n",
+                "{}",
+                "  if (1) begin : g localparam U = P0; wire w; end\n",
+                "{}",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf u2();\n",
+                "  defparam u2.W = P0 + 1;\n",
+                "endmodule\n",
+            ),
+            open, close
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for (path, expected) in [("top.T", 3), ("top.g.U", 3), ("top.u2.W", 4)] {
+            assert!(
+                matches!(
+                    &found.design.object(object(&found, path)).kind,
+                    ObjKind::Param { value: Some(value), .. }
+                        if *value == Const::int(expected, 32, true)
+                ),
+                "{path}: {}",
+                found.render()
+            );
+        }
+    }
+    // A method call on a constant of the scope, a member select of one and
+    // a name a package qualifies are no hierarchical names: each stays
+    // reported as not elaborated yet.
+    for (program, at, what) in [
+        (
+            concat!(
+                "module top;\n",
+                "  parameter string S = \"abc\";\n",
+                "  parameter N = S.toupper();\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+            "a method call (`S.toupper`)",
+        ),
+        (
+            concat!(
+                "package pkg;\n",
+                "  localparam K = 4;\n",
+                "endpackage\n",
+                "module top;\n",
+                "  localparam T = pkg::K;\n",
+                "endmodule\n",
+            ),
+            "top.sv:5:18",
+            "a name qualified with a scope (`pkg::K`)",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter int A[2] = '{1, 2};\n",
+                "  parameter X = A.x;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+            "a member select of a constant (`A.x`)",
+        ),
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            has(
+                &errors,
+                &format!(
+                    "{at}: {what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+                )
+            ),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(
+            !has(&errors, "is a hierarchical name"),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn string_length_in_a_constant_expression_returns_a_signed_int() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "a\nb", EMPTY = "";
+             localparam N = S.len(), BARE = S.len, ZERO = EMPTY.len();
+             localparam HI = N[32];
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, length) in [("N", 3), ("BARE", 3), ("ZERO", 0)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(length, 32, true))
+        );
+    }
+    assert_eq!(top_parameter(&found, "HI"), Some(Const::int(0, 1, false)));
+}
+
+#[test]
+fn string_length_rejects_arguments_and_nonstring_receivers() {
+    for (declaration, expression, column, message) in [
+        (
+            "string S = \"a\"",
+            "S.len(1)",
+            18,
+            "`len` takes no arguments",
+        ),
+        (
+            "string S = \"a\"",
+            "S.len() with (1)",
+            26,
+            "`len` does not accept a `with` clause",
+        ),
+        ("int I = 4", "I.len()", 18, "`len` requires a string"),
+        (
+            "PACKED = \"abc\"",
+            "PACKED.len()",
+            18,
+            "`len` requires a string",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            has(&errors, &format!("top.sv:3:{column}: {message}")),
+            "{}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "N"), None);
     }
 }
 
@@ -10705,6 +11781,1971 @@ fn instance_array_size_shorthand_is_specific_to_systemverilog() {
     }
 }
 
+/// The hierarchical name of the object an expression names.
+fn named(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object_path(*object),
+        kind => panic!("`{kind:?}` names no object"),
+    }
+}
+
+/// The objects an expression names, in source order.
+fn reads(found: &Elaborated, id: ExprId) -> Vec<iapyx::design::ObjectId> {
+    let mut ids = Vec::new();
+    expression(found, id, &mut ids);
+    ids
+}
+
+/// The names a scope declares, in source order.
+fn declared(found: &Elaborated, scope: iapyx::design::ScopeId) -> Vec<&str> {
+    found
+        .design
+        .scope(scope)
+        .objects
+        .iter()
+        .map(|id| found.design.object(*id).name.as_str())
+        .collect()
+}
+
+/// A named block declares its variables and its events in a scope of its
+/// own (IEEE 1364-2005 §9.8.1): the statements of the block name them, a
+/// name of the block hides one of an enclosing scope, and the enclosing
+/// scope does not see the names of the block.
+#[test]
+fn a_named_block_declares_its_variables_and_events_in_a_scope_of_its_own() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] r;\n",
+        "  integer i;\n",
+        "  initial begin : blk\n",
+        "    reg [7:0] r; integer n; real x; time t; event e;\n",
+        "    r = 8'h12; n = i + 1; x = 1.5;\n",
+        "    @(e) ;\n",
+        "  end\n",
+        "  initial r = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(names(&found, "top"), ["r", "i"]);
+    let Some(Found::Scope(block)) = found.design.find("top.blk") else {
+        panic!("no scope `top.blk`: {}", found.render());
+    };
+    assert_eq!(declared(&found, block), ["r", "n", "x", "t", "e"]);
+    assert_eq!(found.design.scope_path(block), "top.blk");
+    for (name, element, kind) in [
+        ("r", Element::Logic, ObjKind::Var),
+        ("n", Element::Integer, ObjKind::Var),
+        ("x", Element::Real, ObjKind::Var),
+        ("t", Element::Time, ObjKind::Var),
+        ("e", Element::Event, ObjKind::Event),
+    ] {
+        let object = found
+            .design
+            .object(object(&found, &format!("top.blk.{name}")));
+        assert_eq!(found.design.r#type(object.ty).element, element, "{name}");
+        assert_eq!(object.kind, kind, "{name}");
+    }
+    let r = found.design.object(object(&found, "top.blk.r"));
+    assert_eq!(found.design.r#type(r.ty).to_string(), "logic [7:0]");
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    let StmtKind::Block { name, stmts } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(name.as_deref(), Some("blk"));
+    assert_eq!(stmts.len(), 4);
+    for (statement, target, read) in [
+        (stmts[0], "top.blk.r", Vec::new()),
+        (stmts[1], "top.blk.n", vec![object(&found, "top.i")]),
+        (stmts[2], "top.blk.x", Vec::new()),
+    ] {
+        let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, statement).kind else {
+            panic!("an assignment: {}", found.design.stmt_text(statement));
+        };
+        assert_eq!(named(&found, *lhs), target);
+        assert_eq!(reads(&found, *rhs), read);
+    }
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[3]).kind else {
+        panic!("an event control");
+    };
+    assert_eq!(named(&found, control.items[0].expr), "top.blk.e");
+    let (_, later) = procedural(&found, "top", 1);
+    let StmtKind::Assign { lhs, .. } = &stmt(&found, later).kind else {
+        panic!("an assignment");
+    };
+    assert_eq!(named(&found, *lhs), "top.r");
+}
+
+/// The statements of a block statement of a design, each as Verilog
+/// writes it.
+fn statements_of(found: &Elaborated, body: StmtId) -> Vec<String> {
+    match &stmt(found, body).kind {
+        StmtKind::Block { stmts, .. } => {
+            stmts.iter().map(|id| found.design.stmt_text(*id)).collect()
+        }
+        _ => vec![found.design.stmt_text(body)],
+    }
+}
+
+/// A block inside a block declares in a scope of its own: its statements
+/// name its own declaration first, and a name it does not declare is the
+/// one of the nearest block that does.
+#[test]
+fn a_block_inside_a_block_declares_in_a_scope_of_its_own() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  initial begin : outer\n",
+        "    int v, w;\n",
+        "    v = 1;\n",
+        "    begin : inner\n",
+        "      int v;\n",
+        "      v = 3;\n",
+        "      w = v + 1;\n",
+        "    end\n",
+        "  end\n",
+        "  initial v = 9;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let [outer_v, inner_v, module_v] =
+        ["top.outer.v", "top.outer.inner.v", "top.v"].map(|path| object(&found, path));
+    assert_eq!(
+        found.design.scope_path(found.design.object(inner_v).scope),
+        "top.outer.inner"
+    );
+    let targets = |found: &Elaborated, statement: StmtId| {
+        let mut ids = Vec::new();
+        references(found, statement, &mut ids);
+        ids
+    };
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(targets(&found, stmts[0]), [outer_v]);
+    let StmtKind::Block { stmts: inner, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(targets(&found, inner[0]), [inner_v]);
+    assert_eq!(
+        targets(&found, inner[1]),
+        [object(&found, "top.outer.w"), inner_v]
+    );
+    let (_, later) = procedural(&found, "top", 1);
+    assert_eq!(targets(&found, later), [module_v]);
+}
+
+/// A declaration assignment inside a block initializes a variable of the
+/// block's scope before the processes start, as one at the module level
+/// does (docs/specs/scheduling.md §S4). The assignment is a process of its
+/// own in the block's scope; the statements of the block do not repeat it.
+#[test]
+fn a_declaration_assignment_inside_a_block_initializes_the_block_variable() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i = 2;\n",
+        "  initial begin : b\n",
+        "    int j = 5, k = i + 1;\n",
+        "    j = j + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let [top] = found.design.roots()[..] else {
+        panic!("one top-level instance");
+    };
+    let processes: Vec<&iapyx::design::Process> = found
+        .design
+        .processes_of(top)
+        .map(|id| found.design.process(id))
+        .collect();
+    assert_eq!(processes.len(), 4);
+    let block = found.design.object(object(&found, "top.b.j")).scope;
+    let module = found.design.scope(block).parent.unwrap();
+    for (index, scope, target, text) in [
+        (0, module, "top.i", "i = 2;"),
+        (1, block, "top.b.j", "j = 5;"),
+        (2, block, "top.b.k", "k = i + 1;"),
+    ] {
+        assert_eq!(processes[index].scope, scope);
+        let ProcessKind::Procedural {
+            construct: Construct::VariableInit,
+            body,
+        } = &processes[index].kind
+        else {
+            panic!("a variable initialization: {:?}", processes[index].kind);
+        };
+        let StmtKind::Assign {
+            blocking: true,
+            lhs,
+            ..
+        } = &stmt(&found, *body).kind
+        else {
+            panic!("a blocking assignment");
+        };
+        assert_eq!(named(&found, *lhs), target);
+        assert_eq!(found.design.stmt_text(*body), text);
+    }
+    let ProcessKind::Procedural { construct, body } = &processes[3].kind else {
+        panic!("the initial block");
+    };
+    assert_eq!(*construct, Construct::Initial);
+    assert_eq!(statements_of(&found, *body), ["j = j + 1;"]);
+}
+
+/// A `for` header that declares opens a scope for the loop (IEEE 1800
+/// §12.7.1): the initializers are the first assignments of the loop, the
+/// condition, the step and the body name the loop's variables, a name of
+/// an enclosing scope is hidden inside the loop, and the loop's variables
+/// are not names after the loop.
+#[test]
+fn a_for_header_that_declares_opens_a_scope_for_the_loop() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int j, s;\n",
+        "  initial begin\n",
+        "    j = 7;\n",
+        "    for (int j = 0, k = 3; j < k; j++) s = s + j;\n",
+        "    s = s + j;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let module_j = object(&found, "top.j");
+    let module_s = object(&found, "top.s");
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        statements_of(&found, body),
+        [
+            "j = 7;",
+            "for (begin j = 0; k = 3; end; j < k; j = j + 1) s = s + j;",
+            "s = s + j;"
+        ]
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let StmtKind::For {
+        init,
+        cond,
+        step,
+        body: loop_body,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("a for statement");
+    };
+    let StmtKind::Block {
+        name: None,
+        stmts: initializers,
+    } = &stmt(&found, init.unwrap()).kind
+    else {
+        panic!(
+            "the initializers: {}",
+            found.design.stmt_text(init.unwrap())
+        );
+    };
+    let StmtKind::Assign {
+        lhs: first,
+        rhs: zero,
+        ..
+    } = &stmt(&found, initializers[0]).kind
+    else {
+        panic!("an assignment");
+    };
+    let StmtKind::Assign { lhs: second, .. } = &stmt(&found, initializers[1]).kind else {
+        panic!("an assignment");
+    };
+    let Ref(loop_j) = expr(&found, *first).kind else {
+        panic!("a name");
+    };
+    let Ref(loop_k) = expr(&found, *second).kind else {
+        panic!("a name");
+    };
+    let loop_scope = found.design.object(loop_j).scope;
+    assert_eq!(found.design.object(loop_k).scope, loop_scope);
+    assert_eq!(declared(&found, loop_scope), ["j", "k"]);
+    assert!(found.design.scope(loop_scope).name.is_empty());
+    assert_eq!(
+        found.design.scope(loop_scope).parent,
+        Some(found.design.object(module_j).scope)
+    );
+    let loop_path = found.design.object_path(loop_j);
+    assert!(
+        loop_path.ends_with(".j") && loop_path.contains("unnamedblk"),
+        "{loop_path}"
+    );
+    assert!(
+        matches!(found.design.find(&loop_path), Some(Found::Object(again)) if again == loop_j),
+        "{loop_path}"
+    );
+    let Const(Const::Int {
+        value,
+        signed: true,
+    }) = &expr(&found, *zero).kind
+    else {
+        panic!("the integer zero");
+    };
+    assert_eq!(*value, Vec4::from_u64(32, 0));
+
+    let mut condition = Vec::new();
+    expression(&found, cond.unwrap(), &mut condition);
+    assert_eq!(condition, [loop_j, loop_k]);
+    let mut stepped = Vec::new();
+    references(&found, step.unwrap(), &mut stepped);
+    assert_eq!(stepped, [loop_j, loop_j]);
+    let mut inside = Vec::new();
+    references(&found, *loop_body, &mut inside);
+    assert_eq!(inside, [module_s, module_s, loop_j]);
+    let mut after = Vec::new();
+    references(&found, stmts[2], &mut after);
+    assert_eq!(after, [module_s, module_s, module_j]);
+}
+
+/// A variable a `for` header declares, or a block without a name
+/// declares, is not a name after the loop or the block, as both references
+/// refuse each; a name a block declares twice is an error, as each refuses.
+#[test]
+fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
+    for (text, problem) in [
+        (
+            concat!(
+                "module top;\n  initial begin\n    for (int j = 0; j < 2; j++) ;\n",
+                "    j = 1;\n  end\nendmodule\n"
+            ),
+            "top.sv:4:5: nothing declares `j`",
+        ),
+        (
+            concat!(
+                "module top;\n  initial begin\n    int i;\n    i = 1;\n  end\n",
+                "  initial i = 2;\nendmodule\n"
+            ),
+            "top.sv:6:11: nothing declares `i`",
+        ),
+        (
+            "module top;\n  initial begin : b\n    integer i;\n    int i;\n  end\nendmodule\n",
+            "top.sv:4:9: `i` is declared twice in one scope",
+        ),
+        (
+            "module top;\n  initial begin : outer_b\n    int item;\n    begin : item int v; end\n  end\nendmodule\n",
+            "top.sv:4:13: `item` is declared twice in one scope",
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [problem.to_owned()],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn procedural_references_bind_both_spellings_of_an_identifier_to_the_same_object() {
+    let found = systemverilog(
+        r"module top;
+        int x, k;
+        event e;
+        initial begin : b
+            int \x ;
+            event \e ;
+            x = 7;
+            -> e;
+            @(e) ;
+            for (int \k = 0; k < 2; k++) x = \k ;
+        end
+    endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let x = object(&found, r"top.b.\x");
+    let e = object(&found, r"top.b.\e");
+    let k = object(&found, r"top.b.unnamedblk1.\k");
+    assert_eq!(found.design.object(x).name, r"\x");
+    assert_eq!(object(&found, "top.b.x"), x);
+    assert_eq!(object(&found, "top.b.e"), e);
+    assert_eq!(object(&found, "top.b.unnamedblk1.k"), k);
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("expected block");
+    };
+    for (statement, expected) in stmts.iter().zip([x, e, e]) {
+        let mut ids = Vec::new();
+        references(&found, *statement, &mut ids);
+        assert_eq!(ids, [expected]);
+    }
+    let StmtKind::For {
+        init: Some(init),
+        cond: Some(cond),
+        step: Some(step),
+        body,
+    } = stmt(&found, stmts[3]).kind
+    else {
+        panic!("expected for loop");
+    };
+    assert_eq!(reads(&found, cond), [k]);
+    for (statement, expected) in [(init, &[k][..]), (step, &[k, k]), (body, &[x, k])] {
+        let mut ids = Vec::new();
+        references(&found, statement, &mut ids);
+        assert_eq!(ids, expected);
+    }
+}
+
+#[test]
+fn procedural_duplicate_names_are_compared_by_identifier_key() {
+    for (first, second) in [("x", r"\x"), (r"\x", "x")] {
+        let found = systemverilog(&format!(
+            "module top; initial begin : b int {first} ; int {second} ; end endmodule"
+        ));
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.notes[0].loc.start < duplicate.loc.unwrap().start);
+        let Some(Found::Scope(block)) = found.design.find("top.b") else {
+            panic!("expected b");
+        };
+        assert_eq!(declared(&found, block), [first]);
+    }
+}
+
+#[test]
+fn procedural_initializers_resolve_names_at_their_declaration_position() {
+    for (declaration, in_loop) in [
+        ("begin : b int y = x, x = 7, z = x; end", false),
+        ("for (int y = x, x = 7, z = x; y < 8; y++) ;", true),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; int x = 5; initial {declaration} endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let (scope, initializers) = if in_loop {
+            let (_, body) = procedural(&found, "top", 1);
+            let StmtKind::For {
+                init: Some(init), ..
+            } = stmt(&found, body).kind
+            else {
+                panic!("expected for loop");
+            };
+            ("top.unnamedblk1", stmt(&found, init).children())
+        } else {
+            let initializers = (1..=3)
+                .map(|n| {
+                    let (kind, body) = procedural(&found, "top", n);
+                    assert_eq!(kind, Construct::VariableInit);
+                    body
+                })
+                .collect();
+            ("top.b", initializers)
+        };
+        let local = |name: &str| object(&found, &format!("{scope}.{name}"));
+        let mut ids = Vec::new();
+        for statement in initializers {
+            references(&found, statement, &mut ids);
+        }
+        assert_eq!(
+            ids,
+            [
+                local("y"),
+                object(&found, "top.x"),
+                local("x"),
+                local("z"),
+                local("x")
+            ]
+        );
+
+        for outer_after_use in ["", "int x;"] {
+            let source = format!("module top; initial {declaration} {outer_after_use} endmodule");
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render());
+            };
+            assert_eq!(error.code, Code::Undeclared);
+            assert_eq!(error.message, "`x` is used before its declaration");
+            assert_eq!(
+                error.loc.unwrap().start as usize,
+                source.find("y = x").unwrap() + 4
+            );
+            assert_eq!(
+                error.notes[0].loc.start as usize,
+                source.find("x = 7").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_named_block_hides_an_enclosing_variable_at_the_assignment() {
+    for (nested, label) in [
+        ("begin : LABEL int v; end x = 7;", "x"),
+        ("x = 7; if (1) fork : LABEL int v; join", r"\x"),
+    ] {
+        let source = format!(
+            "module top; initial begin : outer_b int x; begin : inner_b {nested} end end endmodule"
+        );
+        let program = source.replace("LABEL", label);
+        let found = systemverilog(&program);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("expected a single error for {nested}: {}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(
+            error.message,
+            "`x` names a block and cannot be used as a value"
+        );
+        assert_eq!(
+            error.loc.unwrap().start as usize,
+            program.find("x = 7").unwrap()
+        );
+        let mut ids = Vec::new();
+        references(&found, procedural(&found, "top", 0).1, &mut ids);
+        assert!(ids.is_empty());
+
+        let renamed = source.replace("LABEL", "other");
+        let found = systemverilog(&renamed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        references(&found, procedural(&found, "top", 0).1, &mut ids);
+        assert_eq!(ids, [object(&found, "top.outer_b.x")]);
+    }
+}
+
+fn block_probe(text: &str) -> Result<Vec<String>, String> {
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(text),
+    )];
+    iapyx::elab::probe::lines(files, Some("top"))
+}
+
+#[test]
+fn hierarchical_declarations_hide_outer_parameters_in_procedural_scopes() {
+    for (declaration, kind) in [
+        ("if (1) begin : NAME int z; end", "a generate block"),
+        ("if (0) begin : NAME int z; end", "a generate block"),
+        ("leaf NAME ();", "an instance"),
+        (r"leaf \NAME [1:0] ();", "an instance"),
+        ("genvar NAME;", "a genvar outside its generate loop"),
+    ] {
+        let source = format!(
+            r#"module leaf; endmodule
+            module top;
+                parameter x = 8;
+                if (1) begin : g
+                    initial begin : b
+                        int n = x;
+                        logic [x-1:0] y;
+                        for (int i = x; i < 1; i++) ;
+                        $display("%m %0d", $bits(y));
+                    end
+                    {declaration}
+                end
+            endmodule"#
+        );
+        let bad = source.replace("NAME", "x");
+        let found = systemverilog(&bad);
+        assert_eq!(
+            found.diagnostics.len(),
+            3,
+            "{declaration}: {}",
+            found.render()
+        );
+        for prefix in ["int n = ", "logic [", "int i = "] {
+            let start = bad.find(prefix).unwrap() + prefix.len();
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error
+                        && d.loc.is_some_and(
+                            |loc| loc.start as usize == start && loc.end as usize == start + 1
+                        )
+                        && d.message == format!("`x` names {kind} and cannot be used as a value")),
+                "{declaration}: {}",
+                found.render()
+            );
+        }
+        assert!(block_probe(&bad).is_err(), "{declaration}");
+        let outer = object(&found, "top.x");
+        assert!(!found
+            .design
+            .exprs()
+            .iter()
+            .any(|expr| matches!(expr.kind, ExprKind::Ref(id) if id == outer)));
+
+        let renamed = source.replace("NAME", "other");
+        let found = systemverilog(&renamed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let outer = object(&found, "top.x");
+        assert_eq!(
+            found
+                .design
+                .exprs()
+                .iter()
+                .filter(|expr| matches!(expr.kind, ExprKind::Ref(id) if id == outer))
+                .count(),
+            2
+        );
+        let ty = found.design.object(object(&found, "top.g.b.y")).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(8));
+        assert_eq!(block_probe(&renamed).unwrap(), ["top.g.b 8"]);
+    }
+}
+
+#[test]
+fn a_probe_respects_the_assigned_name_of_an_unnamed_generate_block() {
+    let source = r#"module top;
+        parameter genblk1 = 8;
+        if (1) begin : g
+            if (1) begin int z; end
+            initial begin : b
+                logic [genblk1-1:0] y;
+                $display("%m %0d", $bits(y));
+            end
+        end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(
+        found.render().contains("`genblk1` names a generate block"),
+        "{}",
+        found.render()
+    );
+    assert!(block_probe(source).is_err());
+    let renamed = source.replace("begin int z", "begin : other int z");
+    assert_eq!(block_probe(&renamed).unwrap(), ["top.g.b 8"]);
+}
+
+#[test]
+fn a_block_label_hides_outer_names_in_ranges_and_display_probes() {
+    let program = r#"module top;
+        function int same(input int n); return n; endfunction
+        initial begin : outer_b
+            int x;
+            begin : inner_b
+                logic [$bits(x)-1:0] y;
+                logic [same($bits(x))-1:0] z;
+                $display("%m %0d", $bits(x));
+                begin : x end
+            end
+        end
+    endmodule"#;
+    let found = systemverilog(program);
+    for line in [6, 7] {
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error
+                    && found.design.position(d.loc.unwrap()).unwrap().line == line),
+            "{}",
+            found.render()
+        );
+    }
+    assert!(block_probe(program)
+        .unwrap_err()
+        .contains("`x` names a block"));
+    let renamed = program.replace("begin : x end", "begin : other end");
+    let found = systemverilog(&renamed);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in ["top.outer_b.inner_b.y", "top.outer_b.inner_b.z"] {
+        let ty = found.design.object(object(&found, path)).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(32));
+    }
+    assert_eq!(block_probe(&renamed).unwrap(), ["top.outer_b.inner_b 32"]);
+}
+
+#[test]
+fn duplicate_named_blocks_are_reported_in_their_declaring_scope() {
+    for outer in ["begin", "begin : outer_b"] {
+        let found = systemverilog(&format!(
+            "module top;\n  initial {outer}\n    int counter;\n    begin : step counter = 1; end\n    begin : step counter = 2; end\n  end\nendmodule"
+        ));
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.message.contains("`step`"));
+        assert_eq!(
+            found.design.position(duplicate.loc.unwrap()).unwrap().line,
+            5
+        );
+        assert_eq!(
+            found.design.position(duplicate.notes[0].loc).unwrap().line,
+            4
+        );
+    }
+}
+
+/// A declaration assignment inside a block, and a declaration in a block
+/// without a name, are of IEEE 1800 (IEEE 1364-2005 §9.8.1).
+/// Read as Verilog-2005 each is an error where it stands, as Icarus
+/// Verilog reports it; the rest of the block is read, and the initializer
+/// makes no process.
+#[test]
+fn a_block_declaration_assignment_and_an_unnamed_block_declaration_require_systemverilog() {
+    let assigned =
+        plain("module top;\n  initial begin : b integer i = 1; i = i + 1; end\nendmodule\n");
+    assert_eq!(
+        problems(&assigned, Severity::Error),
+        ["top.v:2:31: a variable declaration assignment inside a block requires SystemVerilog"],
+        "{}",
+        assigned.render()
+    );
+    assert_eq!(
+        assigned.design.stmt_text(procedural(&assigned, "top", 0).1),
+        "begin : b i = i + 1; end",
+        "{}",
+        assigned.render()
+    );
+    assert_eq!(
+        assigned
+            .design
+            .processes_of(instance(&assigned, "top"))
+            .count(),
+        1
+    );
+
+    let unnamed = plain("module top;\n  initial begin integer i; i = 1; end\nendmodule\n");
+    assert_eq!(
+        problems(&unnamed, Severity::Error),
+        ["top.v:2:17: a declaration in a block without a name requires SystemVerilog"],
+        "{}",
+        unnamed.render()
+    );
+    assert_eq!(
+        unnamed.design.stmt_text(procedural(&unnamed, "top", 0).1),
+        "begin i = 1; end",
+        "{}",
+        unnamed.render()
+    );
+    assert_eq!(names(&unnamed, "top"), Vec::<String>::new());
+}
+
+/// A `parameter` or a `localparam` declared in a block is declared in the
+/// scope of the block, with its value read as a constant expression in
+/// that scope (IEEE 1364-2005 §9.8.1, §12.2.2; IEEE 1800 §9.8.1, §6.20.1):
+/// a parameter of the instance gives a name, a parameter declared before
+/// gives one to a parameter after it, a range of the block and a statement
+/// of the block read it, and the enclosing scope does not see it. A block
+/// label and a parameter of the block may share a name.
+#[test]
+fn a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block() {
+    use iapyx::design::ParameterOrigin;
+    let program = concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam N = W + 1, M = N * 2;\n",
+        "    parameter q = 2;\n",
+        "    reg [N-1:0] r;\n",
+        "    r = q;\n",
+        "    $display(\"%m N=%0d M=%0d q=%0d\", N, M, q);\n",
+        "  end\n",
+        "  initial begin : x\n",
+        "    localparam x = 1;\n",
+        "    $display(\"%m x=%0d\", x);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = plain(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(names(&found, "top"), ["W"]);
+    let Some(Found::Scope(block)) = found.design.find("top.blk") else {
+        panic!("no scope `top.blk`: {}", found.render());
+    };
+    assert_eq!(declared(&found, block), ["N", "M", "q", "r"]);
+    for (name, value, ty, local, line, column) in [
+        (
+            "N",
+            Some(Const::int(5, 32, true)),
+            "signed logic [31:0]",
+            true,
+            4,
+            16,
+        ),
+        (
+            "M",
+            Some(Const::int(10, 32, true)),
+            "signed logic [31:0]",
+            true,
+            4,
+            27,
+        ),
+        (
+            "q",
+            Some(Const::int(2, 32, true)),
+            "signed logic [31:0]",
+            false,
+            5,
+            15,
+        ),
+    ] {
+        let object = found
+            .design
+            .object(object(&found, &format!("top.blk.{name}")));
+        assert_eq!(found.design.r#type(object.ty).to_string(), ty, "{name}");
+        let ObjKind::Param {
+            local: declared_local,
+            value: found_value,
+            origin,
+            default,
+            ..
+        } = &object.kind
+        else {
+            panic!("`{name}` is {:?}, not a parameter", object.kind);
+        };
+        assert_eq!(
+            (*declared_local, found_value, *origin),
+            (local, &value, ParameterOrigin::Default),
+            "{name}"
+        );
+        assert!(default.is_some(), "{name}");
+        assert_eq!(
+            found
+                .design
+                .position(object.loc)
+                .map(|at| (at.line, at.column)),
+            Some((line, column)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        found.design.object_path(object(&found, "top.blk.N")),
+        "top.blk.N"
+    );
+    let r = found.design.object(object(&found, "top.blk.r"));
+    assert_eq!(found.design.r#type(r.ty).to_string(), "logic [4:0]");
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { name, stmts } = &stmt(&found, body).kind else {
+        panic!("a sequential block: {}", found.render());
+    };
+    assert_eq!(name.as_deref(), Some("blk"));
+    assert_eq!(stmts.len(), 2);
+    let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, stmts[0]).kind else {
+        panic!("the block opens with the assignment: {}", found.render());
+    };
+    assert_eq!(
+        (named(&found, *lhs), named(&found, *rhs)),
+        ("top.blk.r".to_owned(), "top.blk.q".to_owned())
+    );
+    assert_eq!(
+        probes(program, Language::Verilog2005),
+        ["top.blk N=5 M=10 q=2", "top.x x=1"]
+    );
+}
+
+/// A parameter of a block takes the type its declaration writes, and its
+/// value is converted to that type, as a parameter of a module is (IEEE
+/// 1364-2005 §12.2.2; IEEE 1800 §6.20.2, §6.11.2). A parameter of a
+/// parallel block is declared in the scope of the block as well.
+#[test]
+fn a_parameter_of_a_block_takes_the_type_its_declaration_writes() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam W = 3;\n",
+        "  initial begin : blk\n",
+        "    localparam [W*2-1:0] N = 1;\n",
+        "    localparam signed [W-1:0] S = -1;\n",
+        "    localparam [3:0] T = 20;\n",
+        "    localparam integer I = 7 / 2;\n",
+        "    localparam real R = W / 2.0;\n",
+        "    localparam string X = {\"a\", \"b\"};\n",
+        "    localparam bit [3:0] B = 4'bx1;\n",
+        "    localparam U = 3;\n",
+        "    localparam signed [7:0] V = -8 + N;\n",
+        "  end\n",
+        "  initial fork : par\n",
+        "    localparam K = 7;\n",
+        "  join\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let parameter = |path: &str| {
+        let object = found.design.object(object(&found, path));
+        (
+            found.design.r#type(object.ty).to_string(),
+            object.kind.clone(),
+        )
+    };
+    for (name, ty, value) in [
+        ("N", "logic [5:0]", Some(Const::int(1, 6, false))),
+        ("S", "signed logic [2:0]", Some(Const::int(7, 3, true))),
+        ("T", "logic [3:0]", Some(Const::int(4, 4, false))),
+        ("I", "integer", Some(Const::int(3, 32, true))),
+        ("R", "real", Some(Const::Real(1.5))),
+        ("X", "string", Some(Const::Str(b"ab".to_vec()))),
+        ("B", "bit [3:0]", Some(Const::int(1, 4, false))),
+        ("U", "signed logic [31:0]", Some(Const::int(3, 32, true))),
+        ("V", "signed logic [7:0]", Some(Const::int(249, 8, true))),
+    ] {
+        let path = format!("top.blk.{name}");
+        let (found_ty, kind) = parameter(&path);
+        assert_eq!(found_ty, ty, "{path}");
+        let ObjKind::Param {
+            value: found_value, ..
+        } = kind
+        else {
+            panic!("`{path}` is {kind:?}");
+        };
+        assert_eq!(found_value, value, "{path}");
+    }
+    let (ty, kind) = parameter("top.par.K");
+    assert_eq!(ty, "signed logic [31:0]");
+    let ObjKind::Param { local, value, .. } = kind else {
+        panic!("`top.par.K` is not a parameter");
+    };
+    assert_eq!((local, value), (true, Some(Const::int(7, 32, true))));
+}
+
+#[test]
+fn block_value_parameter_rejects_a_data_type_initializer() {
+    let found = systemverilog(concat!(
+        "module top; initial begin : blk\n",
+        "  localparam int A = real;\n",
+        "  localparam B = int;\n",
+        "  localparam logic [7:0] C = int;\n",
+        "  localparam type T = real;\n",
+        "  localparam T R = 2.5;\n",
+        "end endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:22: the value parameter `A` of `top` takes an expression, not the type `real`",
+            "top.sv:3:18: the value parameter `B` of `top` takes an expression, not the type `int`",
+            "top.sv:4:30: the value parameter `C` of `top` takes an expression, not the type `int`",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.blk.R"), Some(Const::Real(2.5)));
+}
+
+/// The display probes of text read as one language, sorted.
+fn probes(program: &str, language: Language) -> Vec<String> {
+    let files = vec![SourceFile::new("top.sv", language.parse(program))];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).expect("the probes print");
+    lines.sort();
+    lines
+}
+
+/// A parameter of a block is read for each instance, with the parameters
+/// that instance took, and for each iteration of a generate loop that
+/// holds it, with the loop index (IEEE 1364-2005 §12.2.1, §12.4.1; IEEE
+/// 1800 §23.10, §27.4).
+#[test]
+fn a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration() {
+    let program = concat!(
+        "module sub;\n",
+        "  parameter W = 1;\n",
+        "  initial begin : blk\n",
+        "    localparam N = W * 2;\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 2;\n",
+        "  genvar i;\n",
+        "  generate\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "      initial begin : blk\n",
+        "        localparam N = P + i;\n",
+        "        $display(\"%m N=%0d\", N);\n",
+        "      end\n",
+        "    end\n",
+        "  endgenerate\n",
+        "  sub a();\n",
+        "  defparam b.W = 5;\n",
+        "  sub b();\n",
+        "endmodule\n",
+    );
+    let found = plain(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, value) in [
+        ("top.a.blk.N", 2),
+        ("top.b.blk.N", 10),
+        ("top.g[0].blk.N", 2),
+        ("top.g[1].blk.N", 3),
+    ] {
+        let object = found.design.object(object(&found, path));
+        let ObjKind::Param {
+            local: true,
+            value: Some(Const::Int { value: bits, .. }),
+            ..
+        } = &object.kind
+        else {
+            panic!("{path}: {:?}", object.kind);
+        };
+        assert_eq!(bits.to_u64(), Some(value), "{path}");
+    }
+    assert_eq!(
+        probes(program, Language::Verilog2005),
+        [
+            "top.a.blk N=2",
+            "top.b.blk N=10",
+            "top.g[0].blk N=2",
+            "top.g[1].blk N=3",
+        ]
+    );
+}
+
+/// A parameter of a block hides a parameter of an enclosing scope with the
+/// same name, a block inside it reads it in its value and in its ranges,
+/// and it is no name in a block beside it or in the module (IEEE 1364-2005
+/// §9.8.1; IEEE 1800 §6.20, §23.9).
+#[test]
+fn a_parameter_of_a_block_hides_an_enclosing_name_and_is_no_name_after_the_block() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  parameter N = 100;\n",
+        "  initial begin : blk\n",
+        "    localparam N = 5;\n",
+        "    reg [N-1:0] r;\n",
+        "    begin : inner\n",
+        "      localparam M = N * 2;\n",
+        "      reg [M-1:0] s;\n",
+        "    end\n",
+        "    r = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        kind => panic!("`{path}` is {kind:?}"),
+    };
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+            .to_string()
+    };
+    assert_eq!(value("top.blk.N"), Some(Const::int(5, 32, true)));
+    assert_eq!(ty("top.blk.r"), "logic [4:0]");
+    assert_eq!(value("top.blk.inner.M"), Some(Const::int(10, 32, true)));
+    assert_eq!(ty("top.blk.inner.s"), "logic [9:0]");
+    assert_eq!(value("top.N"), Some(Const::int(100, 32, true)));
+
+    let outside = plain(concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam N = W + 1;\n",
+        "  end\n",
+        "  initial $display(\"top N=%0d\", N);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&outside, Severity::Error),
+        ["top.v:6:33: nothing declares `N`"]
+    );
+    let beside = plain(concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : b1\n",
+        "    localparam N = W + 1;\n",
+        "  end\n",
+        "  initial begin : b2\n",
+        "    localparam M = N;\n",
+        "    $display(\"%m M=%0d\", M);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&beside, Severity::Error),
+        ["top.v:7:20: `N` does not name a constant in this scope"]
+    );
+    assert_eq!(beside.diagnostics[0].code, Code::Parameter);
+    assert_eq!(beside.diagnostics.len(), 1);
+    assert_eq!(
+        value_of(&beside, "top.b2.M"),
+        None,
+        "a value that could not be read"
+    );
+}
+
+/// The value of a parameter object; `None` when elaboration could not
+/// read it.
+fn value_of(found: &Elaborated, path: &str) -> Option<Const> {
+    match &found.design.object(object(found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        kind => panic!("`{path}` is {kind:?}"),
+    }
+}
+
+/// A parameter of a block reads no variable of its block: its value is a
+/// constant expression (IEEE 1364-2005 §12.2.2), which both references
+/// refuse a variable of. Nor does a specparam give it a value (IEEE 1800
+/// §6.20.5), as Verilator 5.054 refuses it. Each is reported at the name
+/// read, and the parameter takes no value.
+#[test]
+fn a_parameter_of_a_block_reads_no_variable_and_no_specparam() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  specparam T = 2;\n",
+        "  initial begin : blk\n",
+        "    integer v;\n",
+        "    localparam N = v + 1;\n",
+        "    localparam M = T + 1;\n",
+        "    v = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:5:20: `v` does not name a constant in this scope",
+            "top.v:6:20: `T` is a specparam: its value is unavailable in this constant expression",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == Code::Parameter));
+    assert_eq!(
+        (value_of(&found, "top.blk.N"), value_of(&found, "top.blk.M")),
+        (None, None)
+    );
+}
+
+/// A parameter of a block calls a constant function with the names of the
+/// block in scope, names a type parameter of the module and takes an
+/// unpacked array, as a parameter of a module does (IEEE 1364-2005
+/// §10.3.5; IEEE 1800 §6.20.2, §6.20.3, §10.9).
+#[test]
+fn a_parameter_of_a_block_calls_a_constant_function_and_names_a_type() {
+    use iapyx::design::Dim;
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter type T = int;\n",
+        "  localparam W = 3;\n",
+        "  function automatic integer twice(input integer x); twice = x * 2; endfunction\n",
+        "  initial begin : blk\n",
+        "    localparam N = twice(W) + 1;\n",
+        "    localparam type U = T;\n",
+        "    localparam U V = 3;\n",
+        "    localparam A [0:1] = '{1, 0};\n",
+        "    $display(\"%m N=%0d V=%0d\", N, V);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(value_of(&found, "top.blk.N"), Some(Const::int(7, 32, true)));
+    let u = found.design.object(object(&found, "top.blk.U"));
+    let int = found
+        .design
+        .r#type(found.design.object(object(&found, "top.T")).ty)
+        .clone();
+    assert_eq!(found.design.r#type(u.ty), &int);
+    assert_eq!(value_of(&found, "top.blk.U"), Some(Const::Type(u.ty)));
+    assert_eq!(found.design.r#type(u.ty).to_string(), "int");
+    let v = found.design.object(object(&found, "top.blk.V"));
+    assert_eq!(found.design.r#type(v.ty), &int);
+    assert_eq!(value_of(&found, "top.blk.V"), Some(Const::int(3, 32, true)));
+    let a = found.design.object(object(&found, "top.blk.A"));
+    assert_eq!(found.design.r#type(a.ty).unpacked, [Dim::new(0, 1)]);
+    assert_eq!(
+        value_of(&found, "top.blk.A"),
+        Some(Const::Array(vec![
+            Const::int(1, 1, false),
+            Const::int(0, 1, false)
+        ]))
+    );
+}
+
+/// A parameter in a block without a name is of IEEE 1800 with every other
+/// declaration there: IEEE 1364-2005 gives a block that declares a name
+/// (A.6.3). Read as Verilog-2005 it is an error where it stands.
+#[test]
+fn a_parameter_in_a_block_without_a_name_requires_systemverilog() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    localparam N = 1;\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let verilog = plain(program);
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        ["top.v:3:5: a declaration in a block without a name requires SystemVerilog"],
+        "{}",
+        verilog.render()
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert!(matches!(
+        found.design.find("top.unnamedblk1.N"),
+        Some(Found::Object(_))
+    ));
+    // A block without a name is no segment of a path (IEEE 1800 §9.3.5).
+    assert_eq!(probes(program, Language::SystemVerilog), ["top N=1"]);
+}
+
+/// Two parameters of one name in a block, and a parameter named as a
+/// variable of its block, are reported at the later declaration (IEEE
+/// 1364-2005 §4.5.1), and no value is read for it.
+#[test]
+fn a_parameter_of_a_block_declared_twice_is_reported() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam N = 1;\n",
+        "    localparam N = 2;\n",
+        "    integer k;\n",
+        "    parameter k = 3;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:16: `N` is declared twice in one scope",
+            "top.v:6:15: `k` is declared twice in one scope",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.blk.N"), Some(Const::int(1, 32, true)));
+    assert_eq!(names(&found, "top"), Vec::<String>::new());
+}
+
+/// A constant function called by a parameter of a block reads its argument
+/// in the block: a parameter the block declares hides a parameter of the
+/// module with the name (IEEE 1364-2005 §9.8.1), as both pinned references
+/// read it, `N=6`.
+#[test]
+fn a_constant_function_argument_reads_the_parameter_of_the_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam W = 1;\n",
+        "  function automatic integer twice(input integer x); twice = x * 2; endfunction\n",
+        "  initial begin : blk\n",
+        "    localparam W = 3;\n",
+        "    localparam N = twice(W);\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.blk.N"), Some(Const::int(6, 32, true)));
+}
+
+/// `$bits` of a select of a parameter of a block is the width of the select
+/// (IEEE 1800 §20.6.2), in a parameter of the block and in a probe: both
+/// pinned references print 4.
+#[test]
+fn a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam [7:0] P = 8'h3c;\n",
+        "    localparam B = $bits(P[3:0]);\n",
+        "    $display(\"%m B=%0d Q=%0d\", B, $bits(P[3:0]));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.blk.B"), Some(Const::int(4, 32, true)));
+    assert_eq!(
+        probes(program, Language::SystemVerilog),
+        ["top.blk B=4 Q=4"]
+    );
+}
+
+/// A data type a range reads and this stage does not is reported as a
+/// constant expression it cannot read, and the report ends there.
+#[test]
+fn an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    reg [$bits(chandle) - 1:0] r;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].starts_with("top.sv:3:16: a type parameter whose data type is a struct"),
+        "{}",
+        found.render()
+    );
+}
+
+/// A `defparam` does not reach a parameter a block declares: the names a
+/// block declares are local to it (IEEE 1364-2005 §9.8.1), and a defparam
+/// names a parameter of a module instance (IEEE 1364-2005 §12.2.1). The
+/// defparam is reported as naming no instance, and the parameter keeps the
+/// value of its declaration. Icarus Verilog 13.0 applies it and Verilator
+/// 5.054 stops on an internal error, which `docs/elaboration-coverage.md`
+/// records.
+#[test]
+fn a_defparam_does_not_reach_a_parameter_of_a_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = 1;\n",
+        "  initial begin : blk\n",
+        "    parameter N = P + 1;\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+        "module upper;\n",
+        "  top t();\n",
+        "  defparam t.blk.N = 9;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:10:12: no instance named `t.blk.N` in the scope `upper`"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        value_of(&found, "upper.t.blk.N"),
+        Some(Const::int(2, 32, true))
+    );
+}
+
+#[test]
+fn block_parameters_cannot_be_written_through_assignment_targets() {
+    for kind in ["parameter", "localparam"] {
+        for statement in [
+            "N = 2;",
+            "N[0] <= 1;",
+            "{r[0], N[1:0]} = 3;",
+            "force N = 3;",
+            "N += 1;",
+            "N++;",
+        ] {
+            let program = format!(
+                "module top;\n  initial begin : blk\n    {kind} [3:0] N = 1;\n    reg [3:0] r;\n    {statement}\n  end\nendmodule\n"
+            );
+            let found = systemverilog(&program);
+            let column = statement.find('N').unwrap() + 5;
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.sv:5:{column}: `N` is a {kind} and cannot be written"
+                )],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert!(found.has_errors());
+        }
+        let program = format!(
+            "module top;\n  initial begin : blk\n    {kind} N = 1;\n    reg [3:0] r;\n    r[N] = N;\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+    }
+}
+
+#[test]
+fn block_parameter_names_reserve_paths_for_nested_scopes() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : outer\n",
+        "    localparam shadow = 7;\n",
+        "    parameter unnamedblk1 = 8;\n",
+        "    begin\n",
+        "      int x;\n",
+        "      begin : shadow\n",
+        "        $display(\"%m\");\n",
+        "      end\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let Some(Found::Scope(outer)) = design.find("top.outer") else {
+        panic!("missing outer block");
+    };
+    for name in ["shadow", "unnamedblk1"] {
+        let parameter = design.lookup(outer, name).expect("block parameter");
+        let path = design.object_path(parameter);
+        assert_eq!(path, format!("top.outer.{name}"));
+        assert_eq!(design.find(&path), Some(Found::Object(parameter)));
+    }
+
+    let (index, _) = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .find(|(_, scope)| scope.name == "shadow")
+        .expect("nested shadow block");
+    let scope = iapyx::design::ScopeId::from(index as u32);
+    let path = design.scope_path(scope);
+    assert_eq!(path, "top.outer.unnamedblk2.shadow");
+    assert_eq!(design.find(&path), Some(Found::Scope(scope)));
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        [path]
+    );
+}
+
+/// A parameter of a block reads its names where it is written, as a
+/// declaration range does (IEEE 1800 §6.5): a variable the block declares
+/// after it does not hide a parameter of the module with the same name, as
+/// Icarus Verilog 13.0 reads it and Verilator 5.054 does not, and a
+/// parameter the block declares after it is no name yet in iapyx and
+/// Icarus Verilog 13.0. Verilator 5.054 resolves the later parameter,
+/// as pinned by the forward-reference differential test.
+#[test]
+fn a_parameter_of_a_block_reads_the_names_declared_before_it() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam C = W + 1;\n",
+        "    integer W;\n",
+        "    W = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.blk.C"), Some(Const::int(5, 32, true)));
+    assert!(matches!(
+        found.design.object(object(&found, "top.blk.W")).kind,
+        ObjKind::Var
+    ));
+
+    let later_parameter = plain(concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam C = W + 1;\n",
+        "    localparam W = 7;\n",
+        "    $display(\"%m C=%0d\", C);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        later_parameter.diagnostics.is_empty(),
+        "{}",
+        later_parameter.render()
+    );
+    assert_eq!(
+        value_of(&later_parameter, "top.blk.C"),
+        Some(Const::int(5, 32, true))
+    );
+
+    let later = plain(concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam A = B;\n",
+        "    localparam B = 1;\n",
+        "    $display(\"%m A=%0d B=%0d\", A, B);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&later, Severity::Error),
+        ["top.v:3:20: `B` does not name a constant in this scope"],
+        "{}",
+        later.render()
+    );
+    assert_eq!(value_of(&later, "top.blk.B"), Some(Const::int(1, 32, true)));
+}
+
+/// A range in a block reads a name the block declares before one of the
+/// module with the same name (IEEE 1800 §20.6.2, §23.9): `$bits(x)` is the
+/// width of the `x` of the block.
+#[test]
+fn a_declaration_range_in_a_block_reads_the_names_of_the_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [15:0] x;\n",
+        "  initial begin : b\n",
+        "    logic [3:0] x;\n",
+        "    logic [$bits(x)-1:0] y;\n",
+        "    int z [3];\n",
+        "    logic [$bits(z)-1:0] w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (name, ty) in [
+        ("top.b.y", "logic [3:0]"),
+        ("top.b.w", "logic [95:0]"),
+        ("top.x", "logic [15:0]"),
+    ] {
+        let object = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(object.ty).to_string(), ty, "{name}");
+    }
+}
+
+#[test]
+fn constant_function_arguments_in_a_block_use_the_callers_declarations() {
+    let program = r#"module top;
+        parameter N = 2;
+        logic [15:0] x;
+        function automatic int same(input int n); return n; endfunction
+        function automatic int scale(input int n); return n * N; endfunction
+        logic [same($bits(x))-1:0] module_y;
+        initial begin : b
+            int N;
+            logic [3:0] \x ;
+            logic [same($bits(x))-1:0] y;
+            logic [scale(same($bits(x)))-1:0] scaled;
+            $display("%m %0d %0d", $bits(y), $bits(scaled));
+        end
+    endmodule"#;
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("top.module_y", 16), ("top.b.y", 4), ("top.b.scaled", 8)] {
+        let ty = found.design.object(object(&found, name)).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(width), "{name}");
+    }
+
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top.b 4 8"]
+    );
+
+    let invalid = systemverilog(
+        r#"module top;
+        parameter N = 16;
+        function automatic int same(input int n); return n; endfunction
+        initial begin : b
+            int N;
+            logic [same(N)-1:0] y;
+        end
+    endmodule"#,
+    );
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error
+                && d.message.contains("constant")
+                && invalid.design.position(d.loc.unwrap()).unwrap().line == 6),
+        "{}",
+        invalid.render()
+    );
+}
+
+/// A range and a parameter initializer use the width of the selected or
+/// concatenated expression (IEEE 1800 §20.6.2).
+#[test]
+fn block_declarations_query_the_width_of_a_variable_expression() {
+    for (operand, width) in [("P[3:0]", 4), ("{P, P}", 16)] {
+        let found = systemverilog(&format!(
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    localparam N = $bits({operand});\n    logic [$bits({operand})-1:0] y;\n  end\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operand}: {}",
+            found.render()
+        );
+        assert_eq!(
+            value_of(&found, "top.b.N"),
+            Some(Const::int(width, 32, true))
+        );
+        let ty = found.design.object(object(&found, "top.b.y")).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(width));
+    }
+}
+
+/// A variable declared in the header of a `for` takes its first value from
+/// its initializer (IEEE 1800 §12.7.1): one without it is an error, and an
+/// empty initial clause of a loop on a variable declared elsewhere is not.
+#[test]
+fn a_for_header_variable_requires_an_initializer() {
+    let found = systemverilog("module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:20: a variable declared in a `for` header requires an initializer \
+          (IEEE 1800 §12.7.1)"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog("module top;\n  int i;\n  initial for (; i < 2; i++) ;\nendmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// A block without a name that declares is no segment of a path, and the
+/// named block inside it is found by the path it is rendered with.
+#[test]
+fn a_named_block_inside_an_unnamed_block_that_declares_is_found_by_its_path() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : b\n",
+        "      int j;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let Some(Found::Scope(block)) = found.design.find("top.b") else {
+        panic!("no scope `top.b`: {}", found.render());
+    };
+    assert_eq!(found.design.scope_path(block), "top.b");
+    assert_eq!(declared(&found, block), ["j"]);
+    assert!(found.design.find("top.i").is_none());
+}
+
+/// Two blocks without a name that each hold a named block of one name have
+/// distinct paths, and each scope and each of its objects is found by the
+/// path it is rendered with. The first keeps the plain path.
+#[test]
+fn named_blocks_of_one_name_in_distinct_unnamed_blocks_have_distinct_paths() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : b int first; $display(\"%m\"); end\n",
+        "  end\n",
+        "  initial begin\n",
+        "    int j;\n",
+        "    begin : b int second; $display(\"%m\"); end\n",
+        "  end\n",
+        "  initial #1 $finish;\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let mut paths = Vec::new();
+    for name in ["first", "second"] {
+        let Some(index) = found
+            .design
+            .objects()
+            .iter()
+            .position(|object| object.name == name)
+        else {
+            panic!("no object `{name}`: {}", found.render());
+        };
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = found.design.object_path(id);
+        assert!(
+            matches!(found.design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        let scope = found.design.object(id).scope;
+        let scope_path = found.design.scope_path(scope);
+        assert!(
+            matches!(found.design.find(&scope_path), Some(Found::Scope(again)) if again == scope),
+            "{scope_path}"
+        );
+        paths.push(path);
+    }
+    assert_eq!(paths[0], "top.b.first");
+    assert_ne!(paths[0], paths[1]);
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_ne!(lines[0], lines[1]);
+    assert_eq!(lines[0], "top.b");
+}
+
+/// A named block directly in a named scope owns the plain path even when a
+/// block of the same name nested in a block without a name comes first, and
+/// the path finds that block and its variable, not the other's.
+#[test]
+fn a_direct_named_block_is_found_by_its_path_after_an_indirect_one_of_its_name() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : outer\n",
+        "    begin int i; begin : b int v; v = 1; $display(\"%m %0d\", v); end end\n",
+        "    begin : b int v; v = 2; $display(\"%m %0d\", v); end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut seen = Vec::new();
+    for (index, scope) in design.scopes().iter().enumerate() {
+        if scope.name != "b" {
+            continue;
+        }
+        let id = iapyx::design::ScopeId::from(index as u32);
+        let path = design.scope_path(id);
+        assert!(
+            matches!(design.find(&path), Some(Found::Scope(again)) if again == id),
+            "{path}"
+        );
+        let v = design.lookup(id, "v").expect("v");
+        let v_path = design.object_path(v);
+        assert!(
+            matches!(design.find(&v_path), Some(Found::Object(again)) if again == v),
+            "{v_path}"
+        );
+        seen.push(path);
+    }
+    seen.sort();
+    assert_eq!(seen, ["top.outer.b", "top.outer.unnamedblk1.b"]);
+}
+
+#[test]
+fn anonymous_block_paths_skip_explicit_names_in_the_enclosing_scope() {
+    let program = r#"module child; int x; endmodule
+        module top;
+            child unnamedblk2();
+            int unnamedblk4;
+            assign unnamedblk5 = 1'b0;
+            initial begin
+                int x;
+                begin : b $display("%m"); end
+            end
+            initial begin : unnamedblk1 int x; end
+            initial begin : b $display("%m"); end
+            initial for (int x = 0; x < 1; x++) ;
+        endmodule"#;
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut paths = Vec::new();
+    for (i, _) in design
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, obj)| obj.name == "x")
+    {
+        let id = iapyx::design::ObjectId::from(i as u32);
+        let path = design.object_path(id);
+        assert_eq!(design.find(&path), Some(Found::Object(id)), "{path}");
+        paths.push(path);
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "top.unnamedblk1.x",
+            "top.unnamedblk2.x",
+            "top.unnamedblk3.x",
+            "top.unnamedblk6.x"
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines, ["top.unnamedblk3.b", "top.b"]);
+    for path in lines {
+        let Some(Found::Scope(scope)) = design.find(&path) else {
+            panic!("{path}")
+        };
+        assert_eq!(design.scope_path(scope), path);
+    }
+}
+
+/// The variables of two blocks without a name have distinct paths under the
+/// `unnamedblk<n>` segment of their block, and each is found by its path.
+#[test]
+fn variables_of_blocks_without_a_name_have_paths_that_find_them() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin int i; $display(\"%m\"); end\n",
+        "  initial begin int i; $display(\"%m\"); end\n",
+        "  initial for (int k = 0; k < 1; k++) $display(\"%m\");\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut paths = Vec::new();
+    for (index, object) in design.objects().iter().enumerate() {
+        if !["i", "k"].contains(&object.name.as_ref()) {
+            continue;
+        }
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert!(path.starts_with("top.unnamedblk"), "{path}");
+        assert!(
+            matches!(design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        paths.push(path);
+    }
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+}
+
+/// A block named like a child instance, or like a variable of the module,
+/// inside a block that declares does not take the path of that instance or
+/// variable: each block, instance and variable is found by its own path, and
+/// the probe prints the block's resulting path.
+#[test]
+fn a_nested_block_does_not_take_the_path_of_an_instance_or_a_module_variable() {
+    let program = concat!(
+        "module child;\n  int v;\nendmodule\n",
+        "module top;\n",
+        "  int status;\n",
+        "  child u();\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : u int v; $display(\"%m\"); end\n",
+        "    begin : status int w; $display(\"%m\"); end\n",
+        "    $finish;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut blocks = Vec::new();
+    for (index, scope) in design.scopes().iter().enumerate() {
+        if scope.name != "u" && scope.name != "status" {
+            continue;
+        }
+        let id = iapyx::design::ScopeId::from(index as u32);
+        let path = design.scope_path(id);
+        if path == "top.u" {
+            // The child instance keeps its path.
+            assert!(
+                matches!(design.find(&path), Some(Found::Instance(_))),
+                "{path}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(design.find(&path), Some(Found::Scope(again)) if again == id),
+            "{path}"
+        );
+        blocks.push(path);
+    }
+    blocks.sort();
+    assert_eq!(blocks, ["top.unnamedblk1.status", "top.unnamedblk1.u"]);
+    let mut variables = Vec::new();
+    for (index, object) in design.objects().iter().enumerate() {
+        if !["v", "w", "status"].contains(&object.name.as_ref()) {
+            continue;
+        }
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert!(
+            matches!(design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        variables.push(path);
+    }
+    variables.sort();
+    assert_eq!(
+        variables,
+        [
+            "top.status",
+            "top.u.v",
+            "top.unnamedblk1.status.w",
+            "top.unnamedblk1.u.v",
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines, ["top.unnamedblk1.u", "top.unnamedblk1.status"]);
+}
+
+/// The bounds of a block variable are read where it is declared: a variable
+/// of a block nested in the one that declares it does not change them
+/// (IEEE 1800 §6.20, §23.9). Both references print `4` for each display.
+#[test]
+fn a_probe_reads_the_dimensions_of_a_block_variable_where_it_is_declared() {
+    for declaration in ["logic [$bits(x)-1:0] y;", "bit y [$bits(x)];"] {
+        let program = format!(
+            "module top;\n  initial begin : outer_b\n    bit [3:0] x;\n    {declaration}\n    $display(\"%m %0d\", $bits(y));\n    begin : inner_b\n      bit [7:0] x;\n      $display(\"%m %0d\", $bits(y));\n    end\n    $finish;\n  end\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+        assert_eq!(lines.len(), 2, "{declaration}: {lines:?}");
+        assert!(lines[0].ends_with(" 4"), "{declaration}: {lines:?}");
+        assert!(lines[1].ends_with(" 4"), "{declaration}: {lines:?}");
+    }
+}
+
+/// A probe reads a name in the scope it is written in: a variable a block
+/// declares hides the parameter of the module with its name.
+#[test]
+fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
+    let program = concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  initial begin : b\n",
+        "    bit [7:0] P;\n",
+        "    $display(\"%m %0d\", $bits(P));\n",
+        "  end\n",
+        "  initial for (byte P = 0; P < 1; P++) $display(\"%m %0d\", $bits(P));\n",
+        "  initial $display(\"%m %0d\", $bits(P));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    lines.sort();
+    assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
+}
+
+/// The probe reads `$bits` of the bare name of a block variable alone: a
+/// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
+/// is refused, not reported with the width of the declaration.
+#[test]
+fn a_display_probe_refuses_bits_of_a_select_of_a_block_variable() {
+    for operand in ["P[3:0]", "{P, P}"] {
+        let program = format!(
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    $display(\"%m %0d\", $bits({operand}));\n  end\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        // The format holds `%m`, so the probe reads the call at all.
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        assert!(lines.is_err(), "{operand}: {lines:?}");
+        let message = format!("{lines:?}");
+        assert!(
+            message.contains(
+                "`$bits` of the block variable `P`: only the bare name of a variable is read in a probe, not a select or an expression of it"
+            ),
+            "{operand}: {message}"
+        );
+    }
+}
+
 /// `$bits` of a string value, `inside` with a string and a `case` with a
 /// string selector are forms the references read (Icarus Verilog 13.0 reads
 /// no `inside` and aborts on the `case`). The elaborator's own evaluator has
@@ -10759,4 +13800,893 @@ fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_co
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
     assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
     assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
+}
+
+#[test]
+fn block_prefix_labels_name_the_scope_and_the_disable_target() {
+    for (open, close) in [("begin", "end"), ("fork", "join")] {
+        let source = format!(
+            r#"module top;
+                initial x: {open}
+                    int v;
+                    $display("%m %0d", $bits(v));
+                    disable x;
+                {close}
+                initial begin int n; end
+            endmodule"#
+        );
+        let both = source.replace(&format!("x: {open}"), &format!("x: {open} : y"));
+        assert!(Language::SystemVerilog
+            .parse(&both)
+            .render("top.sv")
+            .contains("both a statement label and a block name"));
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            found.design.object_path(object(&found, "top.x.v")),
+            "top.x.v"
+        );
+        assert!(found.design.find("top.unnamedblk1.n").is_some());
+        let block = procedural(&found, "top", 0).1;
+        let disable = stmt(&found, block).children()[1];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == block)
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+            ["top.x 32"]
+        );
+    }
+}
+
+#[test]
+fn block_closing_labels_must_match_the_opening_name() {
+    for (open, close) in [
+        ("begin", "end"),
+        ("fork", "join"),
+        ("fork", "join_any"),
+        ("fork", "join_none"),
+    ] {
+        for opening in [open.to_owned(), format!("{open} : a"), format!("a: {open}")] {
+            let source = format!("module top; initial {opening} int v; {close} : other endmodule");
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!(
+                    "expected one closing label error for {source}: {}",
+                    found.render()
+                );
+            };
+            assert_eq!(error.code, Code::Syntax);
+            let reason = if opening == open {
+                "requires a named block"
+            } else {
+                "does not match"
+            };
+            assert!(error.message.contains(reason), "{}", found.render());
+            assert_eq!(
+                found.design.sources().text(error.loc.unwrap()),
+                Some("other")
+            );
+            assert!(found.design.find("top.other").is_none());
+            if opening != open {
+                let matching = source.replace(": other", r": \a ");
+                let found = systemverilog(&matching);
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+                object(&found, "top.a.v");
+            }
+        }
+    }
+}
+
+#[test]
+fn labeled_control_statements_keep_distinct_paths_for_their_blocks() {
+    let source = r#"module top;
+        event ready;
+        initial begin
+            left: if (1) begin : body
+                int v;
+                $display("%m %0d", $bits(v));
+            end
+            right: repeat (1) begin : body
+                byte v;
+                $display("%m %0d", $bits(v));
+            end
+            choices: case (1)
+                1: begin : body int v; end
+                default: ;
+            endcase
+            conditional_loop: while (0) begin : body int v; end
+            infinite_loop: forever begin : body int v; end
+            waited: wait (1) begin : body int v; end
+            delayed: #1 begin : body int v; end
+            triggered: @(ready) begin : body int v; end
+        end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    assert!(design.is_complete());
+    let mut paths = Vec::new();
+    for (index, _) in design
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object.name == "v")
+    {
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert_eq!(design.find(&path), Some(Found::Object(id)), "{path}");
+        paths.push(path);
+    }
+    assert_eq!(
+        paths,
+        [
+            "top.left.body.v",
+            "top.right.body.v",
+            "top.choices.body.v",
+            "top.conditional_loop.body.v",
+            "top.infinite_loop.body.v",
+            "top.waited.body.v",
+            "top.delayed.body.v",
+            "top.triggered.body.v",
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(source),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top.left.body 32", "top.right.body 8"]
+    );
+}
+
+#[test]
+fn labeled_for_blocks_enclose_the_header_body_and_disable() {
+    for header in ["int i = 0", "i = 0"] {
+        let source = format!(
+            r#"module top; int i;
+            initial begin
+                loop_label: for ({header}; i < 2; i++) begin : body
+                    int v;
+                    $display("%m %0d", $bits(v));
+                    disable loop_label;
+                end
+                $display("%m after");
+            end
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        let top = procedural(&found, "top", 0).1;
+        let label = stmt(&found, top).children()[0];
+        assert!(
+            matches!(&stmt(&found, label).kind, StmtKind::Block { name: Some(name), .. } if name == "loop_label")
+        );
+        let loop_stmt = stmt(&found, label).children()[0];
+        let StmtKind::For { body, .. } = stmt(&found, loop_stmt).kind else {
+            panic!("expected the labeled for loop")
+        };
+        let disable = stmt(&found, body).children()[1];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == label)
+        );
+        assert!(matches!(
+            design.find("top.loop_label"),
+            Some(Found::Scope(_))
+        ));
+        if header.starts_with("int") {
+            object(&found, "top.loop_label.unnamedblk1.i");
+        }
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+        assert_eq!(lines, ["top.loop_label.body 32", "top after"]);
+        object(&found, "top.loop_label.body.v");
+        assert!(design.find("top.body").is_none());
+    }
+}
+
+#[test]
+fn escaped_block_paths_find_the_same_scope_and_object_in_both_spellings() {
+    let source = r#"module top;
+        initial begin : \worker int v; $display("%m"); end
+        initial begin int i; begin : \worker int v; $display("%m"); end end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(source),
+    )];
+    let paths = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(paths, ["top.worker", "top.unnamedblk1.worker"]);
+    for path in paths {
+        let escaped = path.replace("worker", r"\worker ");
+        let Some(Found::Scope(scope)) = found.design.find(&escaped) else {
+            panic!("expected a scope at {escaped}")
+        };
+        assert_eq!(found.design.find(&path), Some(Found::Scope(scope)));
+        let v = found.design.lookup(scope, "v").unwrap();
+        for name in [path, escaped] {
+            assert_eq!(
+                found.design.find(&format!("{name}.v")),
+                Some(Found::Object(v))
+            );
+        }
+    }
+}
+
+#[test]
+fn escaped_root_and_instance_names_match_without_changing_array_indices() {
+    let found = systemverilog(
+        r"module leaf; int v; endmodule
+        module \top ; leaf \arr [1:0] (); leaf \arr[1] (); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let first = instance(&found, "top.arr[1]");
+    assert_eq!(instance(&found, r"\top .\arr [1]"), first);
+    assert_ne!(instance(&found, r"top.\arr[1] "), first);
+    assert_eq!(
+        object(&found, "top.arr[1].v"),
+        object(&found, r"\top .\arr [1].\v ")
+    );
+}
+
+#[test]
+fn block_event_initializers_are_reported_at_the_expression() {
+    let plain = systemverilog("module top; initial begin : b event src, e; -> e; end endmodule");
+    assert!(plain.diagnostics.is_empty(), "{}", plain.render());
+    assert_eq!(
+        plain.design.object(object(&plain, "top.b.e")).kind,
+        ObjKind::Event
+    );
+    for rhs in ["src", "missing", "null", r#""text""#] {
+        let source =
+            format!("module top; initial begin : b event src, e = {rhs}; -> e; end endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(error.code, Code::Unsupported);
+        assert!(
+            error.message.contains("event declaration initializer"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            error.loc.unwrap().start as usize,
+            source.find("= ").unwrap() + 2
+        );
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(rhs));
+        assert!(!found.design.is_complete());
+    }
+}
+
+#[test]
+fn block_display_arguments_resolve_at_their_reference_position() {
+    for (before, after, path) in [("", "int P;", "top.P"), ("int P;", "", "top.g.P")] {
+        let source = format!(
+            r#"module top;
+                parameter P = 12;
+                if (1) begin : g
+                    {before}
+                    initial $display("%m %0d", P);
+                    initial begin : b
+                        int v;
+                        $display("%m %0d", P);
+                    end
+                    {after}
+                end
+            endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (offset, _) in source.match_indices(", P)") {
+            let reference = found
+                .design
+                .exprs()
+                .iter()
+                .find(|expr| expr.loc.start as usize == offset + 2)
+                .unwrap();
+            assert!(matches!(reference.kind, ExprKind::Ref(id) if id == object(&found, path)));
+        }
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        if before.is_empty() {
+            assert_eq!(lines.unwrap(), ["top.g 12", "top.g.b 12"]);
+        } else {
+            assert!(lines
+                .unwrap_err()
+                .contains("`P` does not name a parameter or a specparam"));
+        }
+    }
+}
+
+#[test]
+fn block_labels_share_the_module_and_generate_declaration_namespace() {
+    for declaration in [
+        "int x;",
+        "wire x;",
+        "event x;",
+        "parameter x = 1;",
+        "specparam x = 1;",
+        "leaf x();",
+        "leaf x[1:0]();",
+        "if (1) begin : x end",
+        "if (0) begin : x end",
+        "genvar x;",
+        r"int \x ;",
+    ] {
+        for (first, second) in [
+            (declaration, "initial begin : x int v; end"),
+            ("initial begin : x int v; end", declaration),
+        ] {
+            for (open, close) in [("", ""), ("if (1) begin : g", "end")] {
+                if !open.is_empty() && declaration.starts_with("specparam") {
+                    continue;
+                }
+                let source = format!("module leaf; endmodule\nmodule top; {open}\n  {first}\n  {second}\n{close} endmodule");
+                let found = systemverilog(&source);
+                let [duplicate] = found.diagnostics.as_slice() else {
+                    panic!("{source}\n{}", found.render());
+                };
+                assert_eq!(duplicate.code, Code::Duplicate, "{source}");
+                assert_eq!(
+                    found.design.position(duplicate.loc.unwrap()).unwrap().line,
+                    4,
+                    "{source}"
+                );
+                assert_eq!(
+                    found.design.position(duplicate.notes[0].loc).unwrap().line,
+                    3,
+                    "{source}"
+                );
+                assert!(found.has_errors());
+            }
+        }
+    }
+    for source in [
+        "module top(input wire x); initial begin : x end endmodule",
+        "module top(x); input x; initial begin : x end endmodule",
+    ] {
+        let found = systemverilog(source);
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render());
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.notes[0].loc.start < duplicate.loc.unwrap().start);
+    }
+    let found = systemverilog("module top; int x; if (1) begin : g initial begin : x int v; end end initial begin : outer_b begin : x int v; end end endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(found.design.object(object(&found, "top.x")).name, "x");
+    assert!(found.design.find("top.g.x.v").is_some());
+    assert!(found.design.find("top.outer_b.x.v").is_some());
+    let found =
+        systemverilog("module top; initial begin : genblk1 end if (1) begin int x; end endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.find("top.genblk01.x").is_some());
+}
+
+#[test]
+fn disable_binds_to_the_nearest_canonical_block_label() {
+    for (outer, inner, target) in [("work", r"\work", "work"), (r"\work", "work", r"\work")] {
+        let source = format!("module top; initial begin : {outer} begin : inner_b begin : {inner} int v; disable {target} ; end end end endmodule");
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let outer = procedural(&found, "top", 0).1;
+        let middle = stmt(&found, outer).children()[0];
+        let inner = stmt(&found, middle).children()[0];
+        let disable = stmt(&found, inner).children()[0];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == inner)
+        );
+    }
+    let source = "module top; initial begin : work begin : inner_b int work; disable work; end end endmodule";
+    let found = systemverilog(source);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(error.code, Code::Undeclared);
+    assert!(error.message.contains("does not name a block or a task"));
+    assert_eq!(
+        error.notes[0].loc.start as usize,
+        source.find("int work").unwrap() + 4
+    );
+    let outer = procedural(&found, "top", 0).1;
+    let inner = stmt(&found, outer).children()[0];
+    assert!(matches!(
+        stmt(&found, stmt(&found, inner).children()[0]).kind,
+        StmtKind::Disable { target: None, .. }
+    ));
+}
+
+#[test]
+fn procedural_assignments_resolve_at_the_reference_position_with_or_without_a_block_label() {
+    for label in ["", ": b"] {
+        for (before, after, path) in [
+            ("logic [3:0] x;", "", "top.g.x"),
+            ("", "logic [3:0] x;", "top.x"),
+        ] {
+            let source = format!(
+                "module top;
+                    logic [15:0] x;
+                    if (1) begin : g
+                        {before}
+                        initial begin {label} x = 1; end
+                        {after}
+                    end
+                endmodule"
+            );
+            let found = systemverilog(&source);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            let mut ids = Vec::new();
+            references(&found, procedural(&found, "top", 0).1, &mut ids);
+            assert_eq!(ids, [object(&found, path)], "{source}");
+        }
+    }
+}
+
+#[test]
+fn procedural_reads_of_a_later_module_variable_point_to_its_declaration() {
+    for process in [
+        "initial begin y = x; end",
+        "initial begin : b y = x; end",
+        "always @(posedge x) y = 1;",
+    ] {
+        let source = format!("module top; int y; {process} logic [7:0] x; endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render());
+        };
+        assert_eq!(error.code, Code::Undeclared);
+        assert_eq!(error.message, "`x` is used before its declaration");
+        assert_eq!(error.loc.unwrap().start as usize, source.find('x').unwrap());
+        assert_eq!(
+            error.notes[0].loc.start as usize,
+            source.rfind('x').unwrap()
+        );
+        assert_eq!(error.severity, Severity::Error);
+    }
+}
+
+#[test]
+fn procedural_ranges_resolve_names_at_the_reference_position() {
+    for (before, after, width) in [("logic [3:0] x;", "", 4), ("", "logic [3:0] x;", 16)] {
+        let source = format!(
+            r#"module top;
+            logic [15:0] x;
+            function automatic int same(input int n); return n; endfunction
+            if (1) begin : g
+                {before}
+                initial begin : b
+                    logic [$bits(x)-1:0] y;
+                    logic [same($bits(x))-1:0] z;
+                    logic [1:0] array [$bits(x)];
+                end
+                {after}
+            end
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for name in ["y", "z"] {
+            let ty = found
+                .design
+                .object(object(&found, &format!("top.g.b.{name}")))
+                .ty;
+            assert_eq!(found.design.r#type(ty).width(), Some(width));
+        }
+        let ty = found.design.object(object(&found, "top.g.b.array")).ty;
+        assert_eq!(found.design.r#type(ty).elements(), Some(width));
+    }
+    let found = systemverilog(
+        r#"module top;
+        parameter x = 16;
+        function automatic int same(input int n); return n; endfunction
+        if (1) begin : g
+            initial begin : b
+                logic [x-1:0] y;
+                logic [same(x)-1:0] z;
+            end
+            logic [3:0] x;
+        end
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["y", "z"] {
+        let ty = found
+            .design
+            .object(object(&found, &format!("top.g.b.{name}")))
+            .ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(16));
+    }
+    let found = systemverilog("module top(q); output [7:0] q; initial begin : b logic [$bits(q)-1:0] y; end reg [7:0] q; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = found.design.object(object(&found, "top.b.y")).ty;
+    assert_eq!(found.design.r#type(ty).width(), Some(8));
+}
+
+#[test]
+fn a_block_variable_in_an_automatic_module_is_reported_before_static_initialization() {
+    let found = systemverilog(
+        r#"module automatic top;
+        initial repeat (2) begin : b
+            int n = 5;
+            n = n + 1;
+        end
+    endmodule"#,
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Unsupported);
+    assert_eq!(diagnostic.section, Some(Section::LocalDeclarations));
+    assert!(diagnostic.message.contains("automatic module lifetime"));
+    assert_eq!(
+        found.design.position(diagnostic.loc.unwrap()).unwrap().line,
+        3
+    );
+    assert!(!found.design.is_complete());
+    let top = found.design.roots()[0];
+    let processes: Vec<_> = found.design.processes_of(top).collect();
+    assert_eq!(processes.len(), 1);
+    assert_eq!(procedural(&found, "top", 0).0, Construct::Initial);
+}
+
+/// A parameter of a block that hides an enclosing one is in scope in the
+/// whole block, so its own value or its own packed bounds naming it are a
+/// recursive reference, reported at the source (IEEE 1800 §6.20.1) and not
+/// read from the parameter it hides.
+#[test]
+fn a_parameter_of_a_block_naming_itself_is_a_recursive_reference() {
+    for keyword in ["parameter", "localparam"] {
+        let found = plain(&format!(
+            "module top;\n  parameter N = 4;\n  initial begin : b\n    {keyword} N = N + 1;\n  end\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{keyword}: {}", found.render());
+        assert!(errors[0].starts_with("top.v:4:"), "{errors:?}");
+        assert!(errors[0].contains("`N`"), "{errors:?}");
+    }
+    let found = plain(concat!(
+        "module top;\n  parameter W = 8;\n  initial begin : b\n",
+        "    localparam [W-1:0] W = 3, B = 129;\n  end\nendmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("top.v:4:") && e.contains("`W`")),
+        "{}",
+        found.render()
+    );
+}
+
+/// A call's arguments see the block parameter being declared. Its body
+/// resolves free names in the module where the function was declared.
+#[test]
+fn block_parameter_self_reference_in_a_function_argument() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam N = 4;\n",
+        "  function automatic int add_n(input int x); return N + x; endfunction\n",
+        "  initial begin : good\n",
+        "    localparam N = add_n(3);\n",
+        "  end\n",
+        "  initial begin : bad_value\n",
+        "    localparam N = add_n(N);\n",
+        "  end\n",
+        "  initial begin : bad_bound\n",
+        "    localparam [add_n(N)-1:0] N = 3;\n",
+        "  end\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:8:26: `N` is defined in terms of itself: a recursive parameter reference",
+            "top.sv:11:23: `N` is defined in terms of itself: a recursive parameter reference",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.bad_value.N"), None);
+    assert_eq!(
+        value_of(&found, "top.good.N"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
+#[test]
+fn block_parameter_self_reference_in_a_width_query() {
+    for (module, block) in [("logic [7:0] N;", ""), ("", "logic [7:0] N;")] {
+        let found = systemverilog(&format!(
+            "module top;\n  {module}\n  initial begin : outer\n    {block}\n    begin : inner\n      localparam N = $bits(N);\n    end\n  end\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:6:28: `N` is defined in terms of itself: a recursive parameter reference"],
+            "{}",
+            found.render()
+        );
+        assert_eq!(value_of(&found, "top.outer.inner.N"), None);
+    }
+}
+
+#[test]
+fn block_parameter_self_reference_with_an_escaped_identifier() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam N = 4;\n",
+        "  initial begin : b\n",
+        "    localparam N = \\N + 1;\n",
+        "  end\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:20: `N` is defined in terms of itself: a recursive parameter reference"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.b.N"), None);
+}
+
+/// The declarations every probe of the two constant evaluators stands in.
+const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V = 8'hA5; \
+ localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
+ parameter type T = logic [3:0]; wire [7:0] w; localparam bit [3:0] B = 4'b1010; \
+ localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3;";
+
+/// The constant functions a probe may call, declared in the module only
+/// when the probe calls them: a function no constant expression calls is
+/// reported where it is declared.
+const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
+    (
+        "f",
+        "function automatic integer f(input integer n); f = n * 2; endfunction",
+    ),
+    (
+        "fact",
+        "function automatic integer fact(input integer n); if (n <= 1) return 1; return n * \
+         fact(n - 1); endfunction",
+    ),
+    (
+        "rfun",
+        "function automatic real rfun(input real x); return x / 2; endfunction",
+    ),
+    (
+        "bits",
+        "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
+    ),
+];
+
+/// A value elaboration holds as the typing layer holds it.
+fn typed_constant(constant: &Const) -> iapyx::typing::Value {
+    use iapyx::typing::{Sign, Value};
+    match constant {
+        Const::Int { value, signed } => Value::Int(
+            value.clone(),
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+        ),
+        Const::Real(real) => Value::Real(*real),
+        Const::Str(bytes) => Value::Str(bytes.clone()),
+        other => panic!("a value the typing layer holds: {other:?}"),
+    }
+}
+
+/// The two constant evaluators give one value in every construct family
+/// where they agree (#511): elaboration, reading a `localparam`, and the
+/// typing layer, reading the same declaration into a scope. The families
+/// where they differ, with the clause each difference turns on, are the
+/// table of `docs/constant-evaluators.md`.
+#[test]
+fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
+    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+
+    let probes: &[(&str, &[&str])] = &[
+        (
+            "literals",
+            &[
+                "2147483647",
+                "'h1_0000_0000",
+                "4'bx1",
+                "2.5e-2",
+                "\"a\\nb\\101\\x41\"",
+                "'z",
+            ],
+        ),
+        ("names", &["P", "N", "B", "S"]),
+        (
+            "selects",
+            &["V[2+:4]", "V[P-:4]", "B[9]", "A[P/2]", "X[3:0]", "V[X]"],
+        ),
+        ("string index", &["S[1]", "S['1]", "S[-1]", "S[X]"]),
+        ("unary operators", &["-P", "^X", "~-N", "&B", "!X", "!B"]),
+        (
+            "binary operators",
+            &[
+                "V << 2",
+                "N >>> 2",
+                "X ** 2",
+                "8'sd100 + 8'sd100",
+                "V == R",
+                "-7 % 2",
+                "X <-> X",
+                "P % 0",
+                "2 ** 128",
+            ],
+        ),
+        (
+            "conditional expressions",
+            &[
+                "X ? 8'h0F : 8'hF0",
+                "1 ? 1 : 1 / 0",
+                "P ? V : 8'h0F",
+                "P ? \"a\" : \"bcd\"",
+                "X ? 1 : 2 / 0",
+            ],
+        ),
+        (
+            "concatenation and replication",
+            &[
+                "{V, 8'h0F}[7:2]",
+                "{2{V}}[31:24]",
+                "{B, B}",
+                "{X[9], B[9]}",
+                "{B[9] & B[9], 1'b1}",
+            ],
+        ),
+        (
+            "casts",
+            &[
+                "8'(P)",
+                "int'(8'hFF)",
+                "bit'(X)",
+                "signed'(4'(V))",
+                "real'(\"A\")",
+                "string'(300)",
+                "T'(0)",
+                "byte'(8'hFF)",
+            ],
+        ),
+        (
+            "$signed and $unsigned",
+            &["$signed(4'(V))", "$unsigned(N)", "$signed(\"A\")"],
+        ),
+        (
+            "bit-vector queries",
+            &[
+                "$countbits(X, 'x, 'z)",
+                "$onehot(4'bx010)",
+                "$isunknown(f(1))",
+                "$countbits(\"A\", '1, '0)",
+            ],
+        ),
+        (
+            "$bits and $clog2",
+            &[
+                "$clog2(1e40)",
+                "$bits(logic [7:0] [0:3])",
+                "$bits(w[3:0])",
+                "$bits(f(1))",
+                "$bits($signed(V))",
+            ],
+        ),
+        (
+            "constant functions",
+            &[
+                "f(3)",
+                "fact(5)",
+                "bits(4'h0)",
+                "rfun(1.0)",
+                "f(X)",
+                "{f(1), f(2)}",
+            ],
+        ),
+        (
+            "mathematical functions",
+            &[
+                "$ln(\"A\")",
+                "$pow(2.0, 10.0)",
+                "$floor(-1.5)",
+                "$ln(8'hxFF)",
+            ],
+        ),
+        (
+            "array query functions",
+            &[
+                "$left(V, 1)",
+                "$unpacked_dimensions(logic [7:0] [0:3])",
+                "$size(A[1])",
+                "$size(T)",
+                "$size(12'(V))",
+            ],
+        ),
+        (
+            "conversions",
+            &[
+                "$itor(\"A\")",
+                "$rtoi(-2.5)",
+                "$realtobits(-2.0)",
+                "$bitstoreal(64'h7ff0000000000000)",
+            ],
+        ),
+        (
+            "parentheses, min:typ:max and attributes",
+            &["(1:2:3)", "1 + (* attr *) 2", "((V))", "(P ? 1 : 2) + 0"],
+        ),
+    ];
+    for (family, expressions) in probes {
+        for expression in *expressions {
+            let called: String = EVALUATOR_PROBE_FUNCTIONS
+                .iter()
+                .filter(|(name, _)| {
+                    expression
+                        .match_indices(&format!("{name}("))
+                        .any(|(at, _)| {
+                            !expression[..at].chars().next_back().is_some_and(|last| {
+                                last == '$' || last == '_' || last.is_ascii_alphanumeric()
+                            })
+                        })
+                })
+                .map(|(_, declared)| *declared)
+                .collect();
+            let declarations = format!("{EVALUATOR_PROBE_DECLARATIONS}{called}");
+            let declaration = format!("localparam PROBE = {expression};");
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
+            ));
+            assert!(
+                problems(&found, Severity::Error).is_empty(),
+                "{family}: `{expression}`: {}",
+                found.render()
+            );
+            let elaborated = top_parameter(&found, "PROBE")
+                .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
+
+            let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
+            let Binding::Value {
+                value: Some(typed), ..
+            } = scope
+                .get("PROBE")
+                .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
+            else {
+                panic!("{family}: `{expression}` has no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&elaborated),
+                *typed,
+                "{family}: `{expression}` as a parameter"
+            );
+
+            // The same expression read on its own, not as a parameter.
+            let node = typing::expr_sv(expression);
+            let mut diagnostics = Diagnostics::new();
+            let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+            assert!(
+                !diagnostics.has_errors(),
+                "{family}: `{expression}`: {:?}",
+                diagnostics.messages()
+            );
+            assert_eq!(
+                on_its_own.as_ref(),
+                Some(typed),
+                "{family}: `{expression}` read on its own"
+            );
+        }
+    }
 }

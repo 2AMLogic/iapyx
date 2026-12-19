@@ -224,7 +224,7 @@ impl<'s> Parser<'s> {
         self.tokens[self.raw()].range
     }
 
-    fn text(&self) -> &str {
+    fn text(&self) -> &'s str {
         let (start, end) = self.range().as_usize();
         &self.source[start..end]
     }
@@ -2895,23 +2895,20 @@ impl<'s> Parser<'s> {
     fn statement(&mut self) {
         self.reset_suppress();
         let mark = self.start(STMT);
-        if self.is_sv() {
-            self.opt_statement_label();
-        }
+        let label = if self.is_sv() {
+            self.opt_statement_label()
+        } else {
+            None
+        };
         self.attributes();
-        self.stmt_content();
+        if self.enter_nest() {
+            self.stmt_content(label);
+            self.leave_nest();
+        }
         self.complete(mark);
     }
 
-    fn stmt_content(&mut self) {
-        if !self.enter_nest() {
-            return;
-        }
-        self.stmt_content_inner();
-        self.leave_nest();
-    }
-
-    fn stmt_content_inner(&mut self) {
+    fn stmt_content(&mut self, label: Option<&'s str>) {
         if self.is_sv() && self.sv_statement() {
             return;
         }
@@ -2921,8 +2918,8 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.complete(null);
             }
-            KW_begin => self.seq_block(),
-            KW_fork => self.par_block(),
+            KW_begin => self.seq_block(label),
+            KW_fork => self.par_block(label),
             KW_if => self.if_stmt(),
             kind if kind.is_uniqueness_qualifier() => {
                 // `unique if`, `priority case` and the like (§12.4.2).
@@ -3016,15 +3013,15 @@ impl<'s> Parser<'s> {
 
     /// `begin [: name] { declaration } { statement } end [: name]`
     /// (§9.8.1).
-    fn seq_block(&mut self) {
+    fn seq_block(&mut self, prefix: Option<&'s str>) {
         let mark = self.start(SEQ_BLOCK);
         self.bump();
-        self.block_header();
+        let label = self.block_header(prefix);
         self.block_items();
         self.block_statements(&[KW_end]);
         self.expect(KW_end);
         if self.is_sv() {
-            self.end_label();
+            self.block_end_label(label);
         }
         self.complete(mark);
     }
@@ -3032,7 +3029,7 @@ impl<'s> Parser<'s> {
     /// `fork [: name] { declaration } { statement } join [: name]`
     /// (§9.8.2), closing with `join_any` or `join_none` in IEEE 1800
     /// (§9.3.2).
-    fn par_block(&mut self) {
+    fn par_block(&mut self, prefix: Option<&'s str>) {
         let mark = self.start(PAR_BLOCK);
         self.bump();
         let ends: &[SyntaxKind] = if self.is_sv() {
@@ -3040,21 +3037,54 @@ impl<'s> Parser<'s> {
         } else {
             &[KW_join]
         };
-        self.block_header();
+        let label = self.block_header(prefix);
         self.block_items();
         self.block_statements(ends);
         self.expect(self.kind());
         if self.is_sv() {
-            self.end_label();
+            self.block_end_label(label);
         }
         self.complete(mark);
     }
 
     /// `: name` after `begin` or `fork`.
-    fn block_header(&mut self) {
-        if self.eat(COLON) {
-            self.name();
+    fn block_header(&mut self, prefix: Option<&'s str>) -> Option<&'s str> {
+        if !self.at(COLON) {
+            return prefix;
         }
+        if prefix.is_some() {
+            self.error("a block cannot have both a statement label and a block name");
+        }
+        self.bump();
+        let name = self.text();
+        self.name();
+        Some(name)
+    }
+
+    /// A closing name confirms the opening name and never declares one.
+    fn block_end_label(&mut self, opening: Option<&str>) {
+        if !self.at(COLON) {
+            return;
+        }
+        let mark = self.start(BLOCK_END_LABEL);
+        self.bump();
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            let closing = self.text();
+            match opening {
+                None => self.error("a closing label requires a named block"),
+                Some(name)
+                    if name.strip_prefix('\\').unwrap_or(name)
+                        != closing.strip_prefix('\\').unwrap_or(closing) =>
+                {
+                    self.error(format!(
+                        "closing label '{closing}' does not match block name '{name}'"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        self.name();
+        self.complete(mark);
     }
 
     /// The declarations at the start of a block (§9.8.1), in IEEE 1800

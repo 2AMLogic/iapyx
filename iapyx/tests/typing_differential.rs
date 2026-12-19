@@ -4602,3 +4602,925 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// The methods that write a dynamic array and a queue in a constant
+/// function (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3): `push_back`,
+/// `push_front`, `insert`, `delete`, and `pop_front` and `pop_back` as the
+/// whole of the value an assignment, an initializer or a condition takes,
+/// over a local, an argument, a member of a struct, an element of an array
+/// and a queue a select appends to. Verilator 5.054 reads the same function
+/// bodies at run time and warns where a bounded queue overflows; Icarus
+/// Verilog 13.0 aborts on an assertion in `vthread.cc` where it runs them.
+/// All self-determined results in this fixture have the return type `int`.
+#[test]
+fn methods_that_write_an_array_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the methods that write an array") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int q[$]; int z; } holder_t; \
+                       typedef struct { holder_t s; } outer_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 10000 + n;
+                      endfunction
+                      function automatic int push_back();
+                        int q[$] = '{1, 2};
+                        q.push_back(3); q.push_back(4);
+                        return fold(q);
+                      endfunction
+                      function automatic int push_front();
+                        int q[$] = '{1, 2};
+                        q.push_front(3);
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_front_value();
+                        int q[$] = '{1, 2, 3};
+                        int x = q.pop_front();
+                        return x * 100000 + fold(q);
+                      endfunction
+                      function automatic int pop_back_value();
+                        int q[$] = '{1, 2, 3};
+                        int x = q.pop_back();
+                        return x * 100000 + fold(q);
+                      endfunction
+                      function automatic int pop_empty();
+                        int q[$];
+                        int x = q.pop_front();
+                        int y = q.pop_back();
+                        return fold(q) * 100 + x * 10 + y;
+                      endfunction
+                      function automatic int insert_middle();
+                        int q[$] = '{1, 2, 3};
+                        q.insert(1, 9);
+                        return fold(q);
+                      endfunction
+                      function automatic int insert_end();
+                        int q[$] = '{1, 2, 3};
+                        q.insert(3, 9);
+                        return fold(q);
+                      endfunction
+                      function automatic int insert_out_of_range();
+                        int q[$] = '{1, 2, 3};
+                        q.insert(7, 9);
+                        return fold(q);
+                      endfunction
+                      function automatic int insert_negative();
+                        int q[$] = '{1, 2, 3};
+                        q.insert(-1, 9);
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_stale_append();
+                        int q[$] = '{1, 2};
+                        q[2] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_stale_member_append();
+                        holder_t s;
+                        s.q.push_back(1); s.q.push_back(2);
+                        s.q[2] = s.q.pop_back();
+                        return fold(s.q);
+                      endfunction
+                      function automatic int pop_into_stale_bounded_append();
+                        int q[$:3] = '{1, 2};
+                        q[2] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_stale_compound_append();
+                        int q[$] = '{1, 2};
+                        q[2] += q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int pop_into_other_queue_append();
+                        int q[$] = '{1, 2};
+                        int other[$] = '{3};
+                        q[2] = other.pop_back();
+                        return fold(q) * 10 + other.size();
+                      endfunction
+                      function automatic int delete_all();
+                        int q[$] = '{1, 2};
+                        q.delete();
+                        return fold(q);
+                      endfunction
+                      function automatic int delete_index();
+                        int q[$] = '{1, 2, 3};
+                        q.delete(1);
+                        return fold(q);
+                      endfunction
+                      function automatic int delete_out_of_range();
+                        int q[$] = '{1, 2, 3};
+                        q.delete(9);
+                        return fold(q);
+                      endfunction
+                      function automatic int delete_negative();
+                        int q[$] = '{1, 2, 3};
+                        q.delete(-1);
+                        return fold(q);
+                      endfunction
+                      function automatic int dynamic_delete();
+                        int d[] = '{1, 2};
+                        d.delete();
+                        return d.size() * 10 + d[0];
+                      endfunction
+                      function automatic int bounded_push_back_full();
+                        int q[$:1] = '{1, 2};
+                        q.push_back(3);
+                        return fold(q);
+                      endfunction
+                      function automatic int bounded_push_front_full();
+                        int q[$:1] = '{1, 2};
+                        q.push_front(3);
+                        return fold(q);
+                      endfunction
+                      function automatic int bounded_insert_front_full();
+                        int q[$:1] = '{1, 2};
+                        q.insert(0, 3);
+                        return fold(q);
+                      endfunction
+                      function automatic int bounded_insert_middle_full();
+                        int q[$:1] = '{1, 2};
+                        q.insert(1, 3);
+                        return fold(q);
+                      endfunction
+                      function automatic int bounded_insert_end_full();
+                        int q[$:1] = '{1, 2};
+                        q.insert(2, 3);
+                        return fold(q);
+                      endfunction
+                      function automatic int bounded_pop_push();
+                        int q[$:1] = '{1, 2};
+                        int x = q.pop_front();
+                        q.push_back(3);
+                        return x * 100000 + fold(q);
+                      endfunction
+                      function automatic int conversions();
+                        byte q[$];
+                        q.push_back(300); q.push_back(-1);
+                        return q.size() * 10000 + q[0] * 100 + (q[1] + 100);
+                      endfunction
+                      function automatic int compound_pop();
+                        int q[$] = '{1, 2, 3};
+                        int s = 5;
+                        s += q.pop_back();
+                        return s * 100000 + fold(q);
+                      endfunction
+                      function automatic int string_pop();
+                        string q[$] = '{"a", "bc"};
+                        string s = q.pop_front();
+                        return s.len() * 100 + q.size() * 10 + q[0].len();
+                      endfunction
+                      function automatic int rec_pop();
+                        rec_t q[$];
+                        rec_t r;
+                        r = '{3, 4};
+                        q.push_back(r);
+                        r = '{1, 2};
+                        q.push_front(r);
+                        r = q.pop_front();
+                        return r.x * 1000 + r.y * 100 + q.size() * 10 + q[0].x;
+                      endfunction
+                      function automatic int foreach_after_push();
+                        int q[$];
+                        int n = 0;
+                        q.push_back(3); q.push_front(2); q.push_back(4);
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return n;
+                      endfunction
+                      function automatic int insert_index_expr();
+                        int q[$] = '{1, 2, 3};
+                        int i = 1;
+                        q.insert(i + 1, 9);
+                        return q.size() * 10000 + q[0] * 1000 + q[1] * 100 + q[2] * 10 + q[3];
+                      endfunction
+                      function automatic int push_expr_arg();
+                        int q[$] = '{1, 2};
+                        q.push_back(q[0] + q[1]);
+                        return q.size() * 100 + q[0] * 10 + q[2];
+                      endfunction
+                      function automatic int push_self_element();
+                        int q[$] = '{1, 2};
+                        q.push_back(q[0]);
+                        return q.size() * 100 + q[2];
+                      endfunction
+                      function automatic int pop_statement();
+                        int q[$] = '{1, 2};
+                        q.pop_front();
+                        return q.size() * 10 + q[0];
+                      endfunction
+                      function automatic int void_cast();
+                        int q[$] = '{1, 2};
+                        void'(q.push_back(3));
+                        return q.size() * 100 + q[2];
+                      endfunction
+                      function automatic int sum_loop();
+                        int q[$] = '{1, 2, 3, 4};
+                        int s = 0;
+                        int x;
+                        while (q.size() > 0) begin x = q.pop_front(); s = s * 10 + x; end
+                        return s;
+                      endfunction
+                      function automatic int pop_condition();
+                        int q[$] = '{0, 5};
+                        int n = 0;
+                        int x;
+                        while (q.size() > 0) begin if (q.pop_front()) n++; end
+                        x = q.pop_front();
+                        return n * 10 + x;
+                      endfunction
+                      function automatic int pop_return(input int q[$]);
+                        return q.pop_back();
+                      endfunction
+                      function automatic int pop_last();
+                        int a[$] = '{4, 5, 6};
+                        return pop_return(a);
+                      endfunction
+                      function automatic int arg_queue(input int q[$]);
+                        q.push_back(9);
+                        return q.size() * 10 + q[3];
+                      endfunction
+                      function automatic int arg_three();
+                        int a[$] = '{5, 6, 7};
+                        return arg_queue(a);
+                      endfunction
+                      function automatic int nested_member();
+                        outer_t o;
+                        int x;
+                        o.s.q.push_back(1); o.s.q.push_back(2);
+                        x = o.s.q.pop_front();
+                        return x * 100000 + fold(o.s.q);
+                      endfunction
+                      function automatic int nested_fixed();
+                        int a[2][$];
+                        int r = 0;
+                        a[0].push_back(4);
+                        a[1].push_back(5); a[1].push_front(6);
+                        r = a[0].size() * 1000 + a[0][0] * 100 + a[1].size() * 10 + a[1][0];
+                        a[1].delete(0);
+                        return r * 100 + a[1][0];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "push_back()",
+        "push_front()",
+        "pop_front_value()",
+        "pop_back_value()",
+        "pop_empty()",
+        "insert_middle()",
+        "insert_end()",
+        "insert_out_of_range()",
+        "insert_negative()",
+        "pop_into_stale_append()",
+        "pop_into_stale_member_append()",
+        "pop_into_stale_bounded_append()",
+        "pop_into_stale_compound_append()",
+        "pop_into_other_queue_append()",
+        "delete_all()",
+        "delete_index()",
+        "delete_out_of_range()",
+        "delete_negative()",
+        "dynamic_delete()",
+        "bounded_push_back_full()",
+        "bounded_push_front_full()",
+        "bounded_insert_front_full()",
+        "bounded_insert_middle_full()",
+        "bounded_insert_end_full()",
+        "bounded_pop_push()",
+        "conversions()",
+        "compound_pop()",
+        "string_pop()",
+        "rec_pop()",
+        "foreach_after_push()",
+        "insert_index_expr()",
+        "push_expr_arg()",
+        "push_self_element()",
+        "pop_statement()",
+        "void_cast()",
+        "sum_loop()",
+        "pop_condition()",
+        "pop_last()",
+        "arg_three()",
+        "nested_member()",
+        "nested_fixed()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "array-methods");
+    let output = run_verilator(&dir, "array_methods", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of a method that writes an array, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The functions that give a dynamic array its elements with `new` and
+/// then read them, which Icarus Verilog 13.0 runs at run time: integral and
+/// real elements, and a copy from a dynamic array.
+const NEW_BOTH: &str = r#"function automatic int new_plain();
+                        int d[];
+                        d = new[3];
+                        return d.size() * 1000 + d[0] * 100 + d[2] * 10 + d[5];
+                      endfunction
+                      function automatic int new_zero();
+                        int d[] = '{1};
+                        d = new[0];
+                        return 100 * d.size() + (d.size() ? d[0] : 77);
+                      endfunction
+                      function automatic int new_sized(input int n);
+                        int d[];
+                        d = new[n];
+                        return 100 * d.size() + d[0];
+                      endfunction
+                      function automatic int new_computed();
+                        int d[];
+                        d = new[2 * 3 + 1];
+                        return d.size();
+                      endfunction
+                      function automatic int new_many();
+                        int d[];
+                        d = new[1000];
+                        return d.size();
+                      endfunction
+                      function automatic int new_declared();
+                        int d[] = new[3];
+                        d[2] = 9;
+                        return 1000 * d.size() + 100 * d[0] + d[2];
+                      endfunction
+                      function automatic int new_twice();
+                        int d[] = new[2];
+                        d[0] = 5;
+                        d = new[4];
+                        return 1000 * d.size() + 10 * d[0] + d[1];
+                      endfunction
+                      function automatic int new_bit();
+                        bit [7:0] d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_byte();
+                        byte d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_real();
+                        real d[];
+                        d = new[2];
+                        return 10 * d.size() + int'(d[1]);
+                      endfunction
+                      function automatic int new_then_write();
+                        int d[];
+                        d = new[2];
+                        d[1] = 4;
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int new_from_dynamic();
+                        int a[] = '{1, 2, 3};
+                        int d[];
+                        d = new[5](a);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_dynamic_short();
+                        int a[] = '{1, 2, 3, 4};
+                        int d[];
+                        d = new[2](a);
+                        return 1000 * d.size() + 100 * d[0] + 10 * d[1] + d[2];
+                      endfunction
+                      function automatic int new_from_self();
+                        int d[] = '{1, 2, 3};
+                        d = new[5](d);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_self_short();
+                        int d[] = '{1, 2, 3};
+                        d = new[2](d);
+                        return 1000 * d.size() + 100 * d[0] + 10 * d[1] + d[2];
+                      endfunction
+                      function automatic int new_copy_independent();
+                        int a[] = '{1, 2};
+                        int d[];
+                        d = new[2](a);
+                        d[0] = 9;
+                        return 10 * a[0] + d[0];
+                      endfunction
+                      function automatic int new_after_delete();
+                        int d[] = '{1, 2};
+                        d.delete();
+                        d = new[1];
+                        return 10 * d.size() + d[0];
+                      endfunction"#;
+
+const NEW_BOTH_CASES: [&str; 18] = [
+    "new_plain()",
+    "new_zero()",
+    "new_sized(1)",
+    "new_sized(7)",
+    "new_computed()",
+    "new_many()",
+    "new_declared()",
+    "new_twice()",
+    "new_bit()",
+    "new_byte()",
+    "new_real()",
+    "new_then_write()",
+    "new_from_dynamic()",
+    "new_from_dynamic_short()",
+    "new_from_self()",
+    "new_from_self_short()",
+    "new_copy_independent()",
+    "new_after_delete()",
+];
+
+/// `new` with a size in a constant function, for integral and real
+/// elements and a copy from a dynamic array (IEEE 1800-2017 §7.5.1, §7.6):
+/// a dynamic array gets as many elements as `new` gives it, each the
+/// default value of the element type, or the elements of the array the
+/// value in parentheses names, in order. Both references run the same
+/// function bodies at run time. Icarus Verilog 13.0 reads none of it in a
+/// parameter initializer, where it aborts on an assertion, and does not
+/// compile `new` with a fixed-size array as the source. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime() {
+    if !have_reference("iverilog", "compare `new` with a size")
+        || !have_reference("verilator", "compare `new` with a size")
+    {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: NEW_BOTH,
+    };
+    let cases = cases_of(&NEW_BOTH_CASES);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "new-both");
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "new_both", &runtime)),
+        ("verilator", run_verilator(&dir, "new_both", &runtime)),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        eprintln!(
+            "{comparisons} calls of `new` with a size, {} mismatches against {name}",
+            mismatches.len()
+        );
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
+/// The size of `new` is read in the context of a `longint` (IEEE 1800-2017
+/// §7.5.1), so `new[4'd15 + 4'd1]` gives sixteen elements, not the none a
+/// four-bit sum that wrapped would give. Icarus Verilog 13.0 gives sixteen;
+/// Verilator 5.054 wraps the sum to 0, which the standard does not say, so
+/// this crate follows Icarus Verilog here and the standard decides.
+#[test]
+fn the_size_of_new_is_read_in_a_wide_context_as_icarus_verilog_does_at_runtime() {
+    if !have_reference("iverilog", "compare the size of `new`") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int new_wide_size();
+                      int d[];
+                      d = new[4'd15 + 4'd1];
+                      return d.size();
+                    endfunction",
+    };
+    let cases = cases_of(&["new_wide_size()"]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "new-wide-size");
+    let output = run_iverilog(&dir, "new_wide_size", &runtime);
+    let (mismatches, comparisons) = compare("iverilog", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The last element of a queue through `$`, and `new` for elements and
+/// sources Icarus Verilog 13.0 does not read (IEEE 1800-2017 §7.5.1, §7.6,
+/// §7.10.1, §7.10.2): `q[$]` reads and writes the last element a queue
+/// holds, and on the left-hand side of an assignment it is read after the
+/// right-hand side, where a pop may remove the element it named. Verilator
+/// 5.054 runs the same function bodies at run time; it does not compile
+/// `new` with a value in parentheses that is not an array, and reads 0
+/// where this crate reads the default value of a four-state element. Icarus
+/// Verilog 13.0 aborts on an assertion where it runs a queue, where it
+/// elaborates a write through `$`, and where it elaborates `new` from a
+/// fixed-size array. All self-determined results in this fixture have the
+/// return type `int`.
+#[test]
+fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the last element of a queue and the other forms of `new`",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int q[$]; int z; } holder_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 100000 + n;
+                      endfunction
+                      function automatic int last_read();
+                        int q[$] = '{3, 7, 9};
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_grown();
+                        int q[$];
+                        q[0] = 1; q[1] = 2; q.push_back(3);
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_shrunk();
+                        int q[$] = '{1, 2, 3};
+                        int x = q.pop_back();
+                        return 1000 * x + 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_after_delete();
+                        int q[$] = '{1, 2, 3, 4};
+                        q.delete(3); q.delete(0);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_written();
+                        int q[$] = '{3, 7, 9};
+                        q[$] = 5;
+                        return fold(q);
+                      endfunction
+                      function automatic int last_compound();
+                        int q[$] = '{3, 7, 9};
+                        q[$] += 5; q[$]++;
+                        return 100 * q.size() + q[2];
+                      endfunction
+                      function automatic int last_part_written();
+                        bit [7:0] q[$] = '{8'h12, 8'h34};
+                        q[$][3:0] = 4'd5;
+                        return 10 * q.size() + int'(q[1]);
+                      endfunction
+                      function automatic int last_member_written();
+                        holder_t s;
+                        s.q = '{4, 5, 6};
+                        s.q[$] = 7;
+                        return 10 * s.q.size() + s.q[2];
+                      endfunction
+                      function automatic int last_argument(input int q[$]);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_argument_call();
+                        int q[$] = '{2, 3};
+                        return last_argument(q);
+                      endfunction
+                      function automatic int last_nested();
+                        int qq[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        return 100 * qq[$].size() + 10 * qq[$][$] + qq[0][$];
+                      endfunction
+                      function automatic int last_nested_written();
+                        int qq[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        qq[$][$] = 9; qq[0][$] = 7;
+                        return 10 * qq[1][2] + qq[0][1];
+                      endfunction
+                      function automatic int last_string();
+                        string q[$] = '{"ab", "cde"};
+                        return 10 * q.size() + q[$].len();
+                      endfunction
+                      function automatic int last_struct();
+                        rec_t q[$];
+                        q = '{'{1, 2}, '{3, 4}};
+                        return 10 * q.size() + q[$].y;
+                      endfunction
+                      function automatic int last_bounded();
+                        int q[$:1] = '{1, 2};
+                        q[$] = 3;
+                        return 10 * q.size() + q[1];
+                      endfunction
+                      function automatic int last_pop_back_right();
+                        int q[$] = '{1, 2, 3};
+                        q[$] = q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_pop_front_right();
+                        int q[$] = '{1, 2, 3};
+                        q[$] = q.pop_front();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_compound_pop();
+                        int q[$] = '{1, 2, 3};
+                        q[$] += q.pop_back();
+                        return fold(q);
+                      endfunction
+                      function automatic int last_bounded_pop_right();
+                        int q[$:1] = '{1, 2};
+                        q[$] = q.pop_back();
+                        return 10 * q.size() + q[0];
+                      endfunction
+                      function automatic int last_empty_read();
+                        int q[$];
+                        return 100 * q.size() + q[$];
+                      endfunction
+                      function automatic int last_empty_written();
+                        int q[$];
+                        q[$] = 5;
+                        return 10 * q.size() + q.size();
+                      endfunction
+                      function automatic int last_empty_compound();
+                        int q[$];
+                        q[$] += 5; q[$]++;
+                        return q.size();
+                      endfunction
+                      function automatic int last_after_push();
+                        int q[$] = '{1, 2};
+                        q[$] = 3; q.push_back(4);
+                        return 10 * q.size() + q[$];
+                      endfunction
+                      function automatic int new_string();
+                        string d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1].len();
+                      endfunction
+                      function automatic int new_struct();
+                        rec_t d[];
+                        d = new[2];
+                        return 10 * d.size() + d[1].y;
+                      endfunction
+                      function automatic int new_nested();
+                        int d[][];
+                        d = new[2];
+                        return 100 * d.size() + 10 * d[0].size() + d[1].size();
+                      endfunction
+                      function automatic int new_from_fixed();
+                        int a[3] = '{7, 8, 9};
+                        int d[];
+                        d = new[5](a);
+                        return 100000 * d.size() + 10000 * d[0] + 1000 * d[1] + 100 * d[2] + 10 * d[3] + d[4];
+                      endfunction
+                      function automatic int new_from_queue();
+                        int q[$] = '{1, 2};
+                        int d[];
+                        d = new[2](q);
+                        return 100 * d.size() + 10 * d[0] + d[1];
+                      endfunction
+                      function automatic int new_from_fixed_empty();
+                        int a[3] = '{7, 8, 9};
+                        int d[];
+                        d = new[0](a);
+                        return 100 * d.size() + (d.size() ? d[0] : 77);
+                      endfunction
+                      function automatic int new_then_queue_last();
+                        int d[];
+                        int q[$];
+                        d = new[2];
+                        d[1] = 6;
+                        q = d;
+                        return 10 * q.size() + q[$];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "last_read()",
+        "last_grown()",
+        "last_shrunk()",
+        "last_after_delete()",
+        "last_written()",
+        "last_compound()",
+        "last_part_written()",
+        "last_member_written()",
+        "last_argument_call()",
+        "last_nested()",
+        "last_nested_written()",
+        "last_string()",
+        "last_struct()",
+        "last_bounded()",
+        "last_pop_back_right()",
+        "last_pop_front_right()",
+        "last_compound_pop()",
+        "last_bounded_pop_right()",
+        "last_empty_read()",
+        "last_empty_written()",
+        "last_empty_compound()",
+        "last_after_push()",
+        "new_string()",
+        "new_struct()",
+        "new_nested()",
+        "new_from_fixed()",
+        "new_from_queue()",
+        "new_from_fixed_empty()",
+        "new_then_queue_last()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "last-element");
+    let output = run_verilator(&dir, "last_element", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of the last element of a queue and of the other forms of `new`, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):
+/// `q[lo:hi]` gives a queue with the elements at the indices from `lo` to
+/// `hi`, `$` in a bound the last element, a range that reaches past the
+/// first or the last element the elements the queue holds there, and a
+/// range that names none a queue that holds none; it is assigned to a
+/// queue and to a dynamic array, and a select after it reads the slice.
+/// Verilator 5.054 runs the same function bodies at run time, and does not
+/// parse a method called on a slice. Of `int q[$] = '{3, 7, 9}` it gives
+/// the last element for `q[5:9]` and the whole queue for `q[-9:-1]`, where
+/// the standard gives none, so a range past the last element is checked
+/// against the standard in `tests/typing_sv.rs` alone. A slice of a queue
+/// that holds none and a slice assigned to a bounded queue are checked
+/// there too, as `docs/typing-coverage.md` records what Verilator does
+/// with them. Icarus Verilog 13.0 compiles a slice and aborts on an
+/// assertion in `vthread.cc` where it runs one. All self-determined
+/// results in this fixture have the return type `int`.
+#[test]
+fn queue_slices_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare slices of a queue") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 100000 + n;
+                      endfunction
+                      function automatic int slice_low_high();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_to_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_reversed();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[2:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_from_negative();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[-2:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_past_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:9];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_last_to_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[$:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_whole();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_one();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_high_before_low();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[9:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_shrunk();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        int x = q.pop_back();
+                        b = q[1:$];
+                        return 1000000 * x + fold(b);
+                      endfunction
+                      function automatic int slice_grown();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        q.push_back(4);
+                        b = q[2:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_of_argument(input int q[$]);
+                        int b[$];
+                        b = q[1:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_argument();
+                        int q[$] = '{4, 5, 6};
+                        return slice_of_argument(q);
+                      endfunction
+                      function automatic int slice_selected();
+                        int q[$] = '{3, 7, 9};
+                        return q[1:$][1] * 10 + q[0:1][0] + q[2:1][0];
+                      endfunction
+                      function automatic int slice_to_dynamic();
+                        int q[$] = '{3, 7, 9};
+                        int d[];
+                        d = q[0:1];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int slice_copied();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:1];
+                        b[0] = 5;
+                        return 1000 * q.size() + 100 * q[0] + 10 * b.size() + b[0];
+                      endfunction
+                      function automatic int slice_struct();
+                        rec_t q[$];
+                        rec_t b[$];
+                        q = '{'{1, 2}, '{3, 4}, '{5, 6}};
+                        b = q[1:$];
+                        return 100 * b.size() + 10 * b[1].x + b[0].y;
+                      endfunction
+                      function automatic int slice_nested();
+                        int qq[$][$];
+                        int b[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        b = qq[0:0];
+                        return 100 * b.size() + 10 * b[0].size() + b[0][1];
+                      endfunction
+                      function automatic int slice_bytes();
+                        bit [7:0] q[$] = '{8'h12, 8'h34};
+                        bit [7:0] b[$];
+                        b = q[1:$];
+                        return 10 * b.size() + int'(b[0]);
+                      endfunction
+                      function automatic int slice_bounds(input int n);
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[n:n + 1];
+                        return fold(b);
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "slice_low_high()",
+        "slice_to_last()",
+        "slice_reversed()",
+        "slice_from_negative()",
+        "slice_past_last()",
+        "slice_last_to_last()",
+        "slice_whole()",
+        "slice_one()",
+        "slice_high_before_low()",
+        "slice_shrunk()",
+        "slice_grown()",
+        "slice_argument()",
+        "slice_selected()",
+        "slice_to_dynamic()",
+        "slice_copied()",
+        "slice_struct()",
+        "slice_nested()",
+        "slice_bytes()",
+        "slice_bounds(0)",
+        "slice_bounds(1)",
+        "slice_bounds(2)",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "queue-slices");
+    let output = run_verilator(&dir, "queue_slices", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that slice a queue, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

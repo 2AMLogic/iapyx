@@ -14787,8 +14787,7 @@ fn keyed_patterns_charge_shortreals_at_their_stored_width() {
 /// elements the array holds, or a negative one, gives no element a value,
 /// and the right-hand side is still read. A whole array is assigned from a
 /// pattern, from a fixed-size array and between the two kinds, and a copy
-/// does not share its elements. A method that writes the array is reported
-/// as unsupported at the method.
+/// does not share its elements.
 /// A write through a part select of the element just past a queue's last
 /// one appends it, and a `shortreal` or a bounded queue is charged at the
 /// width it keeps (IEEE 1800-2017 §7.10.2, §7.10.3, §6.12).
@@ -14852,60 +14851,8 @@ fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
         "{diagnostics:?}"
     );
 
-    for (statement, method) in [
-        ("q.push_back(1);", "push_back"),
-        ("q.push_front(1);", "push_front"),
-        ("q.pop_front();", "pop_front"),
-        ("q.pop_back();", "pop_back"),
-        ("q.insert(0, 1);", "insert"),
-        ("q.delete(0);", "delete"),
-        ("q.delete();", "delete"),
-        ("d.delete();", "delete"),
-        ("void'(d.delete());", "delete"),
-        ("s.q.push_back(1);", "push_back"),
-        ("outer.s.q.pop_front();", "pop_front"),
-    ] {
-        let source = format!(
-            "module m; typedef struct {{ int q[$]; int z; }} s_t; \
-             typedef struct {{ s_t s; }} outer_t; \
-             function automatic int f(); int d[]; int q[$]; s_t s; outer_t outer; \
-             {statement} return 1; endfunction \
-             localparam int R = f(); endmodule"
-        );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(
-            scope.get("R").and_then(Binding::value).is_none(),
-            "{source}"
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{source}: {:?}",
-            diagnostics.errors()
-        );
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{source}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            unsupported.message,
-            format!(
-                "the `{method}` method of {}, which writes it, in a constant function is not supported yet",
-                if statement.starts_with("d.") || statement.starts_with("void'(d.") {
-                    "a dynamic array"
-                } else {
-                    "a queue"
-                }
-            ),
-            "{source}"
-        );
-        let (start, end) = unsupported.range.as_usize();
-        assert_eq!(&parse.source()[start..end], method, "{source}");
-    }
+    // The methods that write the arrays are read by
+    // `methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`.
 }
 
 /// A statement that calls a name that does not write a queue is not reported
@@ -15004,9 +14951,9 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
 /// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
 /// write at the index just past a queue's last element appends, and one past
 /// a dynamic array's is dropped (§7.10.2, §7.5.1). A `foreach` over an empty
-/// array still checks its header, a method that writes a queue is
-/// unsupported in an expression as it is in a statement, and an aggregate of
-/// a dynamic size counts what it stores against the width limit.
+/// array still checks its header, a pop that is an operand of a larger
+/// expression is unsupported, and an aggregate of a dynamic size counts
+/// what it stores against the width limit.
 #[test]
 fn queues_append_and_keep_their_bound_in_constant_functions() {
     let scope = scope_of_sv(
@@ -15044,7 +14991,7 @@ fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressi
             "loop variables",
             false,
         ),
-        ("int q[$]; return q.pop_front();", "pop_front", true),
+        ("int q[$]; return q.pop_front() + 1;", "pop_front", true),
     ] {
         let source = format!(
             "module m; function automatic int f(); {body} endfunction \
@@ -15297,4 +15244,1788 @@ fn array_method_diagnostics_depend_on_the_receiver_and_name() {
         assert_eq!(&parse.source()[start..end], method, "{source}");
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
     }
+}
+
+/// A pop read as a condition is checked in the type of the element it
+/// removes, as a condition on a variable of that type is.
+#[test]
+fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
+    let source = "module m; typedef struct { int x; } rec_t;
+         function automatic int f(); rec_t q[$]; rec_t r; r.x = 1; q.push_back(r);
+         if (q.pop_front()) return 1; return 0; endfunction
+         localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let [diagnostic] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        diagnostic
+            .message
+            .starts_with("a condition shall be integral"),
+        "{diagnostic:?}"
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+}
+
+// ---- the methods that write a dynamic array and a queue (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3) ----
+
+/// The functions whose bodies call a method that writes a dynamic array or
+/// a queue. `fold` folds what a queue holds into one number, its size
+/// first: 41234 is four elements 1, 2, 3 and 4.
+const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
+           typedef struct { int x; int y; } rec_t;
+           typedef struct { int q[$]; int z; } holder_t;
+           typedef struct { holder_t s; } outer_t;
+           function automatic int fold(input int q[$]);
+             int n = 0;
+             foreach (q[i]) n = n * 10 + q[i];
+             return q.size() * 10000 + n;
+           endfunction
+           function automatic int push_back();
+             int q[$] = '{1, 2};
+             q.push_back(3); q.push_back(4);
+             return fold(q);
+           endfunction
+           function automatic int push_front();
+             int q[$] = '{1, 2};
+             q.push_front(3);
+             return fold(q);
+           endfunction
+           function automatic int pop_front_value();
+             int q[$] = '{1, 2, 3};
+             int x = q.pop_front();
+             return x * 100000 + fold(q);
+           endfunction
+           function automatic int pop_back_value();
+             int q[$] = '{1, 2, 3};
+             int x = q.pop_back();
+             return x * 100000 + fold(q);
+           endfunction
+           function automatic int pop_empty();
+             int q[$];
+             int x = q.pop_front();
+             int y = q.pop_back();
+             return fold(q) * 100 + x * 10 + y;
+           endfunction
+           function automatic int pop_empty_four_state();
+             logic [7:0] q[$];
+             logic [7:0] x = q.pop_front();
+             logic [7:0] y = q.pop_back();
+             return q.size() * 100 + $isunknown(x) * 10 + $isunknown(y);
+           endfunction
+           function automatic int insert_middle();
+             int q[$] = '{1, 2, 3};
+             q.insert(1, 9);
+             return fold(q);
+           endfunction
+           function automatic int insert_end();
+             int q[$] = '{1, 2, 3};
+             q.insert(3, 9);
+             return fold(q);
+           endfunction
+           function automatic int insert_out_of_range();
+             int q[$] = '{1, 2, 3};
+             q.insert(7, 9);
+             return fold(q);
+           endfunction
+           function automatic int insert_negative();
+             int q[$] = '{1, 2, 3};
+             q.insert(-1, 9);
+             return fold(q);
+           endfunction
+           function automatic int insert_unknown();
+             int q[$] = '{1, 2, 3};
+             q.insert(1'bx, 9);
+             return fold(q);
+           endfunction
+           function automatic int foreach_delete();
+             int q[$] = '{1, 2, 3}; int n = 0;
+             foreach (q[i]) begin n++; if (i == 0) q.delete(2); end
+             return 100 * n + q.size();
+           endfunction
+           function automatic int delete_unknown();
+             int q[$] = '{1, 2, 3};
+             q.delete(1'bx);
+             return fold(q);
+           endfunction
+           function automatic int zero_bit_bounded();
+             typedef int row_t[$];
+             row_t e; row_t rows[$:1];
+             rows.push_back(e); rows.push_back(e); rows.push_back(e);
+             return rows.size();
+           endfunction
+           function automatic int pop_into_own_slot();
+             int q[$] = '{10, 20};
+             q[1] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_own_slot_compound();
+             int q[$] = '{10, 20};
+             q[1] += q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_slot_past_end();
+             int q[$] = '{10, 20, 30};
+             q[2] = q.pop_front();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_stale_append();
+             int q[$] = '{1, 2};
+             q[2] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_stale_member_append();
+             holder_t s;
+             s.q.push_back(1); s.q.push_back(2);
+             s.q[2] = s.q.pop_back();
+             return fold(s.q);
+           endfunction
+           function automatic int pop_into_stale_bounded_append();
+             int q[$:3] = '{1, 2};
+             q[2] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_stale_compound_append();
+             int q[$] = '{1, 2};
+             q[2] += q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_other_queue_append();
+             int q[$] = '{1, 2};
+             int other[$] = '{3};
+             q[2] = other.pop_back();
+             return fold(q) * 10 + other.size();
+           endfunction
+           function automatic int delete_all();
+             int q[$] = '{1, 2};
+             q.delete();
+             return fold(q);
+           endfunction
+           function automatic int delete_index();
+             int q[$] = '{1, 2, 3};
+             q.delete(1);
+             return fold(q);
+           endfunction
+           function automatic int delete_out_of_range();
+             int q[$] = '{1, 2, 3};
+             q.delete(9);
+             return fold(q);
+           endfunction
+           function automatic int delete_negative();
+             int q[$] = '{1, 2, 3};
+             q.delete(-1);
+             return fold(q);
+           endfunction
+           function automatic int dynamic_delete();
+             int d[] = '{1, 2};
+             d.delete();
+             return d.size() * 10 + d[0];
+           endfunction
+           function automatic int bounded_push_back_full();
+             int q[$:1] = '{1, 2};
+             q.push_back(3);
+             return fold(q);
+           endfunction
+           function automatic int bounded_push_front_full();
+             int q[$:1] = '{1, 2};
+             q.push_front(3);
+             return fold(q);
+           endfunction
+           function automatic int bounded_insert_front_full();
+             int q[$:1] = '{1, 2};
+             q.insert(0, 3);
+             return fold(q);
+           endfunction
+           function automatic int bounded_insert_middle_full();
+             int q[$:1] = '{1, 2};
+             q.insert(1, 3);
+             return fold(q);
+           endfunction
+           function automatic int bounded_insert_end_full();
+             int q[$:1] = '{1, 2};
+             q.insert(2, 3);
+             return fold(q);
+           endfunction
+           function automatic int bounded_pop_push();
+             int q[$:1] = '{1, 2};
+             int x = q.pop_front();
+             q.push_back(3);
+             return x * 100000 + fold(q);
+           endfunction
+           function automatic int conversions();
+             byte q[$];
+             q.push_back(300); q.push_back(-1);
+             return q.size() * 10000 + q[0] * 100 + (q[1] + 100);
+           endfunction
+           function automatic int compound_pop();
+             int q[$] = '{1, 2, 3};
+             int s = 5;
+             s += q.pop_back();
+             return s * 100000 + fold(q);
+           endfunction
+           function automatic int string_pop();
+             string q[$] = '{"a", "bc"};
+             string s = q.pop_front();
+             return s.len() * 100 + q.size() * 10 + q[0].len();
+           endfunction
+           function automatic int rec_pop();
+             rec_t q[$];
+             rec_t r;
+             r = '{3, 4};
+             q.push_back(r);
+             r = '{1, 2};
+             q.push_front(r);
+             r = q.pop_front();
+             return r.x * 1000 + r.y * 100 + q.size() * 10 + q[0].x;
+           endfunction
+           function automatic int foreach_after_push();
+             int q[$];
+             int n = 0;
+             q.push_back(3); q.push_front(2); q.push_back(4);
+             foreach (q[i]) n = n * 10 + q[i];
+             return n;
+           endfunction
+           function automatic int insert_index_expr();
+             int q[$] = '{1, 2, 3};
+             int i = 1;
+             q.insert(i + 1, 9);
+             return q.size() * 10000 + q[0] * 1000 + q[1] * 100 + q[2] * 10 + q[3];
+           endfunction
+           function automatic int push_expr_arg();
+             int q[$] = '{1, 2};
+             q.push_back(q[0] + q[1]);
+             return q.size() * 100 + q[0] * 10 + q[2];
+           endfunction
+           function automatic int push_self_element();
+             int q[$] = '{1, 2};
+             q.push_back(q[0]);
+             return q.size() * 100 + q[2];
+           endfunction
+           function automatic int pop_statement();
+             int q[$] = '{1, 2};
+             q.pop_front();
+             return q.size() * 10 + q[0];
+           endfunction
+           function automatic int void_cast();
+             int q[$] = '{1, 2};
+             void'(q.push_back(3));
+             return q.size() * 100 + q[2];
+           endfunction
+           function automatic int sum_loop();
+             int q[$] = '{1, 2, 3, 4};
+             int s = 0;
+             int x;
+             while (q.size() > 0) begin x = q.pop_front(); s = s * 10 + x; end
+             return s;
+           endfunction
+           function automatic int pop_condition();
+             int q[$] = '{0, 5};
+             int n = 0;
+             int x;
+             while (q.size() > 0) begin if (q.pop_front()) n++; end
+             x = q.pop_front();
+             return n * 10 + x;
+           endfunction
+           function automatic int pop_return(input int q[$]);
+             return q.pop_back();
+           endfunction
+           function automatic int arg_queue(input int q[$]);
+             q.push_back(9);
+             return q.size() * 10 + q[3];
+           endfunction
+           function automatic int nested_member();
+             outer_t o;
+             int x;
+             o.s.q.push_back(1); o.s.q.push_back(2);
+             x = o.s.q.pop_front();
+             return x * 100000 + fold(o.s.q);
+           endfunction
+           function automatic int nested_fixed();
+             int a[2][$];
+             int r = 0;
+             a[0].push_back(4);
+             a[1].push_back(5); a[1].push_front(6);
+             r = a[0].size() * 1000 + a[0][0] * 100 + a[1].size() * 10 + a[1][0];
+             a[1].delete(0);
+             return r * 100 + a[1][0];
+           endfunction"#;
+
+/// The methods that write a queue add and remove its elements in a
+/// constant function (IEEE 1800-2017 §7.10.2): `push_back`, `push_front`
+/// and `insert` give the queue the item in the element's type, and `insert`
+/// at the end appends; `delete` removes every element or the one at its
+/// index; `pop_front` and `pop_back` remove the first or the last element
+/// and give it, as a statement, as the whole of the value an assignment, an
+/// initializer or a `return` takes, by a compound assignment and as a
+/// condition, the default value of the element type for a queue that holds
+/// none. An index that is negative, unknown or past the end leaves the
+/// queue as it is. `delete` empties a dynamic array. A bounded queue keeps
+/// its first elements when an insertion would make it hold more
+/// (§7.10.3). The array is a local, an argument, a member of a struct and
+/// an element of an array of the function.
+#[test]
+fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
+    let scope = scope_of_sv(ARRAY_METHODS);
+    for (text, expected) in [
+        ("push_back()", 41234),
+        ("push_front()", 30312),
+        ("pop_front_value()", 120023),
+        ("pop_back_value()", 320012),
+        ("pop_empty()", 0),
+        // Verilator 5.054 reads 0 for each: `docs/typing-coverage.md`.
+        ("pop_empty_four_state()", 11),
+        ("insert_middle()", 41923),
+        ("insert_end()", 41239),
+        ("insert_out_of_range()", 30123),
+        ("insert_negative()", 30123),
+        // An unknown index leaves the queue as it is.
+        ("insert_unknown()", 30123),
+        ("delete_unknown()", 30123),
+        ("foreach_delete()", 302),
+        ("zero_bit_bounded()", 2),
+        ("pop_into_own_slot()", 20120),
+        ("pop_into_own_slot_compound()", 20140),
+        ("pop_into_slot_past_end()", 32310),
+        ("pop_into_stale_append()", 10001),
+        ("pop_into_stale_member_append()", 10001),
+        ("pop_into_stale_bounded_append()", 10001),
+        ("pop_into_stale_compound_append()", 10001),
+        ("pop_into_other_queue_append()", 301230),
+        ("delete_all()", 0),
+        ("delete_index()", 20013),
+        ("delete_out_of_range()", 30123),
+        ("delete_negative()", 30123),
+        ("dynamic_delete()", 0),
+        ("bounded_push_back_full()", 20012),
+        ("bounded_push_front_full()", 20031),
+        ("bounded_insert_front_full()", 20031),
+        ("bounded_insert_middle_full()", 20013),
+        ("bounded_insert_end_full()", 20012),
+        ("bounded_pop_push()", 120023),
+        ("conversions()", 24499),
+        ("compound_pop()", 820012),
+        ("string_pop()", 112),
+        ("rec_pop()", 1213),
+        ("foreach_after_push()", 234),
+        ("insert_index_expr()", 41293),
+        ("push_expr_arg()", 313),
+        ("push_self_element()", 301),
+        ("pop_statement()", 12),
+        ("void_cast()", 303),
+        ("sum_loop()", 1234),
+        ("pop_condition()", 10),
+        ("pop_return(THREE)", 6),
+        ("arg_queue(THREE)", 49),
+        ("nested_member()", 110002),
+        ("nested_fixed()", 142605),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The operand of `$bits` is not evaluated, so a pop named there neither
+/// writes the queue nor needs a const receiver to be writable, and an
+/// argument of a method that gives no value leaves the call unapplied
+/// (IEEE 1800-2017 §20.6.2, §7.10.2).
+#[test]
+fn type_query_operand_and_unevaluable_argument_of_array_methods() {
+    fn value(source: &str) -> (Option<i128>, usize) {
+        let parse = Language::SystemVerilog.parse(source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let r = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(|v| v.to_i128());
+        (r, diagnostics.all().len())
+    }
+    assert_eq!(
+        value(
+            "module m; int q[$]; function automatic int f(); return $bits(q.pop_front()); \
+             endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{1}; \
+             return $bits(q.pop_front()); endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
+    // The operand of a type query stays unevaluated when it has an index.
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{0}; int a[1]; \
+             return $bits(a[q.pop_front()]); endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
+    let (r, errors) = value(
+        "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
+         endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+         return q.size(); endfunction localparam int R = f(); endmodule",
+    );
+    assert_eq!(r, None);
+    assert!(errors >= 1);
+}
+
+/// What is not read of a method that writes an array is reported where it
+/// is written: a pop that is an operand of a larger expression, a method
+/// that gives no value where a value is read, a wrong number of arguments
+/// and an argument of another type, a method of the other kind of array, a
+/// call without parentheses, and the methods of an associative array and
+/// the other methods of a queue, which stay unsupported.
+#[test]
+fn methods_that_write_an_array_do_not_write_a_const_variable() {
+    for (locals, statement, target) in [
+        ("const int q[$] = '{1};", "q.push_back(2);", "q.push_back"),
+        ("const int q[$] = '{1};", "q.push_front(2);", "q.push_front"),
+        ("const int q[$] = '{1};", "q.insert(0, 2);", "q.insert"),
+        ("const int q[$] = '{1};", "q.delete();", "q.delete"),
+        ("const int q[$] = '{1};", "q.delete(0);", "q.delete"),
+        ("const int q[$] = '{1};", "if (0) q.delete();", "q.delete"),
+        (
+            "const int q[$] = '{1}; int x = q.pop_front();",
+            "",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = q.pop_back();",
+            "q.pop_back",
+        ),
+        // A write in an index is a write where the statement runs, taken or
+        // not: in an ordinary select and in the select of a receiver.
+        (
+            "const int q[$] = '{0}; int a[1]; int x;",
+            "if (0) x = a[q.pop_front()];",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{0}; int a[1][$];",
+            "if (0) a[q.pop_front()].push_back(1);",
+            "q.pop_front",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error
+                .message
+                .contains("cannot assign to const variable `q`"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target, "{source}: {error:?}");
+    }
+
+    // A method that only reads a const queue stays valid.
+    let source = "module m; function automatic int f(); const int q[$] = '{1}; return q.size(); \
+                  endfunction localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
+    assert!(scope.get("R").and_then(Binding::value).is_some());
+}
+
+#[test]
+fn methods_that_write_an_array_report_what_is_not_read() {
+    for (body, message, unsupported) in [
+        (
+            "int x; x = q.pop_front() + 1;",
+            "the `pop_front` method of a queue as an operand of a larger expression in a \
+             constant function is not supported yet",
+            true,
+        ),
+        (
+            "int x; x = 2 * q.pop_back();",
+            "the `pop_back` method of a queue as an operand of a larger expression",
+            true,
+        ),
+        (
+            "int x; x = q.push_back(1);",
+            "the `push_back` method of a queue gives no value: it writes the array it is \
+             called on, and is called as a statement",
+            false,
+        ),
+        (
+            "int x; x = q.delete();",
+            "the `delete` method of a queue gives no value: it writes the array it is called \
+             on, and is called as a statement",
+            false,
+        ),
+        (
+            "q.push_back();",
+            "the `push_back` method of a dynamic array or a queue takes 1 argument, not 0",
+            false,
+        ),
+        (
+            "q.push_back(1, 2);",
+            "the `push_back` method of a dynamic array or a queue takes 1 argument, not 2",
+            false,
+        ),
+        (
+            "q.insert(1);",
+            "the `insert` method of a dynamic array or a queue takes 2 arguments, not 1",
+            false,
+        ),
+        (
+            "q.delete(1, 2);",
+            "the `delete` method of a dynamic array or a queue takes 0 or 1 arguments, not 2",
+            false,
+        ),
+        (
+            "q.pop_front(1);",
+            "the `pop_front` method of a dynamic array or a queue takes no arguments, not 1",
+            false,
+        ),
+        (
+            "string s = \"a\"; q.push_back(s);",
+            "the argument of `push_back` is a value of type `string`, and the method takes an \
+             element of its type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; q.insert(0, s);",
+            "the argument of `insert` is a value of type `string`, and the method takes an \
+             element of its type `int`",
+            false,
+        ),
+        (
+            "d.push_back(1);",
+            "`push_back` is not a method of a value of type `int $ []`",
+            false,
+        ),
+        (
+            "d.delete(0);",
+            "the `delete` method of a dynamic array or a queue takes no arguments, not 1",
+            false,
+        ),
+        (
+            "q.pop_front; return 1;",
+            "the `pop_front` method of a queue called without parentheses in a constant \
+             function is not supported yet",
+            true,
+        ),
+        (
+            "q.delete;",
+            "the `delete` method of a dynamic array or a queue called without parentheses \
+             in a constant function is not supported yet",
+            true,
+        ),
+        (
+            "a.delete();",
+            "the `delete` method of an associative array, which writes it, in a constant \
+             function is not supported yet",
+            true,
+        ),
+        (
+            "q.reverse();",
+            "the `reverse` method of a queue, which writes it, in a constant function is not \
+             supported yet",
+            true,
+        ),
+        (
+            "int x; x = d[q.pop_front()];",
+            "the `pop_front` method of a queue as an operand of a larger expression",
+            true,
+        ),
+        (
+            "qq[qq.size()].push_back(7);",
+            "a method that writes an array through a select that appends an element to a \
+             queue in a constant function is not supported yet",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[3]; }} s_t; \
+             function automatic int f(); int d[]; int q[$]; int qq[$][$]; int a[string]; s_t s; \
+             {body} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {:?}", diagnostics.all());
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        let unsupported_reported = diagnostics.unsupported_constructs().len() == 1;
+        assert_eq!(unsupported_reported, unsupported, "{body}: {:?}", reported);
+        let (start, end) = reported[0].range.as_usize();
+        let construct = &parse.source()[start..end];
+        // The count and the types of the arguments are reported at the call,
+        // as those of any method are; the rest at the method's name.
+        let at_call = message.contains("takes") || message.starts_with("the argument of");
+        let method = [
+            "push_back",
+            "push_front",
+            "pop_front",
+            "pop_back",
+            "insert",
+            "delete",
+            "reverse",
+        ]
+        .iter()
+        .find(|method| body.contains(&format!(".{method}")))
+        .copied()
+        .unwrap_or("");
+        if body.starts_with("qq[") {
+            assert_eq!(construct, "qq[qq.size()].push_back", "{body}");
+        } else if !method.is_empty() && !at_call {
+            assert_eq!(construct, method, "{body}: the range is `{construct}`");
+        }
+    }
+}
+
+/// A pop outside a constant function has no variable to write: on a
+/// constant of the scope it is reported as unsupported at the method,
+/// while `size` of the same constant is read.
+#[test]
+fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
+    let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front(); \
+                  localparam int S = Q.size(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").is_none());
+    assert_eq!(
+        scope
+            .get("S")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(1)
+    );
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert_eq!(
+        unsupported.message,
+        "the `pop_front` method of a queue, which writes it, outside a constant function is \
+         not supported yet"
+    );
+    let (start, end) = unsupported.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "pop_front");
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// An element a method adds to a dynamic array or a queue counts against
+/// the constant width limit, as an element an assignment appends does, over
+/// a local, a member of a struct and a four-state element, and a `delete`
+/// gives back what the elements held.
+#[test]
+fn methods_that_write_an_array_count_against_the_width_limit() {
+    for declarations in [
+        "function automatic int f(); int q[$]; for (int i = 0; i < 40000; i++) q.push_back(i); \
+         return q.size(); endfunction",
+        "typedef struct { int q[$]; int z; } s_t; \
+         function automatic int f(); s_t s; for (int i = 0; i < 40000; i++) s.q.push_back(i); \
+         return s.q.size(); endfunction",
+        "function automatic int f(); logic [65535:0] q[$]; logic [65535:0] w = 'x; \
+         for (int i = 0; i < 3000; i++) q.push_back(w); return q.size(); endfunction",
+    ] {
+        let source = format!("module m; {declarations} localparam int R = f(); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|d| d.message.contains("the widest a value may be")),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+    }
+    let scope = scope_of_sv(
+        "function automatic int again();
+           logic [65535:0] w = '0;
+           logic [65535:0] q[$];
+           for (int i = 0; i < 16; i++) q.push_back(w);
+           q.delete();
+           for (int i = 0; i < 16; i++) q.push_back(w);
+           return q.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "again()").to_i128(), Some(16));
+}
+
+// ---- `new` and the last element of a queue (IEEE 1800-2017 §7.5.1, §7.10.1) -------
+
+/// The functions that give a dynamic array its elements with `new` and
+/// then read them.
+const SIZED: &str = r#"localparam N = 3;
+           typedef int row_t[];
+           typedef struct { int x; byte y; } rec_t;
+           function automatic int assigned();
+             int d[]; d = new[3];
+             return d.size() * 1000 + d[0] * 100 + d[2] * 10 + d[5];
+           endfunction
+           function automatic int initialized();
+             int a[] = '{7}; int d[] = new[2](a);
+             return d.size() * 100 + d[0] * 10 + d[1];
+           endfunction
+           function automatic int parenthesized();
+             int a[] = '{1}; int d[]; d = (new[3](a));
+             return 100 * d.size() + d[0];
+           endfunction
+           function automatic int in_loop();
+             int total = 0;
+             for (int d[] = new[3], i = 0; i < 3; i++) begin d[i] = i + 5; total = total * 10 + d[i]; end
+             return total;
+           endfunction
+           function automatic int in_block();
+             int n;
+             begin int a[] = '{4, 5}; int d[] = new[2](a); n = 10 * d.size() + d[1]; end
+             return n;
+           endfunction
+           function automatic int sized(input int n);
+             int d[]; d = new[n];
+             return d.size() * 100 + (d.size() > 0 ? d[0] : 77);
+           endfunction
+           function automatic int computed();
+             int d[]; int m = N;
+             d = new[m * 2 + sized(0) / 77];
+             return d.size();
+           endfunction
+           function automatic int defaults();
+             byte b[]; real r[]; string s[]; bit k[]; logic v[]; rec_t a[]; row_t rows[];
+             b = new[1]; r = new[1]; s = new[1]; k = new[1]; v = new[1]; a = new[2]; rows = new[2];
+             return b[0] * 10000000 + int'(r[0] != 0.0) * 1000000 + s[0].len() * 100000 +
+                    k[0] * 10000 + (v[0] === 1'bx) * 1000 + a[1].y * 100 + a[0].x * 10 + rows[1].size();
+           endfunction
+           function automatic int resized();
+             int d[] = '{1, 2, 3};
+             d = new[5];
+             return d.size() * 100 + d[0] * 10 + d[4];
+           endfunction
+           function automatic int grown_again();
+             int d[]; d[0] = 5; d[1] = 6;
+             d = new[1];
+             return d.size() * 100 + d[0] * 10 + d[1];
+           endfunction
+           function automatic int written_after();
+             int d[] = new[4];
+             d[3] = 9; d[1] = 8;
+             return 100 * d.size() + 10 * d[3] + d[1];
+           endfunction
+           function automatic int each_kept();
+             int a[] = '{7, 7, 7}; int d[] = new[3](a);
+             d[0] = 1;
+             return 100 * d.size() + 10 * d[1] + d[0];
+           endfunction
+           function automatic int each_converted();
+             byte a[] = '{44, 44}; byte d[]; d = new[2](a);
+             return 10 * d[0] + d[1];
+           endfunction
+           function automatic int each_string();
+             string a[] = '{"ab", "ab"}; string d[]; d = new[2](a);
+             d[0] = "cde";
+             return 10 * d[0].len() + d[1].len();
+           endfunction
+           function automatic int each_real();
+             real a[] = '{1.5, 1.5}; real d[]; d = new[2](a);
+             return 10 * d.size() + int'(d[1]);
+           endfunction
+           function automatic int each_unbased();
+             logic a[] = '{'x, 'x}; logic d[]; d = new[2](a);
+             return 10 * (d[0] === 1'bx) + (d[1] === 1'bx);
+           endfunction
+           function automatic int each_struct();
+             rec_t r = '{1, 2};
+             rec_t a[] = '{r, r, r}; rec_t d[]; d = new[3](a);
+             d[2].x = 9;
+             return 1000 * d.size() + 100 * d[2].x + 10 * d[0].y + d[1].x;
+           endfunction
+           function automatic int each_row();
+             int x[] = '{5, 6};
+             row_t a[] = '{x, x}; row_t d[]; d = new[2](a);
+             d[1][0] = 7;
+             return 100 * d.size() + 10 * d[1][0] + d[0][1];
+           endfunction
+           function automatic int each_expression();
+             int a[] = '{N - 1, N - 1}; int d[]; d = new[2](a);
+             return 10 * d.size() + d[1];
+           endfunction
+           function automatic int from_dynamic();
+             int a[] = '{1, 2, 3};
+             int d[]; d = new[5](a);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_dynamic_short();
+             int a[] = '{1, 2, 3, 4};
+             int d[]; d = new[2](a);
+             return d.size() * 1000 + d[0] * 100 + d[1] * 10 + d[2];
+           endfunction
+           function automatic int from_fixed();
+             int a[3] = '{7, 8, 9};
+             int d[]; d = new[5](a);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_queue();
+             int q[$] = '{1, 2};
+             int d[]; d = new[2](q);
+             return 100 * d.size() + 10 * d[0] + d[1];
+           endfunction
+           function automatic int from_self();
+             int d[] = '{1, 2, 3};
+             d = new[5](d);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_self_short();
+             int d[] = '{1, 2, 3};
+             d = new[2](d);
+             return d.size() * 1000 + d[0] * 100 + d[1] * 10 + d[2];
+           endfunction
+           function automatic int copy_independent();
+             int a[] = '{1, 2};
+             int d[]; d = new[2](a);
+             d[0] = 9;
+             return 10 * a[0] + d[0];
+           endfunction
+           function automatic int from_rows();
+             row_t a[2] = '{'{1}, '{2, 3}};
+             row_t d[]; d = new[3](a);
+             return 1000 * d.size() + 100 * d[0].size() + 10 * d[1].size() + d[2].size();
+           endfunction
+           function automatic int wide_size();
+             int d[]; d = new[4'd15 + 4'd1];
+             return d.size();
+           endfunction
+           function automatic int untaken(input int b);
+             int d[] = '{9};
+             if (b) d = new[2];
+             return d.size();
+           endfunction
+           function automatic int wide_input(input logic [64:0] n);
+             int d[] = new[n];
+             return d.size();
+           endfunction"#;
+
+/// `new [ size ]` gives a dynamic array `size` elements in a constant
+/// function, by an assignment, in the initializer of a local, of a `for`
+/// loop's declaration and of a block's (IEEE 1800-2017 §7.5.1, §13.4):
+/// each element is the default value of the element type, and the array
+/// it held before is given up. The size is a constant expression, a
+/// local's value or a call's result. A queue and a fixed-size array take
+/// no `new`, which Verilator 5.054 rejects too.
+#[test]
+fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
+    let scope = scope_of_sv(SIZED);
+    for (text, expected) in [
+        ("assigned()", 3000),
+        ("parenthesized()", 301),
+        ("in_loop()", 567),
+        ("in_block()", 25),
+        ("sized(0)", 77),
+        ("sized(1)", 100),
+        ("sized(7)", 700),
+        ("computed()", 7),
+        ("defaults()", 1000),
+        ("resized()", 500),
+        ("grown_again()", 100),
+        ("written_after()", 498),
+        ("wide_size()", 16),
+        ("wide_input(65'h1_0000_0000_0000_0003)", 3),
+        ("untaken(0)", 1),
+        ("untaken(1)", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The value in parentheses after the size of `new` gives the new array
+/// its elements (IEEE 1800-2017 §7.5.1, §7.6): an array the target takes
+/// gives its elements in order, and the rest take the default value, so
+/// that a longer source is cut short. A copy shares nothing with its source.
+#[test]
+fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
+    let scope = scope_of_sv(SIZED);
+    for (text, expected) in [
+        ("initialized()", 270),
+        ("each_kept()", 371),
+        ("each_converted()", 484),
+        ("each_string()", 32),
+        ("each_real()", 22),
+        ("each_unbased()", 11),
+        ("each_struct()", 3921),
+        ("each_row()", 276),
+        ("each_expression()", 22),
+        ("from_dynamic()", 512300),
+        ("from_dynamic_short()", 2120),
+        ("from_fixed()", 578900),
+        ("from_queue()", 212),
+        ("from_self()", 512300),
+        ("from_self_short()", 2120),
+        ("copy_independent()", 19),
+        ("from_rows()", 3120),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The diagnostics a module body reports, with its source.
+fn reported(body: &str) -> (String, Diagnostics) {
+    let source = format!("module m;\n{body}\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (source, diagnostics)
+}
+
+/// The one diagnostic of `body`: its message and the text it is about.
+fn one_diagnostic(body: &str) -> (String, String) {
+    let (source, diagnostics) = reported(body);
+    let every = diagnostics.all();
+    let [one] = every.as_slice() else {
+        panic!("{body}: {:?}", diagnostics.messages())
+    };
+    let (start, end) = one.range.as_usize();
+    (one.message.clone(), source[start..end].to_owned())
+}
+
+/// A `new` that breaks a rule is an error where it is written (IEEE 1364-2005
+/// §4; IEEE 1800-2017 §7.5.1, §7.6): at a size that is negative, not known
+/// or not an integer; at the `new` whose target is not a dynamic array,
+/// whose elements would be too wide or too many, or which stands in a
+/// parameter initializer, `new` being no constant expression outside a
+/// constant function; at the parentheses that hold other than one value; and
+/// at a source that is not an assignment-compatible array. A `new` that is
+/// an operand or an argument is unsupported at the `new`, as Verilator
+/// 5.054 does not parse it as an argument.
+#[test]
+fn new_reports_what_breaks_a_rule_where_it_is_written() {
+    for (statements, construct, message) in [
+        (
+            "int d[]; d = new[-2];",
+            "-2",
+            "the size of `new` shall not be negative",
+        ),
+        (
+            "int d[]; d = new[1'bx];",
+            "1'bx",
+            "the size of `new` shall be a known integer",
+        ),
+        ("int d[]; d = new[2.5];", "2.5", "`real` is not an integer"),
+        (
+            "int d[]; string s = \"a\"; d = new[s];",
+            "s",
+            "`string` is not an integer",
+        ),
+        (
+            "int d[]; d = new[1:2];",
+            "[1:2]",
+            "the size of `new` is one expression",
+        ),
+        (
+            "int q[$]; q = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [$]`",
+        ),
+        (
+            "int a[3]; a = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "int x = 1; x = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int`",
+        ),
+        (
+            "int d[]; d = new[2](1, 2);",
+            "(1, 2)",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2](,);",
+            "(,)",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2]();",
+            "()",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2](7);",
+            "7",
+            "`7` is a value of type `logic signed [31:0]`, and the target has type `int $ []`",
+        ),
+        (
+            "int d[]; string s = \"a\"; d = new[2](s);",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
+        ),
+        (
+            "int d[]; byte a[2]; d = new[2](a);",
+            "a",
+            "`a` is a value of type `byte $ [0:1]`, and the target has type `int $ []`",
+        ),
+        (
+            "logic [65535:0] d[]; d = new[17];",
+            "new[17]",
+            "the constant would be 1114112 bits wide: the widest a value may be is 1048576",
+        ),
+        (
+            "int d[][]; d = new[1048577];",
+            "new[1048577]",
+            "the new array would have too many elements",
+        ),
+        (
+            "int d[]; d = new[{200{1'b1}}];",
+            "{200{1'b1}}",
+            // The low 64 bits are all ones: the `longint` is -1.
+            "the size of `new` shall not be negative",
+        ),
+        (
+            "int d[][string]; d = new[2];",
+            "new[2]",
+            "`new` gives no value to an element of type `int $ [string]`",
+        ),
+    ] {
+        let (found, at) = one_diagnostic(&format!(
+            "function automatic int f(); {statements} return 1; endfunction \
+             localparam int R = f();"
+        ));
+        assert_eq!(found, message, "{statements}");
+        assert_eq!(
+            at, construct,
+            "{statements}: the range is not `{construct}`"
+        );
+    }
+    // A parameter initializer is no constant function: `new` is an error there,
+    // and at the `new`.
+    assert_eq!(
+        one_diagnostic("localparam int D[] = new[3];"),
+        (
+            "`new` gives a dynamic array its elements at run time, and a constant expression \
+             outside a constant function cannot hold it"
+                .to_owned(),
+            "new[3]".to_owned()
+        )
+    );
+    // What is not read is unsupported at the `new` alone.
+    let unsupported = "a `new` expression that is not the whole of an initializer or of the \
+                       right-hand side of an assignment is not supported yet";
+    let (found, at) = one_diagnostic(
+        "function automatic int f(); int x; int d[]; x = 1 + new[3]; return x; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(found, unsupported);
+    assert_eq!(at, "new[3]");
+    let (source, diagnostics) = reported(
+        "function automatic int g(input int d[]); return d.size(); endfunction \
+         function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
+    );
+    assert_eq!(diagnostics.messages(), [unsupported], "{source}");
+    let (start, end) = diagnostics.unsupported_constructs()[0].range.as_usize();
+    assert_eq!(&source[start..end], "new[2]");
+}
+
+/// Where a variable is initialized at run time, `new` is typed and gives no
+/// value. Its size must be integral and its optional source must be an
+/// assignment-compatible array, as in a constant function.
+#[test]
+fn new_is_typed_where_a_runtime_variable_is_initialized() {
+    let scope = scope_of_sv(
+        "int n; int q[$]; byte a[2]; string s; \
+         int d[] = new[n]; int f[] = new[2](q); int e[] = new[3](f); int g[] = new[40000]; \
+         bit [7:0] v[] = new[2];",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("d"), ty("e"));
+    assert_eq!(ty("f"), ty("d"));
+    assert_eq!(ty("g"), ty("d"));
+    assert_eq!(
+        ty("v"),
+        DataType::Array(ArrayType {
+            element: Box::new(vector(
+                ElementType::Bit,
+                Sign::Unsigned,
+                &[Range::new(7, 0)]
+            )),
+            dims: vec![ArrayDimension::Dynamic],
+        })
+    );
+    for (declarations, construct, message) in [
+        (
+            "int q[$] = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [$]`",
+        ),
+        ("int d[] = new[2.5];", "2.5", "`real` is not an integer"),
+        (
+            "byte a[2]; int d[] = new[2](a);",
+            "a",
+            "`a` is a value of type `byte $ [0:1]`, and the target has type `int $ []`",
+        ),
+        (
+            "string s; int d[] = new[2](s);",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
+        ),
+    ] {
+        assert_eq!(
+            one_diagnostic(declarations),
+            (message.to_owned(), construct.to_owned())
+        );
+    }
+    // A `new` with no size constructs an object of a class, which is not read.
+    assert_eq!(
+        one_diagnostic("function automatic int f(); int d[]; d = new; return 1; endfunction localparam int R = f();"),
+        ("`new` is not supported yet".to_owned(), "new".to_owned())
+    );
+}
+
+/// The constants and the functions that read and write the last element of
+/// a queue through `$`.
+const LASTS: &str = r#"localparam int Q[$] = '{3, 7, 9};
+           typedef struct { int q[$]; int z; } holder_t;
+           int w[$];
+           int pos;
+           function automatic int read();
+             int q[$] = '{3, 7, 9};
+             return q[$];
+           endfunction
+           function automatic int grown();
+             int q[$];
+             q[0] = 1; q[1] = 2; q.push_back(3);
+             return 100 * q.size() + q[$];
+           endfunction
+           function automatic int shrunk();
+             int q[$] = '{1, 2, 3};
+             int x = q.pop_back();
+             return 10 * q.size() + q[$];
+           endfunction
+           function automatic int emptied();
+             int q[$] = '{1, 2, 3};
+             q.delete();
+             return q[$];
+           endfunction
+           function automatic int argument(input int q[$]); return q[$]; endfunction
+           function automatic int argument_call(); int q[$] = '{2, 3}; return argument(q); endfunction
+           function automatic int member();
+             holder_t s; s.q = '{4, 5, 6};
+             return 10 * s.q.size() + s.q[$];
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             return 100 * qq[$].size() + qq[$][$];
+           endfunction
+           function automatic int selected();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             return 10 * q[$][3:0] + q[$][7];
+           endfunction
+           function automatic int method();
+             string q[$] = '{"ab", "cde"};
+             int qq[$][$];
+             qq = '{'{1}, '{2, 3}};
+             return 100 * q[$].len() + 10 * qq[$].size() + qq[0][$];
+           endfunction
+           function automatic int in_expression();
+             int q[$] = '{3, 7, 9};
+             return q[$] * 10 + q[0];
+           endfunction
+           function automatic int condition(input int b);
+             int q[$];
+             if (b) q.push_back(4);
+             return q[$] ? 1 : 0;
+           endfunction
+           function automatic int empty();
+             int q[$]; logic v[$]; string s[$];
+             return 100 * q[$] + 10 * (v[$] === 1'bx) + s[$].len();
+           endfunction
+           function automatic int constant(); return Q[$]; endfunction
+           function automatic int written();
+             int q[$] = '{3, 7, 9};
+             q[$] = 5;
+             return 1000 * q.size() + 100 * q[0] + 10 * q[1] + q[2];
+           endfunction
+           function automatic int compound();
+             int q[$] = '{3, 7, 9};
+             q[$] += 5; q[$]++;
+             return 100 * q.size() + q[2];
+           endfunction
+           function automatic int part_written();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             q[$][3:0] = 4'd5;
+             return 10 * q.size() + int'(q[1]);
+           endfunction
+           function automatic int nested_written();
+             int qq[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             qq[$][$] = 9; qq[0][$] = 7;
+             return 10 * qq[1][2] + qq[0][1];
+           endfunction
+           function automatic int member_written();
+             holder_t s; s.q = '{4, 5, 6}; s.q[$] = 7;
+             return 10 * s.q.size() + s.q[2];
+           endfunction
+           function automatic int empty_written();
+             int q[$]; logic v[$];
+             q[$] = 5; q[$] += 5; q[$]++;
+             v[$] = 1;
+             return 100 * q.size() + v.size();
+           endfunction
+           function automatic int empty_nested_increment();
+             int qq[$][$];
+             qq[$][0]++;
+             return qq.size();
+           endfunction
+           function automatic int empty_nested_add_pop();
+             int qq[$][$]; int q[$] = '{4, 5};
+             qq[$][0] += q.pop_back();
+             return 100 * qq.size() + 10 * q.size() + q[0];
+           endfunction
+           function automatic int still_read();
+             int q[$];
+             q[$] = pos;
+             return 1;
+           endfunction
+           function automatic int pop_back_right();
+             int q[$] = '{1, 2, 3};
+             q[$] = q.pop_back();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int pop_front_right();
+             int q[$] = '{1, 2, 3};
+             q[$] = q.pop_front();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int pop_compound_right();
+             int q[$] = '{1, 2, 3};
+             q[$] += q.pop_back();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int bounded_written();
+             int q[$:1] = '{1, 2};
+             q[$] = 3;
+             return 10 * q.size() + q[1];
+           endfunction
+           function automatic int bounded_pop_right();
+             int q[$:1] = '{1, 2};
+             q[$] = q.pop_back();
+             return 10 * q.size() + q[0];
+           endfunction
+           function automatic int after_push();
+             int q[$] = '{1, 2};
+             q[$] = 3; q.push_back(4);
+             return 10 * q.size() + q[$];
+           endfunction"#;
+
+/// `$` is the index of the last element a queue holds (IEEE 1800-2017
+/// §7.10.1): a read takes that element of a local, an argument, a
+/// constant of the scope, a member of a struct, a queue inside a queue,
+/// after the queue has grown or shrunk, with a select inside the element
+/// and as the receiver of a method. A queue that holds no element has none
+/// for `$` to name, and the read takes the default value of the element
+/// type. The type of `q[$]` is the element's where no value is read.
+#[test]
+fn the_last_element_of_a_queue_is_read_through_a_dollar() {
+    let scope = scope_of_sv(LASTS);
+    for (text, expected) in [
+        ("read()", 9),
+        ("grown()", 303),
+        ("shrunk()", 22),
+        ("emptied()", 0),
+        ("argument_call()", 3),
+        ("member()", 36),
+        ("nested()", 305),
+        ("selected()", 40),
+        ("method()", 321),
+        ("in_expression()", 93),
+        ("condition(0)", 0),
+        ("condition(1)", 1),
+        ("empty()", 10),
+        ("constant()", 9),
+        ("Q[$]", 9),
+        ("Q[$] + Q[0]", 12),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(typed_sv(&scope, "w[$]"), DataType::int());
+}
+
+/// `$` on the left-hand side of an assignment names the last element the
+/// queue holds when the write happens (IEEE 1800-2017 §7.10.1, §7.10.2):
+/// a write, a compound assignment and `++` give it its value through a
+/// select of its bits and a member, and a pop on the
+/// right-hand side is read first, so that `$` names the element that is
+/// last after it, as Verilator 5.054 reads it. A queue that holds no
+/// element takes no element from the write, and the right-hand side is
+/// still read.
+#[test]
+fn the_last_element_of_a_queue_is_written_through_a_dollar() {
+    let scope = scope_of_sv(LASTS);
+    for (text, expected) in [
+        ("written()", 3375),
+        ("compound()", 315),
+        ("part_written()", 73),
+        ("nested_written()", 97),
+        ("member_written()", 37),
+        ("empty_written()", 0),
+        ("empty_nested_increment()", 0),
+        ("empty_nested_add_pop()", 14),
+        ("pop_back_right()", 213),
+        ("pop_front_right()", 221),
+        ("pop_compound_right()", 216),
+        ("bounded_written()", 23),
+        ("bounded_pop_right()", 12),
+        ("after_push()", 34),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The right-hand side is read through a `$` that names no element.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "still_read()", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`pos`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// `$` is the last-element index of a queue alone (IEEE 1800-2017 §7.10.1):
+/// on a dynamic array and on a fixed-size array it is an error at the `$`,
+/// and Verilator 5.054 rejects it there too.
+#[test]
+fn a_dollar_names_no_element_of_another_array() {
+    for (statements, ty) in [
+        ("int d[] = '{3, 7}; return d[$];", "int $ []"),
+        ("int a[2] = '{3, 7}; return a[$];", "int $ [0:1]"),
+    ] {
+        assert_eq!(
+            one_diagnostic(&format!(
+                "function automatic int f(); {statements} endfunction localparam int R = f();"
+            )),
+            (
+                format!("`$` selects the last element of a queue, and `{ty}` is not a queue"),
+                "$".to_owned()
+            )
+        );
+    }
+    assert_eq!(
+        one_diagnostic("localparam int D[] = '{3, 7}; localparam int R = D[$];"),
+        (
+            "`$` selects the last element of a queue, and `int $ []` is not a queue".to_owned(),
+            "$".to_owned()
+        )
+    );
+    // The `$` reported is the one in the select, after the `[`.
+    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (start, end) = diagnostics.all()[0].range.as_usize();
+    assert_eq!(&source[start - 1..end], "[$");
+}
+
+const SLICES: &str = r#"localparam int Q[$] = '{3, 7, 9};
+           typedef struct { int x; int y; } slice_rec_t;
+           typedef struct { slice_rec_t r[$]; int z; } slice_holder_t;
+           int w[$];
+           int lo, hi;
+           function automatic int arg(input int q[$]);
+             int b[$];
+             b = q[0:1];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction
+           function automatic int passed();
+             int q[$] = '{4, 5, 6};
+             return arg(q);
+           endfunction
+           function automatic int member();
+             slice_holder_t s;
+             slice_rec_t b[$];
+             s.r = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             b = s.r[1:$];
+             return 1000 * b.size() + 10 * b[1].x + b[0].y;
+           endfunction
+           function automatic int element_of_array();
+             int a[2][$];
+             int b[$];
+             a[0] = '{7, 8, 9};
+             a[1] = '{1, 2};
+             b = a[1][$:$];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             int b[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             b = qq[0:0];
+             return 1000 * b.size() + 100 * b[0].size() + 10 * b[0][1] + b[1].size();
+           endfunction
+           function automatic int bytes();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             bit [7:0] b[$];
+             b = q[1:$];
+             return 100 * b.size() + int'(b[0]) + int'(b[1]);
+           endfunction
+           function automatic int texts();
+             string s[$] = '{"ab", "cde", "f"};
+             string t[$];
+             t = s[1:$];
+             return 100 * t.size() + 10 * t[0].len() + t[1].len() + t[2].len();
+           endfunction
+           function automatic int reals();
+             real r[$] = '{1.5, 2.5, 3.5};
+             real u[$];
+             u = r[0:1];
+             return 100 * u.size() + (u[1] == 2.5) + (u[2] == 0.0);
+           endfunction
+           function automatic int records();
+             slice_rec_t r[$] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             slice_rec_t s[$];
+             s = r[1:$];
+             return 100 * s.size() + 10 * s[1].x + s[0].y;
+           endfunction
+           function automatic int to_dynamic();
+             int q[$] = '{3, 7, 9};
+             int d[];
+             d = q[1:$];
+             return 100 * d.size() + 10 * d[0] + d[1];
+           endfunction
+           function automatic int to_bounded();
+             int q[$] = '{3, 7, 9};
+             int b[$:1];
+             b = q[0:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int copied();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[0:1];
+             b[0] = 5;
+             return 1000 * q.size() + 100 * q[0] + 10 * b.size() + b[0];
+           endfunction
+           function automatic int initialized();
+             int q[$] = '{3, 7, 9};
+             int b[$] = q[1:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int selected();
+             int q[$] = '{3, 7, 9};
+             return 1000 * q[1:$][1] + 100 * q[0:1][0] + 10 * q[2:1][0] + q[$:$][0];
+           endfunction
+           function automatic int grown();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             q.push_back(4);
+             b = q[2:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int popped();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int x = q.pop_back();
+             b = q[1:$];
+             return 1000 * x + 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int bounds(input int n);
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int m = n + 1;
+             b = q[n:m];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int computed();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[1 + 1:2 * 2];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int empty();
+             int e[$];
+             int b[$];
+             b = e[0:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int empty_last();
+             int e[$];
+             int b[$];
+             b = e[$:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int left_of_range();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[-1:$];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction"#;
+
+/// A slice `q[lo:hi]` of a queue gives a queue of the same type with the
+/// elements at the indices from `lo` to `hi` (IEEE 1800-2017 §7.10.1): `$`
+/// in a bound is the index of the last element, a range that names no
+/// element the queue holds gives a queue that holds none, and one that
+/// reaches past the first or the last element gives those it holds. It is
+/// read in a constant function on a local, an argument, a member of a
+/// struct, an element of an array and a queue inside a queue, for integral,
+/// two-state, real, string and struct elements, with computed bounds and
+/// bounds that are locals, after the queue has grown and shrunk, in the
+/// initializer of a declaration and assigned to a queue, to a bounded queue
+/// and to a dynamic array; the slice shares nothing with its queue, and a
+/// select or a method after it reads the slice.
+#[test]
+fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
+    for (statements, expected) in [
+        ("b = q[0:1];", 2370),
+        ("b = q[1:$];", 2790),
+        ("b = q[2:1];", 0),
+        ("b = q[5:9];", 0),
+        ("b = q[-2:1];", 2370),
+        ("b = q[1:9];", 2790),
+        ("b = q[$:$];", 1900),
+        ("b = q[0:$];", 3379),
+        ("b = q[9:1];", 0),
+        ("b = q[-9:-1];", 0),
+        ("b = q[$:1];", 0),
+        ("b = q[1:1];", 1700),
+        ("b = q[1:0];", 0),
+        ("b = q[-1:$];", 3379),
+        ("b = q[0:9];", 3379),
+        ("b = q[2:2];", 1900),
+        ("b = q[3:3];", 0),
+        ("b = q[0:1]; b = q[$:$];", 1900),
+    ] {
+        let body = format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int b[$]; {statements} \
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2]; endfunction"
+        );
+        let scope = scope_of_sv(&body);
+        assert_eq!(
+            eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
+            "{statements}"
+        );
+    }
+    let scope = scope_of_sv(SLICES);
+    for (text, expected) in [
+        ("passed()", 2450),
+        ("member()", 2054),
+        ("element_of_array()", 120),
+        ("nested()", 1220),
+        ("bytes()", 152),
+        ("texts()", 231),
+        ("reals()", 202),
+        ("records()", 254),
+        ("to_dynamic()", 279),
+        ("to_bounded()", 237),
+        ("copied()", 3325),
+        ("initialized()", 279),
+        ("selected()", 9309),
+        ("grown()", 294),
+        ("popped()", 9170),
+        ("bounds(0)", 237),
+        ("bounds(1)", 279),
+        ("bounds(2)", 190),
+        ("bounds(3)", 0),
+        ("computed()", 190),
+        ("empty()", 0),
+        ("empty_last()", 0),
+        ("left_of_range()", 3379),
+        ("Q[1:$].size()", 2),
+        ("Q[1:$][1]", 9),
+        ("Q[0:1][1]", 7),
+        ("Q[2:1][0]", 0),
+        ("Q[5:9][0]", 0),
+        ("Q[$:$][0]", 9),
+        ("Q[-1:$][0]", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of a slice is the type of its queue, and the bounds are
+    // typed where no value is read.
+    let queue = scope.get("w").unwrap().ty().unwrap().clone();
+    for (text, ty) in [
+        ("w[0:1]", queue.clone()),
+        ("w[$:$]", queue.clone()),
+        ("w[lo:hi]", queue.clone()),
+        ("w[lo:hi][0]", DataType::int()),
+        ("w[0:1][lo]", DataType::int()),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(typed_sv_diags(&scope, text, &mut diagnostics), ty, "{text}");
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn dollar_in_a_nested_select_reads_its_own_queue() {
+    let scope = scope_of_sv(
+        "localparam int Q[$] = '{3, 7, 9}; localparam int I[$] = '{0, 1}; \
+         localparam int A[0:2] = '{10, 20, 30};",
+    );
+    for (text, expected) in [
+        ("Q[I[$]]", 7),
+        ("A[I[$] + 1]", 30),
+        ("Q[I[$]:$][0]", 7),
+        ("Q[0:I[$]].size()", 2),
+        ("Q[I[$:$][0]]", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    let high = "129'h1_00000000_00000000_00000000_00000000";
+    let low = "-130'sh1_00000000_00000000_00000000_00000000";
+    for (bounds, expected) in [
+        (format!("0:{high}"), 3),
+        (format!("{high}:$"), 0),
+        (format!("{low}:$"), 3),
+        (format!("0:{low}"), 0),
+        (format!("{low}:{high}"), 3),
+    ] {
+        let text = format!("Q[{bounds}].size()");
+        assert_eq!(eval_sv(&scope, &text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// What breaks the rule of a slice is reported where it is written (IEEE
+/// 1800-2017 §7.10.1, §11.5.1): a bound that is not a known integer at the
+/// bound, the first of the two being read first; a slice of a dynamic array
+/// and an indexed part-select of a queue as errors at the select, as they
+/// were; `$` inside an index that is more than `$`, of a slice or of an
+/// element, as unsupported at the `$`, where the binary operator over it
+/// reported no operands before; and a slice on the left-hand side of an
+/// assignment, by a compound assignment, by `++`, or one a method that
+/// writes the queue is called on, as unsupported at the slice.
+#[test]
+fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
+    let function = |statements: &str| {
+        format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
+             int e[]; int b[$]; {statements} return 1; endfunction localparam int R = f();"
+        )
+    };
+    let written =
+        "a slice of a queue as what a method is called on or an assignment writes is not \
+         supported yet";
+    for (statements, construct, message) in [
+        (
+            "b = q[1'bx:2];",
+            "1'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1:2'bx];",
+            "2'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1'bz:$];",
+            "1'bz",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        ("b = q[1.5:2];", "1.5", "`real` is not an integer"),
+        ("b = q[1:2.5];", "2.5", "`real` is not an integer"),
+        (
+            "b = q[$ - 1:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[q[$ - 1]:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "return q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "e = d[0:1];",
+            "[0:1]",
+            "an element of an array is selected by one index",
+        ),
+        (
+            "b = q[0+:2];",
+            "[0+:2]",
+            "an element of an array is selected by one index",
+        ),
+        ("q[0:1] = q;", "[0:1]", written),
+        ("q[0:1] += q;", "[0:1]", written),
+        ("q[0:1]++;", "[0:1]", written),
+        ("b[0:1] = q;", "[0:1]", written),
+        ("q[0:1].push_back(4);", "[0:1]", written),
+        ("q[0:1].delete();", "[0:1]", written),
+    ] {
+        let (found, at) = one_diagnostic(&function(statements));
+        assert_eq!(found, message, "{statements}");
+        assert_eq!(at, construct, "{statements}");
+    }
+    // The bounds are read in order, so the first that breaks a rule is the
+    // one reported.
+    let (source, diagnostics) = reported(&function("b = q[1'bx:2'bx];"));
+    let every = diagnostics.all();
+    let [first] = every.as_slice() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    let (start, end) = first.range.as_usize();
+    assert_eq!(&source[start..end], "1'bx");
 }

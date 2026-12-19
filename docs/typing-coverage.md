@@ -70,7 +70,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
-| 1800-2017 | §7.5, §7.8, §7.10 | The value of a dynamic array and of a queue: a positional assignment pattern gives one as many elements as the pattern has values, each converted to the element type, a replication and a nested pattern included; an array of another kind gives it its elements (§7.6), and one that nothing has given an element holds none; an element is read and written by its index from 0 in a constant expression and in a constant function, by a compound assignment and by `++` too, and an index past the elements the array holds, a negative one or one that is not known reads the default value of the element type and gives no element a value, the right-hand side still read; `size` gives the number of elements (§7.5.3, §7.10.2), and is no method of a fixed-size array; a bounded queue `[$:N]` holds N + 1 elements, the bound being its last index, and keeps the first of any more it is given (§7.10.3; the overflow warning is not issued, as the diagnostics have no warning severity), and a write at the index just past a queue's last element appends it, through a select of its bits too (§7.10.2) | partial | `new` with a size, `delete`, `push_back` and the other methods that write a queue, the last-element index `$` (§7.10.1), and the values of associative arrays, including a write to `an associative array element` | `assign_pattern`, `positional_pattern`, `selection`, `select`, `method_call`, `selection_path`, `store` | `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`, `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`, `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime` |
+| 1800-2017 | §7.5, §7.8, §7.10 | The value of a dynamic array and of a queue: a positional assignment pattern gives one as many elements as the pattern has values, each converted to the element type, a replication and a nested pattern included; an array of another kind gives it its elements (§7.6), and one that nothing has given an element holds none; an element is read and written by its index from 0 in a constant expression and in a constant function, by a compound assignment and by `++` too, and an index past the elements the array holds, a negative one or one that is not known reads the default value of the element type and gives no element a value, the right-hand side still read; `size` gives the number of elements (§7.5.3, §7.10.2), and is no method of a fixed-size array; a bounded queue `[$:N]` holds N + 1 elements, the bound being its last index, and keeps the first of any more it is given (§7.10.3; the overflow warning is not issued, as the diagnostics have no warning severity), and a write at the index just past a queue's last element appends it, through a select of its bits too (§7.10.2); the methods that write one are read in a constant function, called as statements on a local, an argument, a member of a struct or an element of an array: `push_back`, `push_front` and `insert` give a queue the item in the element's type, an `insert` at the end appending and an index that is negative or past the end leaving it as it is; `delete` removes every element or the one at its index, and empties a dynamic array; `pop_front` and `pop_back` remove the first or the last element and give it, as a statement and as the whole of the value an assignment, an initializer or a `return` takes, by a compound assignment and as a condition, the default value of the element type for a queue that holds none (§7.10.2); where a pop shortens the destination queue of an assignment, its already evaluated index is checked against the new length; a bounded queue keeps its first N + 1 elements when an insertion would give it more (§7.10.3); each element a method adds counts against the width limit as an element an assignment appends does; `new [ size ]` gives a dynamic array as many elements as its size names, in a constant function, by an assignment and in the initializer of a local: each is the default value of its type, or, with a value in parentheses, the elements in order of the array that value names, the rest the default (§7.6), and any other value there, or none, is an error; the size is a constant, known, nonnegative integer read in the context of a `longint`, each element counts against the width limit, a queue and a fixed-size array take no `new`, and outside a constant function `new` is no constant expression; `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type; on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read; a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1); the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it; a slice on the left-hand side of an assignment, and a slice a method that writes the array is called on, are reported as unsupported at the slice | partial | `pop_front` and `pop_back` as an operand of a larger expression, a method that writes an array through `a select that appends` an element to a queue, `new` as an operand of an expression or as an argument of a call, and the values of associative arrays, including a write to `an associative array element` | `assign_pattern`, `positional_pattern`, `new_array`, `new_elements`, `selection`, `slice_bound`, `select`, `method_call`, `selection_path`, `refit`, `store`, `array_call`, `array_written`, `write_array` | `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`, `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`, `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`, `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`, `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`, `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`, `tests/typing_sv.rs::methods_that_write_an_array_count_against_the_width_limit`, `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`, `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`, `tests/typing_sv.rs::new_gives_a_dynamic_array_its_elements_in_a_constant_function`, `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`, `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::new_is_typed_where_a_runtime_variable_is_initialized`, `tests/typing_differential.rs::new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`, `tests/typing_differential.rs::the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`, `tests/typing_sv.rs::the_last_element_of_a_queue_is_read_through_a_dollar`, `tests/typing_sv.rs::the_last_element_of_a_queue_is_written_through_a_dollar`, `tests/typing_sv.rs::a_dollar_names_no_element_of_another_array`, `tests/typing_sv.rs::a_slice_of_a_queue_gives_the_elements_a_range_names`, `tests/typing_sv.rs::a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written`, `tests/typing_differential.rs::queue_slices_match_verilator_at_runtime` |
 | 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does; a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value; a positional pattern for a dynamic array or a queue gives it as many elements as the pattern has values, the empty pattern none, as a fixed-size array (§7.5, §7.10); each assignment-compatible value is converted to its destination type. An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value; a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer | partial | a pattern with a `type key with a select`, one that is `mixed`, one that is `keyed` for a dynamic array or a queue, a pattern for an `associative array`, a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `placed_values`, `replication_count`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `type_keyed_slots`, `fill_from_keys`, `filled_from_keys`, `fill_parts`, `pattern_key`, `type_key`, `packed_dimension`, `assembled` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_replicated_pattern`, `tests/typing_sv.rs::replicated_assignment_patterns_report_the_count_before_the_values`, `tests/typing_sv.rs::replicated_assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::replicated_assignment_patterns_charge_each_copy`, `tests/typing_sv.rs::replicated_assignment_patterns_read_a_value_once`, `tests/typing_sv.rs::replicated_assignment_patterns_count_a_nested_pattern_as_a_level`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`, `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`, `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`, `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`, `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`, `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`, `tests/typing_sv.rs::a_constant_function_reads_keys_that_reach_into_aggregate_locals`, `tests/typing_sv.rs::keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::nested_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`, `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`, `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::positional_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::packed_patterns_inside_aggregates_variables_and_constant_functions`, `tests/typing_differential.rs::packed_positional_patterns_match_both_references`, `tests/typing_differential.rs::ascending_vector_patterns_match_icarus_verilog`, `tests/typing_differential.rs::keyed_and_replicated_patterns_of_packed_values_match_verilator` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -1906,23 +1906,101 @@ element type. A write at the index just past a queue's last element
 appends it if the queue has room (§7.10.2). A write to part of that
 element starts with its default value, then applies the remaining member,
 array, string or packed selects. Other out-of-range writes give no element
-a value. The last-element index `q[$]` is reported as unsupported. A
-bounded queue holds elements up to its bound as an index, and keeps the
-first of any more (§7.10.3). Neither reference reads
-a constant of either type:
+a value. The last-element index `q[$]` selects the last element of a queue
+and of no other array (§7.10.1): a read takes that element, and the default
+value of the element type where the queue holds none. On the left-hand side
+of an assignment it names the element that is last when the write happens,
+so a pop on the right-hand side is read first, and a queue that holds none
+takes no element from the write. A bounded queue holds elements up to its
+bound as an index, and keeps the first of any more (§7.10.3). A slice
+`q[lo:hi]` of a queue gives a queue of the same type with the elements at
+the indices from `lo` to `hi` (§7.10.1): `$` in either bound is the index
+of the last element, a range that reaches past the first or the last
+element gives the elements the queue holds there, and a range that names
+none gives a queue that holds none. The bounds are read in order, the low
+one first, as constant integers where a value is read, and a bound that is
+not known is an error at the bound. The slice is a value of its own: a
+select after it reads it, an assignment gives it to a queue, to a bounded
+queue or to a dynamic array as it gives any array, and it shares nothing
+with its queue. A slice on the left-hand side of an assignment, by a
+compound assignment or by `++`, and a slice that a method writing the
+array is called on as a statement, are reported as unsupported at the
+slice.
+
+The methods that write the two are read in a constant function (§7.10.2):
+`push_back`, `push_front` and `insert` give a queue the item in the
+element's type, and an `insert` at the end appends; `delete` removes every
+element or the one at its index, and empties a dynamic array;
+`pop_front` and `pop_back` remove the first or the last element and give
+it. They are called as statements on a variable of the function, a member
+of one or an element of one, and a pop is also read as the whole of the
+value an assignment, an initializer or a `return` takes, by a compound
+assignment and as a condition. When a pop shortens the destination queue
+of an assignment, the evaluated index is checked against the new length:
+an index equal to the new length appends if the bound permits, and a
+larger index ignores the write. A pop as an operand of a larger expression,
+and a method called through a select that appends an element to a queue,
+are reported as unsupported at the call. An index that is negative or
+past the end leaves a queue as it is. A pop of a queue that holds no
+element gives the default value of the element type. Each element a
+method adds counts against the width limit, and a `delete` or a pop gives
+its width back. Outside a constant function no variable holds the queue a
+method writes, so a pop of a constant of the scope is reported as
+unsupported at the method.
+
+`new [ size ]` gives a dynamic array its elements (§7.5.1): as many as the
+size names, each the default value of its type; with a value in
+parentheses, the elements in order of the array that value names and the
+default for the rest (§7.6); the parentheses hold one such array, and any
+other value there, or none, is an error. The size is a constant, known,
+nonnegative integer, read in the context of a `longint`, so that its operands
+take 64 bits before any arithmetic. A declaration initialized at run time is
+typed alone: its elements are not made and no budget is charged. `new` is read in a constant function, by an assignment
+and in the initializer of a local, and typed where a variable is
+initialized at run time; outside a constant function it is no constant
+expression. `new` as an operand of an expression or as an argument of a
+call is reported as unsupported where it is written. Neither reference
+reads a constant of either type:
 
 | Construct | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
 | `localparam int E[] = '{4, 5, 6};` | `sorry: unpacked array parameters are not supported yet` | `Expecting expression to be constant, but can't convert a CONSDYNARRAY to constant` | 3 elements, read by index and by `size` |
 | A pattern, an element write, `size`, a `foreach` in a function | compiles, and aborts in `vthread.cc` where the function runs | reads them at run time, as `dynamic_arrays_and_queues_match_verilator_at_runtime` compares | reads them in a constant function and in an initializer |
 | A `foreach` in a function whose body appends to the queue it iterates: `int q[$] = '{1, 2}; int n = 0; foreach (q[i]) begin n++; if (i == 0) q[q.size()] = 3; end return 100 * n + q.size();` | compiles, and aborts in `vthread.cc` where the function runs, so it gives no value | `303`: 3 passes and 3 elements at the end; it visits the appended element | `203`: 2 passes and 3 elements at the end; the bound taken when the loop starts |
-| The same over `int q[$] = '{1, 2, 3}` with `q.delete(2)` for `q[q.size()] = 3` | the same abort, so no value | `302`: 3 passes and 2 elements at the end; it retains the pass count of the start | no value: `delete` is unsupported at the method |
+| The same over `int q[$] = '{1, 2, 3}` with `q.delete(2)` for `q[q.size()] = 3` | the same abort, so no value | `302`: 3 passes and 2 elements at the end; it retains the pass count of the start | `302`: the bound taken when the loop starts, and the element `delete(2)` removes left out of the size |
 | `size` of a fixed-size array | not measured | `Unknown built-in array method 'size'` | an error at the name |
-| `q.push_back(1)`, `d.delete()` | not measured | reads them at run time | unsupported at the method |
+| `q.push_back(1)`, `d.delete()`, the other methods, a pop as the whole of an assignment, an initializer, a `return` or a condition | not measured | reads them at run time, as `methods_that_write_an_array_match_verilator_at_runtime` compares, and warns where a bounded queue overflows | read in a constant function |
+| `int q[$] = '{1, 2}; q[2] = q.pop_back();`, also with a struct member, a bounded queue or `+=` | not measured | all four leave one element, `1`, in the queue (5.054) | all four leave one element, `1`, in the queue; the former append index is now past the end |
+| `q.delete;` and `x = q.pop_front;`, a method that writes a queue called without parentheses | Icarus Verilog 13.0 reads both: the pop gives the first element and the `delete` empties the queue | not measured | unsupported at the method name |
+| `q.insert(1'bx, 9)` and `q.delete(1'bx)`, an index with an unknown bit | the queue is left as it is | not measured | the queue is left as it is |
+| `q.pop_front()` of a queue of unpacked structs as a condition | not measured | not measured | the diagnostic a condition on an unpacked struct gets |
+| `q.pop_front() + 1`, a pop as an operand of a larger expression | not measured | reads it at run time | unsupported at the pop |
+| `q.pop_front()` of a queue of `logic` that holds no element | not measured | reads `0` | the default value of the element type, `x` |
+| `q[q.size()].push_back(7)`, a method through a select that appends | not measured | reads it at run time, to a result of its own | unsupported at the call |
+| `d.delete(0)`, an index for the `delete` of a dynamic array | `The 1 arguments passed to .delete method does not match its requiring 0 arguments` | an error | an error at the call |
+| `q[$]` read and written: `int q[$] = '{3, 7, 9}; q[$] = 5;`, by `+=` and `++`, with a select inside the element, through a member and an argument, and of a queue of queues | a read compiles, and aborts in `vthread.cc` where the function runs; a write through `$` aborts on an assertion in `elab_lval.cc` where it is elaborated; a queue of queues is `not yet supported`, and a struct member `sorry: Unpacked structs not supported` | reads them at run time, as `the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime` compares | the same values |
+| `int q[$] = '{1, 2, 3}; q[$] = q.pop_back();`, the same with `pop_front`, and `q[$] += q.pop_back()` | aborts on an assertion in `elab_lval.cc` where it elaborates the write | `20013`, `20021` and `20016`: it reads the `$` of the left-hand side after the right-hand side | the same three values |
+| `int q[$] = '{1, 2, 3}; q[q.size() - 1] = q.pop_back();` | compiles, and aborts in `vthread.cc` where the function runs | `20013`: the queue is `{1, 3}`, the index being read after the right-hand side | `30123`: the queue is `{1, 2, 3}`; the index is read before the right-hand side, as every index of a left-hand side is but `$`, and one equal to the length after the pop appends |
+| `d[$]` of a dynamic array and `a[$]` of a fixed-size array | not measured | `Unsupported: Unbounded ('$') outside of queue or string operations` | an error at the `$` |
+| `d = new[3];` for a size of 0, 1, 7 and 1000 and a computed size, `int d[] = new[3];`, a second `new` after a write and after a `delete`, for `int`, `bit`, `byte` and `real` elements, and `d = new[5](a)` from a dynamic array, to a larger and a smaller array and from the array itself | runs them at run time, in the same 18 calls | runs them at run time, in the same 18 calls | the same values, in a constant function |
+| `string d[]; d = new[2];` and `rec_t d[]; d = new[2];`, `int d[][]; d = new[2];`, and `d = new[5](a)` from a fixed-size array and `d = new[2](q)` from a queue | `has no method "len(...)"` for an element of a dynamic array of strings, a syntax error at a dynamic array of structs, `Dynamic array of type ... is not yet supported`, an assertion in `elab_expr.cc` for the fixed-size source and one in `vvp_darray.cc` at run time for the queue | reads them at run time, in the same 29 calls | the same values, in a constant function |
+| `d = new[2](7)`, a value that is not an array in parentheses | compiles, and aborts in `vthread.cc` where the function runs | emits a call of `renew_copy` that matches no declaration of its model, which does not compile (5.054) | an error, as §7.5.1 requires an array there; checked against the standard in `tests/typing_sv.rs` alone |
+| `logic d[]; d = new[2];` and `logic q[$];` read through `q[$]` while it holds no element | not measured | reads `0`, its model being zero-initialized | the default value of the element type, `x` |
+| `q = new[3]` for a queue | not measured | `dynamic new() not expected in this context (data type must be dynamic array)` | an error at the `new` |
+| `localparam int D[] = new[3];` | not measured | `syntax error, unexpected =-then-new, expecting ';'` | an error at the `new`: no constant expression outside a constant function |
+| `localparam int N = f();` for a function that gives a dynamic array its elements with `new` | aborts on an assertion in `vthread.cc` where it evaluates the call | `Expecting expression to be constant, but can't determine constant for FUNCREF 'f'` | reads the call |
+| `f(new[4])`, `new` as an argument of a call | not measured | `syntax error, unexpected new, expecting ')'` | unsupported at the `new` |
+| `d = new[-2]` | aborts with `std::length_error` where the function runs | `d.size()` then reads `-2` | an error at the size |
+| `b = q[1:2]`, a slice of a queue, and `b = d[1:2]` of a dynamic array | compiles, and aborts in `vthread.cc` where the function runs | the slice of `int q[$] = '{1, 2, 3, 4}` reads `{2, 3}`; of a dynamic array `Illegal range select; type already selected, or bad dimension: data type is 'int$[]'` | the same slice, as `queue_slices_match_verilator_at_runtime` compares; of a dynamic array an error |
+| `q[5:9]`, a range whose low bound is past the last element, and `q[-9:-1]`, one whose high bound is negative, of `int q[$] = '{3, 7, 9}` | compiles, and aborts in `vthread.cc` where the function runs | `{9}` for the first and the whole queue for the second (measured on 5.050, which is not the pinned build) | a queue that holds none for both, the range naming no element the queue holds; checked against the standard in `tests/typing_sv.rs` alone |
+| `e[0:$]`, a slice of a queue that holds none, and `int b[$:1]; b = q[0:$]`, a slice assigned to a bounded queue | compiles, and aborts in `vthread.cc` where the function runs | the model aborts with a segmentation fault on the first, and keeps `{3}` alone of three on the second, where a pattern assigned to it keeps the first two (measured on 5.050, which is not the pinned build) | a queue that holds none; and the first two elements, as an assignment of the whole queue keeps them (§7.10.3); checked against the standard in `tests/typing_sv.rs` alone |
+| `q[1:$].size()`, a method called on a slice | a syntax error | `Range ':', '+:' etc are not allowed in the instance part of a dotted reference` (measured on 5.050, which is not the pinned build) | the number of elements of the slice, as a select after a slice reads it; checked against the standard in `tests/typing_sv.rs` alone |
 
 `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
 compares 28 calls with Verilator alone (pinned to 5.054 in CI), at run
-time there and as constants here. The values of module-scope constants
+time there and as constants here, and
+`tests/typing_differential.rs::queue_slices_match_verilator_at_runtime`
+compares 21 calls that slice a queue the same way. The values of module-scope constants
 of either type, larger bounds and diagnostics are checked against the
 standard by the rule tests in `tests/typing_sv.rs`.
 
@@ -2016,7 +2094,14 @@ is in a test.
   members, fixed and variable-size arrays, strings and packed part selects.
   Verilator runs the functions at run time. Icarus Verilog 13.0 aborts on
   an assertion when running them, and neither reference reads a parameter
-  of either type. To reproduce the comparison from the repository
+  of either type. The same day, `methods_that_write_an_array_match_verilator_at_runtime`
+  matched Verilator 5.054 on 36 calls of the methods that write a dynamic
+  array and a queue in a constant function: the pushes and `insert` with an
+  out-of-range and a negative index, `delete` whole and by index, the pops
+  of a value, a statement, a compound assignment and a condition, a full
+  bounded queue, an element conversion, a string, a struct and the elements
+  through members and fixed arrays. A pop of a four-state element from an
+  empty queue is not compared, as Verilator reads 0. To reproduce the comparison from the repository
   root, run
 
   ```sh
@@ -2030,6 +2115,43 @@ is in a test.
   and `a_case_inside_reports_what_cannot_compare` in `tests/typing_sv.rs`
   check the ranges and the wildcards against the standard, which neither
   reference reads where a constant is needed.
+- On 2026-12-19, `new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`
+  matched Icarus Verilog 13.0 and Verilator 5.054 on 18 calls of `new` with
+  a size, 36 comparisons with zero mismatches: the size by an argument and
+  an expression, to 0, 1, 7 and 1000, `new` in the initializer of a local,
+  a second `new` after a write and after a `delete`, `bit`, `byte` and
+  `real` elements, and the copy from a dynamic array to a larger and a
+  smaller array and from the array itself. Both references run the
+  functions at run time. The same day,
+  `the_size_of_new_is_read_in_a_wide_context_as_icarus_verilog_does_at_runtime`
+  matched Icarus Verilog 13.0 on `new[4'd15 + 4'd1]`, sixteen elements, where
+  Verilator 5.054 wraps the sum to none; the standard (§7.5.1) gives the size
+  an integral value and does not wrap it, so this crate follows Icarus. The same
+  day, `the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`
+  matched Verilator 5.054 on 29 calls with Verilator alone: `q[$]` read
+  and written by an assignment, `+=` and `++`, with a select inside the
+  element, through a member, an argument and a queue of queues, after
+  growth, a pop and a `delete`, of a bounded queue and of a queue that
+  holds no element, including the three calls whose right-hand side pops
+  the queue the `$` of the left-hand side selects from; and `new` for
+  `string` and struct elements, an array of dynamic arrays, and a copy
+  from a fixed-size array and from a queue. Verilator does not compile
+  `new` with a value that is not an array in parentheses, reads `0` for a
+  four-state element and rejects `new` in a parameter and as an argument
+  of a call. Icarus Verilog 13.0 aborts on an assertion where it runs a
+  queue or evaluates in a parameter a function that uses `new`, where it
+  elaborates a write through `$` and a `new` from a fixed-size array, and
+  with `std::length_error` for a negative size. A value in parentheses that
+  is not an array, the four-state defaults, a negative or unknown size and
+  the diagnostics are checked against the standard in `tests/typing_sv.rs`.
+  To reproduce the comparisons from the repository root, run
+
+  ```sh
+  PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
+    cargo test -p iapyx --test typing_differential new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime -- --exact
+  PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
+    cargo test -p iapyx --test typing_differential the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime -- --exact
+  ```
 
 ## Out of the table
 

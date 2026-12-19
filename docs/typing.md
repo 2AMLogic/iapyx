@@ -31,7 +31,7 @@ things from here:
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, and `size` of a dynamic array or of a queue. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, and the methods that write one. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -197,8 +197,40 @@ has in the declared range. For a dynamic array or a queue the index counts
 from 0, an index past the elements it holds gives the same default value
 of the element type (§7.5.1, §7.10.1), and a write through it in a constant
 function stores nothing, except at the next queue index of a queue with room,
-which appends an element, also through a select of its bits (§7.10.2). The
-index `$` of the last element is not read yet. `size` gives the number of elements a dynamic
+which appends an element, also through a select of its bits (§7.10.2).
+
+The methods that write a dynamic array or a queue are read in a constant
+function alone, where there is a variable to write (§7.10.2; the `delete`
+of a dynamic array, §7.5). `Frame::array_call` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) reads one: the path before
+the method's name names the array, a variable of the function, a member or
+an element of one, and the arguments are read as those of any method are,
+the item in the element's type. `array_written` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) gives the elements the
+method makes the array hold and the element a pop removes, and
+`Frame::write_array` stores them in place and charges what they add to the
+width of the constant, as an appended element is charged. `push_back`,
+`push_front`, `insert` and `delete` give no value, so a constant function
+calls them as statements. A pop gives the element it removes, and is read
+where the pop is the whole of what the function reads for a value: an
+assignment's right-hand side, plain or compound, an initializer, the value
+of a `return` and a condition. `Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop: a write
+at the index equal to the new length appends if there is room, and a write
+at a larger index is dropped. A pop as an operand of a larger expression
+is reported as unsupported at the method. A bounded queue keeps its first elements after an
+insertion (§7.10.3). An index that is negative or past the end changes
+nothing. A pop of a queue that holds no element gives the default value of
+the element type: the standard says nothing of it, and Verilator 5.054
+reads 0 for a four-state element. The index `$` names the last element of a
+queue (§7.10.1), in a bound of a slice too: `q[lo:hi]` gives a queue of the
+same type with the elements at the indices from `lo` to `hi`, a range that
+reaches past the first or the last element the elements the queue holds
+there, and a range that names none a queue that holds none. The bounds are
+read in order as constant integers, and the slice is a value of its own,
+which an assignment gives to a queue, to a bounded queue or to a dynamic
+array; a slice on the left-hand side of an assignment is reported as
+unsupported at the slice. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
@@ -245,11 +277,16 @@ An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
 A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
-to its right bound (§12.7.5): the unpacked dimensions first, then the packed
+to its right bound (§12.7.3): the unpacked dimensions first, then the packed
 dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+`new [ size ]` gives a dynamic array of the function as many elements as
+its size names, each the default value of its type, the elements of the
+array the value in parentheses names, which shall be one array the
+target takes (IEEE 1800-2017 §7.5.1); the size is a constant, known, nonnegative integer. `$` selects
+the last element of a queue, on either side of an assignment (§7.10.1).
 A `case` whose selector, or one of the expressions of an arm, is of the
 string type compares the selector with each of them in order by `==`, by
 their characters as `strings_equal` reads them, and runs the first arm
@@ -274,8 +311,10 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue), the values of associative arrays, `new` and
-`delete` of a dynamic array, the methods that write a queue, a `foreach`
+dynamic array or a queue), the values of associative arrays, a pop of a
+queue as an operand of a larger expression, `new` as an operand of an
+expression or as an argument of a call, a slice of a queue on the
+left-hand side of an assignment, a `foreach`
 over an associative array or over a dynamic array or a queue nested in
 another dimension, a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type

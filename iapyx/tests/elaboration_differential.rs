@@ -47,7 +47,17 @@
 //! Verilator cannot read. A thirteenth pins a byte at or above 0x80 read
 //! from a string through an index in a parameter initializer, which Verilator
 //! reads unsigned and elaboration reads as the signed `byte` the standard
-//! gives; Icarus Verilog refuses the string parameter.
+//! gives; Icarus Verilog refuses the string parameter. A fourteenth pins a
+//! specify block and the specparams it declares: both references read them
+//! where the standard places them and elaboration declares them in each
+//! instance, both refuse the placements elaboration refuses, and three
+//! readings Icarus Verilog 13.0 gives against Verilator 5.054 are pinned.
+//! A fifteenth pins a hierarchical name in a constant expression: both
+//! references refuse a parameter value that reads one and elaboration
+//! refuses it at the name. A sixteenth pins where they disagree on one: a
+//! range bound and a generate condition, which Icarus Verilog 13.0 refuses
+//! and Verilator 5.054 reads, and a call through a hierarchy, the other way
+//! round; elaboration refuses each.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2013,57 +2023,79 @@ fn an_earlier_specparam_supplies_a_cast_width() {
 /// does not take its value from it (IEEE 1800 §6.20.2, §6.20.5). Verilator
 /// 5.054 rejects the read and Icarus Verilog 13.0 compiles the program with
 /// a warning, which is the disagreement `elaboration-coverage.md` records.
-/// Elaboration rejects it where the specparam is read.
+/// Elaboration rejects it where the specparam is read, in a parameter of a
+/// module and in a parameter a block declares, whose value is a constant
+/// expression as well.
 #[test]
 fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "specparam");
-    let program = concat!(
-        "module leaf #(parameter n = 1); initial $display(\"%m n=%0d\", n); endmodule\n",
-        "module top;\n",
-        "  specparam delay = 50;\n",
-        "  localparam l = delay;\n",
-        "  leaf #(delay + 2) u();\n",
-        "endmodule\n",
-    );
-    let source = work.path().join("case0.sv");
-    let model = work.path().join("case0.vvp");
-    fs::write(&source, program).expect("the source");
-    let Err(error) = ours(program, Language::SystemVerilog, false) else {
-        panic!("iapyx accepted a program that reads a specparam in a parameter");
-    };
-    for at in [
-        "top.sv:4:18: error: `delay` is a specparam",
-        "top.sv:5:10: error: `delay` is a specparam",
-    ] {
-        assert!(error.contains(at), "{at} is not in:\n{error}");
-    }
-    for (simulator, _path, version) in &references {
-        // What each reference prints for the program, so that a moved pin
-        // which changes either reading makes the record be written again.
-        let (flags, expected): (&[&str], &str) = match *simulator {
-            "iverilog" => (
-                ["-g2012", "-s", "top"].as_slice(),
-                "is being used in a constant expression",
+    let programs = [
+        (
+            concat!(
+                "module leaf #(parameter n = 1); initial $display(\"%m n=%0d\", n); endmodule\n",
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  localparam l = delay;\n",
+                "  leaf #(delay + 2) u();\n",
+                "endmodule\n",
             ),
-            _ => (
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-                "Expecting expression to be constant",
+            [
+                "top.sv:4:18: error: `delay` is a specparam",
+                "top.sv:5:10: error: `delay` is a specparam",
+            ]
+            .as_slice(),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  initial begin : blk\n",
+                "    localparam l = delay + 2;\n",
+                "    $display(\"%m l=%0d\", l);\n",
+                "  end\n",
+                "endmodule\n",
             ),
+            ["top.sv:4:20: error: `delay` is a specparam"].as_slice(),
+        ),
+    ];
+    for (index, (program, at)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        let Err(error) = ours(program, Language::SystemVerilog, false) else {
+            panic!("iapyx accepted a program that reads a specparam in a parameter");
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
-        assert!(
-            accepted == (*simulator == "iverilog") && printed.contains(expected),
-            "{simulator} {version} reads the program otherwise than \
-             docs/elaboration-coverage.md records; make the record again: {printed}"
-        );
+        for at in at.iter() {
+            assert!(error.contains(at), "{at} is not in:\n{error}");
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let (flags, expected): (&[&str], &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    "is being used in a constant expression",
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    "Expecting expression to be constant",
+                ),
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            assert!(
+                accepted == (*simulator == "iverilog") && printed.contains(expected),
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
     }
 }
 
@@ -2278,6 +2310,57 @@ endmodule"#;
                 "{changed}: {:?}",
                 lines(&printed)
             );
+        }
+    }
+}
+
+#[test]
+fn string_lengths_select_generate_blocks_per_instance() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-length");
+    let source = work.path().join("top.sv");
+    let program = r#"module leaf #(parameter string S = "abc");
+  localparam N = S.len();
+  if (N > 1) begin : many
+    initial $display("%m N=%0d", N);
+  end else begin : few
+    initial $display("%m N=%0d", N);
+  end
+endmodule
+module top;
+  leaf a();
+  leaf #(.S("x")) b();
+  leaf #(.S("")) c();
+endmodule"#;
+    let expected = ["top.a.many N=3", "top.b.few N=1", "top.c.few N=0"];
+    for (i, spelling) in ["S.len()", "S.len"].iter().enumerate() {
+        let program = program.replace("S.len()", spelling);
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            expected
+        );
+        fs::write(&source, &program).unwrap();
+        for (tool, _, version) in &references {
+            if *tool == "iverilog" {
+                let result = run_iverilog(&source, work.path(), i);
+                if *spelling == "S.len" {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains("A hierarchical reference"),
+                        "{version}: {error}"
+                    );
+                } else {
+                    assert_eq!(
+                        lines(&result.unwrap()),
+                        [expected[0], expected[1], "top.c.many N=4"]
+                    );
+                }
+            } else {
+                assert_eq!(
+                    lines(&run_verilator(&source, work.path(), i).unwrap()),
+                    expected
+                );
+            }
         }
     }
 }
@@ -2710,6 +2793,458 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
                      otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
                      make the record again: {printed}",
                     expected.unwrap_or("the program to be read")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and a specify block is an item
+/// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4). Icarus Verilog 13.0
+/// and Verilator 5.054 read a specparam a specify block declares, alone,
+/// with a range, reading a parameter each instance overrides and a specparam
+/// of the body, and elaboration declares it in each instance. With a path,
+/// a timing check or a `PATHPULSE$` specparam beside it the references read
+/// the block, and elaboration reports each item it does not read. Both
+/// references refuse a specparam of a specify block that repeats the name
+/// of a specparam of the body or of a net, a specify block inside a generate
+/// block, and one in an interface, and elaboration refuses each. Three
+/// readings are pinned as the record has them: a specify block written
+/// directly in a generate region, which Icarus Verilog reads and elaboration
+/// reads with it, where Verilator refuses it; a specify block in a program,
+/// which Icarus Verilog reads and Verilator and elaboration refuse; and a
+/// localparam that reads a specparam of a specify block, which Icarus
+/// Verilog reads with a warning and Verilator and elaboration refuse.
+#[test]
+fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
+    const SECTION: &str =
+        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+    const IN_GENERATE: &str = "a specify block may not be declared inside a generate block";
+    const IN_KIND: &str = "a specify block may not be declared in";
+    const READ: &str = "`t` is a specparam: its value is unavailable in this constant expression";
+    const TWICE: &str = "`t` is declared twice in one scope";
+    /// What a reference does with a program: whether it refuses it, and
+    /// what it prints, a warning included when it reads it.
+    struct Reference {
+        refuses: bool,
+        prints: &'static str,
+    }
+    /// What elaboration does with a program: reads it; refuses it with an
+    /// error at each `@`, whose `line:column` the rule follows; or reads it
+    /// but for the items it names, each reported as not elaborated yet.
+    enum Ours {
+        Read,
+        Refuses(&'static str),
+        Unread(&'static [&'static str]),
+    }
+    const READS: Reference = Reference {
+        refuses: false,
+        prints: "",
+    };
+    const REFUSES: fn(&'static str) -> Reference = |prints| Reference {
+        refuses: true,
+        prints,
+    };
+    let cases: &[(&str, Language, Ours, Reference, Reference)] = &[
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify specparam t_rise = 1.5, t_fall = 2.5; endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module top(input a, output y);\n",
+                "  assign #D y = a;\n",
+                "  specify specparam D = 3; endspecify\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (0) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
+                "module m #(parameter W = 4)(input a, output logic b);\n",
+                "  specparam d = W + 1;\n",
+                "  localparam L = 3;\n",
+                "  specify\n",
+                "    specparam [W - 1:0] k = L;\n",
+                "    specparam t = d * 2;\n",
+                "  endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m one(.a(1'b0), .b());\n",
+                "  m #(.W(6)) two(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify\n",
+                "    specparam t_rise = 1.5, t_fall = 2.5;\n",
+                "    (a => b) = (t_rise, t_fall);\n",
+                "  endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Unread(&["a path declaration"]),
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, b, output wire y);\n",
+                "  specify\n",
+                "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+                "    $setup(a, posedge b, t);\n",
+                "    $hold(posedge b, a, t);\n",
+                "    pulsestyle_onevent y;\n",
+                "    showcancelled y;\n",
+                "  endspecify\n",
+                "  assign y = a & b;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b(1'b0), .y());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Unread(&[
+                "a `PATHPULSE$` specparam",
+                "a system timing check",
+                "a system timing check",
+                "a pulse style declaration",
+                "a pulse style declaration",
+            ]),
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specparam t = 1;\n",
+                "  specify specparam @t = 2; endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(TWICE),
+            REFUSES("'t' has already been declared in this scope"),
+            REFUSES("Duplicate declaration of signal: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  wire t;\n",
+                "  specify specparam @t = 2; endspecify\n",
+                "  assign b = ~a & ~t;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(TWICE),
+            REFUSES("'t' has already been declared in this scope"),
+            REFUSES("Duplicate declaration of signal: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify specparam t = 2; endspecify\n",
+                "  localparam K = @t;\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(READ),
+            Reference {
+                refuses: false,
+                prints: "specparam 't' is being used in a constant expression",
+            },
+            REFUSES("Expecting expression to be constant, but variable isn't const: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  generate\n",
+                "    @specify specparam d = 5; endspecify\n",
+                "  endgenerate\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Read,
+            READS,
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "program pg(input logic a, output logic b);\n",
+                "  @specify specparam d = 5; endspecify\n",
+                "endprogram\n",
+                "module top;\n",
+                "  logic a, b;\n",
+                "  pg p(.a(a), .b(b));\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_KIND),
+            READS,
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "interface itf; logic a, b;\n",
+                "  @specify specparam d = 5; endspecify\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_KIND),
+            REFUSES("specify blocks are not allowed in interfaces."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (1) begin : g @specify specparam d = 7; endspecify wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  case (1) 1: begin : c @specify specparam d = 7; endspecify end default: begin wire v; end endcase\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : l @specify specparam d = 7; endspecify end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (1) begin : g for (genvar i = 0; i < 1; i = i + 1) begin : l @specify specparam d = 7; endspecify end end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  generate\n",
+                "    if (1) begin : g @specify specparam d = 7; endspecify wire w; end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (0) begin : h @specify specparam d = 7; endspecify end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module leaf; if (1) begin : g @specify specparam d = 7; endspecify end endmodule\n",
+                "module top; if (0) begin : h leaf u(); end endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specify-blocks");
+    let mut failures = Vec::new();
+    for (index, (marked, language, mine, icarus, verilator)) in cases.iter().enumerate() {
+        // The program without its `@`s, and for each the `line:column`
+        // where it stood.
+        let mut program = marked.to_string();
+        let mut at = Vec::new();
+        let mut from = 0;
+        while let Some(found) = program[from..].find('@') {
+            let found = from + found;
+            let before = &program[..found];
+            at.push(format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                found - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            ));
+            program.remove(found);
+            from = found;
+        }
+        let result = ours(&program, *language, false);
+        match mine {
+            Ours::Read => {
+                if let Err(error) = result {
+                    failures.push(format!(
+                        "specify block case {index}: iapyx refuses the program: {error}"
+                    ));
+                }
+            }
+            Ours::Refuses(rule) => match result {
+                Err(error) => {
+                    for at in &at {
+                        if !error.contains(&format!("top.sv:{at}: error: {rule}")) {
+                            failures.push(format!(
+                                "specify block case {index}: iapyx reports otherwise than `{rule}` at {at}: {error}"
+                            ));
+                        }
+                    }
+                }
+                Ok(lines) => failures.push(format!(
+                    "specify block case {index}: iapyx accepted the program: {lines:?}"
+                )),
+            },
+            Ours::Unread(items) => match result {
+                Err(error) => {
+                    let reported = error.lines().collect::<Vec<_>>();
+                    let complete = reported.len() == items.len()
+                        && reported
+                            .iter()
+                            .all(|line| line.contains("is not elaborated yet"))
+                        && items
+                            .iter()
+                            .all(|item| error.contains(&format!("{item}{SECTION}")));
+                    if !complete {
+                        failures.push(format!(
+                            "specify block case {index}: iapyx reports otherwise than the unread \
+                             items {items:?}: {error}"
+                        ));
+                    }
+                }
+                Ok(lines) => failures.push(format!(
+                    "specify block case {index}: iapyx read the program whole: {lines:?}"
+                )),
+            },
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if *language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags: &[&str] = if *simulator == "iverilog" {
+                ["-g2012", "-s", "top"].as_slice()
+            } else {
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice()
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted == expected.refuses || !printed.contains(expected.prints) {
+                failures.push(format!(
+                    "specify block case {index}: {simulator} {version} reads the program otherwise \
+                     than docs/elaboration-coverage.md records, which expects `{}`; make the \
+                     record again: {printed}",
+                    if expected.refuses {
+                        expected.prints
+                    } else {
+                        "the program to be read"
+                    }
                 ));
             }
         }
@@ -3692,6 +4227,1415 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                     "generate case keyword case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects \
                      `{expected}`; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A block that declares opens a scope, named or not, and a `for` header
+/// that declares opens a scope for the loop (IEEE 1364-2005 §9.8.1; IEEE
+/// 1800 §12.7.1). Both references print the named blocks a `$display`
+/// stands in after the scope of its process, and each refuses a loop
+/// variable or a variable of a block without a name that is named after
+/// it, and a name a block declares twice; elaboration reads and refuses
+/// each the same way. A variable a block declares is static: its
+/// declaration assignment initializes it once, before the processes start,
+/// and the initializer of a loop's variable is an assignment the loop
+/// makes on each entry. A `parameter` or a `localparam` a block declares
+/// is declared in the scope of the block, with its value read there for
+/// each instance (IEEE 1364-2005 §9.8.1, §12.2.2; IEEE 1800 §9.8.1,
+/// §6.20.1): both references print its value under a parameter of the
+/// instance, a parameter of an enclosing block and the index of a generate
+/// loop, under the type its declaration writes, and from a constant
+/// function, and each refuses a variable of the block in its value, and a
+/// name of the block used outside it; elaboration reads and refuses each
+/// the same way. Two forms Verilator 5.054 reads and Icarus Verilog 13.0
+/// refuses are pinned: a `for` header with two declarations, an unpacked
+/// array parameter of a block, and, read as Verilog-2005, a declaration
+/// assignment in a block and a declaration in a block without a name,
+/// which are errors here as the standard reads them. A `localparam` in a
+/// block without a name is one more: both references read it as
+/// Verilog-2005, and it is an error here. A parameter of a block that
+/// precedes a variable of the block with the name it reads is read as
+/// Icarus Verilog reads it and refused by Verilator.
+#[test]
+fn block_and_loop_declarations_are_read_as_the_references_read_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-declarations");
+    let accepted: [(&str, &str, Language, &[&str]); 11] = [
+        (
+            "a block parameter queries the width of a variable part-select",
+            r#"module top;
+                initial begin : blk
+                    logic [7:0] data;
+                    localparam N = $bits(data[3:0]);
+                    $display("%m N=%0d", N);
+                end
+            endmodule"#,
+            Language::SystemVerilog,
+            &["top.blk N=4"],
+        ),
+        (
+            "a constant function reads its actual in the block",
+            r#"module top;
+                logic [15:0] x;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b
+                    logic [3:0] x;
+                    logic [same($bits(x))-1:0] y;
+                    $display("%m y=%0d", $bits(y));
+                end
+            endmodule"#,
+            Language::SystemVerilog,
+            &["top.b y=4"],
+        ),
+        (
+            "a named block declares",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : blk\n",
+                "    int j = P, k;\n",
+                "    logic [3:0] v;\n",
+                "    event e;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "  initial $display(\"%m %0d\", P);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top 3", "top.blk 3"],
+        ),
+        (
+            "a block inside a block",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : outer\n",
+                "    int v, w;\n",
+                "    fork : inner\n",
+                "      int v;\n",
+                "      $display(\"%m %0d\", P);\n",
+                "    join\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top.outer.inner 3"],
+        ),
+        (
+            "the block declarations of Verilog-2005",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : blk\n",
+                "    reg [7:0] r; integer i; real x; time t; event e;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            &["top.blk 3"],
+        ),
+        (
+            "a localparam and a parameter of a named block",
+            concat!(
+                "module top;\n",
+                "  parameter W = 4;\n",
+                "  initial begin : blk\n",
+                "    localparam N = W + 1;\n",
+                "    parameter q = 2;\n",
+                "    reg [N-1:0] r;\n",
+                "    r = q;\n",
+                "    $display(\"%m N=%0d q=%0d %0d\", N, q, $bits(r));\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            &["top.blk N=5 q=2 5"],
+        ),
+        (
+            "a parameter of a block in each instance and in each iteration of a loop generate block",
+            concat!(
+                "module sub;\n",
+                "  parameter W = 1;\n",
+                "  initial begin : blk\n",
+                "    localparam N = W * 2;\n",
+                "    $display(\"%m N=%0d\", N);\n",
+                "  end\n",
+                "endmodule\n",
+                "module top;\n",
+                "  parameter P = 2;\n",
+                "  genvar i;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "      initial begin : blk\n",
+                "        localparam N = P + i;\n",
+                "        $display(\"%m N=%0d\", N);\n",
+                "      end\n",
+                "    end\n",
+                "  endgenerate\n",
+                "  sub a();\n",
+                "  defparam b.W = 5;\n",
+                "  sub b();\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            &[
+                "top.a.blk N=2",
+                "top.b.blk N=10",
+                "top.g[0].blk N=2",
+                "top.g[1].blk N=3",
+            ],
+        ),
+        (
+            "a parameter of a block hides a parameter of the module, and a block inside reads it",
+            concat!(
+                "module top;\n",
+                "  parameter N = 100, P = 2;\n",
+                "  initial begin : outer\n",
+                "    localparam N = P + 1;\n",
+                "    begin : inner\n",
+                "      localparam M = N * 2;\n",
+                "      $display(\"%m M=%0d\", M);\n",
+                "    end\n",
+                "    $display(\"%m N=%0d\", N);\n",
+                "  end\n",
+                "  initial $display(\"%m %0d\", N);\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            &["top 100", "top.outer N=3", "top.outer.inner M=6"],
+        ),
+        (
+            "a parameter of a block takes the type its declaration writes",
+            concat!(
+                "module top;\n",
+                "  parameter N = 100;\n",
+                "  localparam W = 3;\n",
+                "  initial begin : blk\n",
+                "    localparam N = 5;\n",
+                "    localparam [W*2-1:0] T = 1;\n",
+                "    localparam signed [W-1:0] S = -1;\n",
+                "    localparam integer I = 7 / 2;\n",
+                "    localparam [3:0] C = 20;\n",
+                "    $display(\"%m N=%0d T=%0d S=%0d I=%0d C=%0d\", N, T, S, I, C);\n",
+                "  end\n",
+                "  initial $display(\"%m %0d\", N);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top 100", "top.blk N=5 T=1 S=-1 I=3 C=4"],
+        ),
+        (
+            "a constant function called for a parameter of a block, and a type parameter of a block",
+            concat!(
+                "module top;\n",
+                "  parameter W = 3;\n",
+                "  parameter type T = int;\n",
+                "  function automatic integer twice(input integer x); twice = x * 2; endfunction\n",
+                "  initial begin : blk\n",
+                "    localparam N = twice(W) + 1;\n",
+                "    localparam type U = T;\n",
+                "    localparam U V = 3;\n",
+                "    $display(\"%m N=%0d V=%0d\", N, V);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top.blk N=7 V=3"],
+        ),
+        (
+            "a for header that declares",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  int s;\n",
+                "  initial begin : loop\n",
+                "    for (int j = 0; j < P; j++) s = s + j;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top.loop 3"],
+        ),
+    ];
+    for (index, (name, program, language, expected)) in accepted.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program, *language, false);
+        if let Err(error) = &ours {
+            panic!("{name}: iapyx: {error}");
+        }
+        assert_eq!(ours.as_ref().unwrap(), expected, "{name}: iapyx");
+        for (simulator, _path, version) in &references {
+            let reference = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let printed =
+                reference.unwrap_or_else(|error| panic!("{name}: {simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), *expected, "{name}: {simulator} {version}");
+        }
+    }
+
+    let refused = [
+        (
+            "a data type initializes a block value parameter",
+            "module top; initial begin : blk localparam int N = real; end endmodule",
+        ),
+        (
+            "a runtime variable passed to a constant function",
+            r#"module top;
+                parameter N = 16;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b int N; logic [same(N)-1:0] y; end
+            endmodule"#,
+        ),
+        (
+            "two named blocks declared by one anonymous block",
+            r#"module top;
+                initial begin
+                    int counter;
+                    begin : step counter = 1; end
+                    begin : step counter = 2; end
+                end
+            endmodule"#,
+        ),
+        (
+            "a block label duplicates a module variable",
+            "module top; int x; initial begin : x int v; end endmodule",
+        ),
+        (
+            "a generate variable duplicates a preceding block label",
+            "module top; if (1) begin : g initial begin : x int v; end int x; end endmodule",
+        ),
+        (
+            "a loop variable named after its loop",
+            concat!(
+                "module top;\n  initial begin\n    for (int j = 0; j < 2; j++) ;\n",
+                "    j = 1;\n  end\nendmodule\n"
+            ),
+        ),
+        (
+            "a name declared twice in a block",
+            "module top;\n  initial begin : b\n    integer i;\n    int i;\n  end\nendmodule\n",
+        ),
+        (
+            "a variable of the block in the value of a parameter of the block",
+            concat!(
+                "module top;\n",
+                "  initial begin : blk\n",
+                "    integer v;\n",
+                "    localparam N = v + 1;\n",
+                "    v = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "a parameter of a block named in a block beside it",
+            concat!(
+                "module top;\n",
+                "  parameter W = 4;\n",
+                "  initial begin : b1\n",
+                "    localparam N = W + 1;\n",
+                "  end\n",
+                "  initial begin : b2\n",
+                "    localparam M = N;\n",
+                "    $display(\"%m M=%0d\", M);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "a parameter of a block named after its block",
+            concat!(
+                "module top;\n",
+                "  parameter W = 4;\n",
+                "  initial begin : blk\n",
+                "    localparam N = W + 1;\n",
+                "  end\n",
+                "  initial $display(\"top N=%0d\", N);\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "a write to a parameter of a block",
+            concat!(
+                "module top;\n",
+                "  initial begin : blk\n",
+                "    localparam N = 1;\n",
+                "    N = 2;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "a parameter of a block declared twice in it",
+            concat!(
+                "module top;\n",
+                "  initial begin : blk\n",
+                "    localparam N = 1;\n",
+                "    localparam N = 2;\n",
+                "    $display(\"%m N=%0d\", N);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "a variable of a block without a name, named after the block",
+            concat!(
+                "module top;\n  initial begin\n    int i;\n    i = 1;\n  end\n",
+                "  initial i = 2;\nendmodule\n"
+            ),
+        ),
+        (
+            "a variable of a `for` header without an initializer",
+            "module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n",
+        ),
+    ];
+    for (index, (name, program)) in refused.iter().enumerate() {
+        let source = work.path().join(format!("refused{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        match ours(program, Language::SystemVerilog, false) {
+            Err(error) if !error.starts_with("the parser") => {}
+            Err(error) => panic!("{name}: iapyx reports a parse error: {error}"),
+            Ok(lines) => panic!("{name}: iapyx accepted the program: {lines:?}"),
+        }
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                match run_iverilog(&source, work.path(), 10 + index) {
+                    Ok(printed) => {
+                        panic!("{name}: iverilog {version} accepted the program: {printed}")
+                    }
+                    Err(error) => assert!(
+                        error.starts_with("iverilog rejected the program"),
+                        "{name}: iverilog {version} did not reject the program: {error}"
+                    ),
+                }
+            } else if let Err(error) = lint("verilator", &source) {
+                panic!("{name}: verilator {version}: {error}");
+            }
+        }
+    }
+
+    // A variable a block declares is initialized once, and a loop makes
+    // the assignment its header's declaration stands for on each entry.
+    let once = concat!(
+        "module top;\n  initial repeat (2) begin : b\n    int j = 5;\n",
+        "    $display(\"g j=%0d\", j);\n    j = j + 1;\n  end\nendmodule\n"
+    );
+    let once_lowered = lowered_statements(once);
+    assert_eq!(once_lowered.len(), 2);
+    assert_eq!(once_lowered[0], "j = 5;");
+    assert!(
+        once_lowered[1].starts_with("repeat (2) begin : b "),
+        "{}",
+        once_lowered[1]
+    );
+    let each = concat!(
+        "module top;\n  initial repeat (2) for (int j = 0; j < 2; j++) ",
+        "$display(\"loop %0d\", j);\nendmodule\n"
+    );
+    assert_eq!(
+        lowered_statements(each),
+        ["repeat (2) for (j = 0; j < 2; j = j + 1) $display(\"loop %0d\", j);"]
+    );
+    for (index, (program, expected)) in [
+        (once, &["g j=5", "g j=6"][..]),
+        (each, &["loop 0", "loop 0", "loop 1", "loop 1"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("again{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let reference = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), 20 + index)
+            } else {
+                run_verilator(&source, work.path(), 20 + index)
+            };
+            let printed =
+                reference.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+
+    // Two declarations in the header of a `for`: Verilator 5.054 reads
+    // each, Icarus Verilog 13.0 reports a syntax error.
+    let two = concat!(
+        "module top;\n  initial for (int i = 0, k = 10; i < k; i++) ",
+        "$display(\"ik %0d %0d\", i, k);\nendmodule\n"
+    );
+    assert_eq!(
+        lowered_statements(two),
+        ["for (begin i = 0; k = 10; end; i < k; i = i + 1) $display(\"ik %0d %0d\", i, k);"]
+    );
+    let source = work.path().join("two.sv");
+    fs::write(&source, two).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 30).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("syntax error"),
+                "Icarus Verilog {version} reads a `for` header with two declarations: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 30)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                (0..10)
+                    .map(|index| format!("ik {index} 10"))
+                    .collect::<Vec<String>>(),
+                "verilator {version}"
+            );
+        }
+    }
+
+    // Read as Verilog-2005, a declaration assignment in a block and a
+    // declaration in a block without a name are errors (IEEE 1364-2005
+    // §9.8.1): Icarus Verilog 13.0 refuses each under
+    // `-g2005`, Verilator 5.054 reads each as 1364-2005.
+    let verilog = [
+        (
+            "module top;\n  initial begin : b integer i = 1; i = i + 1; end\nendmodule\n",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            "Variable declaration assignments are only allowed at the module level.",
+        ),
+        (
+            "module top;\n  initial begin integer i; i = 1; end\nendmodule\n",
+            "a declaration in a block without a name requires SystemVerilog",
+            "Variable declaration in unnamed block requires SystemVerilog.",
+        ),
+    ];
+    for (index, (program, message, refusal)) in verilog.iter().enumerate() {
+        let parsed = Language::Verilog2005.parse(program);
+        assert!(
+            parsed.is_ok(),
+            "the parser reports: {}",
+            parsed.render("top.v")
+        );
+        let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        let syntax: Vec<&str> = elaborated
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(syntax, [*message], "{}", elaborated.render());
+        assert_eq!(elaborated.diagnostics.len(), 1, "{}", elaborated.render());
+        let source = work.path().join(format!("verilog{index}.v"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                let compiled = Command::new("iverilog")
+                    .args(["-g2005", "-s", "top", "-o"])
+                    .arg(work.path().join(format!("verilog{index}.vvp")))
+                    .arg(&source)
+                    .output()
+                    .expect("run Icarus Verilog");
+                let printed = String::from_utf8_lossy(&compiled.stderr);
+                assert!(
+                    !compiled.status.success() && printed.contains(refusal),
+                    "Icarus Verilog {version} reads a form of IEEE 1800 as Verilog-2005 \
+                     otherwise: {printed}"
+                );
+            } else {
+                let linted = Command::new("verilator")
+                    .args([
+                        "--lint-only",
+                        "--default-language",
+                        "1364-2005",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ])
+                    .arg(&source)
+                    .output()
+                    .expect("run Verilator");
+                assert!(
+                    linted.status.success(),
+                    "Verilator {version} refuses a form as 1364-2005 that \
+                     `elaboration-coverage.md` records it reads: {}",
+                    String::from_utf8_lossy(&linted.stderr)
+                );
+            }
+        }
+    }
+
+    // An unpacked array parameter of a block (IEEE 1800 §6.20.2, §10.9):
+    // Verilator 5.054 reads it; Icarus Verilog 13.0 reads no array
+    // parameter, which is the disagreement `elaboration-coverage.md`
+    // records.
+    let array = concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam A [1:0] = '{1, 0};\n",
+        "    $display(\"%m A=%0d\", A[1]);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(array, Language::SystemVerilog, false).unwrap(),
+        ["top.blk A=1"]
+    );
+    let source = work.path().join("array.sv");
+    fs::write(&source, array).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 40).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("unpacked array parameters are not supported"),
+                "Icarus Verilog {version} reads an array parameter of a block: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 40)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(lines(&printed), ["top.blk A=1"], "verilator {version}");
+        }
+    }
+
+    // A parameter of a block reads its names where it is written, as a
+    // declaration range does (IEEE 1800 §6.5): Icarus Verilog 13.0 reads the
+    // parameter of the module before a variable of the block of the same
+    // name; Verilator 5.054 binds the name to the later variable and
+    // refuses it, which `elaboration-coverage.md` records.
+    let later = concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : b\n",
+        "    localparam C = W + 1;\n",
+        "    integer W;\n",
+        "    W = 1;\n",
+        "    $display(\"%m C=%0d\", C);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(later, Language::Verilog2005, false).unwrap(),
+        ["top.b C=5"]
+    );
+    let source = work.path().join("later.v");
+    fs::write(&source, later).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 41)
+                .unwrap_or_else(|error| panic!("iverilog {version}: {error}"));
+            assert_eq!(lines(&printed), ["top.b C=5"], "iverilog {version}");
+        } else {
+            let error = run_verilator(&source, work.path(), 41).unwrap_err();
+            assert!(
+                error.contains("Expecting expression to be constant"),
+                "verilator {version} reads a parameter before a variable of its block: {error}"
+            );
+        }
+    }
+
+    // A `localparam` in a block without a name (IEEE 1364-2005 §9.8.1):
+    // both references read it as Verilog-2005 too, and it is an error here
+    // as the standard reads it; read as IEEE 1800 it is read. A block
+    // without a name is no segment of a path here.
+    let unnamed = concat!(
+        "module top;\n",
+        "  parameter P = 2;\n",
+        "  initial begin\n",
+        "    localparam N = P + 1;\n",
+        "    $display(\"%m N=%0d\", N);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(unnamed);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.v")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    assert_eq!(elaborated.diagnostics.len(), 1, "{}", elaborated.render());
+    assert_eq!(elaborated.diagnostics[0].code, Code::Syntax);
+    assert_eq!(
+        elaborated.diagnostics[0].message,
+        "a declaration in a block without a name requires SystemVerilog"
+    );
+    assert_eq!(
+        ours(unnamed, Language::SystemVerilog, false).unwrap(),
+        ["top N=3"]
+    );
+    let source = work.path().join("unnamed.v");
+    fs::write(&source, unnamed).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let compiled = Command::new("iverilog")
+                .args(["-g2005", "-s", "top", "-o"])
+                .arg(work.path().join("unnamed.vvp"))
+                .arg(&source)
+                .output()
+                .expect("run Icarus Verilog");
+            let printed = String::from_utf8_lossy(&compiled.stderr);
+            assert!(
+                compiled.status.success(),
+                "Icarus Verilog {version} refuses a localparam in a block without a name as \
+                 Verilog-2005, which `elaboration-coverage.md` records it reads: {printed}"
+            );
+            let model = work.path().join("unnamed.vvp");
+            let run = Command::new("vvp").arg(&model).output().expect("run vvp");
+            let printed = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                printed.contains("N=3"),
+                "Icarus Verilog {version} prints otherwise: {printed}"
+            );
+        } else {
+            let linted = Command::new("verilator")
+                .args([
+                    "--lint-only",
+                    "--default-language",
+                    "1364-2005",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ])
+                .arg(&source)
+                .output()
+                .expect("run Verilator");
+            assert!(
+                linted.status.success(),
+                "Verilator {version} refuses a localparam in a block without a name as \
+                 1364-2005, which `elaboration-coverage.md` records it reads: {}",
+                String::from_utf8_lossy(&linted.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn explicitly_typed_block_parameters_querying_their_own_width() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-parameter-self-width");
+    for (index, ty) in ["int", "[7:0]"].into_iter().enumerate() {
+        let program = format!(
+            r#"module top;
+                initial begin : blk
+                    localparam {ty} N = $bits(N);
+                    $display("%m N=%0d", N);
+                end
+            endmodule"#
+        );
+        let error = ours(&program, Language::SystemVerilog, false).unwrap_err();
+        assert!(
+            error.contains("`N` is defined in terms of itself"),
+            "{error}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog(&source, work.path(), index).unwrap();
+                assert_eq!(
+                    lines(&output),
+                    ["top.blk N=0"],
+                    "{simulator} {version}: {ty}"
+                );
+            } else {
+                let error = run_verilator(&source, work.path(), index).unwrap_err();
+                assert!(
+                    error.starts_with("verilator rejected the program")
+                        && error.contains("initial value is circular: 'N'"),
+                    "{simulator} {version}: {ty}: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// Icarus Verilog 13.0 and iapyx read block parameter initializers at
+/// their source position. Verilator 5.054 instead binds to the later
+/// block parameter, even when a module parameter is already visible.
+#[test]
+fn forward_references_to_block_parameters_have_recorded_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-parameter-forward");
+    let forward = concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam A = B;\n",
+        "    localparam B = 1;\n",
+        "    $display(\"%m A=%0d B=%0d\", A, B);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let shadow = concat!(
+        "module top;\n",
+        "  parameter W = 4;\n",
+        "  initial begin : blk\n",
+        "    localparam C = W + 1;\n",
+        "    localparam W = 7;\n",
+        "    $display(\"%m C=%0d\", C);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let error = ours(forward, Language::SystemVerilog, false).unwrap_err();
+    assert!(
+        error.contains("`B` does not name a constant in this scope"),
+        "{error}"
+    );
+    assert_eq!(
+        ours(shadow, Language::SystemVerilog, false).unwrap(),
+        ["top.blk C=5"]
+    );
+    let forward_source = work.path().join("forward.sv");
+    let shadow_source = work.path().join("shadow.sv");
+    fs::write(&forward_source, forward).expect("the source");
+    fs::write(&shadow_source, shadow).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&forward_source, work.path(), 0).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("Unable to bind parameter `B'"),
+                "{simulator} {version}: {error}"
+            );
+            let printed = run_iverilog(&shadow_source, work.path(), 1)
+                .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), ["top.blk C=5"], "{simulator} {version}");
+        } else {
+            for (index, (source, expected)) in [
+                (&forward_source, "top.blk A=1 B=1"),
+                (&shadow_source, "top.blk C=8"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let printed = run_verilator(source, work.path(), index)
+                    .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+            }
+        }
+    }
+}
+
+/// A name a block declares hides the one of the module with its name, in
+/// the arguments of a probe as in a declaration (IEEE 1800 §23.9): both
+/// references print `top.b 8` for the width of the block's `P`. A block
+/// without a name that declares is a scope the references name, Icarus
+/// Verilog 13.0 `top.$unm_blk_1` and Verilator 5.054 `top.unnamedblk1`;
+/// IEEE 1800 §9.3.5 gives it no name, so elaboration leaves it out of a
+/// path, so the named block inside it is `top.b`.
+#[test]
+fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segment() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-names");
+    let shadowing = concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  initial begin : b\n",
+        "    bit [7:0] P;\n",
+        "    $display(\"%m %0d\", $bits(P));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let unnamed = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    $display(\"%m\");\n",
+        "    begin : b\n",
+        "      int j;\n",
+        "      $display(\"%m\");\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(shadowing, Language::SystemVerilog, false).unwrap(),
+        ["top.b 8"]
+    );
+    assert_eq!(
+        ours(unnamed, Language::SystemVerilog, false).unwrap(),
+        ["top", "top.b"]
+    );
+    let parsed = Language::SystemVerilog.parse(unnamed);
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let Some(Found::Scope(block)) = elaborated.design.find("top.b") else {
+        panic!("no scope `top.b`: {}", elaborated.render());
+    };
+    assert_eq!(elaborated.design.scope_path(block), "top.b");
+    let initializer = r#"module top;
+        int x = 5;
+        initial begin : b
+            int y = x, x = 7;
+            $display("%m %0d %0d", y, x);
+        end
+    endmodule"#;
+    for (index, (program, expected)) in [
+        (shadowing, [&["top.b 8"][..], &["top.b 8"][..]]),
+        (initializer, [&["top.b 5 7"][..], &["top.b 0 7"][..]]),
+        (
+            unnamed,
+            [
+                &["top.$unm_blk_1", "top.$unm_blk_1.b"][..],
+                &["top.unnamedblk1", "top.unnamedblk1.b"][..],
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("names{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+}
+
+/// The source order of a variable declaration determines what a range in a
+/// procedural block reads. The references disagree when a generate block
+/// declares a variable after the process that uses its name.
+#[test]
+fn procedural_block_ranges_follow_the_reference_position() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-range-order");
+    for (index, (before, after, expected)) in [
+        ("logic [3:0] x;", "", ["top.g.b 4", "top.g.b 4"]),
+        ("", "logic [3:0] x;", ["top.g.b 16", "top.g.b 4"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!(
+            r#"module top;
+            logic [15:0] x;
+            if (1) begin : g
+                {before}
+                initial begin : b
+                    logic [$bits(x)-1:0] y;
+                    $display("%m %0d", $bits(y));
+                end
+                {after}
+            end
+        endmodule"#
+        );
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            [expected[0]]
+        );
+        let source = work.path().join(format!("range{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+        }
+    }
+}
+
+#[test]
+fn prefix_block_labels_and_display_order_match_the_recorded_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "prefix-and-display-order");
+    for (index, (body, expected, icarus, verilator)) in [
+        (
+            r#"initial x: begin int v; $display("%m %0d", $bits(v)); end"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"initial x: fork int v; $display("%m %0d", $bits(v)); join"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"initial loop_label: for (int i = 0; i < 2; i++) begin : body
+                int v; $display("%m %0d", $bits(v)); disable loop_label;
+            end : body"#,
+            "top.loop_label.body 32",
+            None,
+            "top.loop_label.unnamedblk1.body 32",
+        ),
+        (
+            r#"initial begin
+                left: if (1) begin : body
+                    int v;
+                    $display("%m %0d", $bits(v));
+                end
+                right: repeat (1) begin : body
+                    byte v;
+                    $display("%m %0d", $bits(v));
+                end
+                $finish;
+            end"#,
+            "top.left.body 32\ntop.right.body 8",
+            None,
+            "top.left.body 32\ntop.right.unnamedblk1_1.body 8",
+        ),
+        (
+            r#"initial begin : \worker int v; $display("%m %0d", $bits(v)); end : worker"#,
+            "top.worker 32",
+            Some("top.worker 32"),
+            "top.worker 32",
+        ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial begin : b int v; $display("%m %0d", P); end
+            int P; end"#,
+            "top.g.b 12",
+            Some("top.g.b 12"),
+            "top.g.b 0",
+        ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial $display("%m %0d", P);
+            int P; end"#,
+            "top.g 12",
+            Some("top.g 12"),
+            "top.g 0",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!("module top; {body} endmodule");
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            expected.lines().collect::<Vec<_>>()
+        );
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), icarus)
+            } else {
+                (run_verilator(&source, work.path(), index), Some(verilator))
+            };
+            if let Some(expected) = expected {
+                let printed =
+                    printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(
+                    lines(&printed),
+                    expected.lines().collect::<Vec<_>>(),
+                    "{simulator} {version}"
+                );
+            } else {
+                assert!(
+                    printed
+                        .unwrap_err()
+                        .contains("iverilog rejected the program"),
+                    "{simulator} {version}"
+                );
+            }
+        }
+    }
+}
+
+/// A variable of a nearer block is an invalid disable target, even when an
+/// enclosing block has the same name. The references differ on this case.
+#[test]
+fn disable_and_automatic_block_lifetime_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-disable-lifetime");
+    let escaped = r#"module top;
+        initial begin : work
+            begin : inner_b
+                begin : \work
+                    int v;
+                    disable work;
+                end
+                $display("continued");
+            end
+        end
+    endmodule"#;
+    let shadowed = r#"module top;
+        initial begin : work
+            begin : inner_b
+                int work;
+                disable work;
+            end
+            $display("continued");
+        end
+    endmodule"#;
+    let automatic = r#"module automatic top;
+        initial begin
+            repeat (2) begin : b
+                int n = 5;
+                $display("n=%0d", n);
+                n = n + 1;
+            end
+        end
+    endmodule"#;
+    let diagnostics = |program| {
+        elaborate(
+            vec![SourceFile::new(
+                "top.sv",
+                Language::SystemVerilog.parse(program),
+            )],
+            None,
+        )
+    };
+    assert!(diagnostics(escaped).diagnostics.is_empty());
+    let found = diagnostics(shadowed);
+    assert!(found.has_errors());
+    assert!(found.render().contains("does not name a block or a task"));
+    let found = diagnostics(automatic);
+    assert!(!found.design.is_complete());
+    assert!(found.render().contains("automatic module lifetime"));
+    let static_module = automatic.replace("module automatic", "module static");
+    assert!(diagnostics(&static_module).diagnostics.is_empty());
+    for (index, program) in [escaped, shadowed, automatic, &static_module]
+        .into_iter()
+        .enumerate()
+    {
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            if index == 1 && *simulator == "verilator" {
+                assert!(
+                    printed.unwrap_err().contains("rejected the program"),
+                    "{simulator} {version}"
+                );
+                continue;
+            }
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            match index {
+                0 => assert_eq!(lines(&printed), ["continued"], "{simulator} {version}"),
+                1 => {} // Icarus accepts a variable as a disable target.
+                2 if *simulator == "verilator" => {
+                    assert_eq!(lines(&printed), ["n=5", "n=5"], "{simulator} {version}")
+                }
+                _ => assert_eq!(lines(&printed), ["n=5", "n=6"], "{simulator} {version}"),
+            }
+        }
+    }
+}
+
+/// A program without its `@`, the `line:column` where the `@` stood and the
+/// dotted name it marked, up to the first character a name cannot hold.
+fn unmark(program: &str) -> (String, usize, usize, String) {
+    let at = program.find('@').unwrap();
+    let line = program[..at].matches('\n').count() + 1;
+    let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+    let rest = &program[at + 1..];
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(rest.len());
+    (
+        program.replace('@', ""),
+        line,
+        column,
+        rest[..end].to_owned(),
+    )
+}
+
+const HIERARCHY_RULE: &str = "is a hierarchical name: a constant expression reads none \
+                              (IEEE 1800-2017 §6.20.2, §11.2.1)";
+
+/// A hierarchical name is no operand of a constant expression, and a value
+/// parameter takes none (IEEE 1800-2017 §6.20.2): not in a parameter value,
+/// an instance override or a defparam value, and not read downward, upward
+/// or into a generate block. Both references refuse each, and elaboration
+/// refuses it at the name.
+#[test]
+fn a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-constant");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the hierarchical name, and the language
+    // it is read as.
+    let programs = [
+        (
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  localparam T = @u.W;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  localparam T = @top.P0;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  if (1) begin : g\n",
+                "    localparam U = @top.P0;\n",
+                "    initial $display(\"%m U=%0d\", U);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g\n",
+                "    localparam G = 5;\n",
+                "    initial $display(\"%m G=%0d\", G);\n",
+                "  end\n",
+                "  localparam T = @g.G;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf #(.W(@u.W)) u2();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf #(@u.W) u2();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf u2();\n",
+                "  defparam u2.W = @u.W;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  localparam T = @u.W;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "  leaf #(.W(4)) u();\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+        ),
+    ];
+    for (index, (marked, language)) in programs.into_iter().enumerate() {
+        let (program, line, column, name) = unmark(marked);
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error)
+                if error.contains(&format!(
+                    "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
+                )) => {}
+            Err(error) => failures.push(format!(
+                "hierarchical constant case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "hierarchical constant case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let (flags, expected): (&[&str], &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    "is not allowed in a constant expression",
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    "Parameter values cannot use hierarchical values",
+                ),
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted || !printed.contains(expected) {
+                failures.push(format!(
+                    "hierarchical constant case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
+                     make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What a reference does with a program of the disagreements below.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Refuses it, printing the text.
+    Refuses(&'static str),
+    /// Reads it and prints the lines.
+    Prints(&'static [&'static str]),
+}
+
+/// A range bound, a generate condition, a case item and a loop bound are
+/// constant expressions as well (IEEE 1800-2017 §11.2.1), and elaboration
+/// computes parameter values before it resolves hierarchical names
+/// (§23.10.4). Icarus Verilog 13.0 refuses a hierarchical name in each;
+/// Verilator 5.054 reads an upward one there. A call of a function through a
+/// hierarchy in a parameter value reads the other way round: Icarus Verilog
+/// 13.0 runs it and Verilator 5.054 refuses it (§6.20.2). Elaboration
+/// refuses each at the name, with the standard and Icarus Verilog 13.0; the
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-constant-readings");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the hierarchical name, what Icarus
+    // Verilog 13.0 does with it and what Verilator 5.054 does.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  wire [@top.P0:0] w;\n",
+                "  initial $display(\"%0d\", $bits(w));\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["4"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  if (@top.P0 > 2) begin : g\n",
+                "    initial $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  case (P0)\n",
+                "    @top.P0: begin : g initial $display(\"%m\"); end\n",
+                "    default: begin : d initial $display(\"%m\"); end\n",
+                "  endcase\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 2;\n",
+                "  for (genvar i = 0; i < @top.P0; i = i + 1) begin : g\n",
+                "    initial $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g[0]", "top.g[1]"]),
+        ),
+        (
+            concat!(
+                "module leaf;\n",
+                "  function automatic integer f(input integer a); f = a + 1; endfunction\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf u();\n",
+                "  localparam T = @u.f(1);\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Reading::Prints(&["T 2"]),
+            Reading::Refuses("Parameter values cannot call hierarchical functions"),
+        ),
+    ];
+    for (index, (marked, icarus, verilator)) in programs.into_iter().enumerate() {
+        let (program, line, column, name) = unmark(marked);
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error)
+                if error.contains(&format!(
+                    "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
+                )) => {}
+            Err(error) => failures.push(format!(
+                "hierarchical reading case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "hierarchical reading case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let read_otherwise = match (expected, &ran) {
+                (Reading::Refuses(message), Err(error)) if error.contains(message) => None,
+                (Reading::Refuses(message), _) => {
+                    Some(format!("does not refuse it with `{message}`"))
+                }
+                (Reading::Prints(wanted), Ok(printed)) if lines(printed) == wanted => None,
+                (Reading::Prints(wanted), _) => Some(format!("does not print {wanted:?}")),
+            };
+            if let Some(read_otherwise) = read_otherwise {
+                failures.push(format!(
+                    "hierarchical reading case {index}: {simulator} {version} {read_otherwise}, \
+                     which docs/elaboration-coverage.md records; make the record again: {ran:?}"
                 ));
             }
         }

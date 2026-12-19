@@ -72,6 +72,14 @@ pub struct Declared {
     pub decl: SyntaxNode,
     /// The default expression or data type, when there is one.
     pub default: Option<SyntaxNode>,
+    /// A specparam a specify block declares: no order binds its references
+    /// (IEEE 1800-2017 §6.20.5 asks for the declaration first only of one
+    /// outside a specify block).
+    pub in_specify: bool,
+}
+
+pub(in crate::elab) fn recursive_reference(name: &str) -> String {
+    format!("`{name}` is defined in terms of itself: a recursive parameter reference")
 }
 
 /// Every parameter of one `parameter` or `localparam` declaration.
@@ -109,11 +117,8 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     let parsed = iapyx_syntax::ast::ParamAssign::from_syntax(assign.clone());
     let name = super::simple_name(parsed.name().unwrap_or_default());
     let value = parsed.value();
-    let is_type = value.as_ref().is_some_and(|node| node.kind() == DATA_TYPE);
     let dims = assign.child_nodes(UNPACKED_DIMENSION).collect::<Vec<_>>();
-    let ty = if is_type {
-        ParamType::Type
-    } else if !dims.is_empty() {
+    let ty = if !dims.is_empty() && !matches!(declared, ParamType::Type) {
         // In an unpacked array, implicit elements are scalar logic even when
         // a signing is written. Scalar parameters can infer the RHS width.
         let element = match declared {
@@ -141,6 +146,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         ty,
         decl: assign,
         default: value,
+        in_specify: false,
     }
 }
 
@@ -149,7 +155,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 /// its type; without one a value takes the type of its expression. The
 /// pulse limits of a `PATHPULSE$` specparam are left to be reported where
 /// they stand.
-pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
+pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Declared> {
     let node = decl.syntax();
     let ty = if node.child_node(DIMENSION).is_some() {
         declared_type(node)
@@ -157,7 +163,7 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
         ParamType::Inferred
     };
     decl.assignments()
-        .filter(|assign| assign.pulse_control().is_none())
+        .filter(|assign| !assign.is_pulse_limit())
         .filter_map(|assign| {
             // An assignment without a name is a syntax error, already reported.
             let name = assign.name()?;
@@ -168,6 +174,7 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
                 ty: ty.clone(),
                 decl: assign.syntax().clone(),
                 default: assign.value(),
+                in_specify,
             })
         })
         .collect()
