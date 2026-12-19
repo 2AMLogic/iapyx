@@ -245,7 +245,7 @@ An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
 A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
-to its right bound (§12.7.5): the unpacked dimensions first, then the packed
+to its right bound (§12.7.3): the unpacked dimensions first, then the packed
 dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
