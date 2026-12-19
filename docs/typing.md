@@ -59,7 +59,9 @@ assignment converts it, and the characters are joined in order; a
 replication repeats them, and the characters are bounded as the bits of a
 value are. A single index reads a byte from the result, the signed `byte`
 that `getc` returns (IEEE 1800-2017 §6.16.3, Table 6-9, §6.11.1), with zero
-for an index outside the string. The result initializes a string and
+for an index outside the string. An index of a named string, `S[i]` of a
+string parameter or `v[i]` of a string variable, reads the same byte
+through the same reading (Table 6-9). The result initializes a string and
 compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
@@ -70,6 +72,19 @@ their characters with `==` and `!=`. Ordering with `<`, `<=`, `>` and
 differs the smaller byte is less, and a string that is a prefix of the
 other is less. Numeric operands require conversion to string before
 ordering.
+
+All integral comparisons in an `inside` set share a width and signedness
+(IEEE 1800-2017 §11.4.13), including when another member is a string.
+Each integral singleton is the right operand of wildcard equality, and a
+range includes both bounds. Comparisons with a string use the character
+equality and ordering rules above, with the selector evaluated at its own
+width and signedness. A mixed set shares the selector's self-determined
+reads across both contexts, including the result of a constant function
+call. An invalid bound is diagnosed where it appears.
+The operand and the members are read as elements, nodes or string-literal
+tokens, since the parser wraps a literal operand in no node. `$bits` of a
+value of the string type reads the value, 8 for each of its characters
+(§20.6); the type alone has no size.
 
 Three things the differential run settled, and the code follows:
 
@@ -224,6 +239,11 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+A `case` whose selector, or one of the expressions of an arm, is of the
+string type compares the selector with each of them in order by `==`, by
+their characters as `strings_equal` reads them, and runs the first arm
+that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
+`case`, a string having no don't-care bit.
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -241,6 +261,7 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
 constants and `foreach` loops of dynamic, associative and queue types,
+a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 

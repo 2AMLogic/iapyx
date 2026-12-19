@@ -2317,6 +2317,205 @@ fn string_and_enum_methods_match_verilator() {
     );
 }
 
+/// An index of a string (IEEE 1800-2017 §6.16, Table 6-9): a byte, the ASCII
+/// code at the index, and 0 outside the string, read of a string parameter,
+/// of a local and of an argument of a constant function. Icarus Verilog 13.0
+/// reads the index in a parameter initializer as one bit of the vector of
+/// the characters, and aborts on an assertion where a sum or a comparison
+/// takes such an index, so Verilator 5.054 alone is the reference; what
+/// Icarus Verilog prints for three plain indexes is recorded by
+/// [`ICARUS_STRING_INDEXES`].
+const STRING_INDEXES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\"; localparam string ne = \"\"; \
+        localparam string nh = 24'h6162ff;",
+    functions: "function automatic int si_local(); string s = \"hello\"; return s[1]; endfunction \
+        function automatic int si_argument(input string s, input int i); return s[i]; endfunction \
+        function automatic int si_wide(input string s, input int i); int c; c = s[i]; return c; endfunction \
+        function automatic int si_loop(); string s = \"abcd\"; int i; int t = 0; \
+        for (i = 0; i < 4; i++) t = t * 10 + (s[i] - 96); return t; endfunction",
+};
+
+/// The declarations of the indexes Icarus Verilog 13.0 prints.
+const ICARUS_STRING_INDEX: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\";",
+    functions: "",
+};
+
+/// What Icarus Verilog 13.0 prints for a plain index of `ns`, as measured:
+/// it reads the index as one bit of the vector of the characters,
+/// `16'h6162`, so `$bits` is 1, `ns[1]` is bit 1, `ns[2]` is 0 and `ns[-1]`
+/// is `x`. The standard gives 8 and the bytes 98 and 0, as Verilator 5.054
+/// and this crate do.
+const ICARUS_STRING_INDEXES: [(&str, &str); 3] = [
+    ("ns[1]", "1 0 1 12 000000000001 20 00000000000000000001"),
+    ("ns[2]", "1 0 0 12 000000000000 20 00000000000000000000"),
+    ("ns[-1]", "1 x x 12 00000000000x 20 0000000000000000000x"),
+];
+
+/// The calls of [`STRING_INDEXES`] that agree with Verilator 5.054, followed
+/// by the measured output of each evaluator for calls that differ in the
+/// sign of the byte (§6.16.3, §6.11.1) or the width of a unary index.
+fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) {
+    let mut id = 0;
+    let mut case = |text: &str| {
+        let case = Case {
+            id,
+            text: text.to_string(),
+        };
+        id += 1;
+        case
+    };
+    let unsigned = "8 0 11111111 12 000011111111 20 00000000000011111111";
+    let signed = "8 1 11111111 12 111111111111 20 11111111111111111111";
+    let wide_unsigned =
+        "32 0 00000000000000000000000011111111 12 000011111111 20 00000000000011111111";
+    let wide_signed =
+        "32 1 11111111111111111111111111111111 12 111111111111 20 11111111111111111111";
+    let byte_a = "8 0 01100001 12 000001100001 20 00000000000001100001";
+    let byte_b = "8 0 01100010 12 000001100010 20 00000000000001100010";
+    let out_of_range = "8 0 00000000 12 000000000000 20 00000000000000000000";
+    let alike = [
+        "ns[0]",
+        "ns[1]",
+        "ns[2]",
+        "ns[-1]",
+        "ne[0]",
+        "nh[1]",
+        "byte'(nh[2])",
+        "int'(ns[1])",
+        "ns[1][6]",
+        "ns[ns[1] - 98]",
+        "ns[1] == ns.getc(1)",
+        // An index wider than an `int` is converted to one, as the argument
+        // of `getc` is (§6.16.3): bit 32 of the index does not count.
+        "ns[64'h1_0000_0001]",
+        "ns.getc(64'h1_0000_0001)",
+        "ns[64'h1_0000_0001] == ns.getc(64'h1_0000_0001)",
+        // Bits above the 32nd are dropped before the rest are read, so
+        // unknown bits there do not make the index unknown; `'1` is an
+        // `int` of all ones, which is -1.
+        "ns[64'hxxxx_xxxx_0000_0001]",
+        "ns.getc(64'hxxxx_xxxx_0000_0001)",
+        "ns['1]",
+        "ns.getc('1)",
+        // For these unary expressions both evaluators select the same byte.
+        "ns[('1)]",
+        "ns.getc(('1))",
+        "ns[+'1]",
+        "ns.getc(+'1)",
+        "ns[-'1]",
+        "ns.getc(-'1)",
+        "ns[~'1]",
+        "ns.getc(~'1)",
+        "ns[8'hff + 8'd2]",
+        "ns[1 ? '1 : '1]",
+        "si_local()",
+        "si_argument(ns, 1)",
+        "si_argument(ns, 5)",
+        "si_argument(ne, 0)",
+        "si_wide(ns, 1)",
+        "si_loop()",
+    ]
+    .into_iter()
+    .map(&mut case)
+    .collect();
+    let recorded = [
+        ("nh[2]", unsigned, signed),
+        (
+            "nh[2] < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+        ("int'(nh[2])", wide_unsigned, wide_signed),
+        ("si_wide(nh, 2)", wide_unsigned, wide_signed),
+        // Verilator selects byte 0 or 1 of "ab". At the 32-bit index width
+        // these expressions give -1 or -2, both outside the string.
+        ("ns[~('0)]", byte_b, out_of_range),
+        ("ns[~'0]", byte_b, out_of_range),
+        ("ns[-(-'1)]", byte_b, out_of_range),
+        ("ns[~(~'1)]", byte_b, out_of_range),
+        ("ns[~-'1]", byte_a, out_of_range),
+    ]
+    .into_iter()
+    .map(|(text, verilator, here)| (case(text), verilator, here))
+    .collect();
+    (alike, recorded)
+}
+
+/// An index of a string reads the byte `getc` returns (IEEE 1800-2017 §6.16,
+/// Table 6-9). Compare matching calls with Verilator 5.054 and check each
+/// side's recorded output where byte signedness or index width changes the
+/// result. Also check what Icarus Verilog 13.0 prints for a plain index.
+#[test]
+fn an_index_of_a_string_matches_verilator() {
+    let needs_both = "the run compares an index of a string with Verilator, and records \
+                      what Icarus Verilog reads of it";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringindex");
+    let (alike, recorded) = string_index_cases();
+    let mut cases = alike.clone();
+    cases.extend(recorded.iter().map(|(case, _, _)| case.clone()));
+    let source = module(&STRING_INDEXES, &cases);
+    let output = run_verilator(&dir, "stringindex", &source);
+    let (mut problems, comparisons) =
+        compare("verilator", &STRING_INDEXES, &alike, &source, &output, true);
+    let (scope, expressions, _) = read_module(&source, STRING_INDEXES.language);
+    let seen = parse_output(&output);
+    for (case, verilator, here) in &recorded {
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut Diagnostics::new()),
+            &expressions,
+            case,
+        );
+        if own.as_deref() != Some(*here) {
+            problems.push(format!(
+                "case {} `{}`: this crate prints {own:?}, not `{here}` as the standard reads it",
+                case.id, case.text
+            ));
+        }
+        let printed = seen.get(&case.id);
+        if printed.map(String::as_str) != Some(*verilator) {
+            problems.push(format!(
+                "case {} `{}`: Verilator prints {printed:?}, not `{verilator}` as measured on 5.054",
+                case.id, case.text
+            ));
+        }
+    }
+    let icarus_cases = cases_of(&ICARUS_STRING_INDEXES.map(|(text, _)| text));
+    let icarus_source = module(&ICARUS_STRING_INDEX, &icarus_cases);
+    let icarus_output = run_iverilog(&dir, "stringindexicarus", &icarus_source);
+    let icarus_seen = parse_output(&icarus_output);
+    for (id, (text, printed)) in ICARUS_STRING_INDEXES.iter().enumerate() {
+        if icarus_seen.get(&id).map(String::as_str) != Some(*printed) {
+            problems.push(format!(
+                "Icarus Verilog prints {:?} for `{text}`, not `{printed}` as measured on 13.0",
+                icarus_seen.get(&id)
+            ));
+        }
+    }
+    eprintln!(
+        "{comparisons} matching string-index comparisons, {} recorded Verilator disagreements, \
+         {} recorded Icarus Verilog results, {} problems",
+        recorded.len(),
+        ICARUS_STRING_INDEXES.len(),
+        problems.len()
+    );
+    for problem in problems.iter().take(25) {
+        eprintln!("{problem}");
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems against Verilator: {problems:?}",
+        problems.len()
+    );
+}
+
 /// Constant functions that call a method of a string that writes the string
 /// it is called on, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` or
 /// `realtoa`, in the notation the pinned Verilator reads where a constant
@@ -3656,6 +3855,537 @@ fn reals_converted_to_wide_values_match_the_references() {
     assert!(
         mismatches.is_empty(),
         "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers with `$bits` of a value of the string type (IEEE
+/// 1800-2017 §20.6, §6.16): 8 for each of its characters. Icarus Verilog
+/// 13.0 reads them of a string parameter that is not empty; it prints 8 for
+/// an empty string and 1 for a string local or argument of a constant
+/// function, so those are in [`STRING_SIZE_FUNCTIONS`], compared with
+/// Verilator 5.054 alone.
+const STRING_SIZES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string zs = \"Hello, World\"; localparam string zt = \"ab\"; \
+         localparam string zu = \"The quick brown fox\";",
+    functions: "",
+};
+
+/// The `$bits` of the strings of [`STRING_SIZES`].
+fn string_size_cases() -> Vec<Case> {
+    cases_of(&[
+        "$bits(zs)",
+        "$bits(zt)",
+        "$bits(zu)",
+        "$bits({zs, \"!\"})",
+        "$bits(zs) == 8 * zs.len()",
+    ])
+}
+
+#[test]
+fn bits_of_a_string_value_match_both_references() {
+    let needs_both = "the run compares `$bits` of a string value with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringsizes");
+    let cases = string_size_cases();
+    let source = module(&STRING_SIZES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringsizes", &source)),
+        ("verilator", run_verilator(&dir, "stringsizes", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_SIZES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of `$bits` of a string value, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// `$bits` of a string in a constant function, and of a string that is
+/// empty or built from an integral value (IEEE 1800-2017 §20.6, §6.16,
+/// §13.4). Icarus Verilog 13.0 prints 1 for `$bits` of a string local or
+/// argument of a constant function and 8 for an empty string, and refuses
+/// the integral initializer of a string parameter, so Verilator 5.054 alone
+/// is the reference.
+const STRING_SIZE_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations:
+        "localparam string zf = \"Hello, World\"; localparam string ze = \"\"; localparam string zh = 24'h6162ff;",
+    functions: "function automatic int zf_argument(input string s); return $bits(s); endfunction \
+         function automatic int zf_local(); string t = \"abcd\"; return $bits(t); endfunction \
+         function automatic int zf_grow(input string s); string t; t = s; t = {t, \"c\"}; return $bits(t); endfunction \
+         function automatic int zf_element(); string names[2]; names[0] = \"ab\"; names[1] = \"c\"; \
+         return $bits(names[1]); endfunction",
+};
+
+/// The `$bits` of the strings of [`STRING_SIZE_FUNCTIONS`].
+fn string_size_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "$bits(ze)",
+        "$bits(zh)",
+        "$bits(zf.toupper())",
+        "$bits(zf.substr(7, 11))",
+        "zf_argument(zf)",
+        "zf_argument(ze)",
+        "zf_local()",
+        "zf_grow(zf)",
+        "zf_grow(ze)",
+        "zf_element()",
+    ])
+}
+
+#[test]
+fn bits_of_strings_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 prints 1 for `$bits` of a string local or argument of a constant function and 8 for an empty string",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringsizefn");
+    let cases = string_size_function_cases();
+    let source = module(&STRING_SIZE_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringsizefn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_SIZE_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of `$bits` of a string in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers with `inside` over strings (IEEE 1800-2017
+/// §11.4.13, §6.16, Table 6-9): each member is compared by `==` and each
+/// range by its bounds, an integral member taking the conversion an
+/// assignment to a string makes. Icarus Verilog 13.0 reads no `inside`
+/// expression (`sorry: "inside" expressions not supported yet`), so
+/// Verilator 5.054 alone is the reference. A range of bare integral bounds
+/// beside a string, which Verilator 5.054 reads as no match and this crate
+/// reports as the error Table 6-9 gives the ordering, is not a case.
+/// The rule tests also cover selectors whose membership changes when
+/// Verilator widens their arithmetic to 64 bits before string conversion.
+const STRING_SETS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations:
+        "localparam string ns = \"ab\"; localparam string ne = \"\"; localparam string nb = \"b\"; \
+         localparam string nl = \"aa\"; localparam string nh = \"ac\"; \
+         localparam string nf = 16'hffff; localparam string mark = \"!\";",
+    functions: "",
+};
+
+/// The `inside` of the strings of [`STRING_SETS`].
+fn string_set_cases() -> Vec<Case> {
+    cases_of(&[
+        "(4'hf + 4'h1) inside {4'h0, 8'h80}",
+        "(4'hf + 4'h1) inside {4'h0, 8'h80, ns}",
+        "8'shff inside {nf}",
+        "8'shff inside {16'sh7fff}",
+        "8'shff inside {nf, 16'sh7fff}",
+        "8'shff inside {16'sh7fff, nf}",
+        "((8'h61 << 10) >> 10) inside {mark, 16'h7fff}",
+        "((8'h61 << 10) >> 10) inside {16'h7fff, mark}",
+        "ns inside {\"ab\", \"c\"}",
+        "ns inside {\"c\"}",
+        "ns inside {ns, \"c\"}",
+        "ne inside {\"\"}",
+        "ne inside {ne}",
+        "ne inside {\"c\"}",
+        "nb inside {\"ab\", \"c\"}",
+        "ns inside {8'h63}",
+        "ns inside {16'h6162}",
+        "ns inside {24'h610062}",
+        "nb inside {8'h62}",
+        "nb inside {32'h00000062}",
+        "8'h62 inside {ns, nb}",
+        "8'h63 inside {ns, nb}",
+        "\"ab\" inside {ns}",
+        "\"b\" inside {ns, nb}",
+        "ns inside {[\"aa\":\"ac\"]}",
+        "ns inside {[\"ab\":\"ab\"]}",
+        "ns inside {[\"ac\":\"ae\"]}",
+        "ns inside {\"zz\", [\"aa\":\"ab\"]}",
+        "ne inside {[\"\":\"a\"]}",
+        "ne inside {[\"a\":\"c\"]}",
+        "ns inside {[nl:nh]}",
+        "ns inside {[\"aa\":nh]}",
+        "{ns, \"c\"} inside {\"abc\"}",
+    ])
+}
+
+#[test]
+fn inside_of_strings_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no `inside` expression",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringsets");
+    let cases = string_set_cases();
+    let source = module(&STRING_SETS, &cases);
+    let output = run_verilator(&dir, "stringsets", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_SETS, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of `inside` of strings, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// `inside` of integral operands with string literals (IEEE 1364-2005
+/// §2.6.1; IEEE 1800-2017 §11.4.13): a literal is the unsigned constant it
+/// stands for, as the operand and as a member, beside other values and
+/// ranges. Icarus Verilog 13.0 reads no `inside` expression, so Verilator
+/// 5.054 alone is the reference.
+const LITERAL_SETS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "",
+};
+
+/// The `inside` of string literals of [`LITERAL_SETS`].
+fn literal_set_cases() -> Vec<Case> {
+    cases_of(&[
+        "8'h61 inside {\"a\", 8'h62}",
+        "8'h63 inside {\"a\", 8'h62}",
+        "\"a\" inside {\"a\"}",
+        "97 inside {\"a\", \"b\"}",
+        "16'h6162 inside {\"ab\"}",
+        "\"ab\" inside {\"aa\", \"ab\"}",
+        "\"a\" inside {[\"a\":\"b\"]}",
+        "\"b\" inside {[\"a\":\"b\"]}",
+        "8'h61 inside {1, \"a\", [97:98]}",
+        "8'h64 inside {1, \"a\", [97:98]}",
+    ])
+}
+
+#[test]
+fn inside_of_string_literals_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no `inside` expression",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "literalsets");
+    let cases = literal_set_cases();
+    let source = module(&LITERAL_SETS, &cases);
+    let output = run_verilator(&dir, "literalsets", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &LITERAL_SETS, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of `inside` of string literals, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Constant functions with `inside` over strings (IEEE 1800-2017 §11.4.13,
+/// §13.4, §6.16): of two arguments, of a local, of an element of an array
+/// of strings and of a member of a struct, with a range whose bounds are
+/// arguments, in a loop and in a string grown by a concatenation. Icarus
+/// Verilog 13.0 reads no `inside` expression, so Verilator 5.054 alone is
+/// the reference.
+const STRING_SET_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string fs = \"ab\"; localparam string fe = \"\"; \
+         typedef struct { string name; int n; } fs_item_t;",
+    functions: "function automatic int fs_member(input string a, input string b); return a inside {\"ab\", b}; endfunction \
+         function automatic int fs_range(input string a); return a inside {[\"aa\":\"ac\"]}; endfunction \
+         function automatic int fs_bounds(input string a, input string low, input string high); \
+         return a inside {[low:high]}; endfunction \
+         function automatic int fs_local(); string t = \"ab\"; string u = \"\"; \
+         return (t inside {\"c\", [\"aa\":\"ab\"]}) * 10 + (u inside {[\"\":\"a\"]}); endfunction \
+         function automatic int fs_loop(); string names[3] = '{\"pear\", \"fig\", \"apple\"}; int i; int hits = 0; \
+         for (i = 0; i < 3; i++) if (names[i] inside {\"fig\", \"plum\"}) hits++; return hits; endfunction \
+         function automatic int fs_struct(input string s); fs_item_t it; it.name = s; return it.name inside {\"ab\"}; endfunction \
+         function automatic int fs_grow(input string a); string s; s = a; s = {s, \"c\"}; return s inside {\"abc\"}; endfunction \
+         function automatic int fs_number(input string a); return 8'h62 inside {a, 8'h63}; endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_SET_FUNCTIONS`].
+fn string_set_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "fs_member(fs, \"ho\")",
+        "fs_member(\"b\", \"c\")",
+        "fs_member(\"b\", \"b\")",
+        "fs_member(fe, fe)",
+        "fs_range(fs)",
+        "fs_range(\"b\")",
+        "fs_range(\"ac\")",
+        "fs_range(\"ad\")",
+        "fs_bounds(fs, \"aa\", \"ac\")",
+        "fs_bounds(fs, \"b\", \"ac\")",
+        "fs_bounds(fe, fe, \"aa\")",
+        "fs_local()",
+        "fs_loop()",
+        "fs_struct(\"ab\")",
+        "fs_struct(\"aa\")",
+        "fs_grow(fs)",
+        "fs_grow(fe)",
+        "fs_number(\"ab\")",
+        "fs_number(\"b\")",
+        "fs_number(\"c\")",
+    ])
+}
+
+#[test]
+fn inside_of_strings_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no `inside` expression",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringsetfn");
+    let cases = string_set_function_cases();
+    let source = module(&STRING_SET_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringsetfn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_SET_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of `inside` of strings in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Constant functions with a `case` whose selector is a string (IEEE
+/// 1800-2017 §12.5, §13.4, §6.16): an argument, a local, a literal, an
+/// element of an array of strings and a member of a struct; arms of string
+/// literals, of a string parameter and of an integral value; several
+/// expressions in one arm; `default`; no arm that matches; `casez` and
+/// `casex`; a loop and a nested `case`; and an integral selector beside a
+/// string arm. Icarus Verilog 13.0 aborts on an assertion where a constant
+/// function runs a `case` with a string selector, so Verilator 5.054 alone
+/// is the reference.
+const STRING_CASES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string cs = \"ab\"; localparam string ce = \"\"; \
+         typedef struct { string name; int n; } cs_item_t;",
+    functions: "function automatic int sc_arm(input string s); \
+         case (s) \"ab\": return 1; \"c\", \"d\": return 2; cs: return 3; default: return 0; endcase endfunction \
+         function automatic int sc_default(input string s); case (s) \"zz\": return 1; default: return 9; endcase endfunction \
+         function automatic int sc_fall(input string s); case (s) \"zz\": return 1; endcase return 7; endfunction \
+         function automatic int sc_local(); string t = \"c\"; case (t) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_literal(); case (\"ab\") cs: return 1; default: return 0; endcase endfunction \
+         function automatic int sc_integral(input string s); case (s) 8'h62: return 2; \"ab\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_number(input int x); case (x) cs: return 5; \"a\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_casez(input string s); casez (s) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_casex(input string s); casex (s) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_member(input string s); cs_item_t it; it.name = s; \
+         case (it.name) \"ab\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_loop(); string names[2]; int i; int n; names[0] = \"ab\"; names[1] = \"cd\"; n = 0; \
+         for (i = 0; i < 2; i++) begin case (names[i]) \"ab\": n++; \"cd\": n += 10; endcase end return n; endfunction \
+         function automatic int sc_concat(input string s); case ({s, \"c\"}) \"abc\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_nested(input string s); case (s) \"ab\": begin case (s) \"zz\": return 9; default: return 1; endcase end \
+         default: return 0; endcase endfunction \
+         function automatic int sc_empty(input string s); case (s) ce: return 1; \"\": return 2; default: return 0; endcase endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_CASES`].
+fn string_case_cases() -> Vec<Case> {
+    cases_of(&[
+        "sc_arm(\"ab\")",
+        "sc_arm(\"c\")",
+        "sc_arm(\"d\")",
+        "sc_arm(cs)",
+        "sc_arm(\"x\")",
+        "sc_default(\"zz\")",
+        "sc_default(\"q\")",
+        "sc_fall(\"zz\")",
+        "sc_fall(\"q\")",
+        "sc_local()",
+        "sc_literal()",
+        "sc_integral(\"b\")",
+        "sc_integral(\"ab\")",
+        "sc_integral(\"x\")",
+        "sc_number(97)",
+        "sc_number(16'h6162)",
+        "sc_number(24'h006162)",
+        "sc_number(5)",
+        "sc_casez(\"ab\")",
+        "sc_casez(\"c\")",
+        "sc_casez(\"x\")",
+        "sc_casex(\"ab\")",
+        "sc_casex(\"c\")",
+        "sc_casex(\"x\")",
+        "sc_member(\"ab\")",
+        "sc_member(\"aa\")",
+        "sc_loop()",
+        "sc_concat(\"ab\")",
+        "sc_concat(\"x\")",
+        "sc_nested(\"ab\")",
+        "sc_nested(\"zz\")",
+        "sc_empty(\"\")",
+        "sc_empty(\"a\")",
+    ])
+}
+
+#[test]
+fn cases_of_strings_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 aborts where a constant function runs a `case` with a string selector",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringcases");
+    let cases = string_case_cases();
+    let source = module(&STRING_CASES, &cases);
+    let output = run_verilator(&dir, "stringcases", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_CASES, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of a `case` of strings in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// `case ... inside` in a constant function (IEEE 1800-2017 §12.5.2):
+/// integral values of one and of several widths beside an `int` selector, a
+/// negative value, a value computed from a parameter, a string selector
+/// beside string literals and a string parameter, `default`, and no arm
+/// that matches. Verilator 5.054 reads no range of an arm where a constant
+/// is needed, and reads no arm with a `?` as matching there; Icarus
+/// Verilog 13.0 does not parse `case ... inside`. Verilator 5.054 alone is
+/// the reference, and the ranges and the wildcards are checked against the
+/// standard in `tests/typing_sv.rs`.
+const INSIDE_CASES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\"; localparam int nb = 2;",
+    functions: "function automatic int ic_values(input int x); \
+         case (x) inside 1, 2: return 1; nb + 1: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_signed(input int x); case (x) inside -1: return 1; 0: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_narrow(input int x); case (x) inside 8'h7f: return 1; 16'h0100: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_wide(input logic [15:0] x); case (x) inside 16'h00ff: return 1; 8'hfe: return 2; default: return 0; endcase endfunction \
+         function automatic int ic_string(input string s); case (s) inside \"ab\": return 1; \"c\", \"d\": return 2; ns: return 3; default: return 0; endcase endfunction \
+         function automatic int ic_fall(input int x); case (x) inside 7: return 1; endcase return 4; endfunction",
+};
+
+/// The calls of the constant functions of [`INSIDE_CASES`].
+fn inside_case_cases() -> Vec<Case> {
+    cases_of(&[
+        "ic_values(0)",
+        "ic_values(1)",
+        "ic_values(2)",
+        "ic_values(3)",
+        "ic_values(5)",
+        "ic_signed(-1)",
+        "ic_signed(0)",
+        "ic_signed(1)",
+        "ic_narrow(127)",
+        "ic_narrow(256)",
+        "ic_narrow(1)",
+        "ic_wide(16'h00ff)",
+        "ic_wide(16'h00fe)",
+        "ic_wide(16'hfffe)",
+        "ic_wide(1)",
+        "ic_string(\"ab\")",
+        "ic_string(\"c\")",
+        "ic_string(\"d\")",
+        "ic_string(\"x\")",
+        "ic_fall(7)",
+        "ic_fall(1)",
+    ])
+}
+
+#[test]
+fn cases_inside_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not parse `case ... inside`",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "insidecases");
+    let cases = inside_case_cases();
+    let source = module(&INSIDE_CASES, &cases);
+    let output = run_verilator(&dir, "insidecases", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &INSIDE_CASES, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of a `case ... inside` in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
         mismatches.len()
     );
 }

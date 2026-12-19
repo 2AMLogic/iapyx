@@ -27,6 +27,24 @@ pub(super) struct ActiveBody {
 }
 
 impl ActiveBody {
+    pub(super) fn generate_activity(&self, kind: ScopeKind, source: TextRange) -> Option<bool> {
+        if self.blocks.contains_key(&(kind, source)) {
+            Some(true)
+        } else if self
+            .incomplete_generates
+            .iter()
+            .any(|range| range.start <= source.start && source.end <= range.end)
+        {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    pub(super) fn child_at(&self, source: TextRange) -> Option<&Self> {
+        self.children.get(&source)
+    }
+
     fn collect(&mut self, plan: &plan::Plan, parent: plan::ScopeId) {
         self.incomplete_generates
             .extend(&plan.scopes[parent].incomplete_generates);
@@ -213,6 +231,17 @@ impl Builder {
             .iter()
             .copied()
             .find(|&id| self.elements[id].name == name)
+    }
+
+    /// Plan roots named by a configuration with their own default parameters
+    /// when the static tree has those definitions only below other instances.
+    pub(super) fn default_bodies(
+        &self,
+        roots: &BTreeSet<ElementId>,
+    ) -> BTreeMap<ElementId, ActiveBody> {
+        self.elaborated(roots)
+            .map(|plan| self.generated_bodies(&plan, roots))
+            .unwrap_or_default()
     }
 
     /// The active generate scopes of each top-level element's instance, and

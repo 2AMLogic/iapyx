@@ -100,6 +100,15 @@ PATH="$PWD/tools/oracle:$PATH" cargo test -p result-compare --test oracle -- --n
 
 The other test files need no simulator.
 
+Each directory of fixtures a test writes is `result-compare-<tag>-<pid>`
+under the system temporary directory, owned for the length of the test by
+the `Scratch` of [`tools/oracle/scratch.rs`](../oracle/scratch.rs), which
+[`tests/common/mod.rs`](tests/common/mod.rs) includes: a directory an
+earlier run left there is removed first, and the directory is removed when
+the test ends, unless `IAPYX_DIFF_KEEP` is set to any value, which keeps it
+for inspection and prints `keeping <path>`. The directory the two
+references are built in is made once per test process and is not removed.
+
 ## Licence boundary
 
 The reader is written from the standard's format description and from

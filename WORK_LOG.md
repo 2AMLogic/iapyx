@@ -10,7 +10,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #454**: fix(typing): read an index of a string as the byte getc returns
+- **Issue #446** (closed): typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16)
+
 ### 2026-12-18
+
+- **PR #467**: test: move preprocessor differential tests onto the Scratch helper
+- **Issue #465** (closed): Use the shared Scratch lifecycle in the preprocessor differential tests
+- **PR #460**: fix: share simulator timeout cleanup and end the child processes
+- **Issue #459** (closed): Share simulator subprocess timeout cleanup between conformance and corpus
 
 - **Issue #277** (closed): Interface connections are not distributed over an array of module instances (§25.3)
 - **PR #287**: fix(names): distribute interface arrays over arrays of instances

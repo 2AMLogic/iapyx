@@ -11714,6 +11714,243 @@ fn a_void_cast_has_the_type_and_no_value() {
     }
 }
 
+/// An index of a named string reads a byte, the ASCII code at the index, as
+/// `getc` gives it (IEEE 1800-2017 §6.16, Table 6-9): the type is `byte`,
+/// signed (§6.11.1); the value is read of a constant, and the type alone of
+/// a variable; and an index outside the string reads 0. A range or a part
+/// select of a string names no bit. A write through an index of a string,
+/// which §6.16.11 makes the equivalent of `putc`, is not read in a constant
+/// function. Icarus Verilog 13.0 reads the index in a parameter initializer
+/// as a bit of the vector of the characters, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+#[test]
+fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; localparam string H = 24'h6162ff; \
+         localparam string A[2] = '{\"ab\", \"cd\"}; typedef struct { string s; int n; } st_t; \
+         string v; string names[2]; st_t st; int n; byte b; \
+         function automatic int si_local(); string s = \"hello\"; return s[1]; endfunction \
+         function automatic int si_argument(input string s, input int i); return s[i]; endfunction \
+         function automatic int si_wide(input string s, input int i); int c; c = s[i]; return c; endfunction \
+         function automatic byte si_byte(input string s, input int i); byte c; c = s[i]; return c; endfunction \
+         function automatic int si_loop(); string s = \"abcd\"; int i; int t = 0; \
+         for (i = 0; i < 4; i++) t = t * 10 + (s[i] - 96); return t; endfunction",
+    );
+    let byte = typed_sv(&scope, "b");
+    assert_eq!(typed_sv(&scope, "S.getc(1)"), byte);
+    // The type alone is read of a variable, of an element and of a member.
+    for text in ["v[n]", "v[1]", "names[1][n]", "st.s[n]"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            byte,
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    assert_eq!(typed_sv(&scope, "$bits(v[n])"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(v[n])").to_i128(), Some(8));
+    for (text, expected) in [
+        ("S[0]", 97),
+        ("S[1]", 98),
+        ("S[2]", 0),
+        ("S[-1]", 0),
+        ("E[0]", 0),
+        ("H[2]", -1),
+        ("H[1]", 98),
+        ("S[1'bx]", 0),
+        // An index wider than an `int` is converted to one, as the argument
+        // of `getc` is: bit 32 does not count, and bit 31 is a sign.
+        ("S[64'h1_0000_0001]", 98),
+        ("S[64'h1_0000_0000]", 97),
+        ("S[64'hffff_ffff]", 0),
+        ("S[64'h1_ffff_ffff]", 0),
+        ("S[(129'h1 << 128) | 129'h1]", 98),
+        // Unknown bits above the 32nd are dropped with the rest; an unbased
+        // literal is as wide as that `int`, so `'1` is -1.
+        ("S[64'hxxxx_xxxx_0000_0001]", 98),
+        ("S[64'h0000_0001_xxxx_xxxx]", 0),
+        ("S['1]", 0),
+        ("S['0]", 97),
+        // Grouping and the context-determined unary operators pass the
+        // `int` width to the unbased literal, so `('1)` is as wide as `'1`.
+        ("S[('1)]", 0),
+        ("S[+'1]", 0),
+        ("S[+(+'1)]", 0),
+        ("S[-'1]", 98),
+        ("S[-('1)]", 98),
+        ("S[~'1]", 97),
+        // Recorded against Verilator 5.054, which prints 98 here: `~` passes
+        // the 32-bit context to its operand (Table 5-22), so this is -1.
+        ("S[~('0)]", 0),
+        ("{S, \"Q\"}[('1)]", 0),
+        ("{S, \"Q\"}[+'1]", 0),
+        ("S[1 ? '1 : '1]", 98),
+        ("S[8'hff + 8'd2]", 98),
+        ("S[8'd128 << 1]", 97),
+        ("A[1][0]", 99),
+        ("A[0][1]", 98),
+        ("S[S[1] - 97]", 98),
+        ("si_byte(H, 2)", -1),
+        ("si_byte(S, 1)", 98),
+        // The select after a concatenation or a replication of strings is
+        // read by the same path.
+        ("{S, \"Q\"}[1]", 98),
+        ("{2{S}}[2]", 97),
+        ("{S, 8'hff}[2]", -1),
+        ("{S, \"Q\"}[3]", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, text), byte, "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The index and `getc` give one type and one value.
+    for (index, getc) in [
+        ("S[0]", "S.getc(0)"),
+        ("S[1]", "S.getc(1)"),
+        ("S[2]", "S.getc(2)"),
+        ("S[-1]", "S.getc(-1)"),
+        ("S[64'h1_0000_0001]", "S.getc(64'h1_0000_0001)"),
+        ("S[64'h1_ffff_ffff]", "S.getc(64'h1_ffff_ffff)"),
+        (
+            "S[64'hxxxx_xxxx_0000_0001]",
+            "S.getc(64'hxxxx_xxxx_0000_0001)",
+        ),
+        ("S['1]", "S.getc('1)"),
+        ("S[('1)]", "S.getc(('1))"),
+        ("S[+'1]", "S.getc(+'1)"),
+        ("S[-'1]", "S.getc(-'1)"),
+        ("S[~'1]", "S.getc(~'1)"),
+        ("H[2]", "H.getc(2)"),
+    ] {
+        assert_eq!(typed_sv(&scope, index), typed_sv(&scope, getc), "{index}");
+        assert_eq!(eval_sv(&scope, index), eval_sv(&scope, getc), "{index}");
+    }
+    // A constant function reads the index of a local, of an argument, of a
+    // local that a loop indexes, and keeps the byte's sign in an `int`.
+    for (text, expected) in [
+        ("si_local()", 101),
+        ("si_argument(S, 1)", 98),
+        ("si_argument(S, 5)", 0),
+        ("si_argument(E, 0)", 0),
+        ("si_wide(H, 2)", -1),
+        ("si_wide(S, 1)", 98),
+        ("si_loop()", 1234),
+    ] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // A wider type takes the byte extended with its sign bit (§6.11.2).
+    for text in ["H[2]", "H.getc(2)"] {
+        assert_eq!(eval_sv(&scope, &format!("{text} < 0")), bit_value(true));
+        assert_eq!(
+            hex(&eval_in_sv(&scope, text, "logic [11:0] w")),
+            "12'hfff",
+            "{text}"
+        );
+        assert_eq!(
+            eval_in_sv(&scope, text, "int unsigned u").to_u128(),
+            Some(0xffff_ffff),
+            "{text}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "int'(S[1])").to_i128(), Some(98));
+    assert_eq!(
+        typed_sv(&scope, "S[1] + S[0]"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(7, 0)])
+    );
+    assert_eq!(hex(&eval_sv(&scope, "S[1] + S[0]")), "8'hc3");
+    // A select of the byte reads its bits, as of any integral value.
+    assert_eq!(typed_sv(&scope, "S[1][6]"), DataType::bit());
+    assert_eq!(eval_sv(&scope, "S[1][6]").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "S[1][0]").to_i128(), Some(0));
+    // A type reference reads the type alone.
+    let references = scope_of_sv("string v; int n; var type(v[n]) t;");
+    assert_eq!(*references.get("t").unwrap().ty().unwrap(), byte);
+
+    // A range or a part select names no bit of a string, and an index shall
+    // be an integer.
+    for select in ["[1:0]", "[0+:1]", "[1-:1]"] {
+        one_error_at(
+            &format!("localparam string S = \"ab\"; localparam V = S{select};"),
+            select,
+            "`string` has no bits to select",
+        );
+    }
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = S[1.5];",
+        "1.5",
+        "not an integer",
+    );
+    // A type name is not a value: it is diagnosed at the index, as
+    // `S.getc(Idx)` is, in a declaration and in the typing API alike.
+    for text in ["S[Idx]", "S.getc(Idx)"] {
+        one_error_at(
+            &format!(
+                "localparam string S = \"ab\"; typedef int Idx; localparam byte Result = {text};"
+            ),
+            "Idx",
+            "is a type, not a value",
+        );
+    }
+    {
+        let types = scope_of_sv("localparam string S = \"ab\"; typedef int Idx;");
+        let mut diagnostics = Diagnostics::new();
+        typed_sv_diags(&types, "S[Idx]", &mut diagnostics);
+        assert!(!diagnostics.errors().is_empty(), "S[Idx] has no diagnostic");
+    }
+    // Redundant parentheses keep the width of an unbased index at any depth
+    // the evaluator reads: `'1` is -1 as an `int`, so every spelling reads 0.
+    for pairs in [1usize, 63, 64, 65, 80] {
+        let index = format!("{}'1{}", "(".repeat(pairs), ")".repeat(pairs));
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")).to_i128(),
+            Some(0),
+            "{pairs} pairs"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")),
+            eval_sv(&scope, &format!("S.getc({index})")),
+            "{pairs} pairs"
+        );
+    }
+
+    // A write through an index of a string is reported as unsupported at the
+    // select, and as no error of the design.
+    for statement in ["s[0] = \"x\";", "s[0]++;", "s[0] += 1;"] {
+        let source = format!(
+            "module m; function automatic int f(); string s = \"ab\"; {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message,
+            "a write through an index of a string in a constant function is not supported yet",
+            "{source}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        let (start, end) = unsupported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], "[0]", "{source}");
+    }
+}
+
 /// A concatenation with an operand of the string type is a string (IEEE
 /// 1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
 /// assignment converts it, a string as it stands and an integral value as
@@ -12601,6 +12838,323 @@ fn inside_compares_the_full_width_and_signedness() {
     }
 }
 
+/// `inside` compares its operand with each member of its list by `==`
+/// and with each range by its two bounds (IEEE 1800-2017 §11.4.13). Where
+/// the operand or a member is of the string type, that comparison is the
+/// one the operators make of those two operands: two strings, or a string
+/// and an integral value, compare by their characters after the conversion
+/// an assignment to a string makes, and the bounds of a range order them
+/// as Table 6-9 does (§6.16). Two integral operands compare as they
+/// always did. A string literal is read where it stands, as the operand
+/// and as a member.
+#[test]
+fn inside_compares_strings_by_their_characters() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; localparam string B = \"b\"; \
+         localparam string A = \"aa\"; localparam string C = \"ac\"; string v; \
+         typedef struct { string name; int n; } si_item_t; \
+         function automatic int si_member(input string a, input string b); return a inside {\"ab\", b}; endfunction \
+         function automatic int si_range(input string a); return a inside {[\"aa\":\"ac\"]}; endfunction \
+         function automatic int si_bounds(input string a, input string low, input string high); \
+         return a inside {[low:high]}; endfunction \
+         function automatic int si_local(); string t = \"ab\"; string u = \"\"; \
+         return (t inside {\"c\", [\"aa\":\"ab\"]}) * 10 + (u inside {[\"\":\"a\"]}); endfunction \
+         function automatic int si_loop(); string names[3] = '{\"pear\", \"fig\", \"apple\"}; int i; int hits; hits = 0; \
+         for (i = 0; i < 3; i++) if (names[i] inside {\"fig\", \"plum\"}) hits++; return hits; endfunction \
+         function automatic int si_struct(input string s); si_item_t it; it.name = s; return it.name inside {\"ab\"}; endfunction \
+         function automatic int si_grow(input string a); string s; s = a; s = {s, \"c\"}; return s inside {\"abc\"}; endfunction \
+         function automatic int si_number(input string a); return 8'h62 inside {a, 8'h63}; endfunction",
+    );
+    let one_bit = DataType::vector(1, Sign::Unsigned);
+    for (text, expected) in [
+        ("S inside {\"ab\", \"c\"}", true),
+        ("S inside {\"c\"}", false),
+        ("S inside {\"c\", \"ab\"}", true),
+        ("S inside {S, \"c\"}", true),
+        ("E inside {\"\"}", true),
+        ("E inside {E}", true),
+        ("E inside {\"c\"}", false),
+        ("E inside {\"c\", \"\"}", true),
+        ("B inside {\"ab\", \"c\"}", false),
+        ("S inside {\"aa\", \"ac\"}", false),
+        // An integral value takes the conversion an assignment to a string makes.
+        ("S inside {8'h63}", false),
+        ("S inside {16'h6162}", true),
+        ("S inside {24'h610062}", true),
+        ("B inside {8'h62}", true),
+        ("B inside {32'h00000062}", true),
+        ("A inside {8'h61}", false),
+        ("8'h61 inside {A}", false),
+        ("8'h62 inside {S, B}", true),
+        ("8'h63 inside {S, B}", false),
+        ("\"ab\" inside {S}", true),
+        ("\"b\" inside {S, B}", true),
+        // A range in the order of two strings.
+        ("S inside {[\"aa\":\"ac\"]}", true),
+        ("S inside {[\"ab\":\"ab\"]}", true),
+        ("S inside {[\"ac\":\"ae\"]}", false),
+        ("S inside {\"zz\", [\"aa\":\"ab\"]}", true),
+        ("E inside {[\"\":\"a\"]}", true),
+        ("E inside {[\"a\":\"c\"]}", false),
+        ("S inside {[A:C]}", true),
+        ("S inside {[\"aa\":C]}", true),
+        ("{S, \"c\"} inside {\"abc\"}", true),
+        // String literals beside integral operands are the constants they
+        // stand for.
+        ("8'h61 inside {\"a\", 8'h62}", true),
+        ("8'h63 inside {\"a\", 8'h62}", false),
+        ("97 inside {\"a\"}", true),
+        ("\"a\" inside {\"a\"}", true),
+        ("16'h6162 inside {\"ab\"}", true),
+        ("\"ab\" inside {\"aa\", \"ab\"}", true),
+        ("\"a\" inside {[\"a\":\"b\"]}", true),
+        ("8'h61 inside {1, \"a\", [97:98]}", true),
+    ] {
+        assert_eq!(typed_sv(&scope, text), one_bit, "{text}");
+        assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
+    }
+    for (call, expected) in [
+        ("si_member(S, \"ho\")", 1),
+        ("si_member(B, \"c\")", 0),
+        ("si_member(B, \"b\")", 1),
+        ("si_member(E, E)", 1),
+        ("si_range(S)", 1),
+        ("si_range(B)", 0),
+        ("si_range(\"ac\")", 1),
+        ("si_range(\"ad\")", 0),
+        ("si_bounds(S, A, C)", 1),
+        ("si_bounds(S, B, C)", 0),
+        ("si_bounds(E, E, A)", 1),
+        ("si_local()", 11),
+        ("si_loop()", 1),
+        ("si_struct(\"ab\")", 1),
+        ("si_struct(\"aa\")", 0),
+        ("si_grow(S)", 1),
+        ("si_grow(E)", 0),
+        ("si_number(\"ab\")", 0),
+        ("si_number(\"b\")", 1),
+        ("si_number(\"c\")", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // A string of no value has a type, and the result is one bit of a
+    // four-state type.
+    for text in [
+        "v inside {\"ab\", [\"a\":\"c\"]}",
+        "S inside {v}",
+        "\"ab\" inside {v, \"c\"}",
+        "S inside {v, 8'h63}",
+    ] {
+        assert_eq!(typed_sv(&scope, text), one_bit, "{text}");
+        assert_eq!(
+            eval_sv(&scope, &format!("type({text}) == type(logic)")),
+            bit_value(true),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn inside_keeps_wildcards_on_the_set_member_beside_a_string() {
+    use iapyx_value::Bit;
+
+    let scope = scope_of_sv(r#"localparam string S = "z";"#);
+    for (operand, member, expected) in [
+        ("4'b1010", "4'b1?1?", Bit::One),
+        ("4'b1x10", "4'b1010", Bit::X),
+    ] {
+        for set in [member.to_owned(), format!("{member}, S")] {
+            let expr = format!("{operand} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::from_bit(expected), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn inside_sizes_integral_members_together_beside_a_string() {
+    let scope = scope_of_sv(r#"localparam string S = "z";"#);
+    for (operand, members, expected) in [
+        ("(4'hf + 4'h1)", "4'h0, 8'h80", false),
+        ("4'h0", "(4'hf + 4'h1), 8'h80", false),
+        ("(4'hf + 4'h1)", "[4'h0:4'h1], 8'h80", false),
+        ("(4'hf + 4'h1)", "[4'h1:(4'hf + 4'h1)], 8'h80", true),
+        ("8'shff", "4'shf, 8'h80", false),
+    ] {
+        for set in [members.to_owned(), format!("{members}, S")] {
+            let expr = format!("{operand} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::bit(expected), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn inside_reads_the_selector_as_a_string_at_its_own_width() {
+    let scope = scope_of_sv(
+        r#"localparam string S = 16'hffff, mark = "!", empty = "", ff = 8'hff, half = 8'h7f;"#,
+    );
+    for (expr, expected) in [
+        ("8'shff == S", false),
+        ("8'shff inside {S}", false),
+        ("8'shff inside {16'sh7fff}", false),
+        ("8'shff inside {S, 16'sh7fff}", false),
+        ("8'shff inside {16'sh7fff, S}", false),
+        ("((8'h61 << 10) >> 10) == mark", false),
+        ("((8'h61 << 10) >> 10) inside {mark}", false),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff}", false),
+        ("((8'h61 << 10) >> 10) inside {mark, 16'h7fff}", false),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff, mark}", false),
+        ("((8'h61 << 10) >> 10) inside {empty, 16'h7fff}", true),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff, empty}", true),
+        ("((8'h61 << 10) >> 10) inside {mark, 16'h21}", true),
+        ("(8'shff >>> 1) inside {ff, 8'h80}", true),
+        ("(8'shff >>> 1) inside {half, 8'h80}", false),
+        ("(8'shff >>> 1) inside {ff, 8'h7f}", true),
+    ] {
+        assert_eq!(eval_sv(&scope, expr), Value::bit(expected), "{expr}");
+    }
+}
+
+#[test]
+fn inside_compares_computed_selectors_with_strings_at_their_own_width() {
+    let scope = scope_of_sv(r#"localparam string A = "a", E = "";"#);
+    for (selector, string, integral, expected) in [
+        ("((8'h61 << 4) >> 4)", "A", "64'h0", false),
+        ("(8'hff + 8'h01)", "E", "8'h55", true),
+    ] {
+        let equality = format!("{selector} == {string}");
+        assert_eq!(
+            eval_sv(&scope, &equality),
+            Value::bit(expected),
+            "{equality}"
+        );
+        for set in [
+            string.to_owned(),
+            format!("{string}, {integral}"),
+            format!("{integral}, {string}"),
+        ] {
+            let expr = format!("{selector} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::bit(expected), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn inside_evaluates_its_selector_once_beside_a_string() {
+    let scope = scope_of_sv(
+        r#"localparam string S = "z", mark = "!";
+           function automatic int f(); return 0; endfunction
+           function automatic logic [7:0] g(); return 8'h61; endfunction"#,
+    );
+    for (expr, expected) in [
+        ("f() inside {S, S, S}", false),
+        ("f() inside {S, [0:1], S}", true),
+        ("((g() << 10) >> 10) inside {mark, 16'h7fff}", false),
+        ("((g() << 10) >> 10) inside {16'h21, mark}", true),
+        (r#"string'(f() + 8'h62) inside {S, ["a":"c"], S}"#, true),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 1,
+            ..Options::default()
+        };
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        assert_eq!(
+            evaluator.evaluate(&expr_sv(expr), None),
+            Some(Value::bit(expected)),
+            "{expr}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.messages().is_empty(), "{expr}");
+    }
+}
+
+/// Beside a string, `inside` takes a string or an integral value as its
+/// operand and as each member: a real or an aggregate after a string of
+/// the string type is an error at it. A range orders its bounds with the
+/// operand (§11.4.13), which Table 6-9 lets a string do with a string or a
+/// string literal alone, so a bare integral bound is an error at the
+/// bound. An operand that is not integral is an error at the operand
+/// before any string is read.
+#[test]
+fn inside_beside_a_string_reports_what_cannot_compare() {
+    let beside = "shall be a string or an integral value";
+    for (source, operand) in [
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {\"c\", 1.5};",
+            "1.5",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {1.5};",
+            "1.5",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {1.5, \"c\"};",
+            "1.5",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam R = \"ab\" inside {S, 1.5};",
+            "1.5",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {[\"aa\":1.5]};",
+            "1.5",
+        ),
+    ] {
+        one_error_at(source, operand, beside);
+    }
+    one_error_at(
+        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = S inside {\"c\", A};",
+        "A",
+        beside,
+    );
+    // A bound that orders a string shall be a string or a string literal.
+    let order = "needs integral or real operands";
+    for (source, operand) in [
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {[\"aa\":\"ac\"], [1:2]};",
+            "1",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam R = S inside {[1:\"ac\"]};",
+            "1",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam lo = 1; localparam R = S inside {[lo:3]};",
+            "lo",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam hi = 3; localparam R = S inside {[\"aa\":hi]};",
+            "hi",
+        ),
+    ] {
+        one_error_at(source, operand, order);
+    }
+    // Before a string of the string type is read, the operand is held to
+    // the integral rule.
+    let integral = "an operand of `inside` shall be integral";
+    one_error_at(
+        "localparam string S = \"ab\"; localparam R = 1.5 inside {S};",
+        "1.5",
+        integral,
+    );
+    one_error_at(
+        "localparam string L = \"aa\"; localparam R = 1.5 inside {[L:\"ac\"]};",
+        "1.5",
+        integral,
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = A inside {S};",
+        "A",
+        integral,
+    );
+    one_error_at(
+        "localparam real R0 = 1.5; localparam R = R0 inside {[\"aa\":\"ac\"]};",
+        "R0",
+        integral,
+    );
+}
+
 #[test]
 fn nested_packed_assignments_update_only_the_selected_bits() {
     let scope = scope_of_sv(
@@ -12938,6 +13492,88 @@ fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
     let mut diagnostics = Diagnostics::new();
     assert!(eval_sv_diags(&scope, "v", &mut diagnostics).is_none());
     assert!(!diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// `$bits` of a value of the string type gives 8 for each of its
+/// characters (IEEE 1800-2017 §20.6, §6.16): the type `string` has no size
+/// of its own, so the value is read, of a parameter, of a concatenation,
+/// of the result of a method, and of an argument or a local of a constant
+/// function. A string literal is the integral constant it stands for. A
+/// string of no value gives the type `int` alone, and the type `string`
+/// is still refused.
+#[test]
+fn bits_of_a_string_value_count_its_characters() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; localparam string Long = \"The quick brown fox\"; \
+         string v; \
+         function automatic int bf_argument(input string s); return $bits(s); endfunction \
+         function automatic int bf_local(); string t = \"abcd\"; return $bits(t); endfunction \
+         function automatic int bf_grow(input string s); string t; t = s; t = {t, \"c\"}; return $bits(t); endfunction",
+    );
+    for (text, bits) in [
+        ("$bits(S)", 16),
+        ("$bits(E)", 0),
+        ("$bits(Long)", 152),
+        ("$bits({S, \"c\"})", 24),
+        ("$bits(S.toupper())", 16),
+        ("$bits(S.substr(1, 1))", 8),
+        ("$bits(\"ab\")", 16),
+        ("bf_argument(S)", 16),
+        ("bf_argument(E)", 0),
+        ("bf_local()", 32),
+        ("bf_grow(E)", 8),
+        ("bf_grow(Long)", 160),
+    ] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(bits), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "$bits(S) + $bits(E)").to_i128(), Some(16));
+    assert_eq!(
+        eval_sv(&scope, "$bits(S) == 8 * S.len()").to_i128(),
+        Some(1)
+    );
+    // A string of no value has no size: the call is of type `int` with no
+    // value, a variable's initializer type-checks, and a constant
+    // expression may not read the variable.
+    assert_eq!(typed_sv(&scope, "$bits(v)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$bits(v)", &mut diagnostics).is_none());
+    assert!(diagnostics.unsupported_constructs().is_empty());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`v` is a variable")),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let scope = scope_of_sv("string v; int n = $bits(v); wire [7:0] w = $bits(v);");
+    // The type `string` has no size of its own, by its keyword, through a
+    // typedef or written as a type reference.
+    for call in ["$bits(string)", "$bits(type(v))"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, call, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("bit-stream") && message.contains("string")),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let scope = scope_of_sv("typedef string s_t; localparam s_t T = \"abcd\";");
+    assert_eq!(eval_sv(&scope, "$bits(T)").to_i128(), Some(32));
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$bits(s_t)", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("bit-stream")),
+        "{:?}",
+        diagnostics.messages()
+    );
 }
 
 /// A system function that is not a constant one still has a type, so a
@@ -13492,6 +14128,332 @@ fn strings_compare_in_a_constant_function() {
     }
 }
 
+/// A `case` of a constant function whose selector, or one of the
+/// expressions of its arms, is of the string type compares the selector
+/// with them in order and runs the first arm that matches (IEEE 1800-2017
+/// §12.5, §13.4): by their characters as `==` compares them (§6.16), an
+/// integral expression taking the conversion an assignment to a string
+/// makes. With no arm that matches and no `default`, the statement after
+/// the `case` runs. A string has no bit to treat as a don't-care, so
+/// `casez` and `casex` read as `case`.
+#[test]
+fn a_case_selects_by_a_string_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         typedef struct { string name; int n; } sc_item_t; \
+         function automatic int sc_arm(input string s); \
+         case (s) \"ab\": return 1; \"c\", \"d\": return 2; S: return 3; default: return 0; endcase endfunction \
+         function automatic int sc_default(input string s); case (s) \"zz\": return 1; default: return 9; endcase endfunction \
+         function automatic int sc_fall(input string s); case (s) \"zz\": return 1; endcase return 7; endfunction \
+         function automatic int sc_local(); string t = \"c\"; case (t) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_literal(); case (\"ab\") S: return 1; default: return 0; endcase endfunction \
+         function automatic int sc_integral(input string s); case (s) 8'h62: return 2; \"ab\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_number(input int x); case (x) S: return 5; \"a\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_casez(input string s); casez (s) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_casex(input string s); casex (s) \"ab\": return 1; \"c\": return 2; default: return 0; endcase endfunction \
+         function automatic int sc_member(input string s); sc_item_t it; it.name = s; case (it.name) \"ab\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_loop(); string names[2]; int i; int n; names[0] = \"ab\"; names[1] = \"cd\"; n = 0; \
+         for (i = 0; i < 2; i++) begin case (names[i]) \"ab\": n++; \"cd\": n += 10; endcase end return n; endfunction \
+         function automatic int sc_concat(input string s); case ({s, \"c\"}) \"abc\": return 1; default: return 0; endcase endfunction \
+         function automatic int sc_nested(input string s); case (s) \"ab\": begin case (s) \"zz\": return 9; default: return 1; endcase end \
+         default: return 0; endcase endfunction \
+         function automatic int sc_empty(input string s); case (s) E: return 1; \"\": return 2; default: return 0; endcase endfunction",
+    );
+    for (call, expected) in [
+        ("sc_arm(\"ab\")", 1),
+        ("sc_arm(\"c\")", 2),
+        ("sc_arm(\"d\")", 2),
+        ("sc_arm(S)", 1),
+        ("sc_arm(\"x\")", 0),
+        ("sc_default(\"zz\")", 1),
+        ("sc_default(\"q\")", 9),
+        ("sc_fall(\"zz\")", 1),
+        ("sc_fall(\"q\")", 7),
+        ("sc_local()", 2),
+        ("sc_literal()", 1),
+        ("sc_integral(\"b\")", 2),
+        ("sc_integral(\"ab\")", 1),
+        ("sc_integral(\"x\")", 0),
+        ("sc_number(97)", 1),
+        ("sc_number(16'h6162)", 5),
+        ("sc_number(24'h006162)", 5),
+        ("sc_number(5)", 0),
+        ("sc_casez(\"ab\")", 1),
+        ("sc_casez(\"c\")", 2),
+        ("sc_casez(\"x\")", 0),
+        ("sc_casex(\"ab\")", 1),
+        ("sc_casex(\"c\")", 2),
+        ("sc_casex(\"x\")", 0),
+        ("sc_member(\"ab\")", 1),
+        ("sc_member(\"aa\")", 0),
+        ("sc_loop()", 11),
+        ("sc_concat(\"ab\")", 1),
+        ("sc_concat(\"x\")", 0),
+        ("sc_nested(\"ab\")", 1),
+        ("sc_nested(\"zz\")", 0),
+        ("sc_empty(\"\")", 1),
+        ("sc_empty(\"a\")", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+/// Every expression of the arms of a `case` is typed before the selector
+/// is read, so an arm the selector does not reach is an error too. Beside
+/// a string, the comparison is the `==` of two strings or of a string and
+/// an integral value, so an arm or a selector of another type is an error
+/// at it (IEEE 1800-2017 §12.5, §6.16).
+#[test]
+fn a_string_case_reports_the_arm_that_cannot_compare() {
+    let arm = "an arm of a `case` beside a string shall be a string or an integral value";
+    for (body, operand) in [
+        (
+            "case (s) \"ab\": return 1; 1.5: return 2; default: return 0; endcase",
+            "1.5",
+        ),
+        ("case (s) 1.5: return 1; default: return 0; endcase", "1.5"),
+        ("case (s) A: return 1; default: return 0; endcase", "A"),
+        (
+            "case (\"ab\") S: return 1; 1.5: return 2; default: return 0; endcase",
+            "1.5",
+        ),
+    ] {
+        one_error_at(
+            &format!(
+                "localparam string S = \"ab\"; localparam int A[2] = '{{1, 2}}; \
+                 function automatic int f(input string s); {body} endfunction localparam P = f(\"ab\");"
+            ),
+            operand,
+            arm,
+        );
+    }
+    // A selector of another type is reported before any arm is read.
+    let selector = "the selector of a `case` shall be integral";
+    one_error_at(
+        "localparam string S = \"ab\"; function automatic int f(input real x); case (x) S: return 1; default: return 0; endcase endfunction \
+         localparam P = f(1.5);",
+        "x",
+        selector,
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; \
+         function automatic int f(); case (A) \"ab\": return 1; S: return 2; default: return 0; endcase endfunction localparam P = f();",
+        "A",
+        selector,
+    );
+}
+
+#[test]
+fn case_rejects_a_type_name_before_selecting_an_arm() {
+    for argument in [r#""ok""#, r#""other""#] {
+        one_error_at(
+            &format!(
+                r#"typedef string text_t;
+                   function automatic int f(input string s);
+                     case (s) "ok": return 7; text_t: return 1; default: return 0; endcase
+                   endfunction localparam P = f({argument});"#
+            ),
+            "text_t",
+            "is a type, not a value",
+        );
+    }
+    for (selector, arms, name) in [
+        ("text_t", r#""ok": return 7;"#, "text_t"),
+        ("0", "0: return 7; word_t: return 1;", "word_t"),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef string text_t; typedef int word_t;
+                 function automatic int f();
+                   case ({selector}) {arms} default: return 0; endcase
+                 endfunction localparam P = f();"
+            ),
+            name,
+            "is a type, not a value",
+        );
+    }
+}
+
+/// A range in an arm of `case ... inside` (IEEE 1800-2017 §12.5.2) is not
+/// read in a constant function yet. It is reported as unsupported at the
+/// range, where it was passed over in silence and the arm it belongs to
+/// never matched, with an integral selector and with a string one.
+/// A `case ... inside` of a constant function compares the selector with
+/// each arm as the `inside` operator compares a member of its list (IEEE
+/// 1800-2017 §12.5.2, §11.4.13): a value by the wildcard equality, a range
+/// `[low:high]` by its two bounds, and the first arm the selector is inside
+/// runs. The bounds are constant expressions, a signed selector compares
+/// signed, a reversed range is empty, and an arm whose comparison is
+/// unknown is not one the selector is inside. With no arm that matches, the
+/// `default` runs, else the statement after the `case`.
+#[test]
+fn a_case_inside_compares_each_arm_as_inside_does() {
+    let scope = scope_of_sv(
+        "localparam int L = 2, H = 4; \
+         function automatic int ci_range(input int x); case (x) inside [1:3], 5: return 1; [6:9]: return 2; default: return 0; endcase endfunction \
+         function automatic int ci_bounds(input int x); case (x) inside [L:H]: return 1; [H+1:L+6]: return 2; default: return 0; endcase endfunction \
+         function automatic int ci_signed(input int x); case (x) inside [-5:-2]: return 1; [0:3]: return 2; default: return 0; endcase endfunction \
+         function automatic int ci_empty(input int x); case (x) inside [3:1]: return 1; default: return 0; endcase endfunction \
+         function automatic int ci_wild(input logic [2:0] x); case (x) inside 3'b1??: return 1; 3'b0?1: return 2; 3'b000: return 3; default: return 0; endcase endfunction \
+         function automatic int ci_care(input logic [2:0] x); case (x) inside 3'b1x0: return 1; default: return 0; endcase endfunction \
+         function automatic int ci_unknown(input int x); case (x) inside [0:1'bx]: return 1; [4:6]: return 2; default: return 0; endcase endfunction \
+         function automatic int ci_fall(input int x); case (x) inside [7:9]: return 1; endcase return 3; endfunction \
+         function automatic int ci_loop(); int n = 0; for (int i = 0; i < 10; i++) begin \
+         case (i) inside [0:1]: n += 1; [2:3]: n += 10; 4: n += 100; default: n++; endcase end return n; endfunction \
+         function automatic int ci_narrow(input int x); case (x) inside 8'h01: return 1; 7'h7e: return 2; 16'h0100: return 3; default: return 0; endcase endfunction \
+         function automatic int ci_call(input int x); case (x + 1) inside [1:2]: return 1; default: return 0; endcase endfunction \
+         function automatic int ci_string(input string s); case (s) inside [\"aa\":\"ac\"]: return 1; \"b\": return 2; default: return 0; endcase endfunction \
+         function automatic int ci_local(); int v = 8; case (v) inside [7:9]: return 1; default: return 0; endcase endfunction",
+    );
+    for (call, expected) in [
+        ("ci_range(0)", 0),
+        ("ci_range(1)", 1),
+        ("ci_range(3)", 1),
+        ("ci_range(4)", 0),
+        ("ci_range(5)", 1),
+        ("ci_range(6)", 2),
+        ("ci_range(9)", 2),
+        ("ci_range(10)", 0),
+        ("ci_bounds(1)", 0),
+        ("ci_bounds(2)", 1),
+        ("ci_bounds(4)", 1),
+        ("ci_bounds(5)", 2),
+        ("ci_bounds(8)", 2),
+        ("ci_bounds(9)", 0),
+        ("ci_signed(-3)", 1),
+        ("ci_signed(-1)", 0),
+        ("ci_signed(0)", 2),
+        ("ci_signed(3)", 2),
+        ("ci_signed(4)", 0),
+        ("ci_empty(2)", 0),
+        ("ci_empty(3)", 0),
+        ("ci_wild(3'b101)", 1),
+        ("ci_wild(3'b111)", 1),
+        ("ci_wild(3'b001)", 2),
+        ("ci_wild(3'b011)", 2),
+        ("ci_wild(3'b000)", 3),
+        ("ci_wild(3'b010)", 0),
+        ("ci_care(3'b100)", 1),
+        ("ci_care(3'b110)", 1),
+        ("ci_care(3'b010)", 0),
+        ("ci_unknown(0)", 0),
+        ("ci_unknown(5)", 2),
+        ("ci_fall(8)", 1),
+        ("ci_fall(1)", 3),
+        ("ci_loop()", 127),
+        ("ci_narrow(1)", 1),
+        ("ci_narrow(126)", 2),
+        ("ci_narrow(256)", 3),
+        ("ci_narrow(2)", 0),
+        ("ci_call(0)", 1),
+        ("ci_call(1)", 1),
+        ("ci_call(2)", 0),
+        ("ci_string(\"ab\")", 1),
+        ("ci_string(\"b\")", 2),
+        ("ci_string(\"d\")", 0),
+        ("ci_local()", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+/// Every arm of a `case ... inside` is typed before the selector is read,
+/// and the arms after the one that runs are not read. A selector or an arm
+/// of another type is an error at it, as an operand of `inside` is, and a
+/// bound beside a string shall be a string, as the relational operators
+/// require (IEEE 1800-2017 §12.5.2, §11.4.13, §6.16).
+#[test]
+fn a_case_inside_reports_what_cannot_compare() {
+    let selector = "the selector of `case ... inside` shall be integral or a string";
+    one_error_at(
+        "function automatic int f(input real x); case (x) inside [1:2]: return 1; default: return 0; endcase endfunction \
+         localparam P = f(1.5);",
+        "x",
+        selector,
+    );
+    one_error_at(
+        "localparam int A[2] = '{1, 2}; function automatic int f(); case (A) inside [1:2]: return 1; default: return 0; endcase endfunction \
+         localparam P = f();",
+        "A",
+        selector,
+    );
+    one_error_at(
+        "function automatic int f(input int x); case (x) inside 1: return 1; 1.5: return 2; default: return 0; endcase endfunction \
+         localparam P = f(1);",
+        "1.5",
+        "an operand of `inside` shall be integral",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; \
+         function automatic int f(input string s); case (s) inside \"a\": return 1; A: return 2; default: return 0; endcase endfunction \
+         localparam P = f(\"a\");",
+        "A",
+        "an operand of `inside` beside a string shall be a string or an integral value",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; function automatic int f(input string s); case (s) inside [1:2]: return 1; default: return 0; endcase endfunction \
+         localparam P = f(\"ab\");",
+        "1",
+        "needs integral or real operands",
+    );
+    // The arm after the one that runs is typed but not read.
+    let scope = scope_of_sv(
+        "function automatic int f(input int x); case (x) inside 1: return 1; [0:1/0]: return 2; default: return 0; endcase endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(1)").to_i128(), Some(1));
+}
+
+#[test]
+fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
+    for (ty, arg, pattern) in [
+        ("string", r#""ab""#, r#""ab" &&& 0"#),
+        ("string", r#""ab""#, ".*"),
+        ("int", "1", "1 &&& 0"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(input {ty} s); \
+             case (s) matches {pattern}: return 1; default: return 0; endcase \
+             endfunction localparam P = f({arg}); endmodule"
+        );
+        one_unsupported_at(
+            &source,
+            "matches",
+            "`case ... matches` in a constant function is not supported yet",
+        );
+    }
+}
+
+fn one_unsupported_at(source: &str, construct: &str, message: &str) {
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(
+        unsupported.len(),
+        1,
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(unsupported[0].message, message, "{source}");
+    let range = unsupported[0].range;
+    assert_eq!(
+        &source[range.start.as_usize()..range.end.as_usize()],
+        construct,
+        "{source}"
+    );
+}
+
 #[test]
 fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
     let scope = scope_of_sv("localparam string S = \"ab\"; string v; int n; byte b;");
@@ -13524,15 +14486,18 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
     );
 }
 
-/// A byte read from a string is a `byte` through both spellings, `getc`
-/// (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
-/// replication (§6.16, Table 6-9), and `byte` is signed (§6.11.1, Table
-/// 6-8): a byte at or above 0x80 reads negative, and a wider type takes it
-/// extended with ones (§6.11.2). A byte below 0x80 and an index outside
-/// the string read as they do of an unsigned byte. Verilator 5.054 reads
-/// both spellings unsigned, which
+/// A byte read from a string is a `byte` through every spelling: `getc`
+/// (IEEE 1800-2017 §6.16.3), an index of a named string (§6.16, Table 6-9)
+/// and the select after a concatenation or a replication of one; and `byte`
+/// is signed (§6.11.1, Table 6-8). A byte at or above 0x80 reads negative,
+/// and a wider type takes it extended with ones (§6.11.2). A byte below
+/// 0x80 and an index outside the string read as they do of an unsigned
+/// byte. Verilator 5.054 reads every spelling unsigned, which
 /// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
-/// records.
+/// and `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// record. The elaborator's own evaluator reads an index of a named string
+/// through the same function:
+/// `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`.
 #[test]
 fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
     let scope = scope_of_sv(
@@ -13547,34 +14512,44 @@ fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
         ("X.getc(0)", -1),
         ("{S, 8'hff}[2]", -1),
         ("{2{H}}[5]", -1),
+        ("H[2]", -1),
+        ("X[0]", -1),
         ("A.getc(2)", -2),
         ("{S, 8'hfe}[2]", -2),
+        ("A[2]", -2),
         ("A.getc(1)", -128),
         ("{S, 8'h80}[2]", -128),
+        ("A[1]", -128),
         ("H.getc(0)", 97),
         ("{S, 8'hff}[0]", 97),
+        ("H[0]", 97),
         ("H.getc(1)", 98),
         ("{S, 8'hff}[1]", 98),
+        ("H[1]", 98),
         ("H.getc(3)", 0),
         ("{S, 8'hff}[3]", 0),
+        ("H[3]", 0),
+        ("H[-1]", 0),
     ] {
         assert_eq!(typed_sv(&scope, text), byte, "{text}");
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
-    for text in ["v.getc(n)", "{v, 8'hff}[n]", "{n{H}}[n]"] {
+    for text in ["v.getc(n)", "{v, 8'hff}[n]", "{n{H}}[n]", "v[n]"] {
         assert_eq!(typed_sv(&scope, text), byte, "{text}");
     }
     for (text, expected) in [
         ("int'(H.getc(2))", -1),
         ("int'({S, 8'hff}[2])", -1),
+        ("int'(H[2])", -1),
         ("A.getc(1) + 0", -128),
+        ("A[1] + 0", -128),
         ("sb_wide(H, 2)", -1),
         ("sb_narrow(H, 2)", -1),
         ("sb_wide(A, 1)", -128),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
-    for text in ["H.getc(2)", "{S, 8'hff}[2]"] {
+    for text in ["H.getc(2)", "{S, 8'hff}[2]", "H[2]"] {
         assert_eq!(eval_sv(&scope, &format!("{text} < 0")), bit_value(true));
         assert_eq!(
             hex(&eval_in_sv(&scope, text, "logic [11:0] w")),

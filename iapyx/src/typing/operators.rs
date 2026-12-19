@@ -14,7 +14,7 @@ use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::{compare, getc, string_byte};
+use crate::typing::methods::compare;
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -609,6 +609,7 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
+        let range = lhs.text_range().cover(rhs.text_range());
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
@@ -620,8 +621,7 @@ impl Evaluator<'_> {
         let string_order = matches!(
             kind,
             SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
-        ) && ((left_string && (right_string || is_string_literal(rhs)))
-            || (right_string && is_string_literal(lhs)));
+        ) && can_order_strings(lhs, first, rhs, second);
         let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
             && ((left_string && (right_string || second.is_integral()))
                 || (right_string && first.is_integral()));
@@ -631,27 +631,18 @@ impl Evaluator<'_> {
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
-            let as_string =
-                |value: Option<Value>| value.map(|value| value.convert_to(&DataType::String));
-            let value = match (as_string(left.value), as_string(right.value)) {
-                (Some(Value::Str(left)), Some(Value::Str(right))) => {
-                    let sign = compare(&left, &right, false);
-                    Some(Bit::from_bool(match kind {
-                        SyntaxKind::LT => sign < 0,
-                        SyntaxKind::LE => sign <= 0,
-                        SyntaxKind::GT => sign > 0,
-                        SyntaxKind::GE => sign >= 0,
-                        SyntaxKind::EQ2 => sign == 0,
-                        _ => sign != 0,
-                    }))
-                }
+            let value = match (
+                left.value.as_ref().and_then(string_of),
+                right.value.as_ref().and_then(string_of),
+            ) {
+                (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
                 _ => None,
             };
             return flag(value, string_order);
         }
         if !numeric(first) || !numeric(second) {
             return self.error(
-                lhs.text_range().cover(rhs.text_range()),
+                range,
                 format!(
                     "`{}` needs integral or real operands, not `{first}` and `{second}`",
                     operator_name(kind)
@@ -669,7 +660,7 @@ impl Evaluator<'_> {
                     | SyntaxKind::NE
             ) {
                 return self.error(
-                    lhs.text_range().cover(rhs.text_range()),
+                    range,
                     format!(
                         "`{}` needs integral operands, and one is real",
                         operator_name(kind)
@@ -698,13 +689,10 @@ impl Evaluator<'_> {
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.error(range, format!("`{first}` has no bits"));
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the comparison") else {
-            return self.error(
-                lhs.text_range().cover(rhs.text_range()),
-                "the comparison is too wide",
-            );
+            return self.error(range, "the comparison is too wide");
         };
         let sign = signs_together(
             first.sign().unwrap_or_default(),
@@ -1320,8 +1308,9 @@ impl Evaluator<'_> {
 
     /// The select after a concatenation or a replication, `{a, b}[i]` and
     /// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): it reads `inner` as
-    /// a select reads a constant of a name (§11.5.1), and the result is read
-    /// in its context as a leaf is. Without a select, `inner` as it is.
+    /// a select reads a constant of a name (§11.5.1), and, of a string, the
+    /// byte an index of a string reads (§6.16); the result is read in its
+    /// context as a leaf is. Without a select, `inner` as it is.
     fn selected(
         &mut self,
         inner: Evaluated,
@@ -1337,30 +1326,7 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            evaluated = if evaluated.ty == DataType::String {
-                let indices = operands(&select);
-                let [SyntaxElement::Node(index)] = indices.as_slice() else {
-                    return self.error(select.text_range(), "`string` has no bits to select");
-                };
-                let index = match self.index_for(index, want) {
-                    Index::Known { number } => Some(number),
-                    Index::Unknown => None,
-                    Index::Broken => return Self::poison(),
-                };
-                let value = match evaluated.value {
-                    Some(Value::Str(bytes)) if want => {
-                        let byte = index.map_or(0, |index| getc(&bytes, index));
-                        Some(string_byte(byte))
-                    }
-                    _ => None,
-                };
-                Evaluated::new(
-                    DataType::Vector(VectorType::scalar(ElementType::Byte)),
-                    value,
-                )
-            } else {
-                self.select(&evaluated.ty, evaluated.value, &select, want)
-            };
+            evaluated = self.select(&evaluated.ty, evaluated.value, &select, want);
         }
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }
@@ -1397,6 +1363,52 @@ impl Evaluator<'_> {
         let typical = values.get(1).unwrap_or(&values[0]);
         self.eval_element(typical, at, want)
     }
+}
+
+/// The characters a value is compared by beside a string, as `==` and the
+/// relational operators read it: a string as it stands and an integral
+/// value as an assignment to a string converts it (IEEE 1800-2017 §6.16).
+/// `None` for a value that gives no string.
+pub(super) fn string_of(value: &Value) -> Option<Vec<u8>> {
+    match value.convert_to(&DataType::String) {
+        Value::Str(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Compare the characters of two operands using a string equality or ordering operator.
+pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> Bit {
+    let order = compare(first, second, false);
+    Bit::from_bool(match kind {
+        SyntaxKind::LT => order < 0,
+        SyntaxKind::LE => order <= 0,
+        SyntaxKind::GT => order > 0,
+        SyntaxKind::GE => order >= 0,
+        SyntaxKind::EQ2 => order == 0,
+        SyntaxKind::NE => order != 0,
+        _ => unreachable!("a string comparison operator"),
+    })
+}
+
+/// Whether two values are equal as `==` compares them beside a string, by
+/// their characters (IEEE 1800-2017 §6.16); `None` when either gives no
+/// string.
+pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
+    match (string_of(first), string_of(second)) {
+        (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
+        _ => None,
+    }
+}
+
+/// String ordering permits a string on both sides, or a string and a string literal.
+pub(super) fn can_order_strings(
+    lhs: &SyntaxElement,
+    first: &DataType,
+    rhs: &SyntaxElement,
+    second: &DataType,
+) -> bool {
+    (*first == DataType::String && (*second == DataType::String || is_string_literal(rhs)))
+        || (*second == DataType::String && is_string_literal(lhs))
 }
 
 /// A string literal, including one surrounded by grouping parentheses.
@@ -1441,10 +1453,11 @@ fn is_unsized_literal(operand: &SyntaxElement) -> bool {
     }
 }
 
-/// The operands of a concatenation or of a replication: the select the
-/// grammar lets follow one is read apart, and is not an operand (IEEE
-/// 1800-2017 Annex A.8.1).
-fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
+/// The operands of a concatenation, of a replication or of `inside`: its
+/// nodes and its string literals, which are tokens. The select the grammar
+/// lets follow a concatenation or a replication is read apart, and is not
+/// an operand (IEEE 1800-2017 Annex A.8.1).
+pub(super) fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
     operands(node)
         .into_iter()
         .filter(|operand| {

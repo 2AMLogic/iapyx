@@ -59,11 +59,17 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 28] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
         source: "specparam PATHPULSE$ = (1, 2);",
+    },
+    Probe {
+        section: "§6.16",
+        construct: "a write through an index of a string",
+        source: "function automatic int f(); string s = \"ab\"; s[0] = \"x\"; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§5.6.3, §20.6.2, §20.9",
@@ -169,6 +175,12 @@ const PROBES: [Probe; 26] = [
         construct: "foreach",
         source: "function automatic int f(); int d[]; int n = 0; foreach (d[i]) n++; return 1; endfunction \
                  localparam P = f();",
+    },
+    Probe {
+        section: "§13.4",
+        construct: "case ... matches",
+        source: r#"function automatic int f(input string s);
+                   case (s) matches .*: return 1; default: return 0; endcase endfunction localparam P = f("ab");"#,
     },
     Probe {
         section: "§8, §25",

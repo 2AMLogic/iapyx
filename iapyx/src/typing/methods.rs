@@ -11,7 +11,7 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
-use iapyx_value::{Bit, Sign};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
@@ -518,7 +518,10 @@ fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> 
         | StringMethod::Bintoa
         | StringMethod::Realtoa => unreachable!("a method that writes its string gives no value"),
         StringMethod::Len => Value::int(bytes.len() as i128, 32, Sign::Signed),
-        StringMethod::Getc => string_byte(getc(bytes, int_of(args))),
+        StringMethod::Getc => {
+            let (bits, sign) = string_byte(bytes, Some(int_of(args)));
+            Value::Int(bits, sign)
+        }
         StringMethod::Toupper => Value::Str(fold_case(bytes, true)),
         StringMethod::Tolower => Value::Str(fold_case(bytes, false)),
         StringMethod::Compare | StringMethod::Icompare => {
@@ -552,23 +555,25 @@ fn second_int(args: &[Option<Value>]) -> i128 {
         .unwrap_or(0)
 }
 
-/// The byte at `index` of a string (IEEE 1800-2017 §6.16.3): 0 when the
-/// index is negative or past the end of the string.
-pub(super) fn getc(bytes: &[u8], index: i128) -> u8 {
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| bytes.get(index).copied())
-        .unwrap_or(0)
-}
-
-/// A byte read from a string, as both spellings read it: `getc` returns a
-/// `byte` (IEEE 1800-2017 §6.16.3), an index of a string returns a byte and
+/// A byte read from a string at its index, as each spelling reads it:
+/// `getc` returns a `byte` (IEEE 1800-2017 §6.16.3), an index of a string,
+/// of a name or after a concatenation or a replication, returns a byte and
 /// is equivalent to `getc` (§6.16, Table 6-9), and `byte` is signed
 /// (§6.11.1). A byte at or above 0x80 is negative, and a wider type takes
 /// it extended with its sign bit (§6.11.2). Its type is the type of the
-/// `byte` keyword, `VectorType::scalar(ElementType::Byte)`.
-pub(super) fn string_byte(byte: u8) -> Value {
-    Value::int(i128::from(byte), 8, Sign::Signed)
+/// `byte` keyword, `VectorType::scalar(ElementType::Byte)`. An index that
+/// is negative or past the end of the string reads 0 (§6.16.3), and so does
+/// one that is not known.
+///
+/// The elaborator's own constant evaluator reads a byte through this same
+/// function (`crate::elab::plan::eval`), so the two layers cannot part ways
+/// on it: each wraps the bits and their sign in the `Value` of its own.
+pub(crate) fn string_byte(bytes: &[u8], index: Option<i128>) -> (Vec4, Sign) {
+    let byte = index
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| bytes.get(index).copied())
+        .unwrap_or(0);
+    (Vec4::from_u128(8, u128::from(byte)), Sign::Signed)
 }
 
 /// A copy of the string with its ASCII letters in the other case

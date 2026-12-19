@@ -16,6 +16,9 @@ use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed
 use iapyx_syntax::{parse, Language};
 use iapyx_value::{Bit, Vec4};
 
+#[path = "typing_common/mod.rs"]
+mod typing;
+
 /// Elaborates text read as Verilog-2005 from one file.
 fn plain(text: &str) -> Elaborated {
     let unit = SourceUnit::file("top.v", Arc::from(text));
@@ -946,6 +949,102 @@ fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
         assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
         assert!(!diagnostics.has_errors(), "{literal:?}");
     }
+}
+
+/// A byte read from a string through an index is one value in both layers
+/// that evaluate a constant, the elaborator's own evaluator and the typing
+/// layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]` semantically
+/// equivalent to `S.getc(i)`, §6.16.3 gives `getc` the type `byte`, and
+/// §6.11.1 makes `byte` a signed 8-bit integer: a byte at or above 0x80
+/// reads negative, and a wider type takes it extended with its sign bit
+/// (§6.11.2). An index outside the string or one that is not known reads 0.
+/// Verilator 5.054 reads the byte unsigned, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+#[test]
+fn elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string() {
+    use iapyx::typing::{Binding, Sign, Value};
+
+    let strings = "localparam string H = 24'h6162ff; localparam string A = 24'h6180fe; \
+                   localparam string S = \"ab\"; localparam string E = \"\";";
+    let parameters = [
+        // (name, declaration without its value, initializer, bits, signed)
+        ("BYTE", "localparam BYTE", "H[2]", "11111111", true),
+        ("LOW", "localparam LOW", "A[1]", "10000000", true),
+        ("NEAR", "localparam NEAR", "A[2]", "11111110", true),
+        ("CHAR", "localparam CHAR", "S[1]", "01100010", true),
+        ("PAST", "localparam PAST", "H[3]", "00000000", true),
+        ("BEFORE", "localparam BEFORE", "H[-1]", "00000000", true),
+        ("EMPTY", "localparam EMPTY", "E[0]", "00000000", true),
+        ("UNKNOWN", "localparam UNKNOWN", "H[1'bx]", "00000000", true),
+        (
+            "INT",
+            "localparam int INT",
+            "H[2]",
+            "11111111111111111111111111111111",
+            true,
+        ),
+        (
+            "WIDE",
+            "localparam [11:0] WIDE",
+            "H[2]",
+            "111111111111",
+            false,
+        ),
+        (
+            "WIDE_LOW",
+            "localparam [11:0] WIDE_LOW",
+            "A[1]",
+            "111110000000",
+            false,
+        ),
+        ("NEGATIVE", "localparam NEGATIVE", "H[2] < 0", "1", false),
+    ];
+    let mut body = format!("  {strings}\n");
+    for (_, declared, initializer, _, _) in &parameters {
+        body.push_str(&format!("  {declared} = {initializer};\n"));
+    }
+    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let scope = typing::scope_of_sv(&body);
+    for (name, _, initializer, bits, signed) in &parameters {
+        let Some(Binding::Value {
+            value: Some(typed), ..
+        }) = scope.get(name)
+        else {
+            panic!("typing reads no constant for `{name}`");
+        };
+        let Value::Int(typed_bits, sign) = typed else {
+            panic!("typing reads `{initializer}` as {typed:?}, not as an integer");
+        };
+        assert_eq!(
+            typed_bits.to_string(),
+            *bits,
+            "typing reads `{initializer}`"
+        );
+        assert_eq!(
+            *sign,
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+            "typing reads `{initializer}`"
+        );
+        let held = top_parameter(&found, name)
+            .unwrap_or_else(|| panic!("top.{name} has no value: {}", found.render()));
+        assert_eq!(
+            held,
+            Const::Int {
+                value: typed_bits.clone(),
+                signed: *sign == Sign::Signed,
+            },
+            "elaboration reads `{initializer}`"
+        );
+    }
+    let byte = found.design.object(object(&found, "top.BYTE"));
+    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
+    assert!(found.design.r#type(byte.ty).signed);
 }
 
 // ---- where a design came from -----------------------------------------------
@@ -10518,4 +10617,60 @@ fn instance_array_size_shorthand_is_specific_to_systemverilog() {
             }
         }
     }
+}
+
+/// `$bits` of a string value, `inside` with a string and a `case` with a
+/// string selector are forms the references read (Icarus Verilog 13.0 reads
+/// no `inside` and aborts on the `case`). The elaborator's own evaluator has
+/// yet to read them: a parameter initializer that writes one is reported as
+/// not elaborated yet, and not as an error of the design. In a constant
+/// function, which the typing evaluator runs, each is read.
+#[test]
+fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_constant_function() {
+    for (source, text, message) in [
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam N = $bits(S);\nendmodule",
+            "S",
+            "`$bits` of an expression whose type is not known yet (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam B = S inside {\"ab\", \"c\"};\nendmodule",
+            "S inside {\"ab\", \"c\"}",
+            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam B = 8'h61 inside {\"a\", 8'h62};\nendmodule",
+            "8'h61 inside {\"a\", 8'h62}",
+            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(text),
+            "{}",
+            found.render()
+        );
+    }
+
+    // In a constant function each is read: 8 for each character, by `==`
+    // and by the first arm that matches.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f(input string s);\n    return $bits(s);\n  endfunction\n  function automatic int g(input string s);\n    return s inside {\"c\", \"ab\"};\n  endfunction\n  function automatic int h(input string s);\n    case (s)\n      \"zz\": return 9;\n      \"ab\": return 1;\n      default: return 0;\n    endcase\n  endfunction\n  localparam N = f(S);\n  localparam B = g(S);\n  localparam C = h(S);\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
+    assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
 }

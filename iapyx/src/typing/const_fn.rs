@@ -19,11 +19,11 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::declaration::bind_typedef;
-use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped};
+use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{dotted_method_name, string_written, writing_method, Method};
-use crate::typing::operators::Operand;
+use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -1179,12 +1179,93 @@ impl Frame {
         }
     }
 
+    /// A `case ... inside` (IEEE 1800-2017 §12.5.2, §11.4.13): each value of
+    /// an arm and each range `[low:high]` of one is a member of a set the
+    /// selector is compared with as `inside` compares it, by the wildcard
+    /// equality or by its two bounds, and the first arm it is inside runs;
+    /// an arm whose comparison is unknown is not one it is inside. The arms
+    /// are typed before the selector is read, and those after the arm that
+    /// runs are not read. With no arm that matches, the `default` runs, else
+    /// the statement after the `case`.
+    fn case_inside(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        statement: &ast::CaseStmt,
+        selector: &SyntaxNode,
+        selector_type: &DataType,
+        range: TextRange,
+    ) -> Ran {
+        if !selector_type.is_integral() && *selector_type != DataType::String {
+            return fail(
+                evaluator,
+                selector.text_range(),
+                format!(
+                    "the selector of `case ... inside` shall be integral or a string, and this is a {selector_type}"
+                ),
+            );
+        }
+        let mut members: Vec<SyntaxElement> = Vec::new();
+        let mut arms: Vec<ast::CaseItem> = Vec::new();
+        let mut default = None;
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = Some(arm);
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                for member in item
+                    .syntax()
+                    .children()
+                    .filter(|child| child.kind() == SyntaxKind::VALUE_RANGE || ast::is_expr(child))
+                {
+                    members.push(SyntaxElement::Node(member));
+                    arms.push(item.clone());
+                }
+            }
+        }
+        let results = self.read(evaluator, |inner| {
+            inner
+                .inside_members(
+                    &SyntaxElement::Node(selector.clone()),
+                    &members,
+                    range,
+                    true,
+                    true,
+                )
+                .ok()
+        });
+        let Some(results) = results else {
+            return Err(());
+        };
+        for (result, item) in results.into_iter().zip(arms) {
+            if result == Bit::One {
+                return self.body(evaluator, item.statement());
+            }
+        }
+        match default
+            .and_then(ast::CaseDefault::cast)
+            .and_then(|default| default.statement())
+        {
+            Some(statement) => self.execute(evaluator, &statement),
+            None => Ok(Flow::Next),
+        }
+    }
+
     fn case(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         statement: &ast::CaseStmt,
         range: TextRange,
     ) -> Ran {
+        if let Some(keyword) = statement
+            .syntax()
+            .children_with_tokens()
+            .find(|element| element.kind() == SyntaxKind::KW_matches)
+        {
+            evaluator.diags.unsupported(
+                keyword.text_range(),
+                "`case ... matches` in a constant function",
+            );
+            return Err(());
+        }
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };
@@ -1194,18 +1275,28 @@ impl Frame {
             "casez" => (false, true),
             _ => (false, false),
         };
-        let ty = self.read(evaluator, |inner| inner.type_of(&selector));
-        let Some(mut width) = ty.bit_width() else {
-            if ty == DataType::Error {
-                return Err(());
+        let selector_type = self.read(evaluator, |inner| {
+            inner.value_of_node(&selector, SELF, false).ty
+        });
+        if selector_type == DataType::Error {
+            return Err(());
+        }
+        if statement.is_inside() {
+            return self.case_inside(evaluator, statement, &selector, &selector_type, range);
+        }
+        let Some(mut width) = selector_type.bit_width() else {
+            if selector_type == DataType::String {
+                return self.string_case(evaluator, &selector, &selector_type, statement);
             }
             return fail(
                 evaluator,
                 selector.text_range(),
-                format!("the selector of a `case` shall be integral, and this is a {ty}"),
+                format!(
+                    "the selector of a `case` shall be integral, and this is a {selector_type}"
+                ),
             );
         };
-        let mut sign = ty.sign().unwrap_or_default();
+        let mut sign = selector_type.sign().unwrap_or_default();
         let mut default = None;
         let mut items = Vec::new();
         for arm in statement.arms() {
@@ -1213,10 +1304,20 @@ impl Frame {
                 default = Some(arm);
             } else if let Some(item) = ast::CaseItem::cast(arm) {
                 for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| inner.type_of(&pattern));
+                    let ty = self.read(evaluator, |inner| {
+                        inner.value_of_node(&pattern, SELF, false).ty
+                    });
                     let Some(bits) = ty.bit_width() else {
                         if ty == DataType::Error {
                             return Err(());
+                        }
+                        if ty == DataType::String {
+                            return self.string_case(
+                                evaluator,
+                                &selector,
+                                &selector_type,
+                                statement,
+                            );
                         }
                         return fail(
                             evaluator,
@@ -1263,6 +1364,88 @@ impl Frame {
                     x_wildcard,
                     z_wildcard,
                 ) {
+                    return self.body(evaluator, item.statement());
+                }
+            }
+        }
+        match default
+            .and_then(ast::CaseDefault::cast)
+            .and_then(|default| default.statement())
+        {
+            Some(statement) => self.execute(evaluator, &statement),
+            None => Ok(Flow::Next),
+        }
+    }
+
+    /// A `case` beside a string (IEEE 1800-2017 §12.5, §13.4, §6.16): the
+    /// selector and the expression of each arm are compared in order, by
+    /// their characters as `==` compares them, and the first arm that
+    /// matches runs. Each shall be a string or an integral value, and every
+    /// arm is typed before the selector is read. A string has no bit to
+    /// treat as a don't-care, so `casez` and `casex` read as `case`.
+    fn string_case(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        selector: &SyntaxNode,
+        selector_type: &DataType,
+        statement: &ast::CaseStmt,
+    ) -> Ran {
+        let beside = "shall be a string or an integral value";
+        if *selector_type != DataType::String && !selector_type.is_integral() {
+            return fail(
+                evaluator,
+                selector.text_range(),
+                format!(
+                    "the selector of a `case` beside a string {beside}, and this is a {selector_type}"
+                ),
+            );
+        }
+        let mut default = None;
+        let mut items = Vec::new();
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = Some(arm);
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                for pattern in item.patterns() {
+                    let ty = self.read(evaluator, |inner| {
+                        inner.value_of_node(&pattern, SELF, false).ty
+                    });
+                    if ty == DataType::Error {
+                        return Err(());
+                    }
+                    if ty != DataType::String && !ty.is_integral() {
+                        return fail(
+                            evaluator,
+                            pattern.text_range(),
+                            format!(
+                                "an arm of a `case` beside a string {beside}, and this is a {ty}"
+                            ),
+                        );
+                    }
+                }
+                items.push(item);
+            }
+        }
+        let selector_range = selector.text_range();
+        let selector = self
+            .read(evaluator, |inner| inner.eval(selector, SELF, true))
+            .value;
+        let Some(selector) = selector else {
+            return fail(
+                evaluator,
+                selector_range,
+                "the selector of a `case` is not a constant",
+            );
+        };
+        for item in items {
+            for pattern in item.patterns() {
+                let candidate = self
+                    .read(evaluator, |inner| inner.eval(&pattern, SELF, true))
+                    .value;
+                let Some(candidate) = candidate else {
+                    return Err(());
+                };
+                if strings_equal(&selector, &candidate) == Some(true) {
                     return self.body(evaluator, item.statement());
                 }
             }
@@ -1511,6 +1694,15 @@ impl Frame {
                 Selected::Member(index, member_type) => {
                     path.parts.push(Part::Member(index));
                     ty = member_type;
+                }
+                // A write through an index of a string, `s[i] = c;`, which
+                // §6.16.11 makes the equivalent of `putc`, is not read.
+                Selected::StringByte(_) => {
+                    evaluator.diags.unsupported(
+                        step.text_range(),
+                        "a write through an index of a string in a constant function",
+                    );
+                    return Err(());
                 }
             }
         }

@@ -60,7 +60,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
 | 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings, or a string and an integral value, compare by their characters with `==` and `!=`. The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less; the case and the wildcard equalities take no string. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. An integral value assigned to a string gives a character for each of its bytes that is not 0. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. A byte read from a string is a `byte`, signed, through both spellings, `getc` and a single index of a concatenation or of a replication (§6.16.3, Table 6-9; §6.11.1), so a byte at or above 0x80 reads negative and a wider type takes it extended with its sign bit. Method arguments are positional values, with empty arguments and type names diagnosed. The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and for a finite input `realtoa` writes the fewest digits that `atoreal` reads back as the same value; the string is a variable of the function, an argument it receives, or an element or a member of one. Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for. A concatenation with an operand of the string type is a string: each operand is converted to a string as an assignment converts it, and the characters are joined in order; a replication repeats them, and the characters are bounded as the bits of a value are. The result initializes a string and compares as a string, and reaches an integral target only by an explicit conversion. A string literal alone is still the unsigned constant it stands for | done | | `comparison`, `incompatible_assignment`, `concat`, `concatenated`, `joined`, `replication`, `repeated`, `method_call`, `method_arguments`, `string_result`, `string_written`, `putc`, `integer_text`, `real_text`, `string_method`, `compare`, `substr`, `atoi`, `atoreal`, `getc`, `string_byte`, `selected` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::strings_compare_in_lexicographic_order`, `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`, `tests/typing_sv.rs::strings_compare_in_a_constant_function`, `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`, `tests/typing_differential.rs::string_relations_match_both_references`, `tests/typing_differential.rs::string_orders_match_verilator`, `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_string_operand_makes_a_concatenation_a_string`, `tests/typing_sv.rs::a_string_concatenation_in_a_constant_function`, `tests/typing_sv.rs::a_string_concatenation_is_bounded_as_a_value_is`, `tests/typing_differential.rs::string_concatenations_match_both_references`, `tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`, `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`, `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`, `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`, `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`, `tests/typing_sv.rs::a_string_concatenation_or_replication_can_be_indexed_by_character`, `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`, `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`, `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator` |
+| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings, or a string and an integral value, compare by their characters with `==` and `!=`. The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less; the case and the wildcard equalities take no string. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. An integral value assigned to a string gives a character for each of its bytes that is not 0. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. The typing layer reads a signed `byte` through `getc`, an index of a named string, and an index after a string concatenation or replication (§6.16.3, Table 6-9 and §6.11.1). A byte at or above 0x80 reads negative and a wider type extends it with its sign bit. In a parameter initializer, the elaborator's own constant evaluator uses the same `string_byte` function for an index of a named string. Method arguments are positional values, with empty arguments and type names diagnosed. The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and for a finite input `realtoa` writes the fewest digits that `atoreal` reads back as the same value; the string is a variable of the function, an argument it receives, or an element or a member of one. Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for. A concatenation with an operand of the string type is a string: each operand is converted to a string as an assignment converts it, and the characters are joined in order; a replication repeats them, and the characters are bounded as the bits of a value are. The result initializes a string and compares as a string, and reaches an integral target only by an explicit conversion. An index of a string value, `S[i]` of a string parameter or `v[i]` of a string variable, reads a byte, the ASCII code at the index, as `getc` gives it (Table 6-9): the type `byte`, signed, the value of a constant and the type alone of a variable, and 0 outside the string. A range or a part select of a string is an error at the select. A string literal alone is still the unsigned constant it stands for. A value of the string type gives `$bits` 8 for each of its characters (§20.6), and `inside` and a `case` in a constant function compare it by `==` (§11.4.13, §12.5). For a string member, the integral selector's arithmetic uses its own width before conversion to a string. Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case` | partial | `a write through an index of a string` | `comparison`, `incompatible_assignment`, `concat`, `concatenated`, `joined`, `replication`, `repeated`, `method_call`, `method_arguments`, `string_result`, `string_written`, `putc`, `integer_text`, `real_text`, `string_method`, `compare`, `substr`, `atoi`, `atoreal`, `string_byte`, `selected`, `selection` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::strings_compare_in_lexicographic_order`, `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`, `tests/typing_sv.rs::strings_compare_in_a_constant_function`, `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`, `tests/typing_differential.rs::string_relations_match_both_references`, `tests/typing_differential.rs::string_orders_match_verilator`, `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_string_operand_makes_a_concatenation_a_string`, `tests/typing_sv.rs::a_string_concatenation_in_a_constant_function`, `tests/typing_sv.rs::a_string_concatenation_is_bounded_as_a_value_is`, `tests/typing_differential.rs::string_concatenations_match_both_references`, `tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`, `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`, `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`, `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`, `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`, `tests/typing_sv.rs::a_string_concatenation_or_replication_can_be_indexed_by_character`, `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`, `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`, `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`, `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns`, `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses. `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope. `name` returns the identifier spelling without escape delimiters. `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum; a value the enum does not name has an empty name, and `next` and `prev` give the default value of the base type, the step count being an `int unsigned` | partial | a `range` on an enum name | `enumeration`, `incompatible_assignment`, `method_call`, `enum_result` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`, `tests/typing_sv.rs::enum_queries_use_the_declared_type_of_the_receiver`, `tests/typing_sv.rs::enum_queries_read_declared_types_in_constant_functions`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
@@ -78,11 +78,11 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
 | 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
-| 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.4.13 | `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for; beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives; what the operators do not take is an error at the operand or at the member (§6.16). Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16). Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case` | done | | `inside`, `inside_type`, `compare_strings`, `operands_of` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`, `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`, `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`, `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`, `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::inside_of_strings_match_verilator`, `tests/typing_differential.rs::inside_of_string_literals_match_verilator`, `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §5.6.3, §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count; each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs | partial | a fixed-size bit-stream `unpacked operand of a bit-vector query`, reported as unsupported at the operand | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
+| 1800-2017 | §5.6.3, §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type, and of a value of the string type, 8 for each of its characters, reading the value where the type alone has no size; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count; each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs | partial | a fixed-size bit-stream `unpacked operand of a bit-vector query`, reported as unsupported at the operand | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`, `tests/typing_differential.rs::bits_of_a_string_value_match_both_references`, `tests/typing_differential.rs::bits_of_strings_in_constant_functions_match_verilator`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second; a `case` whose selector, or one of the expressions of an arm, is of the string type compares the selector with each of them in order by `==`, by their characters as a string and an integral value compare, and runs the first arm that matches; every arm is typed before the selector is read, and `casez` and `casex` read as `case`, a string having no don't-care bit (§12.5, §6.16); a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside; an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13) | partial | a `foreach` over a dynamic array, a queue or an associative array, and `case ... matches` | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions`, `string_case`, `strings_equal`, `case_inside`, `inside_members` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`, `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`, `tests/typing_sv.rs::a_string_case_reports_the_arm_that_cannot_compare`, `tests/typing_sv.rs::case_rejects_a_type_name_before_selecting_an_arm`, `tests/typing_sv.rs::a_case_inside_compares_each_arm_as_inside_does`, `tests/typing_sv.rs::a_case_inside_reports_what_cannot_compare`, `tests/typing_differential.rs::cases_inside_match_verilator`, `tests/typing_sv.rs::case_matches_in_a_constant_function_is_reported_at_the_keyword`, `tests/typing_differential.rs::cases_of_strings_match_verilator` |
 | 1800-2017 | §6.23 | A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand. It preserves declared bounds, signing and aggregate identity. Hierarchical names and elements of dynamic objects are illegal in the expression. Two type references are compared by `==` and `!=`, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise. Each operand gives the type of its expression and no value is read. A type reference beside another operator, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression. | done | | `type_reference`, `path`, `selection`, `type_comparison`, `type_reference_in`, `binary`, `matches_type` | `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`, `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`, `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`, `tests/typing_sv.rs::type_references_compare_by_the_matching_rules`, `tests/typing_sv.rs::a_type_comparison_reads_no_value_and_stands_in_a_constant_expression`, `tests/typing_sv.rs::a_type_reference_is_compared_with_another_by_equality_alone`, `tests/typing_differential.rs::type_reference_declarations_match_verilator`, `tests/typing_differential.rs::type_reference_comparisons_match_verilator` |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
 | 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
@@ -90,7 +90,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-54 rows: 43 done, 7 partial, 4 not started.
+54 rows: 42 done, 8 partial, 4 not started.
 
 ## Reference disagreements
 
@@ -200,6 +200,10 @@ undeclared operand, is in
 IEEE 1800-2017 §20.9 takes a bit-stream expression, and §6.24.3 counts an
 unpacked array of bit-stream types among the bit-stream types and
 excludes the real types; a value of the string type is of no fixed size.
+`$bits` of a value of the string type reads the value, 8 for each of its
+characters, as both references read it; the type `string` alone has no
+size and is an error as it is for the queries below (see
+[A string in `$bits`, `inside` and `case`](#a-string-in-bits-inside-and-case)).
 Measured on 2026-12-18:
 
 | Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
@@ -1192,17 +1196,18 @@ Measured on 2026-12-18.
 IEEE 1800-2017 gives `getc` as `function byte getc(int i)` (§6.16.3) and
 reads an index of a string as returning a byte, semantically equivalent to
 `getc` (§6.16, Table 6-9). `byte` is an 8-bit two-state signed integer
-(§6.11.1, Table 6-8; §6.11.3), so this crate reads a byte of a string
-through either spelling as a signed `byte`. Of
-`localparam string H = 24'h6162ff`, `H.getc(2)` is -1 and so is
-`int'(H.getc(2))`, as a wider type extends a signed value with its sign
-bit (§6.11.2); of `localparam string S = "ab"`, `{S, 8'hff}[2]` is -1 as
-well. A byte below 0x80 and an index outside the string read as they do of
-an unsigned byte.
+(§6.11.1, Table 6-8 and §6.11.3). The typing layer reads that signed
+`byte` through `getc`, an index of a named string, and an index after a
+string concatenation or replication. Given `localparam string H = 24'h6162ff`
+and `localparam string S = "ab"`, typing reads `H.getc(2)`, `H[2]`,
+`{S, 8'hff}[2]` and `{2{H}}[5]` as -1. It also reads `int'(H.getc(2))` as
+-1 because a wider type extends a signed value with its sign bit (§6.11.2).
+A byte below 0x80 keeps its value, and an index outside the string reads 0.
 
-Verilator 5.054 reads both spellings as an unsigned byte: it prints 255
-for `H.getc(2)`, for `{S, 8'hff}[2]` and for `int'({S, 8'hff}[2])`, and 0
-for `H.getc(2) < 0`. A cast to `byte` and a `getc` stored in a `byte` of a
+Verilator 5.054 reads every spelling as an unsigned byte: it prints 255
+for `H.getc(2)`, for `H[2]`, for `{S, 8'hff}[2]` and for
+`int'({S, 8'hff}[2])`, and 0 for `H.getc(2) < 0`. A cast to `byte` and a
+`getc` stored in a `byte` of a
 constant function give -1 there, as here. So the seven calls that read
 alike are compared in
 `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`,
@@ -1210,7 +1215,16 @@ and for the eight calls whose byte is at or above 0x80 the same test
 records what each prints, side by side: what Verilator prints as measured,
 and what this crate prints as the standard reads it.
 `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`
-checks both spellings against the standard, at 0x80 and at 0xfe as well.
+checks all four forms at 0xff and also checks 0x80 and 0xfe through
+`getc`, named-string indexing and concatenation indexing.
+Of these four forms, the elaborator's own constant evaluator accepts only
+the named-string index in a parameter initializer. Both layers use
+`string_byte` in `iapyx/src/typing/methods.rs` for that index and read
+`localparam B = H[2]` as the signed 8-bit value -1.
+`tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`
+reads one set of parameters in both layers, and
+`tests/elaboration_differential.rs::a_byte_read_from_a_string_by_index_is_signed_here_and_unsigned_in_verilator`
+records what Verilator prints for them.
 Icarus Verilog 13.0 does not read the fixture: it refuses the parameter
 with `The expression '24'd6382335' cannot be implicitly cast to the target type.`,
 reads no method of a string but `len` (`Unknown or unsupport string
@@ -1400,6 +1414,221 @@ comparison as not elaborated yet in a parameter initializer, and a
 constant function reads it, as
 [elaboration-coverage.md](elaboration-coverage.md) records. Measured on
 2026-12-18.
+
+### A string in `$bits`, `inside` and `case`
+
+A value of the string type has no size of its type. `$bits` reads its
+value and gives 8 for each of its characters (IEEE 1800-2017 §20.6,
+§6.16), the empty string giving 0; the type `string` alone,
+`$bits(string)` or a typedef of it, has none and is still an error, as
+Icarus Verilog 13.0 reports one. A string literal is the integral constant
+it stands for, so `$bits("ab")` is 16 as it always was. A string variable
+has no value to size in a constant expression: the call has the type `int`,
+a variable's initializer that writes it type-checks, and a parameter
+initializer reports the variable as one a constant expression may not
+read, as Verilator 5.054 refuses it.
+
+`inside` uses the equality operator `==` on each member of its list and the
+relational operators on the bounds of a range (§11.4.13). Where the
+operand or a member is of the string type, the operand is compared with
+each member and each bound as those operators compare the two of them
+(§6.16, Table 6-9): two strings, or a string and an integral value, by
+their characters after the conversion an assignment to a string makes, and
+a range in the order a prefix is less. So an integral member is converted
+as `==` converts it, and a bound shall be a string or a string literal, as
+the relational operators require; a bare integral bound, which Verilator
+5.054 reads as no match, is an error at the bound, as `S < 1` is. Two
+integral operands are compared as they are without a string: at the common
+width and signedness of the integral operands in the set, with the member
+on the right of `==?`. The selector is evaluated once. A string literal as the
+operand or as a member is the unsigned constant it stands for (IEEE
+1364-2005 §2.6.1). Before this was read, `inside` passed over a member
+written as a string literal and an operand written as one without reading
+them, so `"a" inside {"a"}` read 0.
+
+For a string member, §11.4.13 uses `==`. The integral selector's arithmetic
+therefore runs at its own width before §6.16 converts the result to a
+string. At eight bits, `((8'h61 << 4) >> 4)` gives `8'h01` and
+`8'hff + 8'h01` wraps to zero, which converts to the empty string.
+Verilator 5.054 widens the arithmetic to 64 bits for `inside`, giving
+`64'h61` and `64'h100` respectively. Its `==` and constant-function
+`case` (§12.5) use the selector's own width and agree with this crate.
+
+A `case` of a constant function whose selector, or one of the expressions
+of an arm, is of the string type compares the selector with each of them
+in order and runs the first arm that matches (§12.5, §13.4), by `==` as
+`inside` compares; with no arm that matches and no `default`, the statement
+after the `case` runs. `casez` and `casex` read as `case`, a string having
+no bit to treat as a don't-care. A `case ... inside` beside a string is
+read as the next section records. A pattern-matching case (§12.6.1) is
+reported as unsupported at the `matches` keyword.
+
+Measurements from 2026-12-18 and 2026-12-19 use
+`localparam string S = "ab", E = "", A = "a"`.
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$bits(S)`, `$bits("ab")` and `$bits({S, "c"})` | 16, 16 and 24 | the same | the same |
+| `$bits(E)` | 8 | 0 | 0 |
+| `$bits(s)` of an argument `"Hello, World"` and `$bits(t)` of a local `"abcd"` of a constant function | 1 and 1 | 96 and 32 | 96 and 32 |
+| `$bits(v)` of `string v`, in a parameter initializer | 1 | refuses: `Expecting expression to be constant, but variable isn't const: 'v'` | an error at `v`: a variable in a constant expression |
+| `$bits(string)` | `Invalid data type for $bits()` | internal error, `AstNode is not of expected type` | an error at the argument: a fixed-size bit-stream type is required |
+| `S inside {"ab", "c"}`, `S inside {"c"}` and `E inside {""}` | `sorry: "inside" expressions not supported yet` | 1, 0 and 1 | 1, 0 and 1 |
+| `S inside {16'h6162}`, `S inside {24'h610062}` and `"ab" inside {S}` | the same | 1, 1 and 1 | 1, 1 and 1 |
+| `S inside {["aa":"ac"]}` and `S inside {[L:H]}` of `localparam string L = "aa", H = "ac"` | the same | 1 and 1 | 1 and 1 |
+| `S inside {"aa", [1:2]}` | the same | 0 | an error at `1` (Table 6-9) |
+| `((8'h61 << 4) >> 4) inside {A}` | the same | 1 | 0 |
+| The same selector with `{A, 64'h0}` or `{64'h0, A}` | the same | 1 in both orders | 0 in both orders |
+| `(8'hff + 8'h01) inside {E}` | the same | 0 | 1 |
+| The same selector with `{E, 8'h55}` or `{8'h55, E}` | the same | 0 in both orders | 1 in both orders |
+| `1.5 inside {S}` | the same | internal error, `Number operation called with non-logic (double or string) argument` | an error at `1.5` |
+| `"a" inside {"a"}` and `8'h61 inside {"a", 8'h62}`, integral operands alone | the same | 1 and 1 | 1 and 1; 0 and 0 before the literals were read |
+| `case (s) "ab": return 1; "c", "d": return 2; S: return 3; default: return 0;` of `"ab"`, `"c"` and `"d"` | aborts: `net_func_eval.cc: failed assertion item_val.len() == case_val.len()` | 1, 2 and 2 | 1, 2 and 2 |
+| `case (x) S: return 5; "a": return 1; default: return 0;` of an `int x` given `16'h6162` and `97` | aborts as above | 5 and 1 | 5 and 1 |
+| `casez (s) "ab": return 1; default: return 0;` of `"ab"` | aborts as above | 1 | 1 |
+
+The 5 cases of `bits_of_a_string_value_match_both_references` are compared
+with both references (10 comparisons); Icarus Verilog 13.0 prints 8 for an
+empty string and 1 in a constant function, and keeps the carry of a
+difference of two `$bits` past the width of an untyped parameter, so
+those are left out. The 10 cases of
+`bits_of_strings_in_constant_functions_match_verilator`, the 33 of
+`inside_of_strings_match_verilator`, the 10 of
+`inside_of_string_literals_match_verilator`, the 20 calls of
+`inside_of_strings_in_constant_functions_match_verilator` and the 33 calls
+of `cases_of_strings_match_verilator` are compared with Verilator 5.054
+alone (106 comparisons). `inside_of_strings_match_verilator` excludes the
+bare integral bounds and the computed selectors in the table where the
+64-bit widening changes membership. The rule test
+`inside_compares_computed_selectors_with_strings_at_their_own_width`
+checks each of those selectors against a string alone and against a mixed
+set in both orders. `tests/typing_sv.rs` checks the rest against the
+standard. The elaborator's own evaluator reports `$bits` of a string value
+and `inside` as not elaborated yet in a parameter initializer, and a
+constant function reads all three, as
+[elaboration-coverage.md](elaboration-coverage.md) records.
+
+### `case ... inside` in a constant function
+
+A `case ... inside` of a constant function compares the selector with each
+arm as the `inside` operator compares a member of its list (IEEE 1800-2017
+§12.5.2, §11.4.13): a value of an arm by the wildcard equality, as this
+crate reads it, so an `x`, `z` or `?` of the arm matches any bit of the
+selector; a range `[low:high]` by its two bounds, with the selector inside
+where both comparisons are true and not inside where either is false or
+unknown. The first arm the selector is inside runs; with no arm that
+matches, the `default` runs, else the statement after the `case`. The
+integral selector, the values and the bounds are compared at the widest of
+their widths, signed only where all are signed, as the members of an
+`inside` set are. Beside a string of the string type a member compares by
+`==` and a range in the order of Table 6-9, and a bound shall be a string
+or a string literal. Every arm is typed before the selector is read, once,
+and the arms after the one that runs are not read. Before this was read, a
+range was reported as unsupported at the range, where it had been passed
+over in silence and its arm never matched, and a value of an arm compared
+by `==` alone.
+
+Neither reference reads a range where a constant is needed. Measured on
+2026-12-19 with the pinned builds, for
+`function automatic int f(input int x); case (x) inside [1:2], 5: return 1; default: return 0; endcase endfunction`
+and `localparam P = f(1);`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `f(1)`, `f(2)`, `f(3)` and `f(5)` in a parameter initializer | a syntax error: it does not parse `case ... inside` | `Expecting expression to be constant`, at `Location of non-constant INSIDERANGE` | 1, 1, 0 and 1 |
+| The same calls from an `initial` block at run time | the same | 1, 1, 0 and 1 | 1, 1, 0 and 1 |
+| `case (x) inside 3'b1??: return 1; 3'b0?1: return 2; default: return 0;` of a `logic [2:0] x` given `3'b101`, `3'b001` and `3'b011`, in a parameter initializer | the same | 0, 0 and 0 | 1, 2 and 2 |
+| The same calls at run time | the same | 1, 2 and 2 | 1, 2 and 2 |
+
+So the ranges and the wildcards are checked against the standard in
+`tests/typing_sv.rs` alone. The 21 calls of `cases_inside_match_verilator`,
+whose arms hold values with no wildcard bit, are compared with Verilator
+5.054 alone and match. Verilator 5.054 at run time reads a `?` of an arm
+as the wildcard equality does, as §11.4.13 gives, and in a constant
+function reads no arm with a `?` as matching; this crate follows the
+standard and its run-time reading.
+
+### An index of a string
+
+IEEE 1800-2017 reads `Str[index]` in Table 6-9 (§6.16) as "a byte, the
+ASCII code at the given index", 0 for an index out of range, "semantically
+equivalent to `Str.getc(index)`" (§6.16.3). So an index of a string value,
+`S[1]` of `localparam string S = "ab"` or `v[n]` of `string v`, has the
+type `byte`, signed (§6.11.1), and the value `getc` gives: 98 for `S[1]`,
+and 0 for `S[2]` and for `S[-1]`. The index is converted to a signed 32-bit
+`int`, the argument type of `getc` (§6.16.3). Unknown bits above the 32nd
+are dropped, so `S[64'hxxxx_xxxx_0000_0001]` is 98. An index with an `x`
+among the 32 kept bits reads 0.
+
+An unbased literal takes the 32-bit index width in this crate. Parentheses
+and the unary operators `+`, `-` and `~` pass that width to the literal
+(Table 5-22, §11.4.6). Other index expressions are self-determined
+(`S[1 ? '1 : '1]` is 98). Both this crate and Verilator 5.054 return 0 for
+`S[('1)]` and `S[+'1]`, 98 for `S[-'1]` and 97 for `S[~'1]`.
+For the five expressions below, Verilator's results correspond to applying
+the unary operators at one bit. That selects byte 0 or 1 of `"ab"`. The
+32-bit results are negative, so each index reads 0 here.
+
+| Expression | Index in this crate | Byte in this crate | Byte in Verilator 5.054 |
+|---|---:|---:|---:|
+| `S[~('0)]` | -1 | 0 | 98 |
+| `S[~'0]` | -1 | 0 | 98 |
+| `S[-(-'1)]` | -1 | 0 | 98 |
+| `S[~(~'1)]` | -1 | 0 | 98 |
+| `S[~-'1]` | -2 | 0 | 97 |
+
+`S[8'hff + 8'd2]` reads index 1, as Verilator 5.054 reads it,
+while the same expression as the argument of `getc` is context-determined
+(§11.6, §6.16.3) and reads index 257: the two spellings differ there by the
+width the standard gives the argument, and Verilator reads both as 1.
+
+This crate reads the byte's value from a constant string, including a
+parameter or a constant function's local, argument, array element or struct
+member. A variable has the type alone. A wider type sign-extends the byte
+(§6.11.2), a second select reads a bit of it, and a type reference reads
+its type. The select after a concatenation or a replication with an
+operand of the string type is read by the same path (see
+[A string as an operand of a concatenation](#a-string-as-an-operand-of-a-concatenation)).
+A string has no other select: a range or a part select is an error at the
+select, `` `string` has no bits to select ``.
+
+A write through an index of a string, `s[i] = c;`, which §6.16.11 makes the
+equivalent of `s.putc(i, c)`, is not read in a constant function: it is
+reported as unsupported at the select.
+
+Verilator 5.054 reads the index as this crate does in 34 calls of
+`tests/typing_differential.rs::an_index_of_a_string_matches_verilator`:
+the byte of a string parameter, of the empty string and of an index outside
+the string, of a local, of an argument and of a local a loop indexes, in
+constant functions too, and the byte cast to `byte` and to `int`. It reads
+the byte unsigned, as it reads `getc` (see
+[The sign of a byte read from a string](#the-sign-of-a-byte-read-from-a-string)):
+for `nh[2]` of `localparam string nh = 24'h6162ff` it gives 255, where this
+crate, reading the signed `byte` of the standard, gives -1. The same test
+checks each side's output for four calls affected by byte signedness and
+the five unary indexes in the table above.
+
+Icarus Verilog 13.0 reads `S[1]` in a parameter initializer as one bit of
+the vector of the characters, `16'h6162`: `$bits` is 1 and `S[1]` is 1,
+`S[2]` is 0 and `S[-1]` is `x`. It aborts on an assertion where a sum, as
+`S[1] + S[0]`, or a comparison, as `S[1] == 98`, takes such an index. At
+run time it reads `v[n]` and `v[1]` as 98 and `v[5]` as 0, as Verilator
+5.054 does. The standard decides; what it prints for the three plain indexes
+is recorded in the same test.
+
+The elaborator's own evaluator reads the byte of a string parameter in a
+parameter initializer through the same function as this layer
+(`string_byte` in
+[`iapyx/src/typing/methods.rs`](../iapyx/src/typing/methods.rs), which
+`string_index` in
+[`iapyx/src/elab/plan/eval.rs`](../iapyx/src/elab/plan/eval.rs) calls): the
+signed `byte`, where Verilator 5.054 reads it unsigned.
+`tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`
+checks that both layers read 0x80, 0xfe and 0xff as signed 8-bit values
+and return 0 for an unknown or out-of-bounds index. It also checks sign
+extension of 0x80 and 0xff to 12 bits and of 0xff to `int`.
+
+Measured on 2026-12-18.
 
 ### An index of a path in a statement a constant call does not run
 
@@ -1599,7 +1828,17 @@ string type gives in a constant function it stops on with an assertion
 too, so those calls are compared with Verilator alone, while a comparison
 of two such concatenations in a parameter initializer it reads as vectors
 of their characters and is compared with both references where the two
-are of as many characters, since otherwise it aborts.
+are of as many characters, since otherwise it aborts. It reads no `inside`
+expression at all (`sorry: "inside" expressions not supported yet`), so
+`inside` is compared with Verilator alone, and it aborts on an assertion
+where a constant function runs a `case` with a string selector
+(`net_func_eval.cc: failed assertion item_val.len() == case_val.len()`),
+so those calls are compared with Verilator alone too. Of `$bits` of a
+string value it reads a string parameter and prints 1 for a string local
+or argument of a constant function. An index of a string
+parameter it reads in a parameter initializer as one bit of the vector of
+the characters, where the standard reads a byte, so those calls are
+compared with Verilator alone.
 
 ## How the table is kept true
 
@@ -1653,6 +1892,30 @@ are of as many characters, since otherwise it aborts.
   5.054 alone (57 comparisons). Icarus Verilog 13.0 compares the characters
   as vectors, which can give a different order for strings of different
   lengths.
+- On 2026-12-18, the 5 cases of `bits_of_a_string_value_match_both_references`,
+  `$bits` of a string value, made 10 comparisons with zero mismatches, 5
+  with each reference, and the 10 cases of
+  `bits_of_strings_in_constant_functions_match_verilator` 10 more with
+  Verilator 5.054 alone: Icarus Verilog 13.0 prints 1 for `$bits` of a
+  string local or argument of a constant function and 8 for an empty
+  string. The 33 cases of `inside_of_strings_match_verilator`, the 10 of
+  `inside_of_string_literals_match_verilator` and the 20 calls of
+  `inside_of_strings_in_constant_functions_match_verilator` made 63 more,
+  and the 33 calls of `cases_of_strings_match_verilator` 33 more, all with
+  Verilator 5.054 alone: Icarus Verilog 13.0 reads no `inside` expression
+  and aborts where a constant function runs a `case` with a string
+  selector.
+- On 2026-12-18, `an_index_of_a_string_matches_verilator` matched Verilator
+  5.054 on 34 calls. It also checked both outputs for nine disagreements
+  (four on byte signedness and five on unary index width), and the output
+  of Icarus Verilog 13.0 for three plain indexes.
+- On 2026-12-19, `cases_inside_match_verilator` matched Verilator 5.054
+  on 21 calls of a `case ... inside` in a constant function whose arms hold
+  values, with the other 31 tests of `typing_differential` passing with the
+  pinned pair. The rule tests `a_case_inside_compares_each_arm_as_inside_does`
+  and `a_case_inside_reports_what_cannot_compare` in `tests/typing_sv.rs`
+  check the ranges and the wildcards against the standard, which neither
+  reference reads where a constant is needed.
 
 ## Out of the table
 
