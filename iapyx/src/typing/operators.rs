@@ -9,7 +9,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
-use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{
+    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+};
 use crate::typing::expr::{
     class_of, condition_truth, integral_bits, real_of, signs_together, truth_of, wildcard_eq,
     Class, Index,
@@ -965,21 +967,33 @@ impl Evaluator<'_> {
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
             }
+            // Only the evaluated arms can contribute to the result. An `x`
+            // or a `z` bit in an integral arm names no character.
+            let left = left.value.filter(|_| truth != Some(false));
+            let right = right.value.filter(|_| truth != Some(true));
+            if [&left, &right]
+                .iter()
+                .any(|value| matches!(value, Some(Value::Int(bits, _)) if !bits.is_two_state()))
+            {
+                return self.error(
+                    node.text_range(),
+                    "a branch of `?:` read as a string holds an `x` or a `z` bit",
+                );
+            }
+            let left = left.map(|value| value.convert_to(&DataType::String));
+            let right = right.map(|value| value.convert_to(&DataType::String));
             let value = match truth {
-                Some(true) => left.value,
-                Some(false) => right.value,
-                None => Some(Value::Str(Vec::new())),
-            };
-            let value = match value {
-                // An `x` or a `z` bit names no character.
-                Some(Value::Int(bits, _)) if !bits.is_two_state() => {
-                    return self.error(
+                Some(true) => left,
+                Some(false) => right,
+                // Compare the converted strings when both arms can contribute.
+                None if left == right => left,
+                None if left.is_none() || right.is_none() => None,
+                None => {
+                    return self.unsupported(
                         node.text_range(),
-                        "a branch of `?:` read as a string holds an `x` or a `z` bit",
+                        "a string conditional whose branches differ under an ambiguous condition",
                     );
                 }
-                Some(value) => Some(value.convert_to(&DataType::String)),
-                None => None,
             };
             return Evaluated::new(DataType::String, value);
         }
@@ -1053,22 +1067,30 @@ impl Evaluator<'_> {
     /// is their sum and the result unsigned (Table 5-22). An operand of the
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
     /// operand is then converted to a string as an assignment converts it,
-    /// and the characters are joined in order. The one select after it
+    /// and the characters are joined in order. A replication with a count of
+    /// zero stands among the operands as one that is ignored, of no width
+    /// and of no state type, when another operand has a positive size, and
+    /// is an error when none does (§11.4.12.1). The one select after it
     /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
     /// or one byte of a string (§6.16).
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
         let at = Context {
-            zero_replication: ctx.zero_replication,
+            zero_replication: true,
             ..SELF
         };
         let mut read = Vec::new();
         let mut width = 0u32;
+        let mut ignored = false;
         for (i, operand) in operands.iter().enumerate() {
             let evaluated = self.concat_operand(operand, at, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                ignored = true;
+                continue;
             }
             let part = evaluated.ty.bit_width();
             read.push(evaluated);
@@ -1097,6 +1119,13 @@ impl Evaluator<'_> {
             }
             let joined = self.joined(node, read, remaining, at, want);
             return self.selected(joined, node, ctx, want);
+        }
+        if width == 0 && ignored {
+            return self.error(
+                node.text_range(),
+                "a replication with a count of zero shall appear only in a concatenation with \
+                 an operand of a positive size",
+            );
         }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
@@ -1177,6 +1206,9 @@ impl Evaluator<'_> {
         for evaluated in prefix.into_iter().chain(rest) {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                continue;
             }
             let Some(value) = evaluated.value else {
                 known = false;
@@ -1366,6 +1398,11 @@ impl Evaluator<'_> {
             }),
             value,
         );
+        // A count of zero gives no bits: the concatenation that reads the
+        // replication ignores it (IEEE 1800-2017 §11.4.12.1).
+        if count == 0 {
+            return replicated.ignored();
+        }
         self.selected(replicated, node, ctx, want)
     }
 

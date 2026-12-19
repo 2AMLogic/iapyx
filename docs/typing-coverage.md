@@ -46,7 +46,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.6, §5.1.7 | Bitwise and reduction operators | done | | `arithmetic`, `reduction` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::reductions_are_one_bit`, `tests/typing.rs::unknown_bits_propagate` |
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
-| 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
+| 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication. A replication with a count of zero has no bits: within a concatenation that has an operand of a positive size it is ignored, giving the vector neither a width nor a state type, and alone, alone in its braces, beside operands that are all ignored or as the list a replication repeats it is an error (IEEE 1800-2017 §11.4.12.1); a select of one is refused | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation`, `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size` |
 | 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
@@ -77,7 +77,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
-| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition; a branch of the `string` type makes the result a string (§6.16), and a real that is no number takes the branch a nonzero real takes | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional`, `string_branches`, `condition_truth` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
+| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition; a branch of the `string` type makes the result a string (§6.16), and a real that is no number takes the branch a nonzero real takes | partial | `an ambiguous condition with unpacked branches` and `a string conditional whose branches differ under an ambiguous condition` in constant evaluation (equal arms keep the converted string; unequal string arms [#543](https://github.com/2AMLogic/iapyx/issues/543)) | `conditional`, `string_branches`, `condition_truth` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
 | 1800-2017 | §11.4.13 | `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for; beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives; what the operators do not take is an error at the operand or at the member (§6.16). Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16). Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case` | done | | `inside`, `inside_type`, `compare_strings`, `operands_of` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`, `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`, `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`, `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`, `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::inside_of_strings_match_verilator`, `tests/typing_differential.rs::inside_of_string_literals_match_verilator`, `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -297,9 +297,12 @@ give `{A,B}[7:4]` and `{2{A}}[7:4]` the type `bit [3:0]`, and both
 `[8]` reads give zero. Replacing `B` with a four-state `logic [3:0]`
 changes the concatenation's part-select type to `logic [3:0]`.
 
-Which operands count as two-state is one rule for this crate's two
-evaluators, the typing layer and the elaborator's constant evaluator, and
-the table row above states it. Each expression carries the state it gives
+Which operands count as two-state is one rule, the one the table row above
+states. The typing layer applies it to every concatenation, and since
+[#519](https://github.com/2AMLogic/iapyx/issues/519) the elaborator's
+constant evaluator reads a concatenation, a replication and the select
+after them through the typing layer wherever it reads a constant, so there
+is no second reader of the rule. Each expression carries the state it gives
 the operator or the concatenation it stands in:
 
 - a name, a select of one, a cast to a data type or a call gives the state of its type,
@@ -371,8 +374,8 @@ Icarus Verilog 13.0 reports a syntax error at each such select. Verilator
 5.054 reads `00101101`, `00101101` and `00000000` for the first three rows
 and `0xxxxxxx` and `xx101001` for the branch selected by `[9+:8]` and by
 `[9:2]`: it holds no `x` outside a constant vector, so it reads the same
-above a four-state arm. The elaborator's evaluator reads these rows the
-same way, which
+above a four-state arm. Elaboration reads these rows through this
+evaluator, which
 [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
 records. Measured on 2026-12-18.
 
@@ -403,9 +406,31 @@ records. Measured on 2026-12-18.
 
 For the four-state cases in the table, Verilator warns `SELRANGE` when
 a select reaches above the vector and can give a different value. Measured
-on 2026-12-17. The same select in a constant expression of elaboration is
-read by the elaborator's own evaluator, which
-[elaboration-coverage.md](elaboration-coverage.md) records.
+on 2026-12-17. The same select after a concatenation in a constant
+expression of elaboration is read through this evaluator since
+[#519](https://github.com/2AMLogic/iapyx/issues/519), and a select after a
+name by the elaborator's own evaluator; either way
+[elaboration-coverage.md](elaboration-coverage.md) records it.
+
+#### A replication with a count of zero
+
+A replication with a count of zero has no bits and is legal only within a
+concatenation that has an operand of a positive size (IEEE 1800-2017
+§11.4.12.1). There the concatenation ignores it: it adds nothing to the
+width and leaves the state type of the vector to the operands that remain,
+so `{ {0{C}}, B }[8]` reads `0` where `{ {2{C}}, B }[16]` reads `x`.
+Alone, alone in its own braces or in their parentheses, beside operands
+that are all ignored, and as the list a replication of a positive count
+repeats, it is an error; its own operands are still read, so a real among
+them is reported, and a select of it is refused, as not read yet. Icarus Verilog 13.0
+reads the concatenations with another operand and rejects the rest with
+`Concatenation repeat may not be zero in this context`; Verilator 5.054
+reads the same and rejects the rest with `Replication value of 0 is only
+legal under a concatenation`. Before #519 the evaluator refused
+`{ {0{u4}}, u8 }`, which the standard and both references read, and read
+`{3{ {0{u4}} }}` and `{2{ {0{u4}}, {0{u4}} }}` as a vector whose type
+and value had different widths. The regression is
+`tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size`.
 
 ### A part-select of a packed array of signed structs
 
@@ -1231,8 +1256,10 @@ and what this crate prints as the standard reads it.
 `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`
 checks all four forms at 0xff and also checks 0x80 and 0xfe through
 `getc`, named-string indexing and concatenation indexing.
-Of these four forms, the elaborator's own constant evaluator accepts only
-the named-string index in a parameter initializer. Both layers use
+Of these four forms, the elaborator's own constant evaluator reads only
+the named-string index in a parameter initializer; a concatenation and the
+index after it are read through the typing layer since #519, so
+`localparam B = {S, 8'hff}[2]` gives -1 there too. Both layers use
 `string_byte` in `iapyx/src/typing/methods.rs` for that index and read
 `localparam B = H[2]` as the signed 8-bit value -1.
 `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`
@@ -1372,10 +1399,14 @@ characters are in
 conversion as §6.16 asks and drops every byte that is 0, as Verilator 5.054
 and this crate do, and warns that strings and integers cannot be mixed in
 a concatenation (`ConcatWithStringInt`, "use a cast if this is desired"),
-a form both references read. The elaborator's own evaluator reports the
-operand as unavailable in a parameter initializer. A constant function
-reads it as a string. [elaboration-coverage.md](elaboration-coverage.md)
-records both. Measured on 2026-12-18.
+a form both references read. Since
+[#519](https://github.com/2AMLogic/iapyx/issues/519) the elaborator reads a
+concatenation through this evaluator in a parameter initializer as a
+constant function does, and an integral parameter refuses the string as it
+does here; before, the elaborator's own evaluator reported the operand as
+unavailable in a parameter initializer.
+[elaboration-coverage.md](elaboration-coverage.md)
+records both readings. Measured on 2026-12-18.
 
 ### A relational comparison of strings
 
