@@ -15831,3 +15831,160 @@ fn every_walk_of_the_base_classes_terminates_on_a_cycle() {
         assert_eq!(reported.len(), 1, "{program}: {errors:?}");
     }
 }
+
+// ---- a long expression
+
+/// Resolves `source` on a thread with a `stack`-byte stack, returns what
+/// `check` makes of the design, and drops the design on that thread: a walk
+/// that recursed once per level of nesting overflowed the stack there.
+fn resolve_on_stack<T: Send + 'static>(
+    source: String,
+    stack: usize,
+    check: impl FnOnce(&Design) -> T + Send + 'static,
+) -> T {
+    thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let design = resolve(&source);
+            let checked = check(&design);
+            drop(design);
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// `a op a op … op a` with `n` operators, so `n` + 1 operands. Operators of
+/// one precedence are left-associative (§5.1), so the chain is one
+/// `BINARY_EXPR` per operator, each nested in the next: valid input whose
+/// tree is as deep as the chain is long, which the parser reads iteratively
+/// and its depth limit never sees.
+fn binary_chain(operator: &str, n: usize) -> String {
+    format!("a{}", format!("{operator}a").repeat(n))
+}
+
+/// Fails unless every use of the name `text` resolved.
+fn all_resolved(design: &Design, text: &str) {
+    let uses: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    assert!(!uses.is_empty(), "no name {text:?} in the design");
+    for reference in uses {
+        assert!(
+            reference.target.is_some(),
+            "{text:?} at {:?} did not resolve:\n{}",
+            reference.node.text_range(),
+            design.render()
+        );
+    }
+}
+
+#[test]
+fn a_long_binary_chain_resolves_on_a_small_stack() {
+    // The resolver read the chain by recursion, one frame of the stack per
+    // operator, and the 1 MiB thread overflowed its stack on a chain a
+    // fraction of this length.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w, a; assign w = {}; endmodule\nmodule n; int q; assign r = 1; endmodule\n",
+        binary_chain(" + ", n)
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        // The name after the chain is read as the names of the chain are:
+        // `r` is reported, and nothing else is.
+        one_error(design, &["t.sv:2:", "`r` is not declared"]);
+        all_resolved(design, "w");
+        let operands = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "a")
+            .count();
+        assert_eq!(operands, n + 1, "one use per operand");
+        all_resolved(design, "a");
+    });
+}
+
+#[test]
+fn a_long_binary_chain_resolves_wherever_it_is_written() {
+    // One walk reads a name wherever it is written, so a chain is as long
+    // in each of these places as it is in a continuous assignment.
+    let n = 10_000;
+    let chain = binary_chain(" + ", n);
+    for source in [
+        format!("module m; int w, a; initial w = {chain}; endmodule\n"),
+        format!("module m; int w, b, a = {chain}; endmodule\n"),
+        format!("module m; int w, a; parameter P = {chain}; endmodule\n"),
+        format!("module m; int w, a; int q[{chain}]; endmodule\n"),
+        format!(
+            "module m; int w, a; function int f(int x); f = x; endfunction\ninitial w = f({chain}); endmodule\n"
+        ),
+        format!("module m; int w, a, q[$];\ninitial w = q[{chain}]; endmodule\n"),
+        format!(
+            "module top; int a; m u(); defparam u.p = {chain}; endmodule\nmodule m; parameter p = 1; endmodule\n"
+        ),
+    ] {
+        resolve_on_stack(source, 1 << 20, move |design| {
+            clean(design);
+            let operands = design
+                .references()
+                .iter()
+                .filter(|reference| reference.node.text() == "a")
+                .count();
+            assert!(operands > n, "{operands} uses of `a`");
+            all_resolved(design, "a");
+        });
+    }
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_resolves_on_a_small_stack() {
+    // A member of the result of a call nests to the left as a binary chain
+    // does, `f(1).a.a` being `f(1).a` selected by `.a`, so `f(1).a.a…` is a
+    // tree as deep as it is long.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w; function int f(int x); f = x; endfunction assign w = f(1){}; endmodule\n",
+        ".a".repeat(n)
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        all_resolved(design, "f");
+        let nested: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("nested"))
+            .collect();
+        assert!(nested.is_empty(), "{}", design.render());
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_the_value_of_an_override_resolves_on_a_small_stack() {
+    // The value of an override names a parameter of the parent of the
+    // instance (§33.4.3), so its names are read there, one walk of the
+    // value for each.
+    let n = 20_000;
+    let chain = format!("{}1", " + 1".repeat(n));
+    let source = format!(
+        concat!(
+            "parameter WIDTH = 13;\n",
+            "config cfg;\n",
+            "  design top;\n",
+            "  instance top.a use .W(WIDTH + {chain});\n",
+            "endconfig\n",
+            "module top #(parameter type PT = int); parameter WIDTH = 8; leaf a(); sib s(); endmodule\n",
+            "module leaf #(parameter W = 1, parameter type T = int) (); endmodule\n",
+            "module sib #(parameter SIZE = 2) (); endmodule\n",
+        ),
+        chain = chain,
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        clean(design);
+        assert_eq!(
+            target(design, "WIDTH"),
+            Target::Symbol(symbol_of(design, "top", "WIDTH"))
+        );
+    });
+}
