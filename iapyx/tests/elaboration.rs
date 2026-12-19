@@ -11069,16 +11069,21 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
 fn a_display_probe_refuses_bits_of_a_select_of_a_block_variable() {
     for operand in ["P[3:0]", "{P, P}"] {
         let program = format!(
-            "module top;\n  initial begin : b\n    bit [7:0] P;\n    $display(\"%0d\", $bits({operand}));\n  end\nendmodule\n"
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    $display(\"%m %0d\", $bits({operand}));\n  end\nendmodule\n"
         );
         let files = vec![SourceFile::new(
             "top.sv",
             Language::SystemVerilog.parse(&program),
         )];
+        // The format holds `%m`, so the probe reads the call at all.
         let lines = iapyx::elab::probe::lines(files, Some("top"));
+        assert!(lines.is_err(), "{operand}: {lines:?}");
+        let message = format!("{lines:?}");
         assert!(
-            lines.is_err() || lines.as_ref().is_ok_and(|l| !l.iter().any(|l| l == "8")),
-            "{operand}: {lines:?}"
+            message.contains(
+                "`$bits` of the block variable `P`: only the bare name of a variable is read in a probe, not a select or an expression of it"
+            ),
+            "{operand}: {message}"
         );
     }
 }
