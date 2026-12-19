@@ -3146,6 +3146,76 @@ fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
     }
 }
 
+/// A mathematical function or a conversion in an arm a known condition
+/// leaves is checked as a constant call is: a function it reaches is checked
+/// without running, an argument that needs a value is constant, and a type
+/// query of a variable stays legal (IEEE 1800-2017 §11.4.11, §20.6, §20.8).
+#[test]
+fn an_untaken_mathematical_function_or_conversion_checks_its_arguments_and_bodies() {
+    // A function no call reaches is not elaborated, so each case declares
+    // only the functions it names.
+    let declarations = |arm: &str| {
+        let mut text = String::from("int runtime_signal;");
+        if arm.contains("plain()") {
+            text += " function automatic int plain(); return 3; endfunction";
+        }
+        if arm.contains("timed()") {
+            text += " function automatic int timed(); #1 return 3; endfunction";
+        }
+        text
+    };
+    for call in ["$rtoi", "$itor", "$sqrt", "$ln", "$bitstoreal"] {
+        for arm in [
+            format!("1 ? 42 : {call}(plain())"),
+            format!("0 ? {call}(plain()) : 42"),
+            format!("1 ? 42 : {call}($bits(runtime_signal))"),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; {} localparam P = {arm}; endmodule",
+                declarations(&arm)
+            ));
+            assert!(found.diagnostics.is_empty(), "{arm}: {}", found.render());
+            // Only `$rtoi` gives an integer; the conditional of an integer and a real is a real.
+            let expected = if call == "$rtoi" {
+                Const::int(42, 32, true)
+            } else {
+                Const::Real(42.0)
+            };
+            assert_eq!(top_parameter(&found, "P"), Some(expected), "{arm}");
+        }
+        for (arm, message) in [
+            (
+                format!("1 ? 42 : {call}(timed())"),
+                "a timing control in a constant function",
+            ),
+            (
+                format!("1 ? 42 : {call}(runtime_signal)"),
+                "`runtime_signal` is a variable",
+            ),
+            (
+                format!("0 ? {call}(runtime_signal) : 42"),
+                "`runtime_signal` is a variable",
+            ),
+            (
+                format!("1 ? 42 : {call}($time)"),
+                "`$time` is not a constant system function",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; {} localparam P = {arm}; endmodule",
+                declarations(&arm)
+            ));
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains(message)),
+                "{arm}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;

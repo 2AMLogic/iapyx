@@ -196,6 +196,19 @@ impl Evaluator<'_> {
         ty
     }
 
+    /// [`Self::type_of_untaken`] for a constant system call that stands in
+    /// an arm a known condition leaves (§11.4.11). Its arguments are checked
+    /// as a call tree that is not run is: one that needs a value must be
+    /// constant, a type query such as `$bits(v)` stays legal, and each
+    /// function it reaches is checked without running.
+    pub(crate) fn type_of_untaken_call(&mut self, call: &ast::Call) -> DataType {
+        let ty = self.type_of(call.syntax());
+        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+            return DataType::Error;
+        }
+        ty
+    }
+
     /// The conditional has already typed both operands. Check the function
     /// bodies referenced by the skipped operand without requesting its value.
     pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {

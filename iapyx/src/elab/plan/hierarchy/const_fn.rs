@@ -1719,7 +1719,7 @@ fn read_system_function(
         if want_value {
             (DataType::Error, evaluator.evaluate(node, None))
         } else {
-            (evaluator.type_of(node), None)
+            (evaluator.type_of_untaken_call(call), None)
         }
     });
     // The type of a value read is the one the function gives.

@@ -103,7 +103,9 @@ issue deletes the row once the family has moved.
 Three groups of families have left the table, each moved to the typing
 evaluator, and their counts are not in the totals; their probes are still
 read by
-`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`.
+`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`,
+except the mathematical functions and the conversions, whose probes are read by
+`tests/elaboration.rs::mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use`.
 The mathematical functions and the conversions,
 [#524](https://github.com/2AMLogic/iapyx/issues/524), were 126 probes, 89
 agree, 20 both reject and 17 differ (t 5, e 5).
