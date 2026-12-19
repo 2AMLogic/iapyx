@@ -261,6 +261,9 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
+    /// A constant expression delegated by elaboration requires constant
+    /// operands even in a conditional arm that will never supply a value.
+    pub(super) check_untaken_values: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -291,6 +294,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            check_untaken_values: false,
             in_type_reference: false,
             diags,
             on_undefined_escape: None,
@@ -345,19 +349,19 @@ impl<'a> Evaluator<'a> {
     /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
     /// what elaboration asks for a construct family it reads through this
     /// evaluator, since it keeps the state type of each value it holds.
-    /// In an untaken conditional arm, check the type and the bodies of
-    /// referenced constant functions without running them (§11.4.11, §13.4.3).
+    /// Check types, constant operands and referenced function bodies in
+    /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
-        if !want {
-            return Evaluated::new(self.type_of_untaken(expr), None);
-        }
-        if let Some(evaluated) = self.assignment_pattern(expr, None, true) {
-            return evaluated;
-        }
-        if let Some(evaluated) = self.new_array(expr, None, true) {
-            return evaluated;
-        }
-        self.eval(expr, SELF, true)
+        let saved = std::mem::replace(&mut self.check_untaken_values, true);
+        let evaluated = if want {
+            self.assignment_pattern(expr, None, true)
+                .or_else(|| self.new_array(expr, None, true))
+                .unwrap_or_else(|| self.eval(expr, SELF, true))
+        } else {
+            Evaluated::new(self.type_of_untaken(expr), None)
+        };
+        self.check_untaken_values = saved;
+        evaluated
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`
@@ -440,6 +444,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            check_untaken_values: false,
             in_type_reference: false,
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,

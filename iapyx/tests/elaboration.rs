@@ -14624,6 +14624,67 @@ fn an_untaken_string_index_reports_a_type_error_in_its_function() {
 }
 
 #[test]
+fn a_string_index_requires_constant_operands_in_untaken_arms() {
+    // Conditional operands in a constant expression must be constant even
+    // when the condition leaves them unevaluated (IEEE 1800-2017 §11.2.1, §11.4.11).
+    for (expr, diagnostic) in [
+        ("1 ? 5 : S[v]", "`v` is a variable:"),
+        ("S[1 ? 1 : v]", "`v` is a variable:"),
+        ("1 ? 5 : S[N[v]]", "`v` is a variable:"),
+        (
+            "1 ? 5 : S[I]",
+            "`I` is a specparam: its value is unavailable",
+        ),
+        (
+            "S[1 ? 1 : I]",
+            "`I` is a specparam: its value is unavailable",
+        ),
+    ] {
+        for declaration in [
+            format!("localparam P = {expr};"),
+            format!("wire [({expr}):0] w;"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module top;
+                    localparam string S = "ab";
+                    localparam [1:0] N = 2'b10;
+                    int v;
+                    specparam I = 1;
+                    {declaration}
+                endmodule"#
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                errors.iter().any(|error| error.contains(diagnostic)),
+                "{declaration}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_string_index_allows_type_queries_in_untaken_arms() {
+    // $bits asks for the declared type of its operand (IEEE 1800-2017 §20.6.2).
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            bit v;
+            localparam P = 1 ? 5 : S[$bits(v)];
+            localparam Q = S[1 ? $bits(v) : $bits(1 ? 1 : v)];
+            wire [P:0] w;
+            wire [Q:0] x;
+            wire [(1 ? 5 : S[$bits(v)]):0] y;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("top.w", 6), ("top.x", 99), ("top.y", 6)] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(width), "{name}");
+    }
+}
+
+#[test]
 fn string_index_in_a_probe_reads_the_type_of_the_block_variable() {
     let program = r#"module top;
         localparam string S = "abc";
@@ -14652,9 +14713,13 @@ fn string_index_in_a_probe_reads_a_specparam_subject_to_declaration_order() {
         specparam I = 1;
         initial $display("%m %0d", S[I]);
         initial $display("%m %0d", S[J]);
+        initial $display("%m %0d %0d", 1 ? 5 : S[I], S[1 ? 0 : I]);
         specify specparam J = 0; endspecify
     endmodule"#;
-    assert_eq!(block_probe(program).unwrap(), ["top 98", "top 97"]);
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top 98", "top 97", "top 5 97"]
+    );
 
     let program = r#"module top;
         localparam string S = "ab";
