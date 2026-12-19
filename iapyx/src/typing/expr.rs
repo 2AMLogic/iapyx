@@ -139,6 +139,9 @@ pub(crate) enum Selected {
     /// An element of an unpacked array, at its position in the declared
     /// range; `None` for an index outside the range or one that is not known.
     Element(Option<usize>),
+    /// The last element a queue holds, the one its `$` names (IEEE 1800-2017
+    /// §7.10.1); a queue that holds none has no element for it.
+    Last,
     /// A member of an unpacked struct, at its index among the declared
     /// members.
     Member(usize, DataType),
@@ -166,6 +169,15 @@ pub(super) fn value_selections(
         ))),
         _ => None,
     })
+}
+
+/// The `$` of a select `[ $ ]`, when its expression is that token alone:
+/// the index of the last element a queue holds (IEEE 1800-2017 §7.10.1).
+fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
+    match Evaluator::unwrap(expr) {
+        Unwrapped::Token(token) if token.kind() == SyntaxKind::DOLLAR => Some(token.text_range()),
+        _ => None,
+    }
 }
 
 /// Where a packed selection reads or writes, and how to read its bits.
@@ -367,6 +379,10 @@ impl Evaluator<'_> {
                 match other {
                     ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
+                    ExprKind::New(new) if new.size().is_some() => {
+                        "a `new` expression that is not the whole of an initializer or of the \
+                         right-hand side of an assignment"
+                    }
                     ExprKind::New(_) => "`new`",
                     ExprKind::Tagged(_) => "a tagged union expression",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",
@@ -509,6 +525,28 @@ impl Evaluator<'_> {
                 }
             }
         }
+    }
+
+    /// The size of a `new`, read in the context of the `longint` it is
+    /// (IEEE 1800-2017 §7.5.1): its operands take 64 bits before any
+    /// arithmetic, so a sum of narrow operands does not wrap.
+    pub(crate) fn new_size_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        let ctx = Context {
+            width: Some(64),
+            ..SELF
+        };
+        let mut evaluated = self.value_of_node(node, ctx, want);
+        // The size is converted to the signed 64 bits of the `longint`: the
+        // bits above the 64th are dropped, so `65'h1_0000_0000_0000_0003` is 3.
+        if evaluated.ty.is_integral() {
+            if let Some(Value::Int(bits, sign)) = &evaluated.value {
+                if bits.is_two_state() {
+                    evaluated.value = Some(Value::Int(bits.resized(64, *sign), Sign::Signed));
+                }
+            }
+        }
+        self.index_of(evaluated, &SyntaxElement::Node(node.clone()), want)
+            .unwrap_or(Index::Unknown)
     }
 
     /// Reads the index of a string through `getc_index`, the reading the
@@ -1050,8 +1088,9 @@ impl Evaluator<'_> {
     /// One select of a path, of a concatenation or of a replication: `[i]`,
     /// `[msb:lsb]`, `[base+:width]` or `[base-:width]` (IEEE 1364-2005
     /// §5.2.1; IEEE 1800-2017 §11.5.1), the element of an unpacked array
-    /// that `[i]` names, the byte of a string that `[i]` names (§6.16), or
-    /// the member a name after a value selects.
+    /// that `[i]` names and the last element a queue's `[$]` names (§7.10.1),
+    /// the byte of a string that `[i]` names (§6.16), or the member a name
+    /// after a value selects.
     pub(crate) fn select(
         &mut self,
         ty: &DataType,
@@ -1092,6 +1131,20 @@ impl Evaluator<'_> {
                         // queue holds, reads the default value of the
                         // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
                         // §11.5.1).
+                        .or_else(|| Value::initial(&element)),
+                    _ => None,
+                };
+                Evaluated::new(element, selected)
+            }
+            // The last element of a queue; a queue that holds none reads the
+            // default value of the element type (IEEE 1800-2017 §7.10.1,
+            // §7.10.2).
+            Ok(Selected::Last) => {
+                let element = ty.array().expect("a queue").element_type();
+                let selected = match value {
+                    Some(Value::Array(elements)) => elements
+                        .last()
+                        .cloned()
                         .or_else(|| Value::initial(&element)),
                     _ => None,
                 };
@@ -1150,7 +1203,31 @@ impl Evaluator<'_> {
                     "a type reference shall not select an element of a dynamic object",
                 ));
             }
+            // `$` names the last element of a queue and of no other array
+            // (IEEE 1800-2017 §7.10.1).
+            let last = (exprs.len() == 1 && operator.is_none())
+                .then(|| last_index(&exprs[0]))
+                .flatten();
+            if let Some(dollar) = last {
+                if !matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
+                    return Err(self.error(
+                        dollar,
+                        format!(
+                            "`$` selects the last element of a queue, and `{ty}` is not a queue"
+                        ),
+                    ));
+                }
+                return Ok(Selected::Last);
+            }
             if exprs.len() != 1 || operator.is_some() {
+                // A queue also has a slice `q[msb:lsb]` (§7.10.1), which is
+                // not read yet.
+                if exprs.len() == 2
+                    && operator.is_none()
+                    && matches!(array.dims.first(), Some(ArrayDimension::Queue { .. }))
+                {
+                    return Err(self.unsupported(select.text_range(), "a slice of a queue"));
+                }
                 return Err(self.error(
                     select.text_range(),
                     "an element of an array is selected by one index",

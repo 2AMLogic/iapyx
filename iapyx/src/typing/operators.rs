@@ -869,6 +869,12 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let truth = condition.value.as_ref().and_then(truth_of);
+        if let Some(take_true) = truth {
+            let skipped = if take_true { if_false } else { if_true };
+            if !self.check_untaken_calls(skipped) {
+                return Self::poison();
+            }
+        }
         if aggregate {
             let selected = match truth {
                 Some(true) => if_true,
