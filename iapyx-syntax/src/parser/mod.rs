@@ -3412,6 +3412,11 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.expect(SEMI);
             }
+            SEMI if matches!(self.events.get(start), Some(Event::Start(SELECT_EXPR))) => {
+                self.retype(mark, ERROR);
+                self.error("a select of a call result cannot be a statement");
+                self.bump();
+            }
             _ => {
                 self.expect(SEMI);
             }
@@ -3786,15 +3791,16 @@ impl<'s> Parser<'s> {
         let mark = self.start(PATH_EXPR);
         self.path_segments(system);
         self.complete(mark);
-        self.attributes_before_args(attribute);
+        if attribute {
+            self.attributes_before_args();
+        }
         let mut called = false;
         let mut closed = true;
         if self.at_paren_expr() {
             closed = self.call_args(system);
             called = true;
         }
-        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
-            self.opt_with_clause();
+        if self.is_sv() && self.call_with_clause() {
             called = true;
         }
         if called {
@@ -3802,7 +3808,7 @@ impl<'s> Parser<'s> {
             // A suffix is read after a list that closed: the `[` an argument
             // left open is not a select of the result.
             if self.is_sv() && closed {
-                self.call_suffixes(call, system, attribute);
+                self.call_suffixes(call);
             }
         } else {
             self.events.remove(call);
@@ -3814,7 +3820,7 @@ impl<'s> Parser<'s> {
     /// `u.f(1).g()` and `f()[3:0]`. Each wraps the expression it applies
     /// to, the call or the suffix before it, so a chain nests to the left
     /// and the result of `u.f(1)` is the receiver of `g()`.
-    fn call_suffixes(&mut self, call: Mark, system: bool, attribute: bool) {
+    fn call_suffixes(&mut self, call: Mark) {
         // Each suffix closes as it is read, and the nodes are opened before
         // the call once, the first suffix read the innermost: inserting a
         // start before the call for each suffix would move the events of
@@ -3824,7 +3830,7 @@ impl<'s> Parser<'s> {
             let member = self.at(DOT);
             kinds.push(if member { MEMBER_EXPR } else { SELECT_EXPR });
             let closed = if member {
-                self.member_suffix(system, attribute)
+                self.member_suffix()
             } else {
                 self.select();
                 true
@@ -3842,7 +3848,7 @@ impl<'s> Parser<'s> {
     /// clause, after the result of a call: the member itself, or the method
     /// called on that result. Returns whether the argument list, when there
     /// is one, closed on its `)`.
-    fn member_suffix(&mut self, system: bool, attribute: bool) -> bool {
+    fn member_suffix(&mut self) -> bool {
         self.bump(); // the `.`
         let part = self.start(PATH_NAME);
         if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.kind().is_keyword() {
@@ -3853,25 +3859,21 @@ impl<'s> Parser<'s> {
             self.error("expected a name");
         }
         self.complete(part);
-        self.attributes_before_args(attribute);
+        self.attributes_before_args();
         let mut closed = true;
         if self.at_paren_expr() {
-            closed = self.call_args(system);
+            closed = self.call_args(false);
         }
-        if closed && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
-            self.opt_with_clause();
+        if closed {
+            self.call_with_clause();
         }
         closed
     }
 
     /// An attribute instance that stands between the name of a call and its
-    /// argument list, `f (* k *) (b)` (IEEE 1800 §A.8.2); read when
-    /// `attribute` is set and a list follows.
-    fn attributes_before_args(&mut self, attribute: bool) {
-        if attribute
-            && self.at_attribute()
-            && self.tokens[self.index_after_attributes()].kind == LPAREN
-        {
+    /// argument list, `f (* k *) (b)` (IEEE 1800 §A.8.2).
+    fn attributes_before_args(&mut self) {
+        if self.at_attribute() && self.tokens[self.index_after_attributes()].kind == LPAREN {
             self.attributes();
         }
     }

@@ -7337,6 +7337,74 @@ fn a_member_a_method_call_or_a_select_after_a_call() {
 }
 
 #[test]
+fn a_method_after_a_root_qualified_call_takes_its_own_attribute() {
+    let parsed = ok(concat!(
+        "class C; function int g(); return 1; endfunction endclass\n",
+        "module top; function C make(); make = new; endfunction\n",
+        "  int out; initial out = $root.top.make().g (* keep *) (); endmodule",
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.receiver().unwrap().text(), "$root.top.make()");
+    assert_eq!(member.name(), Some("g"));
+    assert_eq!(
+        member.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(member.args().unwrap().syntax().text(), "()");
+}
+
+#[test]
+fn a_bracket_with_clause_belongs_to_the_stream_expression() {
+    let parsed = ok(
+        "module m; initial out = {>>{make().a with [0:1], f() with [2], a with [3]}}; endmodule",
+    );
+    let stream = ast::StreamConcat::cast(node(&parsed, STREAM_CONCAT)).unwrap();
+    let mut parts = stream.expressions();
+    for (kind, value, range) in [
+        (MEMBER_EXPR, "make().a", "[0:1]"),
+        (CALL, "f()", "[2]"),
+        (PATH_EXPR, "a", "[3]"),
+    ] {
+        let expr = parts.next().unwrap();
+        assert_eq!(expr.child_node(kind).unwrap().text(), value);
+        let clause = parts.next().unwrap();
+        assert_eq!(clause.kind(), WITH_CLAUSE);
+        assert_eq!(clause.child_node(SELECT).unwrap().text(), range);
+    }
+    assert!(parts.next().is_none());
+
+    for value in ["make().g()", "f()", "a"] {
+        let source = format!("module m; initial out = {value} with [0:1]; endmodule");
+        let parsed = round_trip(&source);
+        assert!(parsed.render("test.sv").starts_with(&format!(
+            "test.sv:1:{}: error: expected `;`, found `with`",
+            position(&source, "with").1
+        )));
+    }
+}
+
+#[test]
+fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
+    for value in ["f()[0]", "c.m().args[0]"] {
+        let source = format!("module m; initial begin {value}; c.m().t(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a select of a call result cannot be a statement\n",
+                position(&source, "; c.m()").1
+            )
+        );
+        assert_eq!(
+            node(&parsed, ERROR).child_node(SELECT_EXPR).unwrap().text(),
+            value
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "c.m().t();");
+    }
+    ok("module m; initial begin out = f()[0]; c.m().args[0].t(); end endmodule");
+}
+
+#[test]
 fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     for (source, keyword, arms) in [
         (
