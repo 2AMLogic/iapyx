@@ -11714,6 +11714,243 @@ fn a_void_cast_has_the_type_and_no_value() {
     }
 }
 
+/// An index of a named string reads a byte, the ASCII code at the index, as
+/// `getc` gives it (IEEE 1800-2017 §6.16, Table 6-9): the type is `byte`,
+/// signed (§6.11.1); the value is read of a constant, and the type alone of
+/// a variable; and an index outside the string reads 0. A range or a part
+/// select of a string names no bit. A write through an index of a string,
+/// which §6.16.11 makes the equivalent of `putc`, is not read in a constant
+/// function. Icarus Verilog 13.0 reads the index in a parameter initializer
+/// as a bit of the vector of the characters, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+#[test]
+fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; localparam string H = 24'h6162ff; \
+         localparam string A[2] = '{\"ab\", \"cd\"}; typedef struct { string s; int n; } st_t; \
+         string v; string names[2]; st_t st; int n; byte b; \
+         function automatic int si_local(); string s = \"hello\"; return s[1]; endfunction \
+         function automatic int si_argument(input string s, input int i); return s[i]; endfunction \
+         function automatic int si_wide(input string s, input int i); int c; c = s[i]; return c; endfunction \
+         function automatic byte si_byte(input string s, input int i); byte c; c = s[i]; return c; endfunction \
+         function automatic int si_loop(); string s = \"abcd\"; int i; int t = 0; \
+         for (i = 0; i < 4; i++) t = t * 10 + (s[i] - 96); return t; endfunction",
+    );
+    let byte = typed_sv(&scope, "b");
+    assert_eq!(typed_sv(&scope, "S.getc(1)"), byte);
+    // The type alone is read of a variable, of an element and of a member.
+    for text in ["v[n]", "v[1]", "names[1][n]", "st.s[n]"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            byte,
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    assert_eq!(typed_sv(&scope, "$bits(v[n])"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(v[n])").to_i128(), Some(8));
+    for (text, expected) in [
+        ("S[0]", 97),
+        ("S[1]", 98),
+        ("S[2]", 0),
+        ("S[-1]", 0),
+        ("E[0]", 0),
+        ("H[2]", -1),
+        ("H[1]", 98),
+        ("S[1'bx]", 0),
+        // An index wider than an `int` is converted to one, as the argument
+        // of `getc` is: bit 32 does not count, and bit 31 is a sign.
+        ("S[64'h1_0000_0001]", 98),
+        ("S[64'h1_0000_0000]", 97),
+        ("S[64'hffff_ffff]", 0),
+        ("S[64'h1_ffff_ffff]", 0),
+        ("S[(129'h1 << 128) | 129'h1]", 98),
+        // Unknown bits above the 32nd are dropped with the rest; an unbased
+        // literal is as wide as that `int`, so `'1` is -1.
+        ("S[64'hxxxx_xxxx_0000_0001]", 98),
+        ("S[64'h0000_0001_xxxx_xxxx]", 0),
+        ("S['1]", 0),
+        ("S['0]", 97),
+        // Grouping and the context-determined unary operators pass the
+        // `int` width to the unbased literal, so `('1)` is as wide as `'1`.
+        ("S[('1)]", 0),
+        ("S[+'1]", 0),
+        ("S[+(+'1)]", 0),
+        ("S[-'1]", 98),
+        ("S[-('1)]", 98),
+        ("S[~'1]", 97),
+        // Recorded against Verilator 5.054, which prints 98 here: `~` passes
+        // the 32-bit context to its operand (Table 5-22), so this is -1.
+        ("S[~('0)]", 0),
+        ("{S, \"Q\"}[('1)]", 0),
+        ("{S, \"Q\"}[+'1]", 0),
+        ("S[1 ? '1 : '1]", 98),
+        ("S[8'hff + 8'd2]", 98),
+        ("S[8'd128 << 1]", 97),
+        ("A[1][0]", 99),
+        ("A[0][1]", 98),
+        ("S[S[1] - 97]", 98),
+        ("si_byte(H, 2)", -1),
+        ("si_byte(S, 1)", 98),
+        // The select after a concatenation or a replication of strings is
+        // read by the same path.
+        ("{S, \"Q\"}[1]", 98),
+        ("{2{S}}[2]", 97),
+        ("{S, 8'hff}[2]", -1),
+        ("{S, \"Q\"}[3]", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, text), byte, "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The index and `getc` give one type and one value.
+    for (index, getc) in [
+        ("S[0]", "S.getc(0)"),
+        ("S[1]", "S.getc(1)"),
+        ("S[2]", "S.getc(2)"),
+        ("S[-1]", "S.getc(-1)"),
+        ("S[64'h1_0000_0001]", "S.getc(64'h1_0000_0001)"),
+        ("S[64'h1_ffff_ffff]", "S.getc(64'h1_ffff_ffff)"),
+        (
+            "S[64'hxxxx_xxxx_0000_0001]",
+            "S.getc(64'hxxxx_xxxx_0000_0001)",
+        ),
+        ("S['1]", "S.getc('1)"),
+        ("S[('1)]", "S.getc(('1))"),
+        ("S[+'1]", "S.getc(+'1)"),
+        ("S[-'1]", "S.getc(-'1)"),
+        ("S[~'1]", "S.getc(~'1)"),
+        ("H[2]", "H.getc(2)"),
+    ] {
+        assert_eq!(typed_sv(&scope, index), typed_sv(&scope, getc), "{index}");
+        assert_eq!(eval_sv(&scope, index), eval_sv(&scope, getc), "{index}");
+    }
+    // A constant function reads the index of a local, of an argument, of a
+    // local that a loop indexes, and keeps the byte's sign in an `int`.
+    for (text, expected) in [
+        ("si_local()", 101),
+        ("si_argument(S, 1)", 98),
+        ("si_argument(S, 5)", 0),
+        ("si_argument(E, 0)", 0),
+        ("si_wide(H, 2)", -1),
+        ("si_wide(S, 1)", 98),
+        ("si_loop()", 1234),
+    ] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // A wider type takes the byte extended with its sign bit (§6.11.2).
+    for text in ["H[2]", "H.getc(2)"] {
+        assert_eq!(eval_sv(&scope, &format!("{text} < 0")), bit_value(true));
+        assert_eq!(
+            hex(&eval_in_sv(&scope, text, "logic [11:0] w")),
+            "12'hfff",
+            "{text}"
+        );
+        assert_eq!(
+            eval_in_sv(&scope, text, "int unsigned u").to_u128(),
+            Some(0xffff_ffff),
+            "{text}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "int'(S[1])").to_i128(), Some(98));
+    assert_eq!(
+        typed_sv(&scope, "S[1] + S[0]"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(7, 0)])
+    );
+    assert_eq!(hex(&eval_sv(&scope, "S[1] + S[0]")), "8'hc3");
+    // A select of the byte reads its bits, as of any integral value.
+    assert_eq!(typed_sv(&scope, "S[1][6]"), DataType::bit());
+    assert_eq!(eval_sv(&scope, "S[1][6]").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "S[1][0]").to_i128(), Some(0));
+    // A type reference reads the type alone.
+    let references = scope_of_sv("string v; int n; var type(v[n]) t;");
+    assert_eq!(*references.get("t").unwrap().ty().unwrap(), byte);
+
+    // A range or a part select names no bit of a string, and an index shall
+    // be an integer.
+    for select in ["[1:0]", "[0+:1]", "[1-:1]"] {
+        one_error_at(
+            &format!("localparam string S = \"ab\"; localparam V = S{select};"),
+            select,
+            "`string` has no bits to select",
+        );
+    }
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = S[1.5];",
+        "1.5",
+        "not an integer",
+    );
+    // A type name is not a value: it is diagnosed at the index, as
+    // `S.getc(Idx)` is, in a declaration and in the typing API alike.
+    for text in ["S[Idx]", "S.getc(Idx)"] {
+        one_error_at(
+            &format!(
+                "localparam string S = \"ab\"; typedef int Idx; localparam byte Result = {text};"
+            ),
+            "Idx",
+            "is a type, not a value",
+        );
+    }
+    {
+        let types = scope_of_sv("localparam string S = \"ab\"; typedef int Idx;");
+        let mut diagnostics = Diagnostics::new();
+        typed_sv_diags(&types, "S[Idx]", &mut diagnostics);
+        assert!(!diagnostics.errors().is_empty(), "S[Idx] has no diagnostic");
+    }
+    // Redundant parentheses keep the width of an unbased index at any depth
+    // the evaluator reads: `'1` is -1 as an `int`, so every spelling reads 0.
+    for pairs in [1usize, 63, 64, 65, 80] {
+        let index = format!("{}'1{}", "(".repeat(pairs), ")".repeat(pairs));
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")).to_i128(),
+            Some(0),
+            "{pairs} pairs"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("S[{index}]")),
+            eval_sv(&scope, &format!("S.getc({index})")),
+            "{pairs} pairs"
+        );
+    }
+
+    // A write through an index of a string is reported as unsupported at the
+    // select, and as no error of the design.
+    for statement in ["s[0] = \"x\";", "s[0]++;", "s[0] += 1;"] {
+        let source = format!(
+            "module m; function automatic int f(); string s = \"ab\"; {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message,
+            "a write through an index of a string in a constant function is not supported yet",
+            "{source}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        let (start, end) = unsupported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], "[0]", "{source}");
+    }
+}
+
 /// A concatenation with an operand of the string type is a string (IEEE
 /// 1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
 /// assignment converts it, a string as it stands and an integral value as
