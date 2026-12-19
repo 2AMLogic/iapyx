@@ -5534,10 +5534,8 @@ fn queue_slices_match_verilator_at_runtime() {
 /// queue, which reads by what it kept; and for integral, two-state, string
 /// and struct elements. Verilator 5.054 reads the same function bodies at
 /// run time, but cannot pass a queue of queues to a function, so that one
-/// is queried where it is declared. It reads `$increment` as -1 for an array
-/// of fewer than two elements too, where the order of `[0:0]` and of
-/// `[0:-1]` gives 1 here, so those arrays compare the other five functions
-/// alone, and the six compare over arrays of two elements or more. Icarus
+/// is queried where it is declared. All six functions compare over arrays
+/// of every length, including the empty and singleton cases. Icarus
 /// Verilog 13.0 aborts on an assertion in `vthread.cc` where it runs such a
 /// function, and neither reference reads a constant of either type. All
 /// self-determined results in this fixture have the return type `int`.
@@ -5560,14 +5558,6 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
                       function automatic int six_q(input int q[$]);
                         return 100000 * $size(q) + 10000 * $left(q) + 1000 * ($right(q) + 1)
                              + 100 * ($high(q) + 1) + 10 * $low(q) + ($increment(q) + 1);
-                      endfunction
-                      function automatic int five_d(input int d[]);
-                        return 10000 * $size(d) + 1000 * $left(d) + 100 * ($right(d) + 1)
-                             + 10 * ($high(d) + 1) + $low(d);
-                      endfunction
-                      function automatic int five_q(input int q[$]);
-                        return 10000 * $size(q) + 1000 * $left(q) + 100 * ($right(q) + 1)
-                             + 10 * ($high(q) + 1) + $low(q);
                       endfunction
                       function automatic int d_three();
                         int d[] = '{10, 20, 30};
@@ -5613,7 +5603,7 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         m[0] = '{5};
                         m[1] = '{6, 7};
                         m[2] = '{8, 9, 10};
-                        return six_d(m[2]) + five_d(m[0]);
+                        return six_d(m[2]) + six_d(m[0]);
                       endfunction
                       function automatic int member();
                         holder_t h;
@@ -5624,7 +5614,7 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         int m[2][];
                         m[0] = '{1};
                         m[1] = '{2, 3, 4};
-                        return six_d(m[1]) + five_d(m[0]);
+                        return six_d(m[1]) + six_d(m[0]);
                       endfunction
                       function automatic int structs();
                         rec_t q[$] = '{'{1, 2}, '{3, 4}, '{5, 6}};
@@ -5656,28 +5646,28 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
                       function automatic int emptied_d();
                         int d[] = '{1, 2, 3};
                         d.delete();
-                        return five_d(d);
+                        return six_d(d);
                       endfunction
                       function automatic int emptied_q();
                         int q[$] = '{1, 2};
                         q.delete();
-                        return five_q(q);
+                        return six_q(q);
                       endfunction
                       function automatic int empty_d();
                         int d[];
-                        return five_d(d);
+                        return six_d(d);
                       endfunction
                       function automatic int empty_q();
                         int q[$];
-                        return five_q(q);
+                        return six_q(q);
                       endfunction
                       function automatic int one_d();
                         int d[] = '{42};
-                        return five_d(d);
+                        return six_d(d);
                       endfunction
                       function automatic int one_q();
                         int q[$] = '{7};
-                        return five_q(q);
+                        return six_q(q);
                       endfunction
                       function automatic int dims();
                         int d[] = '{1, 2};

@@ -232,16 +232,18 @@ which an assignment gives to a queue, to a bounded queue or to a dynamic
 array; a slice on the left-hand side of an assignment is reported as
 unsupported at the slice. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them.
-The array query functions read the outermost dimension of either from the
-elements it holds too (§20.7), the dimension being `[0:size-1]`:
-`Evaluator::array_query` in [`system.rs`](../iapyx/src/typing/system.rs)
-reads the argument's value where one is asked for, and answers `$size` with
-their number, `$left` and `$low` with 0, `$right` and `$high` with the index
-of the last element and `$increment` with the order of that dimension. A
-type, an expression without a value and a dynamic array or a queue nested in
-another dimension have no size to read: `$size` is then the type `int` alone
-where no value is asked for, as `size` is, and an error at the argument
-where one is. A
+The array query functions read the outermost dimension of either as
+`[0:size-1]` (§20.7). `Evaluator::array_query` in
+[`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
+`$size`, `$right` and `$high` where the result depends on the current length.
+`$size` gives the number of elements, `$right` and `$high` the index of the last
+element (-1 when empty), `$left` and `$low` give 0, and `$increment` gives -1
+at every length. The counts, fixed dimensions and other type-determined
+results need only the argument's type. A legal runtime `$size` query of a
+dynamic array or queue expression is typed `int` without a value and reports
+an error if a constant value is required but unavailable. A size query of a
+dynamically sized type identifier or a nested dynamically sized dimension
+reports an error even during type checking (§20.7–20.7.1). A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An

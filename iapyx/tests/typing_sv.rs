@@ -9876,7 +9876,7 @@ fn array_query_functions_read_the_dimensions() {
         ("$dimensions(rec)", 1),
         ("$left(q)", 0),
         ("$right(q)", -1),
-        ("$increment(d)", 1),
+        ("$increment(d)", -1),
         ("$size(8'hFF)", 8),
         ("$size(8'hFF, 1)", 8),
         ("$left(8'hFF)", 7),
@@ -17042,6 +17042,7 @@ const QUERIED: &str = r#"localparam int D[] = '{10, 20, 30};
            localparam int E[] = '{};
            localparam int F[$] = '{};
            localparam int O[] = '{42};
+           localparam int U[$] = '{42};
            localparam int B[$:1] = '{4, 5, 6};
            localparam int G[0:2] = '{1, 2, 3};
            localparam int M[][2] = '{'{1, 2}, '{3, 4}, '{5, 6}};
@@ -17159,7 +17160,7 @@ const QUERIED: &str = r#"localparam int D[] = '{10, 20, 30};
 /// array and of a queue from the elements it holds (IEEE 1800-2017 §20.7,
 /// §7.5.1, §7.10.1): the dimension is `[0:size-1]`, so `$size` gives the
 /// number of elements, `$left` and `$low` give 0, `$right` and `$high` the
-/// index of the last element, and `$increment` the order of that dimension.
+/// index of the last element, and `$increment` gives -1 at every length.
 /// An array that holds none gives 0, 0, -1, -1 and 0. The elements are those
 /// of a constant of the scope and, in a constant function, of a local, an
 /// argument, a member of a struct, an element of an array and a slice,
@@ -17169,9 +17170,7 @@ const QUERIED: &str = r#"localparam int D[] = '{10, 20, 30};
 /// a variable of the module and in a branch a constant function does not
 /// take, `$size` of an array with no value is typed alone, as `size` is, and
 /// where one is, it is one error at the argument. Verilator 5.054 reads the
-/// same at run time, except `$increment` of an array of fewer than two
-/// elements, which it reads as -1, where the order of `[0:0]` and of
-/// `[0:-1]` gives 1.
+/// same at run time.
 #[test]
 fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
     let scope = scope_of_sv(QUERIED);
@@ -17199,17 +17198,19 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
         ("$right(E)", -1),
         ("$high(E)", -1),
         ("$low(E)", 0),
-        ("$increment(E)", 1),
+        ("$increment(E)", -1),
         ("$size(F)", 0),
         ("$right(F)", -1),
         ("$high(F)", -1),
-        ("$increment(F)", 1),
+        ("$increment(F)", -1),
         ("$size(O)", 1),
         ("$left(O)", 0),
         ("$right(O)", 0),
         ("$high(O)", 0),
         ("$low(O)", 0),
-        ("$increment(O)", 1),
+        ("$increment(O)", -1),
+        ("$increment(U)", -1),
+        ("$increment(B)", -1),
         ("$size(B)", 2),
         ("$left(B)", 0),
         ("$right(B)", 1),
@@ -17299,7 +17300,7 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
     }
     // A variable of the module has a left bound, a right bound and an order
     // to read without a value, as a type has, and nothing else is reported.
-    for (text, expected) in [("$left(w)", 0), ("$high(v)", -1), ("$increment(w)", 1)] {
+    for (text, expected) in [("$left(w)", 0), ("$high(v)", -1), ("$increment(w)", -1)] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
@@ -17366,5 +17367,89 @@ fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
         let (found, at) = one_diagnostic(&format!("{}{statement}", prefix));
         assert_eq!(found, message, "{statement}");
         assert_eq!(at, construct, "{statement}");
+    }
+}
+
+/// Only an expression with a dynamically sized first dimension supports a
+/// runtime-dependent size query (§20.7–20.7.1).
+#[test]
+fn array_queries_type_check_runtime_size_arguments() {
+    let declarations =
+        "int a[3][]; typedef int dyn_t[]; typedef int queue_t[$]; int q[$]; int assoc[int];";
+    let scope = scope_of_sv(&format!("{declarations} int n = $size(q);"));
+    for text in ["$size(q)", "$size(q, 1)", "$size(a[0])", "$size(a, 3)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    for (text, argument) in [
+        ("$size(a, 2)", "a"),
+        ("$size(dyn_t)", "dyn_t"),
+        ("$size(queue_t)", "queue_t"),
+        ("$size(type(q))", "type(q)"),
+        ("$size(assoc)", "assoc"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        let (message, at) = one_diagnostic(&format!("{declarations} int n = {text};"));
+        assert!(message.contains("not constant"), "{text}: {message}");
+        assert_eq!(at, argument, "{text}");
+    }
+}
+
+/// Type-determined array queries do not evaluate the argument's value,
+/// even when the expression has a dynamically sized first dimension.
+#[test]
+fn array_queries_read_values_only_for_length_dependent_results() {
+    let scope = scope_of_sv(
+        "localparam int M[1][] = '{'{7}};
+         function automatic int row_index();
+           int scratch[];
+           scratch = new[40000];
+           return 0;
+         endfunction",
+    );
+    for (text, expected) in [
+        ("$dimensions(M[row_index()])", 2),
+        ("$unpacked_dimensions(M[row_index()])", 1),
+        ("$size(M[row_index()], 2)", 32),
+        ("$left(M[row_index()])", 0),
+        ("$low(M[row_index()], 1)", 0),
+        ("$increment(M[row_index()])", -1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    // A query that needs the actual length still evaluates the index and
+    // reports the evaluation limit.
+    for text in [
+        "$size(M[row_index()])",
+        "$right(M[row_index()], 1)",
+        "$high(M[row_index()])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        assert!(
+            diagnostics.messages()[0].contains("the widest a value may be"),
+            "{text}: {diagnostics:?}"
+        );
     }
 }

@@ -412,11 +412,9 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Dimension {
     Fixed(Range),
-    /// The dimension of a dynamic array or a queue read by the elements it
-    /// holds: `size` of them, indexed from 0.
-    Held(usize),
-    /// A dimension that has no bounds: `[]`, `[$]` and an associative
-    /// array's index, read without a value.
+    /// A dynamic array or queue dimension, with its length when known.
+    Dynamic(Option<usize>),
+    /// An associative array's index, which has no fixed bounds.
     Unbounded,
 }
 
@@ -426,8 +424,8 @@ pub(crate) enum Dimension {
 pub(crate) enum ArrayQuery {
     /// The value of the function.
     Value(i128),
-    /// `$size` of a dimension whose size is not constant: an error where a
-    /// value is asked for, and the type alone where none is.
+    /// `$size` of a dimension whose size is not constant. A legal runtime
+    /// query can be typed without a value.
     NotConstant,
     /// The dimension asked for is beyond those of the type.
     Fewer { count: usize },
@@ -469,13 +467,16 @@ pub(crate) fn array_query(
         // A dynamic array and a queue index their elements from 0 (IEEE
         // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
         // names no element where the array holds none.
-        Dimension::Held(size) => {
+        Dimension::Dynamic(size) => {
             return match name {
-                "size" => ArrayQuery::Value(size as i128),
+                "size" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128)
+                }),
                 "left" | "low" => ArrayQuery::Value(0),
-                "right" | "high" => ArrayQuery::Value(size as i128 - 1),
-                _ => ArrayQuery::Value(if size > 1 { -1 } else { 1 }),
-            }
+                "right" | "high" => ArrayQuery::Value(size.unwrap_or(0) as i128 - 1),
+                // IEEE 1800-2017 §20.7 specifies -1 at every length.
+                _ => ArrayQuery::Value(-1),
+            };
         }
         Dimension::Unbounded => {
             return match name {
@@ -506,6 +507,7 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     while let Some(array) = ty.array() {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
             ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
+            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Dimension::Dynamic(None),
             _ => Dimension::Unbounded,
         }));
         ty = &array.element;
@@ -545,7 +547,7 @@ pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usiz
         .iter()
         .map(|dimension| match dimension {
             Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Held(_) | Dimension::Unbounded => None,
+            Dimension::Dynamic(_) | Dimension::Unbounded => None,
         })
         .collect::<Option<Vec<_>>>()?;
     Some((ranges, unpacked))
@@ -839,10 +841,11 @@ impl Evaluator<'_> {
     /// A dynamic array and a queue index their elements from 0 (IEEE
     /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
     /// argument is an expression, the elements it holds give the outermost
-    /// dimension its bounds, `[0:size-1]`. A type, an expression without a
-    /// value, and a dimension nested in another keep a dimension without
-    /// bounds, whose `$size` is `int` with no value where none is asked for,
-    /// as `size` is, and an error where one is.
+    /// dimension its bounds, `[0:size-1]`. Only the queries that depend on
+    /// the length need to read the expression. `$size` of an expression's
+    /// dynamically sized outermost dimension can be typed without a value,
+    /// as `size` is. A size query of a dynamically sized type identifier or
+    /// a nested dynamically sized dimension is an error (§20.7–20.7.1).
     fn array_query(
         &mut self,
         name: &str,
@@ -865,17 +868,6 @@ impl Evaluator<'_> {
         let expression = !evaluated.is_type
             && Self::written_type(arg).is_none()
             && !matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
-        let held = matches!(
-            evaluated.ty.array().and_then(|array| array.dims.first()),
-            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-        );
-        if want && expression && held && matches!(dimensions.first(), Some(Dimension::Unbounded)) {
-            match self.held_size(arg) {
-                Err(reported) => return reported,
-                Ok(Some(size)) => dimensions[0] = Dimension::Held(size),
-                Ok(None) => {}
-            }
-        }
         let number = match rest {
             [] => None,
             [arg] => match self
@@ -901,12 +893,24 @@ impl Evaluator<'_> {
             },
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        // Resolve the dimension before reading the argument. Type-determined
+        // queries must not evaluate an expression that happens to be an array.
+        let runtime_length = expression
+            && number.unwrap_or(1) == 1
+            && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
+        if want && runtime_length && matches!(name, "size" | "right" | "high") {
+            match self.held_size(arg) {
+                Err(reported) => return reported,
+                Ok(Some(size)) => dimensions[0] = Dimension::Dynamic(Some(size)),
+                Ok(None) => {}
+            }
+        }
         match array_query(name, &dimensions, unpacked, number) {
             ArrayQuery::Value(value) => int(value),
-            // The size of a dimension without bounds is known where a value
-            // is read, as `size` is (IEEE 1800-2017 §7.5.3, §7.10.2): typed
-            // alone where none is asked for.
-            ArrayQuery::NotConstant if !want => Evaluated::new(DataType::int(), None),
+            // A legal runtime size query has type int even without a value.
+            ArrayQuery::NotConstant if !want && runtime_length => {
+                Evaluated::new(DataType::int(), None)
+            }
             ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),
                 format!(
