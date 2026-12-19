@@ -119,7 +119,8 @@
 //! reports it, and the same test holds each to its own verdict.
 //!
 //! The programs about where a class member is read (IEEE 1800 §8.10, §8.18)
-//! have Verilator 5.054 as their one reference as well. It refuses a member
+//! use Verilator 5.054 because Icarus Verilog 13.0 does not read classes.
+//! Verilator refuses a member
 //! that is `local` outside the class that declares it and one that is
 //! `protected` outside that class and the classes derived from it, wherever
 //! the name is written, and a property or a method that is not static, read
@@ -3517,7 +3518,7 @@ fn class_member_access_agrees_with_verilator() {
             "class B; {members} endclass\nclass C extends B;\n  static function int g(); {tail} endfunction\nendclass\nmodule top;\n  initial $display(C::g());\nendmodule\n"
         )
     };
-    let programs: Vec<(&str, String, Verdicts)> = vec![
+    let mut programs: Vec<(&str, String, Verdicts)> = vec![
         (
             "local_static_property_outside",
             in_top("int v = D::s;"),
@@ -4132,6 +4133,52 @@ fn class_member_access_agrees_with_verilator() {
             accepted.clone(),
         ),
     ];
+    for (label, access, visibility, arg, allowed) in [
+        ("same_scope", "C#(P)::s", "local", "P", true),
+        ("other_scope", "C#(2)::s", "local", "P", false),
+        ("same_handle", "other.s", "protected", "P", true),
+        ("other_handle", "other.s", "protected", "2", false),
+    ] {
+        let program = format!(
+            "class C #(int P); {visibility} static int s = P;\n  static function int f(); C#({arg}) other; return {access}; endfunction\nendclass\nmodule top; initial $display(C#(1)::f()); endmodule"
+        );
+        let verdict = if allowed {
+            accepted.clone()
+        } else {
+            refused(hidden("s", visibility), ours_hidden("s", visibility, "C"))
+        };
+        programs.push((label, program, verdict));
+    }
+    for (label, arg, verdict) in [
+        ("protected_in_own_base", 1, accepted.clone()),
+        (
+            "protected_in_other_base",
+            2,
+            refused(hidden("x", "protected"), ours_hidden("x", "protected", "B")),
+        ),
+    ] {
+        let program = format!(
+            "class B #(int P); protected static int x = P; endclass\nclass D extends B#(1); static function int f(); return B#({arg})::x; endfunction endclass\nmodule top; initial $display(D::f()); endmodule"
+        );
+        programs.push((label, program, verdict));
+    }
+    for (label, arg, verdict) in [
+        ("same_chained_handle", "P", accepted.clone()),
+        (
+            "other_chained_handle",
+            "int",
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C")),
+        ),
+    ] {
+        let program = format!(
+            "class Box #(type Item = int); Item item; endclass
+class C #(type P = int); local int s;
+  function int f(); Box#(C#({arg})) box; return box.item.s; endfunction
+endclass
+module top; C#(bit) c = new; initial $display(c.f()); endmodule"
+        );
+        programs.push((label, program, verdict));
+    }
     let work = Scratch::new("iapyx-names", "member-access");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()

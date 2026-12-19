@@ -1,10 +1,10 @@
-//! The implicit object of a qualified instance-member access belongs to a
-//! particular specialization (§8.10, §8.25). The method body is resolved
-//! once, and its class handles can be declared later or in another file.
+//! Class member visibility and the implicit object of an instance-member
+//! access depend on the selected specialization (§8.10, §8.18, §8.25). The method
+//! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, Builder, ClassArgument, ClassBindings, ElementId, Path, ScopeId, SymbolId,
-    SymbolKind, TextRange, TypeName,
+    lookup, path, Builder, ClassArgument, ClassBindings, ElementId, ScopeId, SymbolId, SymbolKind,
+    TextRange, TypeName,
 };
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
@@ -12,13 +12,18 @@ use iapyx_syntax::SyntaxKind::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) enum MemberPrefix {
+    Class(ElementId, ClassBindings),
+    Handles(Vec<SymbolId>, ClassBindings),
+}
+
 pub(in crate::names) struct ScopedMember {
     pub(super) range: TextRange,
     pub(super) receiver: ElementId,
-    pub(super) qualifier: ElementId,
+    pub(super) qualifier: MemberPrefix,
+    pub(super) visibility: Option<&'static str>,
     pub(super) symbol: SymbolId,
-    pub(super) path: Path,
-    pub(super) arguments: ClassBindings,
+    pub(super) path: String,
 }
 
 impl Builder {
@@ -68,11 +73,10 @@ impl Builder {
                 .element
                 .unwrap();
             let mismatch = |object: &[(SymbolId, ClassArgument)]| {
-                // Read the qualifier's actuals against the object first.
-                // Its bases then use the resulting qualifier specialization.
-                let requested =
-                    self.specialization_bindings(member.qualifier, &member.arguments, object);
-                self.different_specializations(owner, object, &requested, 0)
+                self.selected_specialization(&member.qualifier, object)
+                    .is_some_and(|requested| {
+                        self.different_specializations(owner, object, &requested, 0)
+                    })
             };
             let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 mismatch(&self.specialization_bindings(member.receiver, &[], &[]))
@@ -82,10 +86,47 @@ impl Builder {
                     .is_some_and(|uses| uses.iter().any(|args| mismatch(args)))
             };
             if mismatch {
-                self.error(at.file, member.range, format!(
-                    "the implicit object belongs to a different specialization of class `{}` than the one selected for `{}` ({})",
-                    self.elements[owner].name, self.symbols[member.symbol].name, member.path
-                ));
+                let name = &self.symbols[member.symbol].name;
+                let class = &self.elements[owner].name;
+                let path = member.path;
+                let message = match member.visibility {
+                    Some(visibility) => format!(
+                        "`{name}` is `{visibility}` in the class `{class}`, and this access selects a different specialization ({path})"
+                    ),
+                    None => format!(
+                        "the implicit object belongs to a different specialization of class `{class}` than the one selected for `{name}` ({path})"
+                    ),
+                };
+                self.error(at.file, member.range, message);
+            }
+        }
+    }
+
+    /// Evaluate the qualifier in the accessing specialization. Each handle
+    /// in `a.b.member` supplies the context for the next declared type.
+    fn selected_specialization(
+        &self,
+        prefix: &MemberPrefix,
+        object: &[(SymbolId, ClassArgument)],
+    ) -> Option<ClassBindings> {
+        match prefix {
+            MemberPrefix::Class(class, arguments) => {
+                Some(self.specialization_bindings(*class, arguments, object))
+            }
+            MemberPrefix::Handles(handles, arguments) => {
+                let mut enclosing = self.substituted_bindings(arguments, object, 0);
+                enclosing.extend_from_slice(object);
+                for handle in handles {
+                    let Some(reference) = self.named_types.get(handle) else {
+                        // An inline aggregate's fields use its declaring context.
+                        continue;
+                    };
+                    let (scope, args) = self.denoted(reference, &enclosing)?;
+                    if let Some(class) = self.scopes[scope].element {
+                        enclosing = self.specialization_bindings(class, &args, &[]);
+                    }
+                }
+                Some(enclosing)
             }
         }
     }

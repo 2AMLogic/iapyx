@@ -181,6 +181,39 @@ pub(super) struct BoundName {
     pub at: HashMap<InstanceId, SymbolId>,
 }
 
+/// Class-item qualifiers belong to the property declaration or method prototype
+/// (§8.9, §8.10, §8.18), including when several names share one declaration.
+#[derive(Clone, Copy)]
+pub(super) struct MemberQualifiers {
+    pub is_static: bool,
+    pub visibility: Option<&'static str>,
+}
+
+impl MemberQualifiers {
+    fn read(declaration: &SyntaxNode) -> Self {
+        let visibility = declaration
+            .children_with_tokens()
+            .find_map(|part| match part.kind() {
+                KW_local => Some("local"),
+                KW_protected => Some("protected"),
+                _ => None,
+            });
+        Self {
+            visibility,
+            is_static: has_static_qualifier(declaration),
+        }
+    }
+}
+
+/// Only a class-item qualifier precedes `var`. A subsequent `static` is the
+/// variable lifetime (§6.21), and a method lifetime is inside its declaration.
+fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
+    declaration
+        .children_with_tokens()
+        .find(|part| part.kind() == KW_var || part.kind().is_lifetime())
+        .is_some_and(|part| part.kind() == KW_static)
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -221,8 +254,11 @@ pub(crate) struct Builder {
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
     /// Class specializations used directly as scope qualifiers.
     pub(super) class_qualifiers: BTreeMap<resolve::Use, TypeRef>,
-    /// Qualified instance-member reads that depend on the receiver's specialization.
+    /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
+    pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
+    /// Static property declarations have no implicit object in their initializers.
+    pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
@@ -360,6 +396,8 @@ impl Builder {
             named_types: BTreeMap::new(),
             scoped_members: BTreeMap::new(),
             class_qualifiers: BTreeMap::new(),
+            member_qualifiers: HashMap::new(),
+            static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
             typed: Vec::new(),
@@ -1599,6 +1637,13 @@ impl Builder {
     /// when `bus` names an interface, and its members are a class's when
     /// `bus` names a class. The third pass decides.
     fn declare_var(&mut self, scope: ScopeId, file: FileId, var: &VarDecl) {
+        let qualifiers = (self.scopes[scope].kind == ScopeKind::Class)
+            .then(|| MemberQualifiers::read(var.syntax()));
+        if qualifiers.is_some_and(|q| q.is_static) {
+            let range = var.syntax().text_range();
+            self.static_property_ranges
+                .insert((file, range.start), range.end);
+        }
         let automatic = var.lifetime().map(|lifetime| lifetime == "automatic");
         let mut symbols = Vec::new();
         for item in var.names() {
@@ -1608,6 +1653,9 @@ impl Builder {
             else {
                 continue;
             };
+            if let Some(q) = qualifiers {
+                self.member_qualifiers.insert(symbol, q);
+            }
             self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(automatic) = automatic {
                 self.variable_lifetimes.insert(symbol, automatic);
@@ -1843,23 +1891,17 @@ impl Builder {
         node: &SyntaxNode,
         kind: ScopeKind,
         symbol_kind: SymbolKind,
-    ) {
-        let Some(name_node) = node.child_node(NAME) else {
-            return;
-        };
+    ) -> Option<SymbolId> {
+        let name_node = node.child_node(NAME)?;
         // A method declared outside its class, `function C::m`, is not
         // declared here: its scope is the class, which declares the
         // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
             self.out_of_block.push((scope, file, node.clone(), kind));
-            return;
+            return None;
         }
-        let Some(name) = path::identifier(&name_node) else {
-            return;
-        };
-        let Some(symbol) = self.declare(scope, &name, symbol_kind, node.clone(), file) else {
-            return;
-        };
+        let name = path::identifier(&name_node)?;
+        let symbol = self.declare(scope, &name, symbol_kind, node.clone(), file)?;
         let inner = self.new_scope(kind, Some(name), Some(scope), Some(node.clone()), file);
         self.scopes[inner].owner = Some(symbol);
         if matches!(kind, ScopeKind::Function | ScopeKind::Task) {
@@ -1896,6 +1938,7 @@ impl Builder {
             self.declare_item(inner, file, Item::from_node(item));
         }
         self.walk_statements(inner, file, node);
+        Some(symbol)
     }
 
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
@@ -1914,14 +1957,12 @@ impl Builder {
                             }
                             ast::MethodBody::Task(_) => (ScopeKind::Task, SymbolKind::Task),
                         };
-                        self.declare_subprogram(scope, file, body.syntax(), kind, symbol_kind);
-                        if method.is_extern() {
-                            let declared = body
-                                .syntax()
-                                .child_node(NAME)
-                                .and_then(|name| path::identifier(&name))
-                                .and_then(|name| self.scopes[scope].symbols.get(&name).copied());
-                            if let Some(symbol) = declared {
+                        if let Some(symbol) =
+                            self.declare_subprogram(scope, file, body.syntax(), kind, symbol_kind)
+                        {
+                            self.member_qualifiers
+                                .insert(symbol, MemberQualifiers::read(method.syntax()));
+                            if method.is_extern() {
                                 self.extern_methods.insert(symbol);
                             }
                         }

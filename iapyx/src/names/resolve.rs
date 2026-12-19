@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 mod specialization;
+use specialization::MemberPrefix;
 pub(super) use specialization::ScopedMember;
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
@@ -1302,10 +1303,6 @@ fn method_argument_mismatch(
     None
 }
 
-/// A method qualifier (§8.10) is a direct child of `CLASS_METHOD`. A
-/// lifetime after `function` or `task` is inside the method declaration.
-/// A constant property may put the qualifier after `const` (A.1.9, §8.9).
-/// Once `var` appears, a following `static` is the data lifetime (A.2.1.1).
 /// The argument of `binsof ( ... )`, when `node` is that call.
 fn binsof_argument(node: &SyntaxNode) -> Option<SyntaxNode> {
     let callee = node.child_node(PATH_EXPR)?;
@@ -1399,13 +1396,6 @@ fn option_members(option: &str) -> &'static str {
     } else {
         "name, weight, goal, comment, at_least, auto_bin_max, cross_num_print_missing, detect_overlap, per_instance and get_inst_coverage"
     }
-}
-
-fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
-    declaration
-        .children_with_tokens()
-        .find(|part| part.kind() == KW_var || part.kind().is_lifetime())
-        .is_some_and(|part| part.kind() == KW_static)
 }
 
 /// The range of the `static` lifetime a method declares after `function`
@@ -6875,7 +6865,9 @@ impl Builder {
         let scope = self.elements[element].scope;
         self.elements[element]
             .node
-            .child_node(PARAM_DECL)
+            .children()
+            .take_while(|child| child.kind() != CLASS_ITEM)
+            .find(|child| child.kind() == PARAM_DECL)
             .map(|params| {
                 params
                     .child_nodes(PARAM_DECL)
@@ -7804,6 +7796,10 @@ impl Builder {
         // declared type is read as written.
         let mut bindings = Vec::new();
         let mut scope_arguments = Vec::new();
+        // Preserve the declarations along a handle path. A generic method's
+        // lexical bindings are only known when its specialization is checked.
+        let mut handles = Vec::new();
+        let mut handle_arguments = Vec::new();
         let mut explicit_scope_assignment = false;
         let mut last_instance = None;
         let mut through = None;
@@ -7901,7 +7897,7 @@ impl Builder {
                     let current_specialization = !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
-                            && self.scopes[scope].element == self.receiver_class(read_in.scope));
+                            && self.scopes[scope].element.is_some_and(|class| self.written_in_class(read_in.scope, file, &previous.node, class)));
                     let qualifier = self.scope_qualifier(
                         current.clone(),
                         previous,
@@ -7942,6 +7938,33 @@ impl Builder {
                     )
                 }
             };
+            match (link, &current, &stepped) {
+                (
+                    Link::Member,
+                    Cursor::Symbol(handle) | Cursor::Member(handle) | Cursor::Modport(handle, _),
+                    Some(Cursor::Member(member)),
+                ) => {
+                    if handles.is_empty() {
+                        handle_arguments.clone_from(&bindings);
+                    }
+                    handles.push(*handle);
+                    let prefix = || {
+                        Some(MemberPrefix::Handles(
+                            handles.clone(),
+                            handle_arguments.clone(),
+                        ))
+                    };
+                    self.check_member_access(
+                        *member,
+                        read_in.scope,
+                        file,
+                        &segment.node,
+                        text,
+                        prefix,
+                    );
+                }
+                _ => handles.clear(),
+            }
             bindings = if !scope_arguments.is_empty() {
                 scope_arguments.clone()
             } else if matches!(stepped, Some(Cursor::Member(_))) {
@@ -10143,17 +10166,13 @@ impl Builder {
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
-            .filter(|&class| {
-                let class = &self.elements[class];
-                class.file != file
-                    || !class.node.child_nodes(CLASS_ITEM).any(|item| {
-                        item.child_node(VAR_DECL).is_some_and(|property| {
-                            property
-                                .text_range()
-                                .contains(segment.node.text_range().start)
-                                && has_static_qualifier(&property)
-                        })
-                    })
+            .filter(|_| {
+                let at = segment.node.text_range().start;
+                !self
+                    .static_property_ranges
+                    .range((file, 0.into())..=(file, at))
+                    .next_back()
+                    .is_some_and(|(_, &end)| at < end)
             })
         {
             if let Some((qualifier, arguments)) = qualifier {
@@ -10164,10 +10183,10 @@ impl Builder {
                         ScopedMember {
                             range: segment.node.text_range(),
                             receiver,
-                            qualifier,
+                            qualifier: MemberPrefix::Class(qualifier, arguments.to_vec()),
+                            visibility: None,
                             symbol,
-                            path: path.clone(),
-                            arguments: arguments.to_vec(),
+                            path: path.to_string(),
                         },
                     );
                 }
@@ -10279,31 +10298,6 @@ impl Builder {
         true
     }
 
-    /// The access qualifier of a class member, `local` or `protected`
-    /// (IEEE 1800 §8.18); `None` for a public member. As
-    /// [`Self::is_static_member`] reads `static`, the declaration holding
-    /// the member's declarator owns the qualifier.
-    fn member_visibility(&self, symbol: SymbolId) -> Option<&'static str> {
-        let owner = self.scopes[self.symbols[symbol].scope].element?;
-        let range = self.symbols[symbol].node.text_range();
-        let holder = self.elements[owner].node.descendants().find(|holder| {
-            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
-                && holder.text_range().contains(range.start)
-        })?;
-        let has = |kind| {
-            holder
-                .children_with_tokens()
-                .any(|part| part.kind() == kind)
-        };
-        if has(KW_local) {
-            Some("local")
-        } else if has(KW_protected) {
-            Some("protected")
-        } else {
-            None
-        }
-    }
-
     /// Where a name written at `scope` is, for a diagnostic: the class it
     /// is in, else the element whose body it is in, else the compilation
     /// unit.
@@ -10339,21 +10333,42 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         text: &str,
+        selected: impl FnOnce() -> Option<MemberPrefix>,
     ) -> bool {
         if self.scopes[self.symbols[symbol].scope].kind != ScopeKind::Class {
             return false;
         }
-        let Some(qualifier) = self.member_visibility(symbol) else {
+        let Some(qualifier) = self
+            .member_qualifiers
+            .get(&symbol)
+            .and_then(|q| q.visibility)
+        else {
             return false;
         };
         let Some(owner) = self.scopes[self.symbols[symbol].scope].element else {
             return false;
         };
         let read_in = self.enclosing_classes(written_in, file, node);
-        if read_in.contains(&owner)
-            || (qualifier == "protected"
-                && read_in.iter().any(|&class| self.derives_from(class, owner)))
-        {
+        if let Some(receiver) = read_in.into_iter().find(|&class| {
+            class == owner || (qualifier == "protected" && self.derives_from(class, owner))
+        }) {
+            // A bare, this or super access uses the accessing specialization's
+            // own member. A class qualifier or handle can select another one.
+            if self.wildcard_uses.is_none() && self.in_generic_class(self.elements[owner].scope) {
+                if let Some(prefix) = selected() {
+                    self.scoped_members.insert(
+                        Use::at(file, node),
+                        ScopedMember {
+                            range: node.text_range(),
+                            receiver,
+                            qualifier: prefix,
+                            visibility: Some(qualifier),
+                            symbol,
+                            path: text.to_owned(),
+                        },
+                    );
+                }
+            }
             return false;
         }
         let member = &self.symbols[symbol].name;
@@ -10392,7 +10407,7 @@ impl Builder {
         {
             return;
         }
-        self.check_member_access(symbol, scope, file, node, name);
+        self.check_member_access(symbol, scope, file, node, name, || None);
     }
 
     /// Whether a member of a class carries the class-item qualifier
@@ -10400,15 +10415,9 @@ impl Builder {
     /// (§6.21). The symbol names a declarator; its enclosing declaration
     /// owns the qualifiers.
     fn is_static_member(&self, symbol: SymbolId) -> bool {
-        let Some(owner) = self.scopes[self.symbols[symbol].scope].element else {
-            return false;
-        };
-        let range = self.symbols[symbol].node.text_range();
-        self.elements[owner].node.descendants().any(|holder| {
-            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
-                && holder.text_range().contains(range.start)
-                && has_static_qualifier(&holder)
-        })
+        self.member_qualifiers
+            .get(&symbol)
+            .is_some_and(|q| q.is_static)
     }
 
     fn scope_member(
@@ -10551,14 +10560,21 @@ impl Builder {
                     let qualifier = self.scopes[scope].element.zip(arguments);
                     let reported =
                         self.check_scope_member(symbol, segment, file, path, written_in, qualifier);
-                    if !reported {
-                        self.check_member_access(
+                    if !reported
+                        && self.check_member_access(
                             symbol,
                             written_in,
                             file,
                             &segment.node,
                             &path.to_string(),
-                        );
+                            || {
+                                qualifier
+                                    .map(|(class, args)| MemberPrefix::Class(class, args.to_vec()))
+                            },
+                        )
+                    {
+                        // The access was already diagnosed regardless of specialization.
+                        self.scoped_members.remove(&Use::at(file, &segment.node));
                     }
                 }
                 if self.scopes[scope].kind == ScopeKind::Enum {
@@ -10729,7 +10745,14 @@ impl Builder {
                             text,
                         )
                     {
-                        self.check_member_access(symbol, written_in, file, &segment.node, text);
+                        self.check_member_access(
+                            symbol,
+                            written_in,
+                            file,
+                            &segment.node,
+                            text,
+                            || None,
+                        );
                     }
                     self.config_member(symbol, instance, segment, file, text, entered.as_ref())
                 }),
@@ -11000,13 +11023,7 @@ impl Builder {
                 None
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
-                let member = self.member_of_value(symbol, segment, file, text, is_call, bindings);
-                // A class member is read where the class the name is written
-                // in holds its access qualifier (§8.18).
-                if let Some(Cursor::Member(member)) = &member {
-                    self.check_member_access(*member, written_in, file, &segment.node, text);
-                }
-                member
+                self.member_of_value(symbol, segment, file, text, is_call, bindings)
             }
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).

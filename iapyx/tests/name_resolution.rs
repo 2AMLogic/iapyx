@@ -13115,6 +13115,74 @@ fn a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_de
     )));
 }
 
+#[test]
+fn hidden_members_require_the_declaring_specialization() {
+    for visibility in ["local", "protected"] {
+        let hidden = format!("`s` is `{visibility}` in the class `C`");
+        for (parameter, actual, different) in
+            [("int P = 3", "1", "2"), ("type P = int", "bit", "int")]
+        {
+            for (handle, read, arg) in [
+                ("", "C::s", "P"),
+                ("", "C#(ARG)::s", "P"),
+                ("", "C#(ARG)::s", different),
+                ("C#(ARG) other;", "other.s", actual),
+                ("C#(ARG) other;", "other.s", "P"),
+                ("C#(ARG) other;", "other.s", different),
+            ] {
+                let handle = handle.replace("ARG", arg);
+                let read = read.replace("ARG", arg);
+                let program = format!(
+                    "class C #({parameter}); {visibility} static int s;
+  static function int f(); {handle} return {read}; endfunction
+endclass
+module top; initial $display(C#({actual})::f()); endmodule"
+                );
+                if arg == different {
+                    error_at(&program, 2, "s;", &[&hidden, "different specialization"]);
+                } else {
+                    clean(&resolve(&program));
+                }
+            }
+        }
+    }
+    let chain = |arg| {
+        format!(
+            "class Box #(type Item = int); Item item; endclass
+class C #(type P = int); local int s;
+  function int f(); Box#(C#({arg})) box; return box.item.s; endfunction
+endclass
+module top; C#(bit) c = new; initial $display(c.f()); endmodule"
+        )
+    };
+    clean(&resolve(&chain("P")));
+    error_at(
+        &chain("int"),
+        3,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let derived = |arg| {
+        format!(
+            "class B #(int P); protected static int x; endclass
+class D extends B#(1);
+  static function int f(); return B#({arg})::x; endfunction
+endclass
+module top; initial $display(D::f()); endmodule"
+        )
+    };
+    clean(&resolve(&derived(1)));
+    error_at(
+        &derived(2),
+        3,
+        "x;",
+        &[
+            "`x` is `protected` in the class `B`",
+            "different specialization",
+        ],
+    );
+}
+
 // A static method has no object of its class, so a property or a method of
 // the class that is not static is read or called through an object only
 // (§8.10): by name, after `::`, after `this` and after `super`, the member
