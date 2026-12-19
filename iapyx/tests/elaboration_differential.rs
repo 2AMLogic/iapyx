@@ -3751,7 +3751,19 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
 fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "block-declarations");
-    let accepted: [(&str, &str, Language, &[&str]); 10] = [
+    let accepted: [(&str, &str, Language, &[&str]); 11] = [
+        (
+            "a block parameter queries the width of a variable part-select",
+            r#"module top;
+                initial begin : blk
+                    logic [7:0] data;
+                    localparam N = $bits(data[3:0]);
+                    $display("%m N=%0d", N);
+                end
+            endmodule"#,
+            Language::SystemVerilog,
+            &["top.blk N=4"],
+        ),
         (
             "a constant function reads its actual in the block",
             r#"module top;
@@ -3959,6 +3971,10 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     }
 
     let refused = [
+        (
+            "a data type initializes a block value parameter",
+            "module top; initial begin : blk localparam int N = real; end endmodule",
+        ),
         (
             "a runtime variable passed to a constant function",
             r#"module top;
@@ -4383,6 +4399,46 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                  1364-2005, which `elaboration-coverage.md` records it reads: {}",
                 String::from_utf8_lossy(&linted.stderr)
             );
+        }
+    }
+}
+
+#[test]
+fn explicitly_typed_block_parameters_querying_their_own_width() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-parameter-self-width");
+    for (index, ty) in ["int", "[7:0]"].into_iter().enumerate() {
+        let program = format!(
+            r#"module top;
+                initial begin : blk
+                    localparam {ty} N = $bits(N);
+                    $display("%m N=%0d", N);
+                end
+            endmodule"#
+        );
+        let error = ours(&program, Language::SystemVerilog, false).unwrap_err();
+        assert!(
+            error.contains("`N` is defined in terms of itself"),
+            "{error}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog(&source, work.path(), index).unwrap();
+                assert_eq!(
+                    lines(&output),
+                    ["top.blk N=0"],
+                    "{simulator} {version}: {ty}"
+                );
+            } else {
+                let error = run_verilator(&source, work.path(), index).unwrap_err();
+                assert!(
+                    error.starts_with("verilator rejected the program")
+                        && error.contains("initial value is circular: 'N'"),
+                    "{simulator} {version}: {ty}: {error}"
+                );
+            }
         }
     }
 }

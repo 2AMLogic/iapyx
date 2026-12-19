@@ -490,9 +490,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the block, once per instance and once per iteration of a generate loop
   that holds the block: a parameter of an enclosing block, of a generate
   block or of the instance gives a name, a constant function may be called,
-  and a variable of the block gives none. The type is the one the
-  declaration writes, or the one of the value. The name hides a parameter
-  of an enclosing scope, is no name after the block, and no instance
+  and a variable of the block can supply its type to a width query such
+  as `$bits(data[3:0])`. A value parameter takes an expression. Only a
+  type parameter can take a data type as its initializer. A value parameter
+  takes its declared type or infers one from its value. Its name hides a
+  parameter of an enclosing scope, is no name after the block, and no instance
   override reaches it; a `defparam` that names it is refused. Read as
   Verilog-2005, a declaration assignment in a block and a declaration in a
   block without a name are errors where they stand; Icarus Verilog 13.0

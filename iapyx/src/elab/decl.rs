@@ -1080,84 +1080,6 @@ impl RangeConstants<'_, '_> {
         self.defining.as_deref() == Some(identifier_key(name))
     }
 
-    fn block_declaration(&self, name: &str) -> Option<LexicalDeclaration> {
-        let nearest = self.declaration(name)?;
-        if let LexicalDeclaration::Object(id) = nearest {
-            let object = self.elaborator.design().object(id);
-            if !self.elaborator.block_scopes.contains(&object.scope) {
-                return None;
-            }
-        }
-        Some(nearest)
-    }
-
-    /// The width of a `$bits` operand that names a variable a block or a
-    /// `for` header declares. The plan knows the scopes of the hierarchy
-    /// only, so a name the block declares is read here, before the module's
-    /// of the same name (IEEE 1800 §20.6.2, §23.9).
-    fn block_operand_bits(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let names: Vec<String> = std::iter::once(node.clone())
-            .chain(node.descendants())
-            .filter(|path| path.kind() == PATH_EXPR)
-            .filter_map(|path| {
-                let mut names = path.child_nodes(PATH_NAME);
-                let name = names.next()?;
-                names
-                    .next()
-                    .is_none()
-                    .then(|| name.first_token_text().map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        // Leave the operand to the constant evaluator when it refers to the
-        // parameter under construction. It reports the cycle at the use.
-        if names.iter().any(|name| self.is_defining(name)) {
-            return None;
-        }
-        let (name, declaration) = names
-            .iter()
-            .find_map(|name| Some((name, self.block_declaration(name)?)))?;
-        let id = match declaration {
-            LexicalDeclaration::Object(id) => id,
-            LexicalDeclaration::NonValue(kind) => {
-                return Some(Err(iapyx_syntax::Diagnostic::error(
-                    node.text_range(),
-                    kind.value_error(name),
-                )))
-            }
-        };
-        let design = self.elaborator.design();
-        let object = design.object(id);
-        // A parameter of a block is a constant the plan reads with its value
-        // and type, so a select of it has the width of the select.
-        if matches!(object.kind, ObjKind::Param { .. }) {
-            return None;
-        }
-        // A select or a concatenation of the name is an expression of its own
-        // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
-        let alone = node.kind() == PATH_EXPR
-            && names.len() == 1
-            && node.children().all(|child| child.kind() == PATH_NAME);
-        let bits = alone
-            .then(|| {
-                let ty = design.r#type(object.ty);
-                u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
-            })
-            .flatten();
-        Some(bits.ok_or_else(|| {
-            iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                format!(
-                    "`$bits` of `{}`, a variable of a block, is read here only as the name of a variable of a fixed size",
-                    object.name
-                ),
-            )
-        }))
-    }
-
     /// The type of a variable already lowered in a procedural scope, or the
     /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
@@ -1295,9 +1217,6 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        if let Some(bits) = self.block_operand_bits(node) {
-            return Some(bits);
-        }
         let mut diagnostics = Vec::new();
         let result = super::plan::operand_bits_resolved(
             self.elaborator.hierarchy,

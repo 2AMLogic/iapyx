@@ -113,11 +113,8 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     let parsed = iapyx_syntax::ast::ParamAssign::from_syntax(assign.clone());
     let name = super::simple_name(parsed.name().unwrap_or_default());
     let value = parsed.value();
-    let is_type = value.as_ref().is_some_and(|node| node.kind() == DATA_TYPE);
     let dims = assign.child_nodes(UNPACKED_DIMENSION).collect::<Vec<_>>();
-    let ty = if is_type {
-        ParamType::Type
-    } else if !dims.is_empty() {
+    let ty = if !dims.is_empty() && !matches!(declared, ParamType::Type) {
         // In an unpacked array, implicit elements are scalar logic even when
         // a signing is written. Scalar parameters can infer the RHS width.
         let element = match declared {

@@ -11627,6 +11627,30 @@ fn a_parameter_of_a_block_takes_the_type_its_declaration_writes() {
     assert_eq!((local, value), (true, Some(Const::int(7, 32, true))));
 }
 
+#[test]
+fn block_value_parameter_rejects_a_data_type_initializer() {
+    let found = systemverilog(concat!(
+        "module top; initial begin : blk\n",
+        "  localparam int A = real;\n",
+        "  localparam B = int;\n",
+        "  localparam logic [7:0] C = int;\n",
+        "  localparam type T = real;\n",
+        "  localparam T R = 2.5;\n",
+        "end endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:22: the value parameter `A` of `top` takes an expression, not the type `real`",
+            "top.sv:3:18: the value parameter `B` of `top` takes an expression, not the type `int`",
+            "top.sv:4:30: the value parameter `C` of `top` takes an expression, not the type `int`",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.blk.R"), Some(Const::Real(2.5)));
+}
+
 /// The display probes of text read as one language, sorted.
 fn probes(program: &str, language: Language) -> Vec<String> {
     let files = vec![SourceFile::new("top.sv", language.parse(program))];
@@ -12252,23 +12276,25 @@ fn constant_function_arguments_in_a_block_use_the_callers_declarations() {
     );
 }
 
-/// `$bits` of a select or a concatenation of a variable of a block is the
-/// width of that expression, not of the declaration (IEEE 1800 §20.6.2); both
-/// references read 4 and 16. The elaborator does not read them yet: it
-/// reports the operand and leaves no range of the wrong width behind.
+/// A range and a parameter initializer use the width of the selected or
+/// concatenated expression (IEEE 1800 §20.6.2).
 #[test]
-fn a_bits_of_a_select_of_a_block_variable_is_not_the_width_of_the_declaration() {
-    for operand in ["P[3:0]", "{P, P}"] {
+fn block_declarations_query_the_width_of_a_variable_expression() {
+    for (operand, width) in [("P[3:0]", 4), ("{P, P}", 16)] {
         let found = systemverilog(&format!(
-            "module top;\n  initial begin : b\n    bit [7:0] P;\n    logic [$bits({operand})-1:0] y;\n  end\nendmodule\n"
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    localparam N = $bits({operand});\n    logic [$bits({operand})-1:0] y;\n  end\nendmodule\n"
         ));
         assert!(
-            problems(&found, Severity::Error)
-                .iter()
-                .any(|problem| problem.contains("a variable of a block")),
+            found.diagnostics.is_empty(),
             "{operand}: {}",
             found.render()
         );
+        assert_eq!(
+            value_of(&found, "top.b.N"),
+            Some(Const::int(width, 32, true))
+        );
+        let ty = found.design.object(object(&found, "top.b.y")).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(width));
     }
 }
 
