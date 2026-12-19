@@ -3,6 +3,9 @@
 //! of events within one time is not compared, logs are compared under the
 //! normalisation list, and exit status and `$finish` time are compared.
 
+mod common;
+
+use common::{write, Scratch};
 use result_compare::value::{Bit, Value};
 use result_compare::{finish, text, vcd, waveform, Inputs};
 use std::path::PathBuf;
@@ -402,18 +405,12 @@ fn the_finish_time_is_read_from_what_the_simulators_print() {
 
 #[test]
 fn a_run_compares_all_three_artifacts() {
-    let dir = std::env::temp_dir().join(format!("result-compare-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let write = |name: &str, body: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, body).expect("the file is written");
-        path
-    };
+    let dir = Scratch::new("result-compare", "run");
     let vcd = format!("{HEAD}{COUNTER}");
-    let reference_vcd = write("reference.vcd", &vcd);
-    let actual_vcd = write("actual.vcd", &vcd);
-    let reference_log = write("reference.log", LOG);
-    let actual_log = write("actual.log", LOG);
+    let reference_vcd = write(dir.path(), "reference.vcd", &vcd);
+    let actual_vcd = write(dir.path(), "actual.vcd", &vcd);
+    let reference_log = write(dir.path(), "reference.log", LOG);
+    let actual_log = write(dir.path(), "actual.log", LOG);
     let inputs = Inputs {
         vcd: Some((reference_vcd.clone(), actual_vcd.clone())),
         log: Some((reference_log.clone(), actual_log.clone())),
@@ -427,11 +424,11 @@ fn a_run_compares_all_three_artifacts() {
     let perturbed = Inputs {
         vcd: Some((
             reference_vcd,
-            write("perturbed.vcd", &vcd.replace("b10 %", "b11 %")),
+            write(dir.path(), "perturbed.vcd", &vcd.replace("b10 %", "b11 %")),
         )),
         log: Some((
             reference_log,
-            write("perturbed.log", &LOG.replace("q=6", "q=5")),
+            write(dir.path(), "perturbed.log", &LOG.replace("q=6", "q=5")),
         )),
         exit: Some((0, 1)),
         ..Default::default()
@@ -452,11 +449,10 @@ fn a_run_compares_all_three_artifacts() {
         report.divergences[1].message
     );
     let missing = result_compare::compare(&Inputs {
-        vcd: Some((dir.join("missing.vcd"), actual_vcd)),
+        vcd: Some((dir.path().join("missing.vcd"), actual_vcd)),
         ..Default::default()
     });
     assert!(missing.is_err());
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -466,19 +462,18 @@ fn a_rounded_finish_print_is_compared_to_within_its_unit() {
     let verilator =
         finish::from_log("- Verilator: $finish at 10us; walltime 0.001 s\n").expect("a time");
     assert_eq!(verilator.slack, 500_000_000);
-    let dir = std::env::temp_dir().join(format!("result-compare-finish-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let write = |name: &str, body: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, body).expect("the log is written");
-        path
-    };
+    let dir = Scratch::new("result-compare", "finish");
     let reference = write(
+        dir.path(),
         "reference.log",
         "tb.v:50: $finish called at 10060000 (1ps)\n",
     );
-    let rounded = write("rounded.log", "- Verilator: $finish at 10us;\n");
-    let later = write("later.log", "tb.v:50: $finish called at 10200000 (1ps)\n");
+    let rounded = write(dir.path(), "rounded.log", "- Verilator: $finish at 10us;\n");
+    let later = write(
+        dir.path(),
+        "later.log",
+        "tb.v:50: $finish called at 10200000 (1ps)\n",
+    );
     let inputs = |actual: PathBuf| Inputs {
         log: Some((reference.clone(), actual)),
         ..Default::default()
@@ -488,5 +483,4 @@ fn a_rounded_finish_print_is_compared_to_within_its_unit() {
         .equal());
     let report = result_compare::compare(&inputs(later)).expect("read");
     assert_eq!(report.divergences[0].aspect, "$finish time");
-    std::fs::remove_dir_all(&dir).ok();
 }
