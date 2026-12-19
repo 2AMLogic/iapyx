@@ -8221,6 +8221,11 @@ impl Builder {
                 Link::Member => {
                     scope_arguments.clear();
                     explicit_scope_assignment = false;
+                    if self.wildcard_uses.is_none()
+                        && self.member_after_type(&current, previous, segment, file, text)
+                    {
+                        return Resolved::single(None, last_instance);
+                    }
                     self.step_member(
                         current.clone(),
                         segment,
@@ -10440,6 +10445,53 @@ impl Builder {
         None
     }
 
+    /// A member is read through `.` after an instance or a value (IEEE 1800
+    /// §23.6, §7.2, §8.10), never after a name that denotes a type or a
+    /// class. A typedef and a covergroup type name no object: the member of
+    /// a struct or of a union is read through a value of the type (§7.2,
+    /// §7.3), and the name of an enum where the enum is declared, or
+    /// through the type after `::` (§6.19). The name of a class names no
+    /// object either: a member is read through an object of the class or,
+    /// for one that is static, after `::` (§8.7). `this` and `super` name
+    /// an object. Returns whether the member was reported.
+    fn member_after_type(
+        &mut self,
+        cursor: &Cursor,
+        previous: &Segment,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> bool {
+        let (names, read_through) = match cursor {
+            Cursor::Symbol(symbol) => match &self.symbols[*symbol].kind {
+                SymbolKind::Typedef { .. } => ("a type", "a value of the type"),
+                SymbolKind::Covergroup => ("a covergroup type", "an instance of the covergroup"),
+                _ => return false,
+            },
+            Cursor::Scope(scope, _) if previous.keyword.is_none() => {
+                match self.scopes[*scope].kind {
+                    ScopeKind::Class => (
+                        "a class",
+                        "an object of the class, or after `::` for a member that is static",
+                    ),
+                    ScopeKind::Struct | ScopeKind::Enum => ("a type", "a value of the type"),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let prefix = &previous.text;
+        self.error(
+            file,
+            segment.node.text_range(),
+            format!(
+                "`{}` is not read after `{prefix}`, which names {names} and no object: a member is read through {read_through} ({text})",
+                segment.text
+            ),
+        );
+        true
+    }
+
     /// After the name of a class, `::` reaches a member that is not static
     /// only through an implicit object of the class that declares it or of
     /// a class derived from it (§8.10, §8.23), and a static method has no
@@ -11626,7 +11678,8 @@ impl Builder {
 
     /// A member of a value, through the type its declaration names, read
     /// in the specialization of its class that `bindings` denotes (IEEE
-    /// 1800 §8.25).
+    /// 1800 §8.25). A value of an enum type declared outside a class has
+    /// no member: its names are declared in the scope of the enum (§6.19).
     fn member_of_value(
         &mut self,
         symbol: SymbolId,
@@ -11671,7 +11724,20 @@ impl Builder {
                             && matches!(name, "sample" | "set_inst_name"))
                     }))
         };
+        // The names of an enum are declared in the scope of the enum, not
+        // in a value of its type (§6.19). A class lets an instance of it
+        // qualify the names of an enum declared in it (§8.5), which is
+        // read as before.
+        let enum_value = members.filter(|&members| {
+            self.scopes[members].kind == ScopeKind::Enum
+                && !self.scopes[members]
+                    .parent
+                    .is_some_and(|parent| self.scopes[parent].kind == ScopeKind::Class)
+        });
         let member = members.and_then(|members| {
+            if enum_value.is_some() {
+                return None;
+            }
             match self.scopes[members].kind {
                 ScopeKind::Class => self.scopes[members]
                     .element
@@ -11692,6 +11758,32 @@ impl Builder {
             },
             None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
                 Some(Cursor::Builtin)
+            }
+            None if enum_value.is_some() => {
+                let r#type = self
+                    .named_types
+                    .get(&symbol)
+                    .and_then(|reference| reference.symbol())
+                    .map(|named| self.symbols[named].name.clone());
+                let (declared, written) = match r#type {
+                    Some(r#type) => (
+                        format!("the enum type `{}`", r#type),
+                        format!(
+                            "by name there or as `{}::{}` through the type",
+                            r#type, segment.text
+                        ),
+                    ),
+                    None => ("an enum type".to_owned(), "by name there".to_owned()),
+                };
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{owner}` is a value of {declared} and has no member `{member}`: the names of an enum are declared in the scope of the enum, so `{member}` is written {written} ({text})",
+                        member = segment.text
+                    ),
+                );
+                None
             }
             None => {
                 self.error(
