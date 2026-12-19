@@ -12,7 +12,7 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::plan::{eval, Value};
+use super::plan::{eval, param, Value};
 use super::{
     direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
 };
@@ -20,6 +20,7 @@ use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
     Object, ParameterOrigin, Port, Section, Type, TypeId,
 };
+use crate::typing::scope::identifier_key;
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -265,7 +266,6 @@ impl Elaborator<'_> {
     /// block. No instance override reaches a parameter of a block: it takes
     /// the value its declaration gives.
     pub(crate) fn declare_block_parameters(&mut self, ctx: Ctx, node: &SyntaxNode) {
-        use super::plan::param;
         let decl = ast::ParamDecl::from_syntax(node.clone());
         let module = self
             .design()
@@ -1076,6 +1076,10 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
+    fn is_defining(&self, name: &str) -> bool {
+        self.defining.as_deref() == Some(identifier_key(name))
+    }
+
     fn block_declaration(&self, name: &str) -> Option<LexicalDeclaration> {
         let nearest = self.declaration(name)?;
         if let LexicalDeclaration::Object(id) = nearest {
@@ -1108,6 +1112,11 @@ impl RangeConstants<'_, '_> {
                     .flatten()
             })
             .collect();
+        // Leave the operand to the constant evaluator when it refers to the
+        // parameter under construction. It reports the cycle at the use.
+        if names.iter().any(|name| self.is_defining(name)) {
+            return None;
+        }
         let (name, declaration) = names
             .iter()
             .find_map(|name| Some((name, self.block_declaration(name)?)))?;
@@ -1153,8 +1162,8 @@ impl RangeConstants<'_, '_> {
     /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
         self.reference_position()?;
-        if self.defining.as_deref() == Some(name) {
-            return None;
+        if self.is_defining(name) {
+            return Some(super::plan::Declaration::DefiningParameter);
         }
         match self.declaration(name)? {
             LexicalDeclaration::Object(id) => {
@@ -1242,7 +1251,7 @@ fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
 
 impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        if self.defining.as_deref() == Some(name) {
+        if self.is_defining(name) {
             return None;
         }
         let LexicalDeclaration::Object(id) = self.declaration(name)? else {
@@ -1252,15 +1261,13 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn has_value_name(&self, name: &str) -> bool {
-        matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
+        self.is_defining(name)
+            || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
     }
 
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
-        if self.defining.as_deref() == Some(name) {
-            self.report(
-                at,
-                format!("`{name}` is defined in terms of itself: a recursive parameter reference"),
-            );
+        if self.is_defining(name) {
+            self.report(at, param::recursive_reference(identifier_key(name)));
             return None;
         }
         let message = match self.declaration(name) {

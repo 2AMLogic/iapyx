@@ -141,7 +141,7 @@ pub trait Resolver {
     /// same binding before lookup continues in the parent.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
-    /// Reports an ordering error when a declaration must precede this reference.
+    /// Reports a reference that is invalid at this use, such as a cyclic or out-of-order read.
     fn reference_error(&self, _name: &str, _at: TextRange) -> Option<String> {
         None
     }

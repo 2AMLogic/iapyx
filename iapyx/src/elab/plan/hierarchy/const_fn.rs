@@ -22,7 +22,7 @@ use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
-use crate::elab::plan::param::{Declared, ResolvedType};
+use crate::elab::plan::param::{recursive_reference, Declared, ResolvedType};
 use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
@@ -37,6 +37,8 @@ const GENERATED_FUNCTION: &str =
 pub(in crate::elab) enum Declaration {
     Index(i128),
     Parameter(usize),
+    /// The block parameter whose type or initializer contains the call site.
+    DefiningParameter,
     /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
     /// delay its value; where a constant expression reads it, it is reported.
     Specparam {
@@ -498,12 +500,13 @@ impl ScopeView<'_, '_> {
 impl Resolver for ScopeView<'_, '_> {
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         let name = simple_name(name);
-        let (_, Declaration::Specparam { declared, .. }) =
-            self.scopes.declaration(self.id, &name)?
-        else {
-            return None;
-        };
-        crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
+        match self.scopes.declaration(self.id, &name)?.1 {
+            Declaration::DefiningParameter => Some(recursive_reference(&name)),
+            Declaration::Specparam { declared, .. } => {
+                crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
+            }
+            _ => None,
+        }
     }
 
     fn constant_name(&self, name: &str) -> ConstantName {
@@ -511,6 +514,7 @@ impl Resolver for ScopeView<'_, '_> {
             Some((
                 _,
                 Declaration::Parameter(_)
+                | Declaration::DefiningParameter
                 | Declaration::Index(_)
                 | Declaration::LoweredConstant { .. },
             )) => ConstantName::ConstantOrType,
@@ -558,7 +562,7 @@ impl Resolver for ScopeView<'_, '_> {
                 &base,
                 &declarator,
             ))),
-            Declaration::Nonconstant | Declaration::Other => {
+            Declaration::DefiningParameter | Declaration::Nonconstant | Declaration::Other => {
                 Some(Binding::variable(DataType::Error))
             }
         }

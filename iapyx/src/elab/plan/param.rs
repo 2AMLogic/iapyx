@@ -74,6 +74,10 @@ pub struct Declared {
     pub default: Option<SyntaxNode>,
 }
 
+pub(in crate::elab) fn recursive_reference(name: &str) -> String {
+    format!("`{name}` is defined in terms of itself: a recursive parameter reference")
+}
+
 /// Every parameter of one `parameter` or `localparam` declaration.
 pub fn collect(decl: &iapyx_syntax::ast::ParamDecl, header: bool) -> Vec<Declared> {
     let mut declared = Vec::new();

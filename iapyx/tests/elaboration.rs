@@ -13271,3 +13271,71 @@ fn a_parameter_of_a_block_naming_itself_is_a_recursive_reference() {
         found.render()
     );
 }
+
+/// A call's arguments see the block parameter being declared. Its body
+/// resolves free names in the module where the function was declared.
+#[test]
+fn block_parameter_self_reference_in_a_function_argument() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam N = 4;\n",
+        "  function automatic int add_n(input int x); return N + x; endfunction\n",
+        "  initial begin : good\n",
+        "    localparam N = add_n(3);\n",
+        "  end\n",
+        "  initial begin : bad_value\n",
+        "    localparam N = add_n(N);\n",
+        "  end\n",
+        "  initial begin : bad_bound\n",
+        "    localparam [add_n(N)-1:0] N = 3;\n",
+        "  end\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:8:26: `N` is defined in terms of itself: a recursive parameter reference",
+            "top.sv:11:23: `N` is defined in terms of itself: a recursive parameter reference",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.bad_value.N"), None);
+    assert_eq!(
+        value_of(&found, "top.good.N"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
+#[test]
+fn block_parameter_self_reference_in_a_width_query() {
+    for (module, block) in [("logic [7:0] N;", ""), ("", "logic [7:0] N;")] {
+        let found = systemverilog(&format!(
+            "module top;\n  {module}\n  initial begin : outer\n    {block}\n    begin : inner\n      localparam N = $bits(N);\n    end\n  end\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:6:28: `N` is defined in terms of itself: a recursive parameter reference"],
+            "{}",
+            found.render()
+        );
+        assert_eq!(value_of(&found, "top.outer.inner.N"), None);
+    }
+}
+
+#[test]
+fn block_parameter_self_reference_with_an_escaped_identifier() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam N = 4;\n",
+        "  initial begin : b\n",
+        "    localparam N = \\N + 1;\n",
+        "  end\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:20: `N` is defined in terms of itself: a recursive parameter reference"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.b.N"), None);
+}
