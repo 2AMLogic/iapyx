@@ -1,6 +1,6 @@
 //! The built-in methods of a string and of an enum value, read in a
 //! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5), and
-//! `size` of a dynamic array or a queue (§7.5.3, §7.10.2).
+//! the methods of a dynamic array and of a queue (§7.5.3, §7.10.2).
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
@@ -8,7 +8,10 @@
 //! methods that write their string, `putc` and the `itoa`, `hextoa`,
 //! `octtoa`, `bintoa` and `realtoa` methods, give no value: a constant
 //! function calls one as a statement, and it gives the string it is called
-//! on its new value (`Frame::string_method` in `const_fn.rs`).
+//! on its new value (`Frame::string_method` in `const_fn.rs`). The methods
+//! that write an array, `delete`, `insert`, `push_front` and `push_back`,
+//! and the pops, which also give the element they remove, are read the
+//! same way (`Frame::array_call` there, and `array_written` here).
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
@@ -56,18 +59,60 @@ pub(crate) enum EnumMethod {
     Name,
 }
 
-/// A method of a dynamic array or of a queue that gives a value (IEEE
-/// 1800-2017 §7.5.3, §7.10.2).
+/// A method of a dynamic array or of a queue (IEEE 1800-2017 §7.5.3,
+/// §7.10.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArrayMethod {
     Size,
+    Delete,
+    Insert,
+    PopFront,
+    PopBack,
+    PushFront,
+    PushBack,
 }
 
 impl ArrayMethod {
     fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "size" => Some(Self::Size),
-            _ => None,
+        Some(match name {
+            "size" => Self::Size,
+            "delete" => Self::Delete,
+            "insert" => Self::Insert,
+            "pop_front" => Self::PopFront,
+            "pop_back" => Self::PopBack,
+            "push_front" => Self::PushFront,
+            "push_back" => Self::PushBack,
+            _ => return None,
+        })
+    }
+
+    /// The method of a dynamic array or of a queue `name` writes, when its
+    /// name is one: a constant function looks for it before it reads the
+    /// array the method is called on.
+    pub(crate) fn writes_name(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|method| method.writes())
+    }
+
+    /// Whether the method writes the array it is called on (§7.10.2; the
+    /// `delete` of a dynamic array).
+    pub(crate) fn writes(self) -> bool {
+        !matches!(self, Self::Size)
+    }
+
+    /// Whether the method gives the element it removes.
+    pub(crate) fn pops(self) -> bool {
+        matches!(self, Self::PopFront | Self::PopBack)
+    }
+
+    /// The methods of the dimension `name` names: `size` and `delete` of a
+    /// dynamic array, and the seven of a queue.
+    fn of(dimension: &ArrayDimension, name: &str) -> Option<Self> {
+        match dimension {
+            ArrayDimension::Dynamic => {
+                Self::from_name(name).filter(|method| matches!(method, Self::Size | Self::Delete))
+            }
+            ArrayDimension::Queue { .. } => Self::from_name(name),
+            ArrayDimension::Fixed(_) | ArrayDimension::Any | ArrayDimension::Associative(_) => None,
         }
     }
 }
@@ -92,26 +137,34 @@ enum Formal {
     /// The `real` of `realtoa` (§6.16.15).
     Real,
     String,
+    /// An element of the array the method is called on: the item `insert`,
+    /// `push_front` and `push_back` add (§7.10.2).
+    Element,
 }
 
 impl Formal {
-    fn data_type(self) -> DataType {
+    fn data_type(self, receiver: &DataType) -> DataType {
         match self {
             Formal::Int => DataType::int(),
             Formal::Integer => DataType::integer(),
             Formal::Byte => DataType::Vector(VectorType::scalar(ElementType::Byte)),
             Formal::Real => DataType::real(),
             Formal::String => DataType::String,
+            Formal::Element => receiver
+                .array()
+                .map(|array| array.element_type())
+                .unwrap_or(DataType::Error),
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(self, receiver: &DataType) -> String {
         match self {
-            Formal::Int => "an `int`",
-            Formal::Integer => "an `integer`",
-            Formal::Byte => "a `byte`",
-            Formal::Real => "a `real`",
-            Formal::String => "a `string`",
+            Formal::Int => "an `int`".to_owned(),
+            Formal::Integer => "an `integer`".to_owned(),
+            Formal::Byte => "a `byte`".to_owned(),
+            Formal::Real => "a `real`".to_owned(),
+            Formal::String => "a `string`".to_owned(),
+            Formal::Element => format!("an element of its type `{}`", self.data_type(receiver)),
         }
     }
 }
@@ -185,20 +238,17 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
     match ty {
         DataType::String => StringMethod::from_name(name).map(Method::String),
         DataType::Enum(_) => EnumMethod::from_name(name).map(Method::Enum),
-        DataType::Array(array)
-            if matches!(
-                array.dims.first(),
-                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-            ) =>
-        {
-            ArrayMethod::from_name(name).map(Method::Array)
-        }
+        DataType::Array(array) => array
+            .dims
+            .first()
+            .and_then(|dimension| ArrayMethod::of(dimension, name))
+            .map(Method::Array),
         _ => None,
     }
 }
 
 impl Method {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Method::String(StringMethod::Len) => "len",
             Method::String(StringMethod::Getc) => "getc",
@@ -225,6 +275,12 @@ impl Method {
             Method::Enum(EnumMethod::Num) => "num",
             Method::Enum(EnumMethod::Name) => "name",
             Method::Array(ArrayMethod::Size) => "size",
+            Method::Array(ArrayMethod::Delete) => "delete",
+            Method::Array(ArrayMethod::Insert) => "insert",
+            Method::Array(ArrayMethod::PopFront) => "pop_front",
+            Method::Array(ArrayMethod::PopBack) => "pop_back",
+            Method::Array(ArrayMethod::PushFront) => "push_front",
+            Method::Array(ArrayMethod::PushBack) => "push_back",
         }
     }
 
@@ -232,6 +288,14 @@ impl Method {
     pub(crate) fn writes(self) -> Option<StringMethod> {
         match self {
             Method::String(method) if method.writes() => Some(method),
+            _ => None,
+        }
+    }
+
+    /// The method of an array that writes it, when it is one.
+    pub(crate) fn array_write(self) -> Option<ArrayMethod> {
+        match self {
+            Method::Array(method) if method.writes() => Some(method),
             _ => None,
         }
     }
@@ -250,9 +314,10 @@ impl Method {
         }
     }
 
-    /// The formal arguments, the optional ones last, and whether each may
-    /// be left out (IEEE 1800-2017 §6.16.2, §6.16.3, §6.16.6 to §6.16.8,
-    /// §6.16.11 to §6.16.15, §6.19.5).
+    /// The formal arguments the method takes whatever it is called on, the
+    /// optional ones last, and whether each may be left out (IEEE 1800-2017
+    /// §6.16.2, §6.16.3, §6.16.6 to §6.16.8, §6.16.11 to §6.16.15, §6.19.5,
+    /// §7.10.2).
     fn formals(self) -> &'static [(Formal, bool)] {
         match self {
             Method::String(StringMethod::Getc) => &[(Formal::Int, false)],
@@ -269,16 +334,55 @@ impl Method {
             ) => &[(Formal::Integer, false)],
             Method::String(StringMethod::Realtoa) => &[(Formal::Real, false)],
             Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
+            Method::Array(ArrayMethod::Delete) => &[(Formal::Int, true)],
             _ => &[],
+        }
+    }
+
+    /// The formal arguments of the method called on a value of type
+    /// `receiver`: the ones it takes whatever it is called on; for
+    /// `insert`, `push_front` and `push_back` the item the queue takes, of
+    /// the queue's element type; and no index for the `delete` of a dynamic
+    /// array, where the `delete` of a queue takes one (IEEE 1800-2017
+    /// §7.5.3, §7.10.2).
+    fn formals_of(self, receiver: &DataType) -> Vec<(Formal, bool)> {
+        match self {
+            Method::Array(ArrayMethod::Insert) => {
+                vec![(Formal::Int, false), (Formal::Element, false)]
+            }
+            Method::Array(ArrayMethod::PushFront | ArrayMethod::PushBack) => {
+                vec![(Formal::Element, false)]
+            }
+            Method::Array(ArrayMethod::Delete)
+                if matches!(
+                    receiver.array().and_then(|array| array.dims.first()),
+                    Some(ArrayDimension::Dynamic)
+                ) =>
+            {
+                Vec::new()
+            }
+            _ => self.formals().to_vec(),
         }
     }
 
     /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5, §7.5.3,
     /// §7.10.2). `first`, `last`, `next` and `prev` return the receiver's
-    /// enum type, and a method that writes its string returns `void`.
+    /// enum type, `pop_front` and `pop_back` the element type of their
+    /// queue, and a method that writes its string or its array returns
+    /// `void`.
     fn result_type(self, receiver: &DataType) -> DataType {
         match self {
             Method::String(method) if method.writes() => DataType::Void,
+            Method::Array(method) if method.writes() => {
+                if method.pops() {
+                    receiver
+                        .array()
+                        .map(|array| array.element_type())
+                        .unwrap_or(DataType::Error)
+                } else {
+                    DataType::Void
+                }
+            }
             Method::String(StringMethod::Getc) => {
                 DataType::Vector(VectorType::scalar(ElementType::Byte))
             }
@@ -326,7 +430,7 @@ impl Evaluator<'_> {
             );
         }
         let values = match call {
-            Some(call) => match self.method_arguments(method, call, want) {
+            Some(call) => match self.method_arguments(method, &receiver.ty, call, want) {
                 Ok(values) => values,
                 Err(reported) => return reported,
             },
@@ -346,6 +450,51 @@ impl Evaluator<'_> {
                     method.name()
                 ),
             );
+        }
+        if let Some(array_method) = method.array_write() {
+            // A constant function calls a method that writes an array with
+            // its parentheses, as a statement, and reads a pop as the whole
+            // of the value an assignment, a `return` or a condition takes
+            // (`Frame::array_call` in `const_fn.rs`). The spelling without
+            // parentheses (IEEE 1800-2017 §7.10.2) is not read yet.
+            if call.is_none() {
+                return self.unsupported(
+                    name.text_range(),
+                    format!(
+                        "the `{}` method of {} called without parentheses",
+                        method.name(),
+                        if array_method.pops() {
+                            "a queue"
+                        } else {
+                            "a dynamic array or a queue"
+                        }
+                    ),
+                );
+            }
+            // A pop is read nowhere else: as an operand of a larger
+            // expression its write would be passed over in silence, and
+            // outside a constant function no variable holds the queue.
+            let construct = if self.scope.is_constant_function() {
+                format!(
+                    "the `{}` method of a queue as an operand of a larger expression \
+                     in a constant function",
+                    method.name()
+                )
+            } else {
+                format!(
+                    "the `{}` method of a queue, which writes it, outside a constant \
+                     function",
+                    method.name()
+                )
+            };
+            return if array_method.pops() {
+                self.unsupported(name.text_range(), construct)
+            } else {
+                self.error(
+                    name.text_range(),
+                    gives_no_value(array_method, &receiver.ty),
+                )
+            };
         }
         let result = match method {
             Method::String(string) => receiver
@@ -371,13 +520,14 @@ impl Evaluator<'_> {
     pub(crate) fn method_arguments(
         &mut self,
         method: Method,
+        receiver: &DataType,
         call: &ast::Call,
         want: bool,
     ) -> Result<Vec<Option<Value>>, Evaluated> {
         let node = call.syntax();
         let what = method.name();
         let args = Self::arguments(call);
-        let formals = method.formals();
+        let formals = method.formals_of(receiver);
         let required = formals.iter().filter(|(_, optional)| !optional).count();
         // The parser represents a final omitted argument by its comma alone.
         let trailing = call.args().is_some_and(|list| list.has_trailing_comma());
@@ -408,8 +558,8 @@ impl Evaluator<'_> {
             ));
         }
         let mut values = Vec::with_capacity(args.len());
-        for (argument, (formal, _)) in args.iter().zip(formals) {
-            let Some(value) = self.method_argument(method, *formal, argument, want) else {
+        for (argument, &(formal, _)) in args.iter().zip(&formals) {
+            let Some(value) = self.method_argument(method, receiver, formal, argument, want) else {
                 return Err(Self::poison());
             };
             values.push(value);
@@ -423,6 +573,7 @@ impl Evaluator<'_> {
     fn method_argument(
         &mut self,
         method: Method,
+        receiver: &DataType,
         formal: Formal,
         argument: &ast::Arg,
         want: bool,
@@ -434,7 +585,7 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        let ty = formal.data_type();
+        let ty = formal.data_type(receiver);
         let evaluated = self.argument(argument, Context::of_target(&ty), want);
         let evaluated = self.only_value(evaluated, argument.syntax().text_range());
         if evaluated.ty == DataType::Error {
@@ -447,12 +598,21 @@ impl Evaluator<'_> {
                     "the argument of `{}` is a value of type `{}`, and the method takes {}",
                     method.name(),
                     evaluated.ty,
-                    formal.name()
+                    formal.name(receiver)
                 ),
             );
             return None;
         }
-        Some(evaluated.value.map(|value| value.convert_to(&ty)))
+        // The index of `insert` and of an indexed `delete` keeps an unknown
+        // bit, so that the call leaves the queue as it is rather than
+        // reading the index as zero (IEEE 1800-2017 §7.10.2.2).
+        let keeps = match (method, formal) {
+            (Method::Array(ArrayMethod::Insert | ArrayMethod::Delete), Formal::Int) => {
+                DataType::integer()
+            }
+            _ => ty,
+        };
+        Some(evaluated.value.map(|value| value.convert_to(&keeps)))
     }
 }
 
@@ -466,6 +626,9 @@ fn array_result(method: ArrayMethod, value: Option<&Value>) -> Option<Value> {
             };
             Some(Value::int(elements.len() as i128, 32, Sign::Signed))
         }
+        // The methods that write the array give their element in
+        // `array_written`, or no value.
+        _ => None,
     }
 }
 
@@ -843,9 +1006,11 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         ArrayDimension::Any | ArrayDimension::Associative(_) => "an associative array",
     };
     let writes = match name {
-        "delete" if !matches!(dimension, ArrayDimension::Fixed(_)) => true,
-        "insert" | "push_front" | "push_back" | "pop_front" | "pop_back"
-            if matches!(dimension, ArrayDimension::Queue { .. }) =>
+        "delete"
+            if matches!(
+                dimension,
+                ArrayDimension::Any | ArrayDimension::Associative(_)
+            ) =>
         {
             true
         }
@@ -874,6 +1039,110 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
     Some(format!(
         "the `{name}` method of {receiver}{action} in a constant function"
     ))
+}
+
+/// The diagnostic for a method that writes an array where a value is read:
+/// it gives none (IEEE 1800-2017 §7.10.2, §6.16.2 alike).
+pub(crate) fn gives_no_value(method: ArrayMethod, receiver: &DataType) -> String {
+    let what = if matches!(
+        receiver.array().and_then(|array| array.dims.first()),
+        Some(ArrayDimension::Queue { .. })
+    ) {
+        "a queue"
+    } else {
+        "a dynamic array"
+    };
+    format!(
+        "the `{}` method of {what} gives no value: it writes the array it is called on, and is \
+         called as a statement",
+        Method::Array(method).name()
+    )
+}
+
+/// What `method` makes a dynamic array or a queue of `elements` hold, from
+/// its arguments `args`, and the element a pop removes (IEEE 1800-2017
+/// §7.5, §7.10.2): `push_back`, `push_front` and `insert` add the item at
+/// the end, at the front and at the index, `delete` removes every element
+/// or the one at its index, and a pop removes the first or the last one
+/// and gives it, `default` when the queue holds no element. An index that
+/// is not known, is negative, or past the end leaves the elements as they
+/// are, and an `insert` at the end appends. A bounded queue keeps its first
+/// `capacity` elements after an insertion (§7.10.3). With the element go
+/// the bits the write adds to what the array stores, `bits` of each element
+/// it adds less `bits` of each it removes. `Ok(None, _)` when the method
+/// gives no element, and `Err` when a pop finds no element and no default.
+pub(crate) fn array_written(
+    method: ArrayMethod,
+    elements: &mut Vec<Value>,
+    args: &[Option<Value>],
+    capacity: Option<usize>,
+    default: Option<Value>,
+    bits: impl Fn(&Value) -> u128,
+) -> Result<(Option<Value>, i128), ()> {
+    let argument = |position: usize| args.get(position).and_then(Option::as_ref);
+    let index = || argument(0).and_then(Value::to_i128);
+    let len = elements.len() as i128;
+    let mut added = 0i128;
+    let popped = match method {
+        ArrayMethod::PushBack => {
+            if let Some(value) = argument(0) {
+                added += bits(value) as i128;
+                elements.push(value.clone());
+            }
+            None
+        }
+        ArrayMethod::PushFront => {
+            if let Some(value) = argument(0) {
+                added += bits(value) as i128;
+                elements.insert(0, value.clone());
+            }
+            None
+        }
+        ArrayMethod::Insert => {
+            if let Some(at) = index().filter(|at| (0..=len).contains(at)) {
+                if let Some(value) = argument(1) {
+                    added += bits(value) as i128;
+                    elements.insert(at as usize, value.clone());
+                }
+            }
+            None
+        }
+        ArrayMethod::Delete => match index().filter(|at| (0..len).contains(at)) {
+            Some(at) => {
+                added -= bits(&elements.remove(at as usize)) as i128;
+                None
+            }
+            None => {
+                if argument(0).is_none() {
+                    added -= elements.iter().map(&bits).sum::<u128>() as i128;
+                    elements.clear();
+                }
+                None
+            }
+        },
+        ArrayMethod::PopFront => Some(if elements.is_empty() {
+            default.ok_or(())?
+        } else {
+            let removed = elements.remove(0);
+            added -= bits(&removed) as i128;
+            removed
+        }),
+        ArrayMethod::PopBack => Some(if elements.is_empty() {
+            default.ok_or(())?
+        } else {
+            let removed = elements.pop().ok_or(())?;
+            added -= bits(&removed) as i128;
+            removed
+        }),
+        ArrayMethod::Size => None,
+    };
+    // The capacity bounds the number of elements, whatever the bits they
+    // store: an element of no bits still takes a place in the queue.
+    if let Some(capacity) = capacity.filter(|capacity| elements.len() > *capacity) {
+        let cut = elements.split_off(capacity);
+        added -= cut.iter().map(&bits).sum::<u128>() as i128;
+    }
+    Ok((popped, added))
 }
 
 /// The final dot name of a path, if it can name a method.

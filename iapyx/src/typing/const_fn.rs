@@ -23,13 +23,25 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    deferred_array_method, dotted_method_name, method_of, putc, string_byte, string_written,
-    writing_method, Method,
+    array_written, deferred_array_method, dotted_method_name, gives_no_value, method_of, putc,
+    string_byte, string_written, writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
+
+/// A call of a method that writes a dynamic array or a queue in a constant
+/// function (IEEE 1800-2017 §7.5, §7.10.2): the variable of the frame, the
+/// type of the array and the selects that reach it, the method, and its
+/// arguments read in the types of its formal arguments.
+struct ArrayCall {
+    name: String,
+    ty: DataType,
+    path: Target,
+    method: ArrayMethod,
+    args: Vec<Option<Value>>,
+}
 
 /// What a statement leaves the function in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,13 +646,31 @@ impl Frame {
     }
 
     /// The value of an expression of the body, read in the frame's scope,
-    /// or `Err` when it is not a constant.
+    /// or `Err` when it is not a constant. An expression that is a pop of
+    /// a queue, and nothing more, removes the element first (IEEE 1800-2017
+    /// §7.10.2).
     fn value_of(
-        &self,
+        &mut self,
         evaluator: &mut Evaluator<'_>,
         expression: &SyntaxNode,
         target: Option<&DataType>,
     ) -> Result<Value, ()> {
+        if let Some(call) = whole_call(expression) {
+            if let Some((value, ty)) = self.pop_call(evaluator, &call)? {
+                let Some(target) = target else {
+                    return Ok(value);
+                };
+                if Evaluated::new(ty.clone(), Some(value.clone()))
+                    .incompatible_assignment(target, true)
+                {
+                    let text = expression.text();
+                    let range = expression.text_range();
+                    evaluator.cannot_take(range, text, &ty, target);
+                    return Err(());
+                }
+                return Ok(value.convert_to(target));
+            }
+        }
         self.read(evaluator, |inner| inner.evaluate(expression, target))
             .ok_or(())
     }
@@ -648,10 +678,24 @@ impl Frame {
     /// The truth of a condition of the body: `None` when an unknown bit
     /// leaves it undecided, `Err` when it is not a constant.
     fn truth_of(
-        &self,
+        &mut self,
         evaluator: &mut Evaluator<'_>,
         expression: &SyntaxNode,
     ) -> Result<Option<bool>, ()> {
+        if let Some(call) = whole_call(expression) {
+            if let Some((value, ty)) = self.pop_call(evaluator, &call)? {
+                if !readable_as_truth(&ty) {
+                    return report(
+                        evaluator,
+                        expression.text_range(),
+                        format!(
+                            "a condition shall be integral, real or a string, and this is a {ty}"
+                        ),
+                    );
+                }
+                return Ok(value.truth());
+            }
+        }
         let (ty, value) = self.read(evaluator, |inner| {
             (inner.type_of(expression), inner.evaluate(expression, None))
         });
@@ -934,6 +978,9 @@ impl Frame {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
                     }
+                    if let Some(flow) = self.array_write(evaluator, &call)? {
+                        return Ok(flow);
+                    }
                     if let Some(callee) = call.callee() {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
@@ -970,6 +1017,9 @@ impl Frame {
                 // (IEEE 1800-2017 §6.24, §13.4).
                 if let Some(call) = void_call(statement) {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                    if let Some(flow) = self.array_write(evaluator, &call)? {
                         return Ok(flow);
                     }
                     if let Some(callee) = call.callee() {
@@ -1608,9 +1658,13 @@ impl Frame {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
-        let reaches = path.reaches();
+        let (ty, mut path) = self.selection_path(evaluator, &name, &steps)?;
         let new = if let Some(operator) = operator {
+            // The left-hand side is read before a pop that is the whole
+            // right-hand side removes its element (§7.10.2), as the two
+            // references read it: `q[1] += q.pop_back()` adds the element
+            // the pop removes to the one it leaves at the index.
+            let reaches = path.reaches();
             let current = if reaches {
                 self.selected_value(evaluator, &name, &path, range)?
             } else if let Some(default) = Value::initial(&ty) {
@@ -1623,22 +1677,34 @@ impl Frame {
                     "the left-hand side of the assignment is not a value",
                 );
             };
-            let rhs = SyntaxElement::Node(value);
-            self.read(evaluator, |inner| {
-                inner.assignment_operator(
-                    operator,
-                    Operand::Value(&ty, Some(&current), lvalue.syntax().text_range()),
-                    Operand::Expression(&rhs),
-                    &ty,
-                    true,
-                )
-            })?
-            .ok_or(())?
+            let popped = match whole_call(&value) {
+                Some(call) => self.pop_call(evaluator, &call)?,
+                None => None,
+            };
+            self.refit(&name, &mut path);
+            let left = Operand::Value(&ty, Some(&current), lvalue.syntax().text_range());
+            if let Some((popped, popped_type)) = popped {
+                let right = Operand::Value(&popped_type, Some(&popped), value.text_range());
+                self.read(evaluator, |inner| {
+                    inner.assignment_operator(operator, left, right, &ty, true)
+                })?
+                .ok_or(())?
+            } else {
+                let rhs = SyntaxElement::Node(value);
+                self.read(evaluator, |inner| {
+                    inner.assignment_operator(operator, left, Operand::Expression(&rhs), &ty, true)
+                })?
+                .ok_or(())?
+            }
         } else {
-            self.value_of(evaluator, &value, Some(&ty))?
+            let new = self.value_of(evaluator, &value, Some(&ty))?;
+            // A pop on the right-hand side may have shortened the queue the
+            // left-hand side selects from.
+            self.refit(&name, &mut path);
+            new
         };
         // Evaluate the right-hand side even when no element takes the result.
-        if reaches {
+        if path.reaches() {
             self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
         } else {
             Ok(Flow::Next)
@@ -1686,7 +1752,7 @@ impl Frame {
         let at = callee.syntax().text_range();
         let args = self
             .read(evaluator, |inner| {
-                inner.method_arguments(Method::String(writing), call, true)
+                inner.method_arguments(Method::String(writing), &DataType::String, call, true)
             })
             .map_err(|_| ())?;
         if !path.reaches() {
@@ -1726,7 +1792,27 @@ impl Frame {
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
         let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
-        if ty.array().is_none() || method_of(&ty, text).is_some() {
+        if ty.array().is_none() {
+            return Ok(false);
+        }
+        if let Some(writing) = method_of(&ty, text).and_then(Method::array_write) {
+            // The statement path reads a method that writes an array with
+            // its parentheses, where its arguments are (`array_write`). The
+            // spelling without them (§7.10.2) is not read yet.
+            evaluator.diags.unsupported(
+                method.text_range(),
+                format!(
+                    "the `{text}` method of {} called without parentheses in a constant function",
+                    if writing.pops() {
+                        "a queue"
+                    } else {
+                        "a dynamic array or a queue"
+                    }
+                ),
+            );
+            return Ok(true);
+        }
+        if method_of(&ty, text).is_some() {
             return Ok(false);
         }
         if let Some(construct) = deferred_array_method(&ty, text) {
@@ -1738,6 +1824,263 @@ impl Frame {
             );
         }
         Ok(true)
+    }
+
+    /// A statement that calls a method that writes a dynamic array or a
+    /// queue of the function (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3):
+    /// `q.push_back(v)`, `q.push_front(v)`, `q.insert(i, v)`,
+    /// `q.delete()`, `q.delete(i)`, `d.delete()`, and a pop whose element
+    /// is done without. The array is a local, an argument, a member of a
+    /// struct or an element of an array of the function, and it takes the
+    /// elements the method makes it hold. The arguments are read as those
+    /// of any method are, before the array is written. `Ok(None)` when the
+    /// call is not one.
+    fn array_write(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        let Some(writing) = self.array_call(evaluator, call)? else {
+            return Ok(None);
+        };
+        self.write_array(evaluator, &writing, call.syntax().text_range())?;
+        Ok(Some(Flow::Next))
+    }
+
+    /// `q.pop_front()` or `q.pop_back()`, the whole of an expression the
+    /// function reads a value or a condition from: the element the method
+    /// removes, in its type, and the queue without it (IEEE 1800-2017
+    /// §7.10.2). `Ok(None)` when the call is not one.
+    fn pop_call(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<(Value, DataType)>, ()> {
+        let Some(writing) = self.array_call(evaluator, call)? else {
+            return Ok(None);
+        };
+        // The other methods are called as statements (`array_write`).
+        if !writing.method.pops() {
+            let range = call
+                .callee()
+                .and_then(|callee| dotted_method_name(&callee))
+                .map_or_else(|| call.syntax().text_range(), |name| name.text_range());
+            return report(
+                evaluator,
+                range,
+                gives_no_value(writing.method, &writing.ty),
+            );
+        }
+        let range = call.syntax().text_range();
+        let popped = self.write_array(evaluator, &writing, range)?;
+        let element = writing
+            .ty
+            .array()
+            .map(|array| array.element_type())
+            .ok_or(())?;
+        Ok(Some((popped.ok_or(())?, element)))
+    }
+
+    /// What a call of a method that writes an array names (IEEE 1800-2017
+    /// §7.5, §7.10.2), as an [`ArrayCall`]. `Ok(None)` when the call names
+    /// no such method. An element a select appends to a queue is not read
+    /// as the array a method writes: what such a select gives the method
+    /// is not settled by the standard, and Verilator 5.054 reads it another
+    /// way.
+    fn array_call(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<ArrayCall>, ()> {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(method) = dotted_method_name(&callee) else {
+            return Ok(None);
+        };
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        if !ArrayMethod::writes_name(text) {
+            return Ok(None);
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let [base, _, ..] = segments.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.bindings.get(identifier_key(base)),
+            Some(Local::Variable(..) | Local::FunctionResult(..))
+        ) {
+            return Ok(None);
+        }
+        let (name, mut steps) = self.variable_of(evaluator, &callee)?;
+        steps.pop();
+        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let Some(Method::Array(method)) = method_of(&ty, text) else {
+            return Ok(None);
+        };
+        if !method.writes() {
+            return Ok(None);
+        }
+        if path.parts.iter().any(Part::appends) {
+            evaluator.diags.unsupported(
+                callee.syntax().text_range(),
+                "a method that writes an array through a select that appends an element to a \
+                 queue in a constant function",
+            );
+            return Err(());
+        }
+        let args = self
+            .read(evaluator, |inner| {
+                inner.method_arguments(Method::Array(method), &ty, call, true)
+            })
+            .map_err(|_| ())?;
+        // A supplied argument that gives no value was reported where it was
+        // read; the method is not applied as if it had none.
+        if args.iter().any(Option::is_none) {
+            return Err(());
+        }
+        Ok(Some(ArrayCall {
+            name,
+            ty,
+            path,
+            method,
+            args,
+        }))
+    }
+
+    /// Gives the array a call of a method that writes one names the
+    /// elements its method makes it hold (IEEE 1800-2017 §7.5, §7.10.2,
+    /// §7.10.3), charging what it adds to the width of the constant as a
+    /// write to a part of a variable is charged, and for a pop gives the
+    /// element it removes: the default value of the element type when the
+    /// queue holds none. A path that reaches no element writes nothing.
+    /// `None` when the method gives no element.
+    fn write_array(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        writing: &ArrayCall,
+        range: TextRange,
+    ) -> Result<Option<Value>, ()> {
+        let ArrayCall {
+            name,
+            ty,
+            path,
+            method,
+            args,
+        } = writing;
+        let Some(array) = ty.array() else {
+            return Err(());
+        };
+        // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
+        let capacity = match array.dims.first() {
+            Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+            }
+            _ => None,
+        };
+        let default = Value::initial(&array.element_type());
+        let none = match (method.pops(), &default) {
+            (true, Some(default)) => Some(default.clone()),
+            _ => None,
+        };
+        if !self.variable_has_value(name) {
+            if path.reaches() {
+                return report(
+                    evaluator,
+                    range,
+                    format!("the array `{name}` has no constant value to update"),
+                );
+            }
+            // A select that names no element takes nothing from the write.
+            return Ok(none);
+        }
+        // The width a variable-size array stores is the sum of what its
+        // elements store, as `AggregateSize::replace` counts it.
+        let element = array.element_type();
+        let bits = |value: &Value| value.unaccounted_bits_of(&element, false);
+        // What the variable holds now is charged before the write, so that
+        // a variable nothing has charged yet starts from what it holds.
+        self.charge_array(evaluator, name, 0, range)?;
+        let written = match self.elements_at(name, path) {
+            Some(elements) => array_written(*method, elements, args, capacity, default, bits),
+            None => Ok((none, 0)),
+        };
+        if written.is_err() {
+            return report(
+                evaluator,
+                range,
+                "the array element has no default constant value",
+            );
+        }
+        let (popped, added) = written?;
+        self.charge_array(evaluator, name, added, range)?;
+        Ok(popped)
+    }
+
+    /// Whether the variable `name` holds a value a write can update.
+    fn variable_has_value(&self, name: &str) -> bool {
+        self.binding(name).and_then(Binding::value).is_some()
+    }
+
+    /// The elements of the unpacked array the selects of `path` reach in
+    /// the variable `name`, when each of them reaches a part its value
+    /// holds and the last one an array.
+    fn elements_at(&mut self, name: &str, path: &Target) -> Option<&mut Vec<Value>> {
+        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
+            self.bindings.get_mut(identifier_key(name))
+        else {
+            return None;
+        };
+        let Binding::Value { value: slot, .. } = binding else {
+            return None;
+        };
+        let mut current = slot.as_mut()?;
+        for part in &path.parts {
+            current = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
+                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
+                _ => return None,
+            };
+        }
+        match current {
+            Value::Array(elements) => Some(elements),
+            _ => None,
+        }
+    }
+
+    /// Charges what a method's write adds to the width of the constant the
+    /// variable `name` holds, as `store` charges an element a write appends
+    /// to a queue. A variable nothing has charged yet is charged for what
+    /// it holds now first.
+    fn charge_array(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        added: i128,
+        range: TextRange,
+    ) -> Result<(), ()> {
+        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
+            self.bindings.get_mut(identifier_key(name))
+        else {
+            return Err(());
+        };
+        let Binding::Value {
+            ty: declared,
+            value: slot,
+        } = binding
+        else {
+            return Err(());
+        };
+        if size.is_none() {
+            *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
+        }
+        let Some(size) = size.as_mut() else {
+            return Err(());
+        };
+        if let Err(message) = size.grow_by(added) {
+            return report(evaluator, range, message);
+        }
+        Ok(())
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -1804,7 +2147,7 @@ impl Frame {
                             if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
                         {
                             in_new_element = true;
-                            Part::Append(element.clone())
+                            Part::Append(pos, element.clone())
                         }
                         (
                             Some(pos),
@@ -1835,6 +2178,64 @@ impl Frame {
         Ok((ty, path))
     }
 
+    /// Reads the parts of `path`, chosen from what the variable `name` held
+    /// when its selects were evaluated, against what it holds now, keeping
+    /// each index as it was evaluated: a pop on the right-hand side of the
+    /// assignment may have shortened a queue the path goes through. An
+    /// index at the end of a queue now appends, as the next index of a
+    /// queue with room does, and one past it names no element (IEEE
+    /// 1800-2017 §7.10.1, §7.10.2).
+    fn refit(&self, name: &str, path: &mut Target) {
+        let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
+            return;
+        };
+        let mut reached = self.binding(name).and_then(Binding::value);
+        for part in &mut path.parts {
+            match part {
+                Part::Element(position) | Part::Append(position, _) => {
+                    let position = *position;
+                    let Some(array) = ty.array() else {
+                        return;
+                    };
+                    let element = array.element_type();
+                    let Some(Value::Array(elements)) = reached else {
+                        return;
+                    };
+                    if position >= elements.len() {
+                        *part = match array.dims.first() {
+                            Some(ArrayDimension::Queue { bound })
+                                if position == elements.len()
+                                    && bound.is_none_or(|b| (position as i128) <= b) =>
+                            {
+                                Part::Append(position, element)
+                            }
+                            _ => Part::Missing(element),
+                        };
+                        return;
+                    }
+                    *part = Part::Element(position);
+                    reached = elements.get(position);
+                    ty = element;
+                }
+                Part::Member(index) => {
+                    let DataType::Struct(record) = &ty else {
+                        return;
+                    };
+                    let Some(member) = record.members.get(*index) else {
+                        return;
+                    };
+                    let member_ty = member.ty.clone();
+                    reached = match reached {
+                        Some(Value::Struct(members)) => members.get(*index),
+                        _ => None,
+                    };
+                    ty = member_ty;
+                }
+                _ => return,
+            }
+        }
+    }
+
     fn selected_value(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1852,7 +2253,7 @@ impl Frame {
         let mut initial;
         for part in &path.parts {
             value = match (part, value) {
-                (Part::Append(ty) | Part::Missing(ty), _) => {
+                (Part::Append(_, ty) | Part::Missing(ty), _) => {
                     initial = Value::initial(ty).ok_or_else(|| {
                         evaluator
                             .diags
@@ -1994,7 +2395,7 @@ impl Frame {
         while let Some(part) = parts.next() {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
-                Part::Append(ty) => Some(ty.clone()),
+                Part::Append(_, ty) => Some(ty.clone()),
                 Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
                 Part::Member(index) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
@@ -2004,7 +2405,7 @@ impl Frame {
             };
             reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
-                (Part::Append(ty), Value::Array(elements)) => {
+                (Part::Append(_, ty), Value::Array(elements)) => {
                     let mut push = |element: Value| -> Result<(), ()> {
                         if let Some(size) = size {
                             let grown = size
@@ -2077,6 +2478,18 @@ impl AggregateSize {
             bits: declared.unwrap_or(0) + value.unaccounted_bits_of(ty, declared.is_some()),
             declared: declared.is_some(),
         }
+    }
+
+    /// Charges `added` bits, which may be negative when a write shrinks
+    /// what the constant stores.
+    fn grow_by(&mut self, added: i128) -> Result<(), String> {
+        let bits = self.bits as i128 + added;
+        if bits < 0 {
+            return Err("the constant stores less than nothing".to_owned());
+        }
+        checked_total(bits as u128, "the constant")?;
+        self.bits = bits as u128;
+        Ok(())
     }
 
     fn replace(&mut self, ty: &DataType, old: &Value, new: &Value) -> Result<(), String> {
@@ -2221,8 +2634,8 @@ struct Target {
 enum Part {
     /// An existing element at its position in the unpacked array.
     Element(usize),
-    /// The next element of a queue with room to grow.
-    Append(DataType),
+    /// The next element of a queue with room to grow, at its evaluated index.
+    Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
     Missing(DataType),
     /// A member of an unpacked struct at its index among the declared
@@ -2230,6 +2643,13 @@ enum Part {
     Member(usize),
     /// A character of a string. Only packed selects can follow it.
     StringByte(Option<i128>),
+}
+
+impl Part {
+    /// An element a write would append to a queue.
+    fn appends(part: &Self) -> bool {
+        matches!(part, Self::Append(..))
+    }
 }
 
 impl Target {
@@ -2245,7 +2665,7 @@ impl Target {
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(_) => return true,
+                Part::Append(..) => return true,
                 Part::Missing(_) => return false,
                 _ => {}
             }
@@ -2256,6 +2676,25 @@ impl Target {
 
 fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
+}
+
+/// The call an expression is, through the `EXPR` wrapper and grouping
+/// parentheses, when it is a call and nothing more: `q.pop_front()` in
+/// `x = q.pop_front();`. `None` for any other expression.
+fn whole_call(expression: &SyntaxNode) -> Option<ast::Call> {
+    let mut node = expression.clone();
+    // Each pass strips one pair of parentheses, which the parser bounds.
+    for _ in 0..1024 {
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&node) else {
+            return None;
+        };
+        if inner.kind() == SyntaxKind::PAREN_EXPR {
+            node = ast::ParenExpr::from_syntax(inner).inner()?;
+            continue;
+        }
+        return ast::Call::cast(inner);
+    }
+    None
 }
 
 /// The call a statement `void'( call );` makes: the expression of the
