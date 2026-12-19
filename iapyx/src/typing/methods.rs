@@ -799,7 +799,7 @@ fn second_int(args: &[Option<Value>]) -> i128 {
 /// one that is not known.
 ///
 /// Elaboration reads an index of a string through the evaluator too
-/// (`crate::elab::plan::hierarchy::const_fn.rs`), so no second reader of
+/// (`crate::elab::plan::hierarchy::const_fn`), so no second reader of
 /// this function exists, and the two layers cannot part ways on the byte.
 pub(crate) fn string_byte(bytes: &[u8], index: Option<i128>) -> (Vec4, Sign) {
     let byte = index

@@ -345,15 +345,19 @@ impl<'a> Evaluator<'a> {
     /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
     /// what elaboration asks for a construct family it reads through this
     /// evaluator, since it keeps the state type of each value it holds.
-    /// Without `want`, only the type is read and no constant function runs.
+    /// In an untaken conditional arm, check the type and the bodies of
+    /// referenced constant functions without running them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
-        if let Some(evaluated) = self.assignment_pattern(expr, None, want) {
+        if !want {
+            return Evaluated::new(self.type_of_untaken(expr), None);
+        }
+        if let Some(evaluated) = self.assignment_pattern(expr, None, true) {
             return evaluated;
         }
-        if let Some(evaluated) = self.new_array(expr, None, want) {
+        if let Some(evaluated) = self.new_array(expr, None, true) {
             return evaluated;
         }
-        self.eval(expr, SELF, want)
+        self.eval(expr, SELF, true)
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`

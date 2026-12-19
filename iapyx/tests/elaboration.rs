@@ -14489,6 +14489,50 @@ fn string_index_in_a_declaration_bound_records_the_constant_function() {
 }
 
 #[test]
+fn an_untaken_string_index_checks_its_function_without_running_it() {
+    // IEEE 1800-2017 §11.4.11, §13.4.3. Use separate scopes so a function
+    // checked in the parameter initializer cannot mask a missed bound check.
+    for declaration in [
+        "localparam P = 1 ? 8'd5 : S[idx()]; wire [P:0] w;",
+        "wire [(0 ? S[idx()] : 8'd5):0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function int idx(); while (1) ; return 1; endfunction
+                {declaration}
+            endmodule"#
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let w = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(w.ty).width(), Some(6), "{declaration}");
+    }
+}
+
+#[test]
+fn an_untaken_string_index_reports_a_type_error_in_its_function() {
+    for declaration in [
+        "localparam P = 1 ? 8'd5 : S[bad()];",
+        "wire [(1 ? 8'd5 : S[bad()]):0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function int bad(); bit [MISSING:0] x; return 1; endfunction
+                {declaration}
+            endmodule"#
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(
+            errors[0].contains("`MISSING` is not a name this scope knows"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
 fn string_index_in_a_probe_reads_the_type_of_the_block_variable() {
     let program = r#"module top;
         localparam string S = "abc";
