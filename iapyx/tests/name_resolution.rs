@@ -12867,8 +12867,7 @@ fn a_value_that_reads_alike_in_every_parent_is_checked_when_generate_activity_is
 
 #[test]
 fn a_scope_qualifier_specializes_defaults_inherited_types_and_nested_classes() {
-    // Each of the three reads `m` of `D`, not of the default `E`, and
-    // rejects `n` (§8.25.1, §8.26).
+    // Each read selects `m` of `D` and rejects `n` of the default `E` (§8.25.1, §8.26).
     let forms = [
         // A default that names another parameter.
         (
@@ -12895,6 +12894,19 @@ fn a_scope_qualifier_specializes_defaults_inherited_types_and_nested_classes() {
             "",
             "C#(D)::s",
         ),
+        // A typedef keeps its specialization across a package qualifier.
+        (
+            "class C #(type T = E); typedef T elem_t; endclass \
+             package p; typedef C#(D) CD; endpackage ",
+            "p::CD::T v; ",
+            "v",
+        ),
+        (
+            "class C #(type T = E); typedef T elem_t; endclass \
+             package p; typedef C#(D) CD; endpackage ",
+            "typedef p::CD::elem_t elem_t; elem_t v; ",
+            "v",
+        ),
         // A nested class reached through the specialization.
         (
             "class C #(type T = E); class Inner; T x; endclass endclass ",
@@ -12911,6 +12923,42 @@ fn a_scope_qualifier_specializes_defaults_inherited_types_and_nested_classes() {
         ));
         assert_eq!(errors.len(), 1, "{classes}{declaration}{value}: {errors:?}");
         assert!(errors[0].contains("no member `n`"), "{errors:?}");
+    }
+}
+
+#[test]
+fn nested_class_members_use_the_enclosing_specialization() {
+    // A nested class belongs to the specialization of its outer class (§8.23, §8.25).
+    let classes = "class C #(type T = E); \
+                   class Inner; T x; static T s; endclass \
+                   Inner i; typedef Inner Alias; Alias a; static Inner si; endclass";
+    let top = format!("{SPECIALIZED_BASE}{classes} module top; C#(D) v;");
+    for value in ["v.i.x", "v.a.x", "C#(D)::si.x", "C#(D)::Inner::s"] {
+        let source = |member| format!("{top} initial $display({value}.{member}); endmodule");
+        clean(&resolve(&source("m")));
+        let errors = reported(&source("n"));
+        assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{value}: {errors:?}");
+    }
+}
+
+#[test]
+fn nested_and_enclosing_classes_can_specialize_the_same_base_independently() {
+    // The inherited property belongs to the specialization in the inner
+    // class's extends clause (§8.23, §8.26).
+    for base in ["B#(E)", "B#()"] {
+        let top = format!(
+            "{SPECIALIZED_BASE}class B #(type X=E); static X s; X x; endclass \
+            class C #(type T=E) extends B#(T); class Inner extends {base}; endclass \
+            Inner i; endclass module top; C#(D) v;"
+        );
+        for value in ["v.i.x", "C#(D)::Inner::s"] {
+            let source = |member| format!("{top} initial $display({value}.{member}); endmodule");
+            clean(&resolve(&source("n")));
+            let errors = reported(&source("m"));
+            assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+            assert!(errors[0].contains("no member `m`"), "{value}: {errors:?}");
+        }
     }
 }
 

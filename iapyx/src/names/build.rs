@@ -65,7 +65,7 @@ pub(super) struct TypeRef {
     /// The class, typedef or type parameter named, or no name for a built-in
     /// or inline type. An explicit unnamed type still overrides a default.
     pub named: Option<SymbolId>,
-    /// Each type parameter the assignment gives a type to, with that type.
+    /// Type arguments and the enclosing class arguments of a nested type.
     pub arguments: Vec<(SymbolId, TypeRef)>,
 }
 

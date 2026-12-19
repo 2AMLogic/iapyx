@@ -6721,6 +6721,40 @@ impl Builder {
         }
     }
 
+    /// An unqualified nested class type belongs to its enclosing classes'
+    /// specializations (§8.23, §8.25). Keep their parameters as type
+    /// references so a later read through a property or typedef substitutes
+    /// them in the same way as written type arguments.
+    fn enclosing_class_arguments(&self, element: ElementId) -> Vec<(SymbolId, TypeRef)> {
+        let mut arguments = Vec::new();
+        let mut seen = BTreeSet::new();
+        let parent = self.scopes[self.elements[element].scope].parent;
+        for scope in std::iter::successors(parent, |&scope| self.scopes[scope].parent) {
+            if self.scopes[scope].kind != ScopeKind::Class {
+                continue;
+            }
+            let mut outer = self.scopes[scope].element;
+            while let Some(class) = outer {
+                if !seen.insert(class) {
+                    break;
+                }
+                for &parameter in self.scopes[self.elements[class].scope].symbols.values() {
+                    if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
+                        arguments.push((
+                            parameter,
+                            TypeRef {
+                                named: Some(parameter),
+                                arguments: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+                outer = self.elements[class].base;
+            }
+        }
+        arguments
+    }
+
     /// What the type that names the class `symbol` denotes (IEEE 1800
     /// §8.25): the class, with what its parameter assignment gives its
     /// type parameters. The unadorned name of a
@@ -6744,7 +6778,7 @@ impl Builder {
                 });
             }
         };
-        let (arguments, given) = match assignment {
+        let (mut arguments, given) = match assignment {
             Some(assignment) => self.class_assignment(scope, file, assignment, element),
             None => (Vec::new(), BTreeSet::new()),
         };
@@ -6772,6 +6806,9 @@ impl Builder {
                 ),
             );
             return None;
+        }
+        if path.child_nodes(PATH_NAME).count() == 1 {
+            arguments.extend(self.enclosing_class_arguments(element));
         }
         Some(TypeRef {
             named: Some(symbol),
@@ -7535,63 +7572,28 @@ impl Builder {
             }
             let link = parsed.links[index - 1];
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
-            let mut given = Vec::new();
             let stepped = match link {
                 Link::Scope => {
-                    if let (Cursor::Scope(class, _), Some(assignment)) =
-                        (&current, &previous.assignment)
-                    {
-                        if let Some(symbol) = self.class_symbol(*class) {
-                            // The specialization names the class whose
-                            // members the rest of the path reads (§8.25.1).
-                            if let Some(reference) = self.class_type_reference(
-                                read_in.scope,
-                                file,
-                                &previous.node,
-                                Some(assignment),
-                                symbol,
-                            ) {
-                                given = reference.arguments;
-                                // What the class gives its bases' parameters
-                                // is part of the specialization (§8.26).
-                                if let SymbolKind::Element(element) = self.symbols[symbol].kind {
-                                    let inherited = self.base_bindings(element, &given, 0);
-                                    given.extend(inherited);
-                                }
-                            }
-                        }
-                    }
-                    // A typedef of a specialization (`typedef C#(D) CD`) names
-                    // the class read in that specialization, as `C#(D)` does
-                    // (§8.25.1).
-                    if given.is_empty() && index == 1 && previous.assignment.is_none() {
-                        if let Ok(symbol) = self.lookup(
-                            read_in.scope,
-                            &previous.text,
-                            self.used(file, &previous.node),
-                        ) {
-                            if matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. }) {
-                                given = self
-                                    .named_types
-                                    .get(&symbol)
-                                    .and_then(|own| self.denoted(own, &[]))
-                                    .map_or_else(Vec::new, |(_, bindings)| bindings);
-                            }
-                        }
-                    }
-                    self.step_scope(current.clone(), segment, file, text)
+                    let qualifier = self.scope_qualifier(
+                        current.clone(),
+                        previous,
+                        file,
+                        read_in.scope,
+                        &mut scope_arguments,
+                    );
+                    self.step_scope(qualifier, segment, file, text)
                 }
                 Link::Member => {
+                    scope_arguments.clear();
                     self.step_member(current.clone(), segment, file, text, call, &bindings)
                 }
             };
-            scope_arguments = given.clone();
-            bindings = if link == Link::Scope && !given.is_empty() {
-                given
-            } else if !matches!(stepped, Some(Cursor::Member(_))) {
-                Vec::new()
-            } else {
+            bindings = if !scope_arguments.is_empty() {
+                scope_arguments.clone()
+            } else if matches!(stepped, Some(Cursor::Member(_))) {
                 self.type_bindings(&current, &bindings)
+            } else {
+                Vec::new()
             };
             cursor = stepped;
         }
@@ -9608,6 +9610,9 @@ impl Builder {
                 }
                 SymbolKind::Typedef {
                     members: Some(members),
+                } if self.scopes[members].kind == ScopeKind::Class => Some(Cursor::Symbol(symbol)),
+                SymbolKind::Typedef {
+                    members: Some(members),
                 } => Some(Cursor::Scope(members, None)),
                 // A covergroup type, a coverpoint or a cross is read after
                 // `::` (§19.5, §19.6, §8.23).
@@ -9717,6 +9722,54 @@ impl Builder {
             return None;
         };
         Some(found)
+    }
+
+    /// The class read before `::`, including its enclosing specialization
+    /// from earlier qualifiers and the arguments of its bases (§8.23, §8.25.1, §8.26).
+    fn scope_qualifier(
+        &mut self,
+        cursor: Cursor,
+        name: &Segment,
+        file: FileId,
+        read_in: ScopeId,
+        arguments: &mut Vec<(SymbolId, TypeRef)>,
+    ) -> Cursor {
+        let (class, instance) = match cursor {
+            Cursor::Scope(scope, instance) if self.scopes[scope].kind == ScopeKind::Class => {
+                (scope, instance)
+            }
+            Cursor::Symbol(symbol) => match self.symbols[symbol].kind {
+                SymbolKind::Typedef {
+                    members: Some(scope),
+                } if self.scopes[scope].kind == ScopeKind::Class => {
+                    // A typedef can start the path or be a member of an earlier scope.
+                    if name.assignment.is_none() {
+                        if let Some((class, bindings)) = self
+                            .named_types
+                            .get(&symbol)
+                            .and_then(|reference| self.denoted(reference, arguments))
+                        {
+                            *arguments = bindings;
+                            return Cursor::Scope(class, None);
+                        }
+                    }
+                    (scope, None)
+                }
+                _ => return cursor,
+            },
+            _ => return cursor,
+        };
+        if let (Some(assignment), Some(symbol)) = (&name.assignment, self.class_symbol(class)) {
+            if let Some(reference) =
+                self.class_type_reference(read_in, file, &name.node, Some(assignment), symbol)
+            {
+                arguments.extend(reference.arguments);
+            }
+        }
+        if let Some(element) = self.scopes[class].element {
+            self.bind_base_parameters(element, arguments, 0);
+        }
+        Cursor::Scope(class, instance)
     }
 
     fn step_scope(
@@ -10162,9 +10215,8 @@ impl Builder {
         cursor: &Cursor,
         enclosing: &[(SymbolId, TypeRef)],
     ) -> Vec<(SymbolId, TypeRef)> {
-        let (symbol, enclosing): (SymbolId, &[(SymbolId, TypeRef)]) = match cursor {
-            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => (*symbol, &[]),
-            Cursor::Member(symbol) => (*symbol, enclosing),
+        let symbol = match cursor {
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => *symbol,
             _ => return Vec::new(),
         };
         self.named_types
@@ -10211,29 +10263,34 @@ impl Builder {
         )
     }
 
-    /// What the specialization `own` of `element` gives the type parameters
-    /// of its base classes, each read against what the derived class is
-    /// itself specialized with (§8.26).
-    fn base_bindings(
+    /// Add the parameters of each base to the specialization of `element`,
+    /// reading its arguments in the derived class (§8.26).
+    fn bind_base_parameters(
         &self,
         element: ElementId,
-        own: &[(SymbolId, TypeRef)],
+        bindings: &mut Vec<(SymbolId, TypeRef)>,
         depth: usize,
-    ) -> Vec<(SymbolId, TypeRef)> {
-        let mut bindings = own.to_vec();
+    ) {
         let mut derived = element;
         let mut seen = BTreeSet::from([derived]);
         while let Some(base) = self.elements[derived].base {
             if !seen.insert(base) {
                 break;
             }
-            let own = bindings.clone();
-            for (parameter, argument) in &self.elements[derived].base_arguments {
-                bindings.push((*parameter, self.substituted(argument, &own, depth + 1)));
-            }
+            let inherited: Vec<_> = self.elements[derived]
+                .base_arguments
+                .iter()
+                .map(|(parameter, argument)| {
+                    (*parameter, self.substituted(argument, bindings, depth + 1))
+                })
+                .collect();
+            // A nested class can extend a different specialization of the
+            // same base as its outer class, including the default one.
+            let scope = self.elements[base].scope;
+            bindings.retain(|(parameter, _)| self.symbols[*parameter].scope != scope);
+            bindings.extend(inherited);
             derived = base;
         }
-        bindings.split_off(own.len())
     }
 
     /// `denoted`, with the depth of typedefs and type parameters followed,
@@ -10261,8 +10318,7 @@ impl Builder {
                 // is read against what it is itself specialized with, so
                 // an inherited member's type is read in the base's
                 // specialization (§8.26).
-                let inherited = self.base_bindings(*element, &bindings, depth);
-                bindings.extend(inherited);
+                self.bind_base_parameters(*element, &mut bindings, depth);
                 Some((self.elements[*element].scope, bindings))
             }
             SymbolKind::Typedef { .. } => {

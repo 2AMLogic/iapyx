@@ -2765,7 +2765,7 @@ fn parameterized_classes_agree_with_verilator() {
         "class QU #(type T = QE, type U = T); endclass\n",
         "class QB #(type T = QE); static T s; typedef T elem_t; endclass\n",
         "class QC #(type U = QE) extends QB#(U); endclass\n",
-        "class QN #(type T = QE); class Inner; T x; endclass endclass\n",
+        "class QN #(type T = QE); class Inner; T x; static T s; endclass Inner i; endclass\n",
     );
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
@@ -2953,6 +2953,30 @@ fn parameterized_classes_agree_with_verilator() {
         (
             "qualified_nested_class_rejects_a_member_of_the_default",
             "module top; QN#(D)::Inner v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "nested_instance_property",
+            "module top; QN#(D) v; initial $display(v.i.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "nested_instance_property_rejects_a_member_of_the_default",
+            "module top; QN#(D) v; initial $display(v.i.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_static_property",
+            "module top; initial $display(QN#(D)::Inner::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_static_property_rejects_a_member_of_the_default",
+            "module top; initial $display(QN#(D)::Inner::s.n); endmodule\n",
             &["Member 'n' not found in class 'D'"],
             &["no member `n`"],
         ),
