@@ -487,6 +487,18 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result =
+            super::string_method_resolved(self.design, self.scope, node, want_value, None, &|_| {
+                None
+            });
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -581,6 +593,31 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        // A parameter a block around the call declares gives its value
+        // through the lowered design, which the call of a method in the
+        // probe leaves short of whole: the receiver is a parameter of the
+        // plan, which the typing layer finds by the plan's declarations.
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            Some(self.reference),
+            &|_| None,
+        );
+        let messages = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone());
+        self.errors.extend(messages);
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
