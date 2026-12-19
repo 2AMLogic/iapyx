@@ -61,6 +61,10 @@
 //! Verilog reads the bytes of the string and rounds the real, Verilator
 //! stops with an internal error, and elaboration reports each at the
 //! argument, as the standard reads it.
+//! An eighteenth pins the methods of a
+//! string that `len` leaves in a parameter initializer: Verilator reads
+//! each as the standard gives it, Icarus Verilog 13.0 refuses the program,
+//! and elaboration reads them as Verilator does.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2368,6 +2372,48 @@ endmodule"#;
                     expected
                 );
             }
+        }
+    }
+}
+
+/// The methods of a string parameter in a parameter initializer that `len`
+/// leaves: `getc`, `toupper`, `tolower`, `compare`, `icompare` and `substr`
+/// (IEEE 1800-2017 §6.16.3 to §6.16.8). Verilator reads each as the standard
+/// gives it, and elaboration, which reads them through the typing evaluator,
+/// prints the same line. Icarus Verilog 13.0 reads `len` alone of the
+/// methods of a string and refuses the program.
+#[test]
+fn string_methods_in_parameter_initializers_match_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-methods");
+    let source = work.path().join("top.sv");
+    let program = r#"module top;
+  localparam string ms = "Hello, World", mt = "hello, world", mp = "Hello", me = "";
+  localparam string mu = ms.toupper(), ml = ms.tolower(), mx = ms.substr(7, 11);
+  localparam mul = mu.len(), mll = ml.len(), mxl = mx.len(), mug = mu.getc(1);
+  localparam g0 = ms.getc(0), g11 = ms.getc(11), g12 = ms.getc(12), gn = ms.getc(-1), ge = me.getc(0);
+  localparam c1 = ms.compare(mp), c2 = ms.compare(mt), c3 = mt.compare(ms), i1 = ms.icompare(mt), i2 = ms.icompare(mp);
+  initial $display("%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", mul, mll, mxl, mug, g0, g11, g12, gn, ge, c1, c2, c3, i1, i2);
+endmodule"#;
+    let expected = ["top 12 12 5 69 72 100 0 0 0 44 -32 32 0 44"];
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        expected
+    );
+    for (tool, _, version) in &references {
+        fs::write(&source, program).unwrap();
+        if *tool == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(
+                error.contains("Unknown or unsupport string method"),
+                "{version}: {error}"
+            );
+        } else {
+            assert_eq!(
+                lines(&run_verilator(&source, work.path(), 0).unwrap()),
+                expected,
+                "{version}"
+            );
         }
     }
 }

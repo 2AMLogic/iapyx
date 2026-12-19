@@ -37,17 +37,17 @@ width and signedness, the same real, or the same bytes, and neither layer
 reports; it **both rejects** when each gives no value; otherwise it
 **differs** (the values differ, or only one layer reads a value). A probe
 that both reject still differs in its words unless the table says
-otherwise: of the 173 such probes the table holds, 35 carry the same
-message.
+otherwise. In the original measurement, 35 of the 206 probes that both
+evaluators reject carry the same message.
 
-1381 probes in 19 families were read on 2026-12-19. Every probe that
-differs was then run as a parameter through Icarus Verilog 13.0
+1381 probes in 19 families were read on 2026-12-19. Each of the 112 probes that
+differed was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
 `tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
-alone.
+alone. The table now counts 1101 probes in the 14 remaining families.
 
 The harness reaches the private resolver of the plan, so it is not
 committed. What is committed holds every agreeing probe through the public
@@ -95,36 +95,27 @@ issue deletes the row once the family has moved.
 | Bit-vector queries and `$countbits` | `bit_query`, `count_bits`, `is_fixed_bit_stream` | 70 | 58 | 11 | 1 | t 1 | differ (#522): a named argument | [#522](https://github.com/2AMLogic/iapyx/issues/522) |
 | `$bits` and `$clog2` | `system_call`, `bits_of_type`, `cast_size` for the `$bits` operand | 102 | 77 | 18 | 7 | t 6 | differ (#523): an array, a string, a net or a variable as the operand; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Array query functions | `array_query`, `queried_dimensions`, `declared_dimensions`, `call_dimensions`, `cast_dimensions`, `string_leaf` | 118 | 96 | 13 | 9 | t 7 | differ (#523): a net or a variable as the argument; a string parameter; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
-| String methods | `call`, which reports a name of more than one segment | 19 | 7 | 2 | 10 | t 10 | differ (#525): every method of a string parameter | [#525](https://github.com/2AMLogic/iapyx/issues/525) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **15 families** | | **1120** | **873** | **153** | **94** | t 67, e 6 | 3 families agree, 12 differ | |
+| **14 families** | | **1101** | **866** | **151** | **84** | t 57, e 6 | 3 families agree, 11 differ | |
 
-Three groups of families have left the table, each moved to the typing
-evaluator, and their counts are not in the totals; their probes are still
-read by
-`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`,
-except the mathematical functions and the conversions, whose probes are read by
-`tests/elaboration.rs::mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use`.
-The mathematical functions and the conversions,
-[#524](https://github.com/2AMLogic/iapyx/issues/524), were 126 probes, 89
-agree, 20 both reject and 17 differ (t 5, e 5).
+Five families have moved to the typing evaluator. The table excludes
+their probes from its totals.
 The names, [#514](https://github.com/2AMLogic/iapyx/issues/514), were 23
-probes, 14 agree and 9 both reject: no value differed, and a rejected name
-now takes the typing layer's words, where a hierarchical name stays an
-error of the design (IEEE 1800-2017 §6.20.2, §11.2.1).
+probes: 14 agree and 9 both reject. A rejected name now takes the typing
+layer's words, and a hierarchical name remains an error of the design
+(IEEE 1800-2017 §6.20.2, §11.2.1).
 [#519](https://github.com/2AMLogic/iapyx/issues/519) moved concatenation and
-replication, with the select after them, 112 probes, 87 agree, 24 both
-reject, 1 differ (t 1), the string parameter in braces that elaboration
-reported as not elaborated yet and the typing evaluator reads as a string
-(IEEE 1800-2017 §11.4.12 with §6.16). The measurement of 2026-12-19 read
-1381 probes, of which 112 differed.
+replication, with the select after them: 112 probes, 87 agree, 24 both
+reject and 1 differs (t 1).
+[#524](https://github.com/2AMLogic/iapyx/issues/524) moved mathematical
+functions and conversions. Of their 126 probes, 89 agreed, both evaluators
+rejected 20, and 17 differed (t 5, e 5).
+[#525](https://github.com/2AMLogic/iapyx/issues/525) moved the string
+methods: 19 probes, 7 agree, 2 both reject and 10 differ (t 10).
 
-Of the 94 probes that differ, 67 are read by the typing evaluator
-alone, 6 by elaboration alone, and 21 give two values. The seven agreeing probes of the string methods are
-`"abc".len()` and its like, which the parser reports as a syntax error:
-both evaluators then read the literal alone, and agree on it. They are
-not a reading of a method.
+Of the 84 probes that differ, 57 are read by the typing evaluator
+alone, 6 by elaboration alone, and 21 give two values.
 
 The evidence of an agreeing row is the probe test named under "How it was
 measured", which holds its probes through the public API, and the tests
@@ -140,7 +131,7 @@ each layer already pins against its reference:
 | Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
 | Bit-vector queries and `$countbits` | `tests/elaboration.rs::bit_vector_queries_preserve_their_result_width_and_inspect_all_bits`, `tests/elaboration.rs::countbits_counts_the_bits_its_control_bits_name`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names` |
 | `$bits`, `$clog2` and the array query functions | `tests/elaboration.rs::array_queries_give_the_dimensions_of_a_constant`, `tests/elaboration.rs::array_queries_keep_declared_bounds_through_grouping_and_selects`, `tests/elaboration.rs::fixed_size_queries_use_the_declared_types_of_nets_and_variables`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters` |
-| What only the typing evaluator reads | `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
+| What only the typing evaluator reads | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
 
 ## What the probe did not read
 
@@ -268,7 +259,6 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `$bits(T [1:0])` | `Value::Error` | 4 | 8 | IEEE 1800-2017 §6.20.3, Annex A.2.2.1 | both |
 | `$size(S)`, `$left(S)` | 24, 23 | 1, 0 | 24, 24 | IEEE 1800-2017 §20.7 gives a string no dimension | neither pinned; decide with a differential test |
 | `real'(S)` | 6382179.0 | NaN, and no report | compiles, printing 6382179 | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
-| `S.len()`, `S.getc(0)`, `S.getc(5)`, `S.getc(-1)`, `S.tolower()`, `S.compare("abc")`, `S.icompare("ABC")`, `S.substr(1, 2)`, `EMPTY.len()` | `Value::Error`: "a call through a hierarchical name" | 3, 97, 0, 0, the string, 0, 0, `"bc"`, 0 | as typing | IEEE 1800-2017 §6.16.3, Table 6-9 | elaboration |
 
 ## Order of retirement
 
@@ -293,6 +283,13 @@ By the table, and by what each family needs first:
    (#526): last, with the constructs the typing evaluator reads and
    elaboration reports today.
 
+Moved since the measurement: the string methods ([#525](https://github.com/2AMLogic/iapyx/issues/525)).
+Elaboration reads `len`, `getc`, `tolower`, `toupper`, `compare`,
+`icompare` and `substr` of a string through the typing evaluator, so
+their row has left the table;
+`tests/elaboration.rs::string_methods_are_read_in_a_parameter_initializer_and_in_a_constant_function`
+holds the values that row differed on.
+
 ## Reproducing the measurement
 
 - The agreeing probes: the command under "How it was measured", and
@@ -305,12 +302,12 @@ By the table, and by what each family needs first:
   `module top;` with the declarations of `EVALUATOR_PROBE_DECLARATIONS`
   and of `EVALUATOR_PROBE_FUNCTIONS`. Those declarations reproduce the
   agreeing probes, but not every differing row: the rows written over
-  `NAN`, `INF`, `EMPTY` and a variable `v` (`!NAN`, `!INF`, `NAN == NAN`,
-  `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0`, `NAN ? 1 : 2`, `EMPTY.len()`,
-  `$size(v)`, `$size(v[0])` and `v` as a value) read names the committed
+  `NAN`, `INF` and a variable `v` (`!NAN`, `!INF`, `NAN == NAN`,
+  `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0`, `NAN ? 1 : 2`, `$size(v)`,
+  `$size(v[0])` and `v` as a value) read names the committed
   declarations do not declare. Run as committed, each is rejected for an
   undeclared name, which looks like "both reject". The declarations the
-  measurement used for those four names are not committed, so those rows
+  measurement used for those names are not committed, so those rows
   are not reproducible from the repository, and the committed
   declarations are not the full list the measurement ran with.
 - A reference answer:

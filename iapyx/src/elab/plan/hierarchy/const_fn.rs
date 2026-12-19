@@ -8,6 +8,9 @@
 //! hand: a parameter the body reads is resolved when it is read, so it
 //! takes the value this instance gives it, and a cycle through the call is
 //! reported as one.
+//!
+//! A method of a string (IEEE 1800 §6.16) is read the same way, through the
+//! typing layer's evaluator over the scope the call is written in.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -29,7 +32,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, Evaluator, Value as Typed};
+use crate::typing::{Diagnostics, Evaluated, Evaluator, Value as Typed, SELF};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -1259,9 +1262,9 @@ pub(in crate::elab) fn lookup_resolved(
     value
 }
 
-/// The value of a call, with any diagnostics and the declarations it checked,
-/// and whether the function's return type is two-state when the call read
-/// it.
+/// The value of a call of a constant function or of a method of a string,
+/// with any diagnostics and the declarations it checked, and whether the
+/// type of the result is two-state when the call read it.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
@@ -1557,54 +1560,56 @@ fn run(
             ))
         }
     };
-    let evaluation = Evaluation::default();
-    let mut diagnostics = Diagnostics::new();
-    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        if want_value {
-            evaluator.call_function(call, &function, true)
-        } else {
-            evaluator.constant_call_type(call, &function)
-        }
-    });
-    finished(
-        &name,
-        location,
-        evaluation,
-        diagnostics,
-        evaluated.ty,
-        evaluated.value,
+    read_call(
+        scopes,
+        id,
+        node,
         want_value,
+        &format!("the call of `{name}`"),
+        |evaluator| {
+            if want_value {
+                evaluator.call_function(call, &function, true)
+            } else {
+                evaluator.constant_call_type(call, &function)
+            }
+        },
     )
 }
 
-/// What a read through the typing evaluator came to: its diagnostics in the
-/// words and under the code elaboration reports them, its value as
-/// elaboration holds it, and whether the type it read is two-state. Where
-/// no value was asked for, as in an untaken arm, and nothing was reported,
-/// the initial value of the type supplies the shape preparation needs.
-fn finished(
-    name: &str,
-    location: Loc,
-    evaluation: Evaluation,
-    diagnostics: Diagnostics,
-    ty: DataType,
-    value: Option<Typed>,
+/// What the typing evaluator reads of the expression `node` in the scope
+/// `id`: its value in the words of elaboration, with the state of its type
+/// where it is read; the diagnostics it reported, an error under the
+/// parameters and an unread construct in the words of elaboration; and the
+/// constant functions it ran. An arm a conditional does not take takes the
+/// initial value of the type for the shape of the result. `subject` names
+/// the expression in the report of one that gives no value and reports
+/// nothing.
+fn read_call(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
     want_value: bool,
+    subject: &str,
+    evaluate: impl FnOnce(&mut Evaluator<'_>) -> Evaluated,
 ) -> CallResult {
-    let file = location.unit as usize;
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, evaluate);
     let mut reported = reports(file, &evaluation, &diagnostics);
-    // Preparation needs the return shape for an untaken arm. Its default
-    // supplies that shape without executing the body or its arguments.
+    // Preparation needs the shape of the result for an untaken arm. The
+    // default of its type supplies that shape without reading a value.
     let value = if want_value || diagnostics.has_errors() {
-        value
+        evaluated.value
     } else {
-        Typed::initial(&ty)
+        Typed::initial(&evaluated.ty)
     };
     let two_state = value
         .as_ref()
-        .map(|_| ty.is_integral() && ty.is_two_state());
+        .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
     let value = match value {
-        Some(value) => value_of(&ty, value).unwrap_or_else(|what| {
+        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
             reported.push(
                 Diagnostic::error(
                     Code::Unsupported,
@@ -1620,13 +1625,13 @@ fn finished(
                 reported.push(Diagnostic::error(
                     Code::Parameter,
                     location,
-                    format!("the call of `{name}` gave no value"),
+                    format!("{subject} gave no value"),
                 ));
             }
             Value::Error
         }
     };
-    let dimensions = crate::typing::system::fixed_dimensions(&ty)
+    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
         .filter(|_| !matches!(value, Value::Error))
         .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
     CallResult {
@@ -1636,6 +1641,75 @@ fn finished(
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
+}
+
+/// How [`read_call`] names an expression that gives no value.
+fn subject(node: &SyntaxNode) -> String {
+    let text: String = node.text().split_whitespace().collect();
+    format!("the call of `{text}`")
+}
+
+/// A method of a string value of the scopes being built, read by the typing
+/// evaluator (IEEE 1800-2017 §6.16): `node` is the call, or the path the
+/// method ends when its argument list is omitted (Annex A.8.2).
+pub(super) fn string_method(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    want_value: bool,
+) -> super::Called {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_call(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+            read_at: Some(node),
+        },
+        cx.scope,
+        node,
+        want_value,
+        &subject(node),
+        |evaluator| evaluator.eval(node, SELF, want_value),
+    );
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Called {
+        value: result.value,
+        two_state: result.two_state,
+        dimensions: result.dimensions,
+    }
+}
+
+/// [`string_method`] in a finished plan. `in_specparam` is whether the
+/// caller reads the value of a specparam, as a process does and a
+/// declaration range does not (IEEE 1800-2017 §6.20.5).
+pub(in crate::elab) fn string_method_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    want_value: bool,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
+) -> CallResult {
+    read_call(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam,
+            read_at: None,
+        },
+        scope,
+        node,
+        want_value,
+        &subject(node),
+        |evaluator| evaluator.eval(node, SELF, want_value),
+    )
 }
 
 /// [`read_system_function`] in the scopes being built: the value of the
@@ -1710,31 +1784,21 @@ fn read_system_function(
     want_value: bool,
 ) -> CallResult {
     let name = simple_name(name);
-    let file = scopes.with_scope(id, |scope| scope.file);
     let node = call.syntax();
-    let location = loc(file, node.text_range());
-    let evaluation = Evaluation::default();
-    let mut diagnostics = Diagnostics::new();
-    let (ty, value) = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        if want_value {
-            (DataType::Error, evaluator.evaluate(node, None))
-        } else {
-            (evaluator.type_of_untaken_call(call), None)
-        }
-    });
-    // The type of a value read is the one the function gives.
-    let ty = if want_value {
-        crate::typing::system::constant_result_type(&name[1..]).unwrap_or(DataType::real())
-    } else {
-        ty
-    };
-    finished(
-        &name,
-        location,
-        evaluation,
-        diagnostics,
-        ty,
-        value,
+    read_call(
+        scopes,
+        id,
+        node,
         want_value,
+        &format!("the call of `{name}`"),
+        |evaluator| {
+            if want_value {
+                let ty = crate::typing::system::constant_result_type(&name[1..])
+                    .unwrap_or(DataType::real());
+                Evaluated::new(ty, evaluator.evaluate(node, None))
+            } else {
+                Evaluated::new(evaluator.type_of_untaken_call(call), None)
+            }
+        },
     )
 }
