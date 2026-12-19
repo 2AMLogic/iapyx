@@ -4165,6 +4165,64 @@ fn procedural_block_ranges_follow_the_reference_position() {
     }
 }
 
+#[test]
+fn prefix_block_labels_and_display_order_match_the_recorded_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "prefix-and-display-order");
+    for (index, (body, expected, icarus, verilator)) in [
+        (
+            r#"initial x: begin int v; $display("%m %0d", $bits(v)); end"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"initial x: fork int v; $display("%m %0d", $bits(v)); join"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial begin : b int v; $display("%m %0d", P); end
+            int P; end"#,
+            "top.g.b 12",
+            Some("top.g.b 12"),
+            "top.g.b 0",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!("module top; {body} endmodule");
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            [expected]
+        );
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), icarus)
+            } else {
+                (run_verilator(&source, work.path(), index), Some(verilator))
+            };
+            if let Some(expected) = expected {
+                let printed =
+                    printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+            } else {
+                assert!(
+                    printed
+                        .unwrap_err()
+                        .contains("iverilog rejected the program"),
+                    "{simulator} {version}"
+                );
+            }
+        }
+    }
+}
+
 /// A variable of a nearer block is an invalid disable target, even when an
 /// enclosing block has the same name. The references differ on this case.
 #[test]

@@ -2096,29 +2096,6 @@ impl Builder {
 
     fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
         match node.kind() {
-            SEQ_BLOCK | PAR_BLOCK => {
-                let label = node
-                    .child_node(NAME)
-                    .and_then(|name| path::identifier(&name));
-                let inner = self.new_scope(
-                    ScopeKind::Block,
-                    label.clone(),
-                    Some(scope),
-                    Some(node.clone()),
-                    file,
-                );
-                if let Some(label) = &label {
-                    if let Some(symbol) =
-                        self.declare(scope, label, SymbolKind::Scope, node.clone(), file)
-                    {
-                        self.symbols[symbol].members = Some(inner);
-                    }
-                }
-                for item in node.child_nodes(BLOCK_ITEM) {
-                    self.declare_item(inner, file, Item::from_node(item));
-                }
-                self.walk_statements(inner, file, &node);
-            }
             FOR_STMT | FOREACH_STMT => {
                 let inner = self.new_scope(
                     ScopeKind::Block,
@@ -2141,6 +2118,33 @@ impl Builder {
                 self.walk_statements(inner, file, &node);
             }
             STMT => {
+                if let Some(block) = node
+                    .children()
+                    .find(|child| matches!(child.kind(), SEQ_BLOCK | PAR_BLOCK))
+                {
+                    let statement = ast::Stmt::from_syntax(node);
+                    let label_node = statement.block_label();
+                    let label = label_node.as_ref().and_then(path::identifier);
+                    let inner = self.new_scope(
+                        ScopeKind::Block,
+                        label.clone(),
+                        Some(scope),
+                        Some(block.clone()),
+                        file,
+                    );
+                    if let Some((label, label_node)) = label.as_ref().zip(label_node) {
+                        if let Some(symbol) =
+                            self.declare(scope, label, SymbolKind::Scope, label_node, file)
+                        {
+                            self.symbols[symbol].members = Some(inner);
+                        }
+                    }
+                    for item in block.child_nodes(BLOCK_ITEM) {
+                        self.declare_item(inner, file, Item::from_node(item));
+                    }
+                    self.walk_statements(inner, file, &block);
+                    return;
+                }
                 let mut elements = node
                     .children_with_tokens()
                     .filter(|element| !element.is_trivia());

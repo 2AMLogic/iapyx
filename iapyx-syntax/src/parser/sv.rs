@@ -1482,11 +1482,13 @@ impl<'s> Parser<'s> {
     }
 
     /// The optional label before a statement, `name :` (§9.3.5).
-    pub(super) fn opt_statement_label(&mut self) {
+    pub(super) fn opt_statement_label(&mut self) -> bool {
         if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
             self.name();
             self.bump();
+            return true;
         }
+        false
     }
 
     /// The `unique`, `unique0` or `priority` before an `if` or a `case`

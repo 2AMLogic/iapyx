@@ -2,10 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iapyx_syntax::ast::{AstNode, GenerateKind, Item};
-use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, SEQ_BLOCK, VAR_DECL,
-};
+use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt, StmtKind};
+use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, FOR_SPEC, NAME, VAR_DECL};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
@@ -42,6 +40,28 @@ pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
     }
     names.reverse();
     names
+}
+
+/// The blocks and loop headers that open scopes, in source order. The
+/// statement carries a prefix label; the inner node identifies the scope.
+pub(super) fn scoped_blocks(
+    process: &SyntaxNode,
+) -> impl Iterator<Item = (SyntaxNode, Option<SyntaxNode>)> + '_ {
+    process.descendants().filter_map(|node| {
+        let statement = Stmt::cast(node)?;
+        let block = match statement.kind() {
+            StmtKind::Seq(block) => block.syntax(),
+            StmtKind::Par(block) => block.syntax(),
+            StmtKind::For(header) => {
+                let node = header.syntax();
+                node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
+                return Some((node.clone(), None));
+            }
+            _ => return None,
+        };
+        let label = statement.block_label();
+        (label.is_some() || block.child_node(BLOCK_ITEM).is_some()).then(|| (block.clone(), label))
+    })
 }
 
 impl super::Scope {
@@ -135,24 +155,7 @@ impl Plan {
         let mut spaces = vec![Namespace::default()];
         for process in &scope.processes {
             let mut parents = Vec::<OpenBlock>::new();
-            for node in process.descendants() {
-                let name = match node.kind() {
-                    SEQ_BLOCK | PAR_BLOCK => {
-                        let name = node.child_text(NAME);
-                        if name.is_none() && node.child_node(BLOCK_ITEM).is_none() {
-                            continue;
-                        }
-                        name
-                    }
-                    FOR_STMT
-                        if node
-                            .child_node(FOR_SPEC)
-                            .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-                    {
-                        None
-                    }
-                    _ => continue,
-                };
+            for (node, label) in scoped_blocks(process) {
                 let range = node.text_range();
                 while parents
                     .last()
@@ -162,7 +165,7 @@ impl Plan {
                 }
                 let parent = parents.last();
                 let space = parent.map_or(0, |block| block.namespace);
-                if let Some(name) = name {
+                if let Some(name) = label.as_ref().and_then(SyntaxNode::first_token_text) {
                     let name = simple_name(name);
                     if let Some(parent) = parent.filter(|block| block.anonymous) {
                         spaces[space].indirect.push((name, range, parent.range));

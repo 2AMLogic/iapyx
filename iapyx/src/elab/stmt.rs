@@ -35,14 +35,16 @@ impl Elaborator<'_> {
         }
         let written = ast::Stmt::from_syntax(node.clone());
         let kind = match written.kind() {
-            WrittenKind::Seq(block) => return self.block(ctx, block.syntax(), Join::All),
+            WrittenKind::Seq(block) => {
+                return self.block(ctx, block.syntax(), written.block_label(), Join::All)
+            }
             WrittenKind::Par(block) => {
                 let join = match block.join_kind() {
                     Some("join_any") => Join::Any,
                     Some("join_none") => Join::None,
                     _ => Join::All,
                 };
-                return self.block(ctx, block.syntax(), join);
+                return self.block(ctx, block.syntax(), written.block_label(), join);
             }
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
@@ -148,14 +150,20 @@ impl Elaborator<'_> {
     /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
     /// A block without a name that declares is of IEEE 1800; read as
     /// Verilog-2005 it is an error, as Icarus Verilog reports it.
-    fn block(&mut self, ctx: Ctx, node: &SyntaxNode, join: Join) -> StmtId {
+    fn block(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        label: Option<SyntaxNode>,
+        join: Join,
+    ) -> StmtId {
         let loc = self.loc(node);
-        let name = node.child_text(NAME).map(str::to_owned);
+        let name = label.as_ref().and_then(SyntaxNode::first_token_text);
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
         let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
-        if let Some(name) = &name {
-            let name_loc = self.name_loc(node);
+        if let Some((label, name)) = label.as_ref().zip(name) {
+            let name_loc = self.loc(label);
             // The label shares its parent's namespace, regardless of the
             // order in which hierarchy objects and processes are lowered.
             let previous = self
@@ -178,7 +186,7 @@ impl Elaborator<'_> {
                 };
                 self.duplicate_object(name, later, first);
             }
-            self.open_block_scope(&mut ctx, name.clone(), node, loc);
+            self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
             self.blocks.push((name_loc, id));
         } else if let Some(first) = items.first() {
             if !node.language().is_systemverilog() {
@@ -200,6 +208,7 @@ impl Elaborator<'_> {
         if name.is_some() {
             self.blocks.pop();
         }
+        let name = name.map(str::to_owned);
         let kind = if node.kind() == SEQ_BLOCK {
             StmtKind::Block {
                 name,

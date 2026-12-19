@@ -258,7 +258,7 @@ impl Plan {
         self.declaration_at(id, name, None)
     }
 
-    fn declaration_at(
+    pub(in crate::elab::plan) fn declaration_at(
         &self,
         id: ScopeId,
         name: &str,

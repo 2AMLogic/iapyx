@@ -455,13 +455,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   something; its variables and its events declare there, a statement of the
   block or of a block inside it names the nearest declaration, and the
   names are not names after the block (IEEE 1364-2005 §9.8.1; IEEE 1800
-  §9.8.1). `%m` names each named block after the scope of its process, as
-  both references print it. A block label shares the namespace of its
+  §9.8.1). A label before `begin` or `fork` names the block (IEEE 1800
+  §9.3.5). The hierarchical path and `%m` include that name. A block
+  label shares the namespace of its
   declaring scope; a duplicate is reported at the later declaration with
   a note at the first. A `disable` uses the nearest declared label and
   canonical identifier. Range expressions and constant-function arguments
-  in procedural declarations follow the same source-order visibility as
-  ordinary references. A static block variable's declaration assignment
+  in procedural declarations and arguments to a display probe follow the
+  same source-order visibility as ordinary references. Event declaration
+  initializers produce an unsupported diagnostic at the initializer. A static block variable's declaration assignment
   initializes it once, before the processes start, as one at the module
   level does (IEEE 1800 clause 6;
   [scheduling.md](specs/scheduling.md) §S4). A block variable inheriting an

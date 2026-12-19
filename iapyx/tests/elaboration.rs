@@ -11911,6 +11911,117 @@ fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_co
 }
 
 #[test]
+fn block_prefix_labels_name_the_scope_and_the_disable_target() {
+    for (open, close) in [("begin", "end"), ("fork", "join")] {
+        let source = format!(
+            r#"module top;
+                initial x: {open}
+                    int v;
+                    $display("%m %0d", $bits(v));
+                    disable x;
+                {close}
+                initial begin int n; end
+            endmodule"#
+        );
+        let both = source.replace(&format!("x: {open}"), &format!("x: {open} : y"));
+        assert!(Language::SystemVerilog
+            .parse(&both)
+            .render("top.sv")
+            .contains("both a statement label and a block name"));
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            found.design.object_path(object(&found, "top.x.v")),
+            "top.x.v"
+        );
+        assert!(found.design.find("top.unnamedblk1.n").is_some());
+        let block = procedural(&found, "top", 0).1;
+        let disable = stmt(&found, block).children()[1];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == block)
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+            ["top.x 32"]
+        );
+    }
+}
+
+#[test]
+fn block_event_initializers_are_reported_at_the_expression() {
+    let plain = systemverilog("module top; initial begin : b event src, e; -> e; end endmodule");
+    assert!(plain.diagnostics.is_empty(), "{}", plain.render());
+    assert_eq!(
+        plain.design.object(object(&plain, "top.b.e")).kind,
+        ObjKind::Event
+    );
+    for rhs in ["src", "missing", "null", r#""text""#] {
+        let source =
+            format!("module top; initial begin : b event src, e = {rhs}; -> e; end endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(error.code, Code::Unsupported);
+        assert!(
+            error.message.contains("event declaration initializer"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            error.loc.unwrap().start as usize,
+            source.find("= ").unwrap() + 2
+        );
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(rhs));
+        assert!(!found.design.is_complete());
+    }
+}
+
+#[test]
+fn block_display_arguments_resolve_at_their_reference_position() {
+    for (before, after, path) in [("", "int P;", "top.P"), ("int P;", "", "top.g.P")] {
+        let source = format!(
+            r#"module top;
+                parameter P = 12;
+                if (1) begin : g
+                    {before}
+                    initial begin : b
+                        int v;
+                        $display("%m %0d", P);
+                    end
+                    {after}
+                end
+            endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let reference = found
+            .design
+            .exprs()
+            .iter()
+            .find(|expr| expr.loc.start as usize == source.find(", P)").unwrap() + 2)
+            .unwrap();
+        assert!(matches!(reference.kind, ExprKind::Ref(id) if id == object(&found, path)));
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&source),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        if before.is_empty() {
+            assert_eq!(lines.unwrap(), ["top.g.b 12"]);
+        } else {
+            assert!(lines
+                .unwrap_err()
+                .contains("`P` does not name a parameter or a specparam"));
+        }
+    }
+}
+
+#[test]
 fn block_labels_share_the_module_and_generate_declaration_namespace() {
     for declaration in [
         "int x;",

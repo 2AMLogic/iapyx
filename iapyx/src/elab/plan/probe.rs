@@ -15,8 +15,8 @@
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, PATH_EXPR,
-    PATH_NAME, SELECT, SEQ_BLOCK, UNPACKED_DIMENSION, VAR_DECL,
+    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PATH_EXPR, PATH_NAME,
+    SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
@@ -34,6 +34,7 @@ impl Plan {
         let mut lines = Vec::new();
         for scope in self.scopes() {
             for process in &self.scopes[scope].processes {
+                let scoped_blocks: Vec<_> = super::blocks::scoped_blocks(process).collect();
                 for call in process.descendants().filter(|node| node.kind() == CALL) {
                     let call = iapyx_syntax::ast::Call::from_syntax(call.clone());
                     let Some(callee) = call.callee() else {
@@ -50,15 +51,14 @@ impl Plan {
                     // declare, innermost first: a name they declare hides
                     // the one of the module (IEEE 1800 §6.20, §23.9).
                     let at = call.syntax().text_range();
-                    let mut around: Vec<SyntaxNode> = process
-                        .descendants()
-                        .filter(|node| matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | FOR_STMT))
-                        .filter(|node| node.text_range().cover(at) == node.text_range())
+                    let around: Vec<_> = scoped_blocks
+                        .iter()
+                        .filter(|(block, _)| block.text_range().cover(at) == block.text_range())
                         .collect();
-                    around.sort_by_key(|node| std::cmp::Reverse(node.text_range().start));
+                    let procedural = !around.is_empty();
                     let mut blocks = Vec::new();
-                    for block in around.iter().rev().filter(|node| node.kind() != FOR_STMT) {
-                        if let Some(name) = block.child_text(NAME) {
+                    for (block, label) in &around {
+                        if let Some(name) = label.as_ref().and_then(SyntaxNode::first_token_text) {
                             let (_, blocks_by_site) =
                                 lowered.get_or_init(|| super::super::lower(self));
                             if let Some(n) = blocks_by_site
@@ -71,7 +71,7 @@ impl Plan {
                         }
                     }
                     let mut locals = Vec::new();
-                    for block in around {
+                    for (block, _) in around.into_iter().rev() {
                         let decls = if block.kind() == FOR_STMT {
                             block
                                 .child_node(FOR_SPEC)
@@ -85,23 +85,19 @@ impl Plan {
                                 .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
                                 .collect()
                         };
-                        if block.child_node(NAME).is_some()
-                            || block.child_node(BLOCK_ITEM).is_some()
-                            || !decls.is_empty()
-                        {
-                            locals.extend(
-                                decls
-                                    .into_iter()
-                                    .chain(super::block_names(&block))
-                                    .map(|decl| (block.text_range(), decl)),
-                            );
-                        }
+                        locals.extend(
+                            decls
+                                .into_iter()
+                                .chain(super::block_names(block))
+                                .map(|decl| (block.text_range(), decl)),
+                        );
                     }
                     let mut cx = Probe {
                         design: self,
                         scope,
                         blocks,
                         locals,
+                        reference: procedural.then(|| super::loc(self.scopes[scope].file, at)),
                         lowered: &lowered,
                         errors: Vec::new(),
                     };
@@ -177,6 +173,8 @@ struct Probe<'a> {
     /// Variables, events and block labels of the blocks and `for` headers
     /// that enclose the call, innermost first.
     locals: Vec<(TextRange, SyntaxNode)>,
+    /// Source order applies in a procedural scope, as in expression lowering.
+    reference: Option<crate::design::Loc>,
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
     errors: Vec<String>,
 }
@@ -478,7 +476,12 @@ impl Probe<'_> {
             return None;
         }
         let name = super::simple_name(name);
-        let (scope, declaration) = self.design.declaration(self.scope, &name)?;
+        let reference = self.reference.map(|site| {
+            at.map_or(site, |node| {
+                super::loc(self.design.scopes[self.scope].file, node.text_range())
+            })
+        });
+        let (scope, declaration) = self.design.declaration_at(self.scope, &name, reference)?;
         let scope = &self.design.scopes[scope];
         match declaration {
             Declaration::Index(value) => Some(Constant::index(value)),
@@ -536,7 +539,10 @@ impl Constants for Probe<'_> {
         match self.local(name) {
             Some(Local::Object { .. }) => true,
             Some(Local::Block) => false,
-            None => self.design.has_value_name(self.scope, name),
+            None => self
+                .design
+                .declaration_at(self.scope, &super::simple_name(name), self.reference)
+                .is_some_and(|(_, declaration)| declaration.is_value_name()),
         }
     }
 

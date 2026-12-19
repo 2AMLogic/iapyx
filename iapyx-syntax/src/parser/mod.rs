@@ -2895,10 +2895,11 @@ impl<'s> Parser<'s> {
     fn statement(&mut self) {
         self.reset_suppress();
         let mark = self.start(STMT);
-        if self.is_sv() {
-            self.opt_statement_label();
-        }
+        let labeled = self.is_sv() && self.opt_statement_label();
         self.attributes();
+        if labeled && self.at_any(&[KW_begin, KW_fork]) && self.nth(1) == COLON {
+            self.error("a block cannot have both a statement label and a block name");
+        }
         self.stmt_content();
         self.complete(mark);
     }

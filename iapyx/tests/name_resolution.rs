@@ -257,6 +257,20 @@ fn a_label_of_a_statement_is_a_name_a_disable_uses() {
     assert!(matches!(target(&design, "step"), Target::Symbol(_)));
 }
 
+#[test]
+fn a_prefix_block_label_exposes_the_variables_of_the_block() {
+    for (open, close) in [("begin", "end"), ("fork", "join")] {
+        let design = resolve(&format!(
+            "module top; initial x: {open} int v; {close} initial $display(top.x.v); endmodule"
+        ));
+        clean(&design);
+        let Target::Symbol(symbol) = target(&design, "top.x.v") else {
+            panic!("expected a variable")
+        };
+        assert_eq!(design.symbols()[symbol].kind, SymbolKind::Var);
+    }
+}
+
 // ---- declaration order (§6.5, §3.12.1, §13.7, §23.8.1)
 
 #[test]

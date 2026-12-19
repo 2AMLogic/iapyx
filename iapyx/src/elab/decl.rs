@@ -244,6 +244,13 @@ impl Elaborator<'_> {
             };
             let view = self.with_unpacked(ctx, &view, &item);
             self.declare_or_defer(ctx, def, name, ObjKind::Event, view);
+            if let Some(initializer) = ast::exprs(&item).next() {
+                self.unsupported(
+                    Section::Variables,
+                    self.loc(&initializer),
+                    "an event declaration initializer",
+                );
+            }
         }
     }
 

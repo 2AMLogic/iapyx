@@ -1014,6 +1014,19 @@ impl AstNode for Stmt {
 }
 
 impl Stmt {
+    /// The label naming a sequential or parallel block, in either
+    /// `name: begin` or `begin : name` position (IEEE 1800 §9.3.5).
+    pub fn block_label(&self) -> Option<SyntaxNode> {
+        let block = match self.kind() {
+            StmtKind::Seq(block) => block.syntax(),
+            StmtKind::Par(block) => block.syntax(),
+            _ => return None,
+        };
+        self.node
+            .child_node(NAME)
+            .or_else(|| block.child_node(NAME))
+    }
+
     /// What the statement does.
     pub fn kind(&self) -> &StmtKind {
         &self.kind
