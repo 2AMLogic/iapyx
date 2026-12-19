@@ -967,11 +967,6 @@ fn based(
     Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
-/// The rule a hierarchical name breaks in a constant expression (IEEE
-/// 1800-2017 §6.20.2, §11.2.1).
-const HIERARCHICAL_NAME: &str =
-    "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
-
 /// The methods of a string a constant expression reads through the typing
 /// layer (IEEE 1800-2017 §6.16.1, §6.16.3 to §6.16.8).
 const STRING_METHODS: [&str; 7] = [
@@ -983,12 +978,13 @@ const STRING_METHODS: [&str; 7] = [
 /// none (IEEE 1800-2017 §6.20.2), the operands of a constant expression are
 /// the ones §11.2.1 lists, and elaboration computes parameter values before
 /// it resolves hierarchical names (§23.10.4). So a hierarchical name is an
-/// error at the name. The first name of the path tells it from a member
-/// select (§23.7): a first name that is a value of the scope makes the path
-/// a member select of that value or a method call on it. A method of a
-/// string among [`STRING_METHODS`], called on a value that is a string, is
-/// read by the typing layer over the scope; any other stays where it
-/// stands.
+/// error at the name, in the words the typing evaluator gives it too
+/// ([`crate::typing::hierarchical_name`]). The first name of the path tells
+/// it from a member select (§23.7): a first name that is a value of the
+/// scope makes the path a member select of that value or a method call on
+/// it. A method of a string among [`STRING_METHODS`], called on a value
+/// that is a string, is read by the typing layer over the scope; any other
+/// stays where it stands.
 fn joined_name(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
@@ -1069,7 +1065,7 @@ fn joined_name(
         };
         unsupported(cx.scope, node, &format!("{member} (`{text}`)"))
     } else if node.children_with_tokens().any(|child| child.kind() == DOT) {
-        invalid(cx.scope, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
+        invalid(cx.scope, node, &crate::typing::hierarchical_name(&text))
     } else {
         unsupported(
             cx.scope,

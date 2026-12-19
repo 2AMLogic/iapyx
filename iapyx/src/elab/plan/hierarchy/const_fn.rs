@@ -586,6 +586,16 @@ impl Resolver for ScopeView<'_, '_> {
         }
     }
 
+    /// The first name of a path tells a hierarchical name from a member
+    /// select (IEEE 1800-2017 §23.7), as `eval::joined_name` reads it in an
+    /// operand: a name that is no value of the scope, an instance or a
+    /// block, or one the scope does not know, is read through the hierarchy.
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.scopes
+            .declaration(self.id, &simple_name(name))
+            .is_none_or(|(_, declared)| !declared.is_value_name())
+    }
+
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         Self {
             scopes: Scopes {

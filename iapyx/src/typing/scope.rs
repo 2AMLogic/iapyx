@@ -162,6 +162,17 @@ pub trait Resolver {
         }
     }
 
+    /// Whether a member select on `name` reads through the hierarchy rather
+    /// than from a value of the scope (IEEE 1800-2017 §23.7): `name` is no
+    /// value of the scope, as an instance or a block is, or a name the
+    /// scope does not know. No constant expression reads a hierarchical
+    /// name (§6.20.2, §11.2.1), so the evaluator reports the name where it
+    /// stands. A scope that reads no hierarchy answers `false` and leaves
+    /// the name to the evaluator's own words.
+    fn is_hierarchical_receiver(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
     /// answers with the function rather than the value.
@@ -213,6 +224,10 @@ impl Resolver for &dyn Resolver {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         (**self).constant_name(name)
+    }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        (**self).is_hierarchical_receiver(name)
     }
 
     fn is_constant_function(&self) -> bool {

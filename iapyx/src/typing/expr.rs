@@ -302,6 +302,16 @@ pub(crate) fn specparam_read(name: &str) -> String {
     format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
 
+/// The rule a hierarchical name breaks in a constant expression (IEEE
+/// 1800-2017 §6.20.2, §11.2.1). The elaborator's own reader reports the
+/// same words for a name it reads in an operand.
+pub(crate) fn hierarchical_name(name: &str) -> String {
+    format!(
+        "`{name}` is a hierarchical name: a constant expression reads none \
+         (IEEE 1800-2017 §6.20.2, §11.2.1)"
+    )
+}
+
 impl Evaluator<'_> {
     /// Types `node`, and evaluates it when `want` is set, in the `ctx` its
     /// context gives it. The depth is bounded: a deeper expression is
@@ -884,6 +894,30 @@ impl Evaluator<'_> {
         })
     }
 
+    /// The report of a path whose first name the scope reads through the
+    /// hierarchy, as a member of an instance or of a block is read (IEEE
+    /// 1800-2017 §23.7): no constant expression reads a hierarchical name
+    /// (§6.20.2, §11.2.1), so the name is an error where it stands, in a
+    /// taken arm and in an untaken one. `None` for any other path.
+    pub(super) fn hierarchical_receiver(
+        &mut self,
+        path: &SyntaxNode,
+        name: &str,
+    ) -> Option<Evaluated> {
+        if !path
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::DOT)
+            || !self.scope.is_hierarchical_receiver(name)
+        {
+            return None;
+        }
+        if let Some(error) = self.hierarchical_type_reference(path) {
+            return Some(error);
+        }
+        let text: String = path.text().split_whitespace().collect();
+        Some(self.error(path.text_range(), hierarchical_name(&text)))
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
@@ -962,6 +996,11 @@ impl Evaluator<'_> {
             .and_then(|name| self.scope.reference_error(name, node.text_range()))
         {
             return self.error(node.text_range(), message);
+        }
+        if let Some(error) =
+            self.hierarchical_receiver(node, names.first().copied().unwrap_or_default())
+        {
+            return error;
         }
         let mut found = None;
         for len in (1..=names.len()).rev() {
@@ -1091,7 +1130,9 @@ impl Evaluator<'_> {
     /// offset, or a member of an unpacked struct, at its index. `Err`
     /// carries the error a select reports: the methods of a real are not
     /// read yet, a name after a string, an enum value or an array is a
-    /// method of it, and a value of another type has no members.
+    /// method of it, and a value of another type has no members. A type
+    /// that is none stands for a read that reported already: the member
+    /// is not reported again, and the placeholder is never named.
     pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
@@ -1100,6 +1141,7 @@ impl Evaluator<'_> {
         let segment = node.first_token_text().unwrap_or_default();
         let DataType::Struct(record) = ty else {
             return Err(match ty {
+                DataType::Error => Self::poison(),
                 DataType::String
                 | DataType::Enum(_)
                 | DataType::Real(_)
@@ -1298,13 +1340,17 @@ impl Evaluator<'_> {
     }
 
     /// What a select of a value of type `ty` takes. `Err` carries the error
-    /// a select reports.
+    /// a select reports; a type that is none stands for a read that
+    /// reported already.
     pub(crate) fn selection(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
         want: bool,
     ) -> Result<Selected, Evaluated> {
+        if *ty == DataType::Error {
+            return Err(Self::poison());
+        }
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
         let operator = select
             .children_with_tokens()

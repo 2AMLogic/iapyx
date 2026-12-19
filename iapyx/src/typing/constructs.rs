@@ -57,6 +57,13 @@ impl Evaluator<'_> {
             }
             return self.call_function(call, &function, want);
         }
+        // A call through a hierarchy is no call of a function of this scope
+        // either: its callee is a hierarchical name.
+        if let Some(error) =
+            self.hierarchical_receiver(callee.syntax(), names.first().copied().unwrap_or_default())
+        {
+            return error;
+        }
         match self.scope.lookup_type(&names) {
             Some(Binding::Value { ty, .. }) => self.error(
                 node.text_range(),

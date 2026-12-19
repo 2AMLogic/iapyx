@@ -152,6 +152,114 @@ fn a_type_reference_distinguishes_scope_resolution_from_hierarchy() {
     assert!(diagnostics.errors()[0].message.contains("hierarchical"));
 }
 
+/// A hierarchical name is no operand of a constant expression (IEEE 1800-2017
+/// §6.20.2, §11.2.1). Where the scope reads a receiver through the
+/// hierarchy, as an instance is read, a member of it is an error at the
+/// name, in a taken arm and in an untaken one, in an operand, in a
+/// concatenation and in an argument of a constant function. The scope binds
+/// such a receiver as a variable of no type, and neither the variable rule
+/// nor the rule of a constant function is reported for it.
+#[test]
+fn a_hierarchical_receiver_is_reported_as_a_hierarchical_name() {
+    use iapyx::typing::scope::{ConstantName, FunctionReturnTypes};
+    use iapyx::typing::Resolver;
+    struct Scope(MapScope);
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            (path == ["u"])
+                .then(|| Binding::variable(DataType::Error))
+                .or_else(|| self.0.lookup(path))
+        }
+        fn constant_name(&self, name: &str) -> ConstantName {
+            if name == "u" {
+                ConstantName::Other
+            } else {
+                self.0.constant_name(name)
+            }
+        }
+        fn function(&self, path: &[&str]) -> Option<iapyx_syntax::ast::FunctionDecl> {
+            self.0.function(path)
+        }
+        fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+            self.0.function_return_types()
+        }
+        fn is_hierarchical_receiver(&self, name: &str) -> bool {
+            name == "u"
+        }
+    }
+    let scope = Scope(scope_of_sv(
+        "function automatic int f(input int a); return a; endfunction",
+    ));
+    for expression in [
+        "u.P",
+        "1 ? 42 : u.P",
+        "{u.P}",
+        "1 ? 42 : {u.P}",
+        "f(u.P)",
+        "1 ? 42 : f(u.P)",
+    ] {
+        let source = format!("module m;\nwire w = {expression};\nendmodule\n");
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        evaluator.evaluate(&expr_sv(expression), None);
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+        let (start, end) = errors[0].range.as_usize();
+        assert_eq!(&source[start..end], "u.P", "{expression}");
+        assert_eq!(
+            errors[0].message,
+            "`u.P` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)",
+            "{expression}"
+        );
+    }
+    // A receiver the scope does not read through the hierarchy keeps the
+    // rule of its own declaration: a variable of a type is one, and a
+    // member it does not have is reported by that type.
+    let scope = Scope(scope_of_sv("int v;"));
+    let mut diagnostics = Diagnostics::new();
+    let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv("1 ? 42 : {v.x}"));
+    assert_eq!(ty, DataType::Error);
+    assert_eq!(diagnostics.messages(), ["`int` has no member `x`"]);
+}
+
+/// A select of a value whose type is none adds no report of its own: the
+/// read that gave the type its `error` reported already, and no diagnostic
+/// names that placeholder as the receiver of a member or of a bit.
+#[test]
+fn a_select_of_a_receiver_of_no_type_names_no_placeholder() {
+    let mut scope = scope_of_sv("localparam P = 1;");
+    scope.insert("broken", Binding::variable(DataType::Error));
+    for expression in [
+        "1 ? 42 : broken.x",
+        "1 ? 42 : {broken.x}",
+        "1 ? 42 : broken[0]",
+        "1 ? 42 : {broken[0]}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A value read of the variable still reports the variable.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "{broken.x}", &mut diagnostics), None);
+    assert_eq!(diagnostics.messages().len(), 1);
+    assert!(diagnostics.messages()[0].starts_with("`broken` is a variable"));
+}
+
 /// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
 /// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
 /// match as a type key of an assignment pattern matches a slot, and `0`
