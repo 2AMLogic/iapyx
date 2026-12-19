@@ -14752,9 +14752,9 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
 /// byte. Verilator 5.054 reads every spelling unsigned, which
 /// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
 /// and `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// record. The elaborator's own evaluator reads an index of a named string
-/// through the same function:
-/// `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`.
+/// record. Elaboration reads an index of a named string in a parameter
+/// initializer through this layer's evaluator:
+/// `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`.
 #[test]
 fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
     let scope = scope_of_sv(

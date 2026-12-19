@@ -9,8 +9,8 @@
 //! takes the value this instance gives it, and a cycle through the call is
 //! reported as one.
 //!
-//! A method of a string (IEEE 1800 §6.16) is read the same way, through the
-//! typing layer's evaluator over the scope the call is written in.
+//! A method or an index of a string (IEEE 1800-2017 §6.16) is read the
+//! same way, through the typing layer's evaluator over the scope.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -315,9 +315,9 @@ struct Scopes<'a, 'b> {
     site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Source order is enforced at procedural call and range sites only.
     reference: Option<Loc>,
-    /// Whether the call stands in the expression of a specparam, whose
-    /// arguments may read the other specparams of the scope.
-    in_specparam: bool,
+    /// Whether specparam values are visible at the site, in an expression
+    /// of a specparam or a procedural display probe.
+    allow_specparam_values: bool,
     /// The name a read of this scope stands at, where a parameter seen
     /// while it is being resolved is reported as a cycle.
     read_at: Option<&'a SyntaxNode>,
@@ -363,7 +363,7 @@ impl Scopes<'_, '_> {
         });
         let declared = ScopeView {
             scopes: Self {
-                in_specparam: false,
+                allow_specparam_values: false,
                 site_declaration: &|_| None,
                 reference: None,
                 read_at: None,
@@ -453,7 +453,7 @@ impl Scopes<'_, '_> {
     /// needed for an inferred type or for another specparam's expression.
     fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
         let binding_of = |value: &Value, ty: &ResolvedType| {
-            if self.in_specparam {
+            if self.allow_specparam_values {
                 binding(value, ty)
             } else {
                 parameter_type(value, ty).map(Binding::variable)
@@ -462,7 +462,7 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
             let ty = builder.resolve_specparam_type(self.plan, id, index);
-            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred { .. }) {
+            if !self.allow_specparam_values && !matches!(ty, ResolvedType::Inferred { .. }) {
                 return binding_of(&Value::Error, &ty);
             }
             builder.resolve_specparam(self.plan, id, index, self.read_at);
@@ -575,7 +575,7 @@ impl Resolver for ScopeView<'_, '_> {
                 | Declaration::Index(_)
                 | Declaration::LoweredConstant { .. },
             )) => ConstantName::ConstantOrType,
-            Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
+            Some((_, Declaration::Specparam { .. })) if self.scopes.allow_specparam_values => {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
@@ -599,7 +599,7 @@ impl Resolver for ScopeView<'_, '_> {
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         Self {
             scopes: Scopes {
-                in_specparam: false,
+                allow_specparam_values: false,
                 ..self.scopes
             },
             ..*self
@@ -907,7 +907,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
     scopes.with_evaluator(
@@ -942,7 +942,7 @@ pub(super) fn operand_bits(
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            allow_specparam_values: cx.in_specparam,
             read_at: None,
         },
         cx.scope,
@@ -966,7 +966,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            allow_specparam_values: false,
             read_at: None,
         },
         scope,
@@ -1093,7 +1093,7 @@ impl Scopes<'_, '_> {
         match declared {
             Some((scope, Declaration::Parameter(index))) => self.parameter(scope, *index).is_none(),
             Some((scope, Declaration::Specparam { index, .. })) => {
-                self.in_specparam && self.specparam(scope, *index).is_none()
+                self.allow_specparam_values && self.specparam(scope, *index).is_none()
             }
             Some((_, Declaration::LoweredConstant { value, .. })) => {
                 matches!(value, Value::Error)
@@ -1186,7 +1186,7 @@ pub(super) fn name(cx: &mut Context<'_>, path: &SyntaxNode, before: Option<&Synt
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            allow_specparam_values: cx.in_specparam,
             read_at: Some(path),
         },
         cx.scope,
@@ -1219,7 +1219,7 @@ pub(in crate::elab) fn name_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam,
+            allow_specparam_values: in_specparam,
             read_at: Some(path),
         },
         scope,
@@ -1239,7 +1239,7 @@ pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
         read_at: None,
     }
     .resolve(cx.scope, name, &evaluation);
@@ -1264,7 +1264,7 @@ pub(in crate::elab) fn lookup_resolved(
         building: None,
         site_declaration,
         reference,
-        in_specparam,
+        allow_specparam_values: in_specparam,
         read_at: None,
     }
     .resolve(scope, name, &evaluation);
@@ -1272,13 +1272,13 @@ pub(in crate::elab) fn lookup_resolved(
     value
 }
 
-/// The value of a call of a constant function or of a method of a string,
-/// with any diagnostics and the declarations it checked, and whether the
-/// type of the result is two-state when the call read it.
+/// The value of a call of a constant function, a string method or a string
+/// index, with any diagnostics, the declarations it checked, and whether
+/// the type of the result is two-state when the read gave it.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of the declared return type.
+    /// The fixed dimensions of the declared return type of a call.
     pub dimensions: Option<super::super::eval::Dimensions>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
@@ -1300,7 +1300,7 @@ pub(super) fn call(
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
@@ -1329,7 +1329,7 @@ pub(in crate::elab) fn call_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            allow_specparam_values: false,
             read_at: None,
         },
         scope,
@@ -1403,7 +1403,7 @@ pub(super) fn expression(
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
     let result = read(scopes, cx.scope, node, target, want_value);
@@ -1436,7 +1436,7 @@ pub(in crate::elab) fn expression_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam,
+            allow_specparam_values: in_specparam,
             read_at: None,
         },
         scope,
@@ -1619,12 +1619,12 @@ fn read_call(
         .as_ref()
         .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
     let value = match value {
-        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|kind| {
             reported.push(
                 Diagnostic::error(
                     Code::Unsupported,
                     location,
-                    format!("not supported yet in a constant expression: {what}"),
+                    format!("not supported yet in a constant expression: {kind}"),
                 )
                 .in_section(Section::Typing),
             );
@@ -1653,6 +1653,85 @@ fn read_call(
     }
 }
 
+/// The value of an index of a string, `S[i]`, in the scopes being built:
+/// read through the typing layer's evaluator, with its diagnostics and the
+/// functions it checked recorded in the builder.
+pub(super) fn string_index(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    want_value: bool,
+) -> super::Called {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_string_index(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: cx.in_specparam,
+            read_at: Some(node),
+        },
+        cx.scope,
+        node,
+        want_value,
+    );
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Called {
+        value: result.value,
+        two_state: result.two_state,
+        dimensions: None,
+    }
+}
+
+/// [`string_index`] in a finished plan.
+pub(in crate::elab) fn string_index_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
+    want_value: bool,
+) -> CallResult {
+    read_string_index(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            allow_specparam_values,
+            read_at: Some(node),
+        },
+        scope,
+        node,
+        want_value,
+    )
+}
+
+/// Elaboration does not read the index of a string itself. `S[i]` is
+/// `S.getc(i)` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an
+/// `int` (§6.16.3) and whose result is a signed `byte` (§6.11.1): the
+/// typing layer reads the whole of it, the name through the resolver of the
+/// scope, so the index is cut to 32 signed bits and an unbased literal
+/// takes the width of that `int` there alone (§5.7.1; §11.6.1).
+fn read_string_index(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    want_value: bool,
+) -> CallResult {
+    read_call(
+        scopes,
+        id,
+        node,
+        want_value,
+        "the index of the string",
+        |evaluator| evaluator.evaluate_with_type(node, want_value),
+    )
+}
+
 /// How [`read_call`] names an expression that gives no value.
 fn subject(node: &SyntaxNode) -> String {
     let text: String = node.text().split_whitespace().collect();
@@ -1674,7 +1753,7 @@ pub(super) fn string_method(
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            allow_specparam_values: cx.in_specparam,
             read_at: Some(node),
         },
         cx.scope,
@@ -1711,7 +1790,7 @@ pub(in crate::elab) fn string_method_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam,
+            allow_specparam_values: in_specparam,
             read_at: None,
         },
         scope,
