@@ -179,14 +179,14 @@ impl Builder {
     /// in a scope, which the dimensions of an array of interface ports and
     /// of the array connected to it are (§23.3.3.5), and which the index of
     /// an instance array or of a loop generate block in a hierarchical name
-    /// is (§23.6). `None` when the design has no generate construct, no such
-    /// array and no instance array, and when no element is a top to
-    /// elaborate from.
+    /// is (§23.6). A module parameter can also supply an argument to a
+    /// class specialization (§8.25).
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
             || (self.generate_sources.is_empty()
                 && !self.declares_interface_port_arrays()
-                && !self.declares_instance_arrays())
+                && !self.declares_instance_arrays()
+                && !self.has_module_and_class_parameters())
         {
             return None;
         }
@@ -203,6 +203,29 @@ impl Builder {
             .filter_map(|(id, definition)| self.root_named(roots, &definition.name).map(|_| id))
             .collect();
         Some(plan.resolve_roots(&definitions))
+    }
+
+    fn has_module_and_class_parameters(&self) -> bool {
+        let mut class = false;
+        let mut instance = false;
+        for parameter in &self.symbols {
+            if matches!(
+                parameter.kind,
+                SymbolKind::Param { local: false } | SymbolKind::TypeParam { local: false }
+            ) {
+                match self.scopes[parameter.scope].kind {
+                    ScopeKind::Class => class = true,
+                    ScopeKind::Module | ScopeKind::Interface | ScopeKind::Program => {
+                        instance = true
+                    }
+                    _ => {}
+                }
+                if class && instance {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Whether an element declares an array of interface ports, whose
