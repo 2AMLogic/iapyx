@@ -1376,7 +1376,9 @@ pub(super) fn string_method(
     }
 }
 
-/// [`string_method`] in a finished plan.
+/// [`string_method`] in a finished plan. `in_specparam` is whether the
+/// caller reads the value of a specparam, as a process does and a
+/// declaration range does not (IEEE 1800-2017 §6.20.5).
 pub(in crate::elab) fn string_method_resolved(
     plan: &Plan,
     scope: ScopeId,
@@ -1384,6 +1386,7 @@ pub(in crate::elab) fn string_method_resolved(
     want_value: bool,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
 ) -> CallResult {
     read_call(
         Scopes {
@@ -1391,7 +1394,7 @@ pub(in crate::elab) fn string_method_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            in_specparam,
         },
         scope,
         node,

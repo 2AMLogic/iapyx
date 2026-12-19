@@ -979,6 +979,25 @@ fn joined_name(
                 }
             }
             let read = call.map_or(node, |call| call.syntax());
+            // An arm a conditional does not take is typed and not run, so
+            // the typing layer does not look at its arguments for names
+            // or calls that no constant expression may hold (IEEE 1800-2017
+            // §11.2.1, §11.4.11). The elaborator reads each as it reads an
+            // operand of the arm: its names are checked and a constant
+            // function it calls is read for its type, as the call stands.
+            if !cx.want_value {
+                for expr in call
+                    .and_then(|call| call.args())
+                    .into_iter()
+                    .flat_map(|list| list.args())
+                    .filter_map(|argument| argument.expr())
+                {
+                    // A literal holds no name or call to check.
+                    if let Some(operand) = expr.node() {
+                        cx.operand(operand);
+                    }
+                }
+            }
             if let Some(Called {
                 value, two_state, ..
             }) = cx.scope.string_method(read, cx.want_value)

@@ -230,7 +230,18 @@ impl Probe<'_> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
+        // A call of a function in a process is not lowered yet, and says so
+        // in an error of the design. That error leaves the value of a
+        // parameter of a block as it was read, so it does not hide it: a
+        // method of a string in the probe is such a call. Any other error
+        // does.
+        let unlowered_call = |diagnostic: &crate::elab::Diagnostic| {
+            diagnostic.code == crate::elab::Code::Unsupported
+                && diagnostic.section == Some(crate::elab::Section::TasksFunctions)
+        };
+        if elaborated.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == crate::elab::Severity::Error && !unlowered_call(diagnostic)
+        }) {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
@@ -521,10 +532,15 @@ impl Constants for Reader<'_> {
     }
 
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
-        let result =
-            super::string_method_resolved(self.design, self.scope, node, want_value, None, &|_| {
-                None
-            });
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
         Some(eval::Called {
             value: result.value,
             two_state: result.two_state,
@@ -654,17 +670,21 @@ impl Constants for Probe<'_> {
     }
 
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
-        // A parameter a block around the call declares gives its value
-        // through the lowered design, which the call of a method in the
-        // probe leaves short of whole: the receiver is a parameter of the
-        // plan, which the typing layer finds by the plan's declarations.
+        // A parameter a block around the call declares hides the module's
+        // and gives its value through the lowered design, which the call of
+        // a method in the probe leaves short of whole but for a parameter:
+        // the receiver is a parameter of the plan, which the typing layer
+        // finds by the plan's declarations.
         let result = super::string_method_resolved(
             self.design,
             self.scope,
             node,
             want_value,
             Some(self.reference),
-            &|_| None,
+            // A block around the call may declare what an argument names.
+            &|name| self.site_declaration(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
         );
         let messages = result
             .diagnostics

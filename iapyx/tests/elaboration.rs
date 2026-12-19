@@ -7537,6 +7537,88 @@ fn a_display_probe_reads_the_methods_of_a_string_parameter() {
     );
 }
 
+/// A method of a string in an arm a conditional does not take is still held
+/// to what a constant expression may hold (IEEE 1800-2017 §11.2.1,
+/// §11.4.11): a variable in its arguments is reported where it stands, as it
+/// is in an index of the string, and a constant function it calls is read, so
+/// it is not reported as a function no constant expression read.
+#[test]
+fn an_untaken_string_method_checks_its_arguments_for_constancy() {
+    let program = |expression: &str| {
+        systemverilog(&format!(
+            concat!(
+                "module top;\n",
+                "  localparam string S = \"abc\";\n",
+                "  int signal;\n",
+                "  function automatic int idx(); return 1; endfunction\n",
+                "  localparam N = {};\n",
+                "endmodule\n",
+            ),
+            expression
+        ))
+    };
+    for expression in ["1 ? 42 : S.getc(signal)", "1 ? 42 : S[signal]"] {
+        let found = program(expression);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error.starts_with("top.sv:5:")
+                && error.ends_with(
+                    "`signal` does not name a parameter or a loop index variable in this scope"
+                )),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+    for expression in ["1 ? 42 : S.getc(idx())", "1 ? 42 : S[idx()]"] {
+        let found = program(expression);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "N"),
+            Some(Const::int(42, 32, true)),
+            "{expression}"
+        );
+    }
+}
+
+/// A `$display` probe reads the arguments of a method of a string where the
+/// call stands: a parameter of the block around it hides the module's
+/// (IEEE 1364-2005 §12.2.1), and a specparam is read as a process reads it
+/// (IEEE 1800-2017 §6.20.5), as an index of the string reads them.
+#[test]
+fn a_display_probe_reads_a_method_argument_where_the_call_stands() {
+    for read in ["S.getc(I)", "S[I]"] {
+        let block = format!(
+            concat!(
+                "module top;\n",
+                "  parameter string S = \"abc\";\n",
+                "  parameter I = 0;\n",
+                "  initial begin : b\n",
+                "    localparam I = 1;\n",
+                "    $display(\"%m %0d\", {});\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            read
+        );
+        assert_eq!(block_probe(&block).unwrap(), ["top.b 98"], "{read}");
+        let specparam = format!(
+            concat!(
+                "module top;\n",
+                "  localparam string S = \"abc\";\n",
+                "  specparam I = 1;\n",
+                "  initial $display(\"%m %0d\", {});\n",
+                "endmodule\n",
+            ),
+            read
+        );
+        assert_eq!(block_probe(&specparam).unwrap(), ["top 98"], "{read}");
+    }
+}
+
 /// A function no constant expression called is reported as unread, and one
 /// a constant expression called is not: its body was read as it ran.
 #[test]

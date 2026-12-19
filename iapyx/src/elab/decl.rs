@@ -1131,6 +1131,8 @@ impl RangeConstants<'_, '_> {
             want_value,
             self.reference_position(),
             &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
         );
         self.read_by_typing(result)
     }
