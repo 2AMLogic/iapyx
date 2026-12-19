@@ -4162,17 +4162,26 @@ fn class_member_access_agrees_with_verilator() {
         );
         programs.push((label, program, verdict));
     }
-    for (label, arg, verdict) in [
-        ("same_chained_handle", "P", accepted.clone()),
+    for (label, qualifier, arg, verdict) in [
+        ("same_chained_handle", "", "P", accepted.clone()),
         (
-            "other_chained_handle",
+            "other_chained_static",
+            "static",
             "int",
             refused(hidden("s", "local"), ours_hidden("s", "local", "C")),
+        ),
+        // Verilator accepts the cross-specialization read of an instance
+        // property through this chain. §8.18 also covers instance properties.
+        (
+            "other_chained_instance",
+            "",
+            "int",
+            (Vec::new(), vec![ours_hidden("s", "local", "C")]),
         ),
     ] {
         let program = format!(
             "class Box #(type Item = int); Item item; endclass
-class C #(type P = int); local int s;
+class C #(type P = int); local {qualifier} int s;
   function int f(); Box#(C#({arg})) box; return box.item.s; endfunction
 endclass
 module top; C#(bit) c = new; initial $display(c.f()); endmodule"

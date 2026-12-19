@@ -750,12 +750,13 @@ class qualifier or a handle. A class extending `B#(1)` can read a
 `protected` member of that base specialization. Both tools report a read
 of the same member through `B#(2)`.
 
-Verilator 5.054 and the resolver disagree in six programs, where the
+Verilator 5.054 and the resolver disagree in seven programs, where the
 resolver keeps its reading of IEEE 1800-2017 and
 `class_member_access_agrees_with_verilator` holds each to its own verdict:
 
 | Probe | Verilator 5.054 | Resolver and clause |
 |---|---|---|
+| `box.item.s` inside `C#(bit)`, with `box.item` of type `C#(int)` and `s` a local instance property | Accept. A local static property in the same program is refused. | Refuse. The two specializations are distinct classes for local access (§8.18, §8.25). |
 | `O::s` in `M`, a class nested in `N` nested in `O`, which declares `s` `local`; and `s` by name in `M` | Refuse, `'s' is hidden as 'local' within this context` | Accept: a nested class is a member of the class that declares it, so a name written in it is read there, at any depth (§8.18, §8.23). |
 | `C::s`, `D::s` and `s` by name in a class nested in `D extends C`, `s` being `protected` in `C` | Refuse, `'s' is hidden as 'protected' within this context` | Accept: the nested class reads what `D` reads, and `D` is derived from `C` (§8.18, §8.23). |
 | `d = new;` for a constructor that is `local`, and `d = new();` for one that is `protected`, outside the class | Refuse, `'new' is hidden as 'local'` or as `'protected'` | Accept: `new` without its class names no member, and the class constructed comes from the context (§8.7, §8.18). |
