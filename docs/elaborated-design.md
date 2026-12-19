@@ -383,6 +383,29 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.
+- **Hierarchical names in constant expressions.** No constant expression
+  reads a hierarchical name: a value parameter takes none, in its
+  declaration, in an instance override and in a defparam value (IEEE
+  1800-2017 §6.20.2); the operands of a constant expression are the ones
+  §11.2.1 lists, and none of them is a hierarchical reference, so a range
+  bound, a generate condition, a case item and a loop limit refuse one as
+  well; and a constant function contains none (§13.4.3). Elaboration
+  computes parameter values before it resolves hierarchical names
+  (§23.10.4). The name is an error of the design where it stands, read
+  downward `u.W`, upward `top.P0` or into a generate block `g.G`, and so is
+  a call of a function through one, `u.f(1)`; until 2026-12-19 each was
+  reported as not elaborated yet. A parameter read by its simple name from
+  an enclosing scope is no hierarchical name, and a defparam names its
+  target through the hierarchy (§23.10.1). The first name of the path tells
+  a hierarchical name from a member select (§23.7): where it is a constant
+  of the scope, the path selects a member of it or calls a method on it,
+  which is reported as not elaborated yet, as a name that `::` qualifies
+  with a package or a class scope is. With the pinned references, both
+  refuse a parameter value that reads a hierarchical name; Icarus Verilog
+  13.0 refuses it in a range bound and a generate condition too, where
+  Verilator 5.054 reads an upward one, and reads a call through a
+  hierarchy, where Verilator 5.054 refuses it
+  ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every

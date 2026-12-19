@@ -52,6 +52,12 @@
 //! where the standard places them and elaboration declares them in each
 //! instance, both refuse the placements elaboration refuses, and three
 //! readings Icarus Verilog 13.0 gives against Verilator 5.054 are pinned.
+//! A fifteenth pins a hierarchical name in a constant expression: both
+//! references refuse a parameter value that reads one and elaboration
+//! refuses it at the name. A sixteenth pins where they disagree on one: a
+//! range bound and a generate condition, which Icarus Verilog 13.0 refuses
+//! and Verilator 5.054 reads, and a call through a hierarchy, the other way
+//! round; elaboration refuses each.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -5274,4 +5280,314 @@ fn disable_and_automatic_block_lifetime_reference_disagreements() {
             }
         }
     }
+}
+
+/// A program without its `@`, the `line:column` where the `@` stood and the
+/// dotted name it marked, up to the first character a name cannot hold.
+fn unmark(program: &str) -> (String, usize, usize, String) {
+    let at = program.find('@').unwrap();
+    let line = program[..at].matches('\n').count() + 1;
+    let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+    let rest = &program[at + 1..];
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(rest.len());
+    (
+        program.replace('@', ""),
+        line,
+        column,
+        rest[..end].to_owned(),
+    )
+}
+
+const HIERARCHY_RULE: &str = "is a hierarchical name: a constant expression reads none \
+                              (IEEE 1800-2017 §6.20.2, §11.2.1)";
+
+/// A hierarchical name is no operand of a constant expression, and a value
+/// parameter takes none (IEEE 1800-2017 §6.20.2): not in a parameter value,
+/// an instance override or a defparam value, and not read downward, upward
+/// or into a generate block. Both references refuse each, and elaboration
+/// refuses it at the name.
+#[test]
+fn a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-constant");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the hierarchical name, and the language
+    // it is read as.
+    let programs = [
+        (
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  localparam T = @u.W;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  localparam T = @top.P0;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  if (1) begin : g\n",
+                "    localparam U = @top.P0;\n",
+                "    initial $display(\"%m U=%0d\", U);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g\n",
+                "    localparam G = 5;\n",
+                "    initial $display(\"%m G=%0d\", G);\n",
+                "  end\n",
+                "  localparam T = @g.G;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf #(.W(@u.W)) u2();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf #(@u.W) u2();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8); endmodule\n",
+                "module top;\n",
+                "  leaf #(.W(4)) u();\n",
+                "  leaf u2();\n",
+                "  defparam u2.W = @u.W;\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 8);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  localparam T = @u.W;\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "  leaf #(.W(4)) u();\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+        ),
+    ];
+    for (index, (marked, language)) in programs.into_iter().enumerate() {
+        let (program, line, column, name) = unmark(marked);
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error)
+                if error.contains(&format!(
+                    "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
+                )) => {}
+            Err(error) => failures.push(format!(
+                "hierarchical constant case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "hierarchical constant case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let (flags, expected): (&[&str], &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    "is not allowed in a constant expression",
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    "Parameter values cannot use hierarchical values",
+                ),
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted || !printed.contains(expected) {
+                failures.push(format!(
+                    "hierarchical constant case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
+                     make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What a reference does with a program of the disagreements below.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Refuses it, printing the text.
+    Refuses(&'static str),
+    /// Reads it and prints the lines.
+    Prints(&'static [&'static str]),
+}
+
+/// A range bound, a generate condition, a case item and a loop bound are
+/// constant expressions as well (IEEE 1800-2017 §11.2.1), and elaboration
+/// computes parameter values before it resolves hierarchical names
+/// (§23.10.4). Icarus Verilog 13.0 refuses a hierarchical name in each;
+/// Verilator 5.054 reads an upward one there. A call of a function through a
+/// hierarchy in a parameter value reads the other way round: Icarus Verilog
+/// 13.0 runs it and Verilator 5.054 refuses it (§6.20.2). Elaboration
+/// refuses each at the name, with the standard and Icarus Verilog 13.0; the
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-constant-readings");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the hierarchical name, what Icarus
+    // Verilog 13.0 does with it and what Verilator 5.054 does.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  wire [@top.P0:0] w;\n",
+                "  initial $display(\"%0d\", $bits(w));\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["4"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  if (@top.P0 > 2) begin : g\n",
+                "    initial $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 3;\n",
+                "  case (P0)\n",
+                "    @top.P0: begin : g initial $display(\"%m\"); end\n",
+                "    default: begin : d initial $display(\"%m\"); end\n",
+                "  endcase\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g"]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P0 = 2;\n",
+                "  for (genvar i = 0; i < @top.P0; i = i + 1) begin : g\n",
+                "    initial $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["top.g[0]", "top.g[1]"]),
+        ),
+        (
+            concat!(
+                "module leaf;\n",
+                "  function automatic integer f(input integer a); f = a + 1; endfunction\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf u();\n",
+                "  localparam T = @u.f(1);\n",
+                "  initial $display(\"T %0d\", T);\n",
+                "endmodule\n",
+            ),
+            Reading::Prints(&["T 2"]),
+            Reading::Refuses("Parameter values cannot call hierarchical functions"),
+        ),
+    ];
+    for (index, (marked, icarus, verilator)) in programs.into_iter().enumerate() {
+        let (program, line, column, name) = unmark(marked);
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error)
+                if error.contains(&format!(
+                    "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
+                )) => {}
+            Err(error) => failures.push(format!(
+                "hierarchical reading case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "hierarchical reading case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let read_otherwise = match (expected, &ran) {
+                (Reading::Refuses(message), Err(error)) if error.contains(message) => None,
+                (Reading::Refuses(message), _) => {
+                    Some(format!("does not refuse it with `{message}`"))
+                }
+                (Reading::Prints(wanted), Ok(printed)) if lines(printed) == wanted => None,
+                (Reading::Prints(wanted), _) => Some(format!("does not print {wanted:?}")),
+            };
+            if let Some(read_otherwise) = read_otherwise {
+                failures.push(format!(
+                    "hierarchical reading case {index}: {simulator} {version} {read_otherwise}, \
+                     which docs/elaboration-coverage.md records; make the record again: {ran:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
