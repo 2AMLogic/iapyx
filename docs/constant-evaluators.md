@@ -17,6 +17,8 @@ evaluator stay in [typing-coverage.md](typing-coverage.md).
 
 A probe is a module whose declarations are a fixed list of parameters,
 functions, a net and a variable, followed by `parameter PROBE = <expr>;`.
+The committed declarations (see "Reproducing the measurement") are a subset
+of that list: they hold a net (`w`) and no variable.
 The plan is built, then the default of `PROBE` is read in the scope `top`
 four ways:
 
@@ -263,7 +265,16 @@ By the table, and by what each family needs first:
   `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
   and of each follow-on issue, read as `parameter PROBE = <expr>;` in
   `module top;` with the declarations of `EVALUATOR_PROBE_DECLARATIONS`
-  and of `EVALUATOR_PROBE_FUNCTIONS`.
+  and of `EVALUATOR_PROBE_FUNCTIONS`. Those declarations reproduce the
+  agreeing probes, but not every differing row: the rows written over
+  `NAN`, `INF`, `EMPTY` and a variable `v` (`!NAN`, `!INF`, `NAN == NAN`,
+  `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0`, `NAN ? 1 : 2`, `EMPTY.len()`,
+  `$size(v)`, `$size(v[0])` and `v` as a value) read names the committed
+  declarations do not declare. Run as committed, each is rejected for an
+  undeclared name, which looks like "both reject". The declarations the
+  measurement used for those four names are not committed, so those rows
+  are not reproducible from the repository, and the committed
+  declarations are not the full list the measurement ran with.
 - A reference answer:
 
   ```sh
