@@ -1201,9 +1201,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 let object = self.elaborator.design().object(id);
                 // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
                 matches!(object.kind, ObjKind::Specparam { .. }).then(|| {
+                    let ordered = matches!(object.kind, ObjKind::Specparam { ordered: true, .. });
                     super::plan::specparam_order_error(
                         &object.name,
-                        object.loc,
+                        ordered.then_some(object.loc),
                         self.elaborator.loc(at),
                     )
                     .unwrap_or_else(|| crate::typing::specparam_read(name))

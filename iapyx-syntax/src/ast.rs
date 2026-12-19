@@ -1831,6 +1831,16 @@ impl SpecparamAssign {
     pub fn pulse_control(&self) -> Option<PulseControl> {
         PulseControl::cast(self.0.child_node(PULSE_CONTROL)?)
     }
+
+    /// Whether the name is a `PATHPULSE$` one: the pulse limits of a path,
+    /// written with parentheses or as a single value, the global limit of
+    /// IEEE 1800-2017 §30.7.1.
+    pub fn is_pulse_limit(&self) -> bool {
+        self.pulse_control().is_some()
+            || self
+                .name()
+                .is_some_and(|name| name.starts_with("PATHPULSE$"))
+    }
 }
 
 impl PulseControl {

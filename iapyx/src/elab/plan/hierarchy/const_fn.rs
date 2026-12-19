@@ -43,7 +43,8 @@ pub(in crate::elab) enum Declaration {
     /// delay its value; where a constant expression reads it, it is reported.
     Specparam {
         index: usize,
-        declared: Loc,
+        /// Where it is declared; `None` in a specify block, where no order binds.
+        declared: Option<Loc>,
     },
     Function {
         function: ast::FunctionDecl,
@@ -185,7 +186,7 @@ pub(super) fn named_constant<'a>(
         .find(|(_, param)| param.name == name)?;
     Some(Declaration::Specparam {
         index,
-        declared: loc(file, param.decl.text_range()),
+        declared: (!param.in_specify).then(|| loc(file, param.decl.text_range())),
     })
 }
 

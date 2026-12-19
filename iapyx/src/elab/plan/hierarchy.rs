@@ -1236,12 +1236,6 @@ impl Builder {
                     Section::Clocking,
                     "not supported yet: a clocking block",
                 ),
-                GenerateKind::Item(Item::Specify(block)) => self.unsupported(
-                    block.syntax(),
-                    file,
-                    Section::Specify,
-                    "not supported yet: a specify block and its specparams",
-                ),
                 GenerateKind::Item(_) => {}
                 nested => self.generate_kind(
                     design,
