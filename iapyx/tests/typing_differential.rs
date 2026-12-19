@@ -2666,6 +2666,48 @@ fn string_methods_that_write_their_string_match_verilator() {
     );
 }
 
+#[test]
+fn indexed_string_writes_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare indexed writes to string characters") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int edit(input string s, input int i, input int c);
+                        s[i] = c;
+                        return {s.getc(0), s.getc(1), s.getc(2)};
+                      endfunction
+                      function automatic int bump(input string s, input int i);
+                        s[i]++; s[i] += 2;
+                        return {s.getc(0), s.getc(1), s.getc(2)};
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        r#"edit("abc", 0, "P")"#,
+        r#"edit("abc", 1, 'h158)"#,
+        r#"edit("abc", 2, 'hff)"#,
+        r#"edit("abc", 1, 0)"#,
+        r#"edit("abc", -1, "X")"#,
+        r#"edit("abc", 3, "X")"#,
+        r#"edit("", 0, "X")"#,
+        r#"bump("abc", 1)"#,
+        r#"bump("abc", 3)"#,
+    ]);
+    let source = module(&fixture, &cases);
+    // Verilator 5.054 evaluates the same function bodies at run time but
+    // rejects the indexed lvalue in a parameter initializer (GETCREFN).
+    // All self-determined results in this fixture have the return type int.
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "indexed-string-writes");
+    let output = run_verilator(&dir, "indexed_string_writes", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// Parameter initializers that compare a concatenation with an operand of
 /// the string type (IEEE 1800-2017 §6.16, §11.4.12), written by both
 /// references: Icarus Verilog 13.0 reads the characters as a vector, and

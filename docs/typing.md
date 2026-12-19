@@ -250,6 +250,9 @@ gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
 error, and its type is `void`, as the cast `void'(expression)` is.
+A constant function can also assign to a character with `s[i] = c`
+(§6.16.2). Compound assignments and increments read the selected byte
+before writing it back.
 
 ## What is not read yet
 

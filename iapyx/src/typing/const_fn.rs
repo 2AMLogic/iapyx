@@ -17,12 +17,14 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, Range};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::{dotted_method_name, string_written, writing_method, Method};
+use crate::typing::methods::{
+    dotted_method_name, putc, string_byte, string_written, writing_method, Method,
+};
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
@@ -1695,14 +1697,9 @@ impl Frame {
                     path.parts.push(Part::Member(index));
                     ty = member_type;
                 }
-                // A write through an index of a string, `s[i] = c;`, which
-                // §6.16.11 makes the equivalent of `putc`, is not read.
-                Selected::StringByte(_) => {
-                    evaluator.diags.unsupported(
-                        step.text_range(),
-                        "a write through an index of a string in a constant function",
-                    );
-                    return Err(());
+                Selected::StringByte(index) => {
+                    path.parts.push(Part::StringByte(index));
+                    ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
             }
         }
@@ -1729,15 +1726,14 @@ impl Frame {
                     elements.get(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                (Part::StringByte(index), Value::Str(bytes)) => {
+                    let (bits, sign) = string_byte(bytes, *index);
+                    return path.read_bits(Value::Int(bits, sign));
+                }
                 _ => return Err(()),
             };
         }
-        let mut value = value.clone();
-        for selection in &path.bits {
-            let bits = value.bits().ok_or(())?;
-            value = selection.read(bits);
-        }
-        Ok(value)
+        path.read_bits(value.clone())
     }
 
     /// `++` or `--` as a statement: the left-hand side takes its value plus
@@ -1858,6 +1854,12 @@ impl Frame {
                 }
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
+                }
+                (Part::StringByte(index), Value::Str(bytes)) => {
+                    let (mut byte, _) = string_byte(bytes, *index);
+                    Selection::store(&path.bits, &mut byte, value.bits().ok_or(())?);
+                    putc(bytes, *index, byte.to_u64().ok_or(())? as u8);
+                    return Ok(Flow::Next);
                 }
                 _ => return Err(()),
             };
@@ -2025,9 +2027,18 @@ enum Part {
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
+    /// A character of a string. Only packed selects can follow it.
+    StringByte(Option<i128>),
 }
 
 impl Target {
+    fn read_bits(&self, mut value: Value) -> Result<Value, ()> {
+        for selection in &self.bits {
+            value = selection.read(value.bits().ok_or(())?);
+        }
+        Ok(value)
+    }
+
     /// Whether every select names an element, a member or bits of the
     /// variable.
     fn reaches(&self) -> bool {

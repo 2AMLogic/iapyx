@@ -11718,10 +11718,8 @@ fn a_void_cast_has_the_type_and_no_value() {
 /// `getc` gives it (IEEE 1800-2017 §6.16, Table 6-9): the type is `byte`,
 /// signed (§6.11.1); the value is read of a constant, and the type alone of
 /// a variable; and an index outside the string reads 0. A range or a part
-/// select of a string names no bit. A write through an index of a string,
-/// which §6.16.11 makes the equivalent of `putc`, is not read in a constant
-/// function. Icarus Verilog 13.0 reads the index in a parameter initializer
-/// as a bit of the vector of the characters, which
+/// select of a string names no bit. Icarus Verilog 13.0 reads the index in
+/// a parameter initializer as a bit of the vector of the characters, which
 /// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
 /// records.
 #[test]
@@ -11914,41 +11912,64 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
             "{pairs} pairs"
         );
     }
+}
 
-    // A write through an index of a string is reported as unsupported at the
-    // select, and as no error of the design.
-    for statement in ["s[0] = \"x\";", "s[0]++;", "s[0] += 1;"] {
-        let source = format!(
-            "module m; function automatic int f(); string s = \"ab\"; {statement} return 1; endfunction \
-             localparam int R = f(); endmodule"
-        );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
+#[test]
+fn indexed_string_writes_in_constant_functions() {
+    let scope = scope_of_sv(
+        r#"typedef struct { string text; int tag; } row_t;
+           function automatic int edit(input string s, input logic [63:0] i, input integer c,
+                                       input string expected);
+             s[i] = c; return s == expected;
+           endfunction
+           function automatic int bump(input string s);
+             s[0]++; s[1] -= 2; s[2]--; return s == "b`b";
+           endfunction
+           function automatic int nested(input int row, input string expected);
+             row_t rows[2];
+             rows[0].text = "abc"; rows[1].text = "def"; rows[1].tag = 17;
+             rows[row].text[1] = "X";
+             return rows[1].tag == 17 && rows[0].text == "abc" && rows[1].text == expected;
+           endfunction
+           function automatic int packed_bits();
+             string s = "ABC"; s[0][0] = 0; s[1][3:0] += 3; s[2][0]++; return s == "@EB";
+           endfunction
+           function automatic int signed_byte();
+             string s = 8'h82; s[0] >>>= 1; return s[0];
+           endfunction"#,
+    );
+    for (call, expected) in [
+        (r#"edit("abc", 1, 'h158, "aXc")"#, 1),
+        (r#"edit("abc", 0, 8'b01xz0001, "Abc")"#, 1),
+        (r#"edit("abc", 64'hxxxx_xxxx_0000_0002, "X", "abX")"#, 1),
+        (r#"edit("abc", 1'bx, "X", "abc")"#, 1),
+        (r#"edit("abc", -1, "X", "abc")"#, 1),
+        (r#"edit("abc", 3, "X", "abc")"#, 1),
+        (r#"edit("abc", 2, 256, "abc")"#, 1),
+        (r#"edit("", 0, "X", "")"#, 1),
+        (r#"bump("abc")"#, 1),
+        ("packed_bits()", 1),
+        ("signed_byte()", -63),
+        (r#"nested(1, "dXf")"#, 1),
+        (r#"nested(3, "def")"#, 1),
+    ] {
         let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(
-            scope.get("R").and_then(Binding::value).is_none(),
-            "{source}"
-        );
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{source}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            unsupported.message,
-            "a write through an index of a string in a constant function is not supported yet",
-            "{source}"
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{source}: {:?}",
-            diagnostics.all()
-        );
-        let (start, end) = unsupported.range.as_usize();
-        assert_eq!(&parse.source()[start..end], "[0]", "{source}");
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
     }
+    one_error_at(
+        r#"function automatic int f(); string s = "ab"; s[1:0] = 1; return 0; endfunction
+           localparam R = f();"#,
+        "[1:0]",
+        "`string` has no bits to select",
+    );
+    one_error_at(
+        r#"function automatic int f(); string s = "ab"; s[9] = s; return 0; endfunction
+           localparam R = f();"#,
+        "s",
+        "string",
+    );
 }
 
 /// A concatenation with an operand of the string type is a string (IEEE
