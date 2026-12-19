@@ -14552,7 +14552,9 @@ fn through_a_constant_function(
         "`{expression}` in a constant function: {}",
         found.render()
     );
-    top_parameter(&found, "VIA_FUNCTION").as_ref().map(typed_constant)
+    top_parameter(&found, "VIA_FUNCTION")
+        .as_ref()
+        .map(typed_constant)
 }
 
 /// The functions of [`EVALUATOR_PROBE_FUNCTIONS`] that `expression` calls,
