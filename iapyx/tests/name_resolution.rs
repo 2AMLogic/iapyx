@@ -13184,6 +13184,32 @@ module top; initial $display(D::f()); endmodule"
 }
 
 #[test]
+fn recursive_specializations_report_the_member_access_limit() {
+    let text = "class C #(int P = 1); local static int s = 1;
+  C#(P+1) h;
+  function int f(); return C#(P)::s; endfunction
+endclass
+module top; C#(1) c = new; initial $display(c.f()); endmodule";
+    let design = resolve(text);
+    one_error(
+        &design,
+        &[
+            "cannot finish checking member access in class `C`",
+            "recursive class references exceed 256 distinct specializations",
+        ],
+    );
+    let start = design.diagnostics()[0].range.start.as_usize();
+    assert!(text[start..].starts_with("class C"));
+    // Without the recursive qualifier the same read is checked in full.
+    clean(&resolve(
+        "class C #(int P = 1); local static int s = 1;
+  function int f(); return C#(P)::s; endfunction
+endclass
+module top; C#(1) c = new; initial $display(c.f()); endmodule",
+    ));
+}
+
+#[test]
 fn hidden_members_use_the_specialization_forwarded_by_each_caller() {
     let class = "class C #(int P); local static int s;
   static function int f(); return C#(2)::s; endfunction
