@@ -1012,9 +1012,6 @@ impl Evaluator<'_> {
             false_type.sign().unwrap_or_default(),
         );
         let vector = result_vector(width, own_sign, [&true_type, &false_type]);
-        if !want {
-            return Evaluated::new(vector, None).computed(typed_two_state);
-        }
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),

@@ -733,7 +733,7 @@ impl Evaluator<'_> {
 
     /// Whether an argument holds a call of a function the scope declares, at
     /// any depth below a system function.
-    fn calls_a_function(arg: &ast::Arg) -> bool {
+    pub(crate) fn calls_a_function(arg: &ast::Arg) -> bool {
         std::iter::once(arg.syntax().clone())
             .chain(arg.syntax().descendants())
             .any(|inner| {

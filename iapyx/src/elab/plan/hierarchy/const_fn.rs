@@ -1335,7 +1335,8 @@ fn read_conditional(
     let mut diagnostics = Diagnostics::new();
     let evaluated =
         scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| match read {
-            ConditionalRead::Type => evaluator.eval(node, SELF, false),
+            ConditionalRead::Type { check_calls: true } => evaluator.type_with_checked_calls(node),
+            ConditionalRead::Type { check_calls: false } => evaluator.eval(node, SELF, false),
             ConditionalRead::Value { width, sign } => evaluator.eval(
                 node,
                 EvaluationContext {
@@ -1587,7 +1588,7 @@ fn read(
         Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
         None if !want_value => {
             let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-                evaluator.type_of_untaken(node)
+                evaluator.type_with_checked_calls(node).ty
             });
             let value = Typed::initial(&ty);
             (ty, value)

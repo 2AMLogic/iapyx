@@ -11932,6 +11932,61 @@ fn array_queries_keep_the_declared_bounds_of_returns_and_casts() {
     }
 }
 
+/// The array queries need only the shape of a fixed-width expression (IEEE
+/// 1800-2017 §20.7), even when a conditional is nested inside an operator.
+#[test]
+fn array_queries_read_a_fixed_width_conditional_without_running_it() {
+    const TALLY: &str = "function automatic int tally(input int n);
+        if (n == 0) return 0;
+        return 1 + tally(n - 1);
+      endfunction";
+    let found = systemverilog(&format!(
+        "module top; {TALLY}
+           localparam N = $size(1 ? tally(64) : 0);
+           localparam L = $left(1 ? tally(64) : 0), R = $right(1 ? tally(64) : 0);
+           localparam Lo = $low(1 ? tally(64) : 0), Hi = $high(1 ? tally(64) : 0);
+           localparam I = $increment(1 ? tally(64) : 0);
+           localparam D = $dimensions(1 ? tally(64) : 0);
+           localparam U = $unpacked_dimensions(1 ? tally(64) : 0);
+           localparam Nested = $size(0 + (1 ? tally(64) : 0));
+           localparam StaticDim = $size($size(0, 1 ? 1 : 2));
+           localparam DeferredDim = $size($size(0, 1 ? tally(64) : 1));
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("N", 32),
+        ("L", 31),
+        ("R", 0),
+        ("Lo", 0),
+        ("Hi", 31),
+        ("I", 1),
+        ("D", 1),
+        ("U", 0),
+        ("Nested", 32),
+        ("StaticDim", 32),
+        ("DeferredDim", 32),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+
+    let found = systemverilog(&format!(
+        "module top; {TALLY} localparam P = 0 + (1 ? tally(64) : 0); endmodule"
+    ));
+    assert_eq!(top_parameter(&found, "P"), None);
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("deeper than 64 levels")),
+        "{}",
+        found.render()
+    );
+}
+
 /// A dimension that is statically invalid is diagnosed in an untaken
 /// branch as in a taken one (IEEE 1800-2017 §20.7).
 #[test]

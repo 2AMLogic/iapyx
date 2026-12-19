@@ -267,9 +267,9 @@ pub struct Conditional {
 /// What a scope reads of a conditional expression for the evaluator.
 #[derive(Clone, Copy, Debug)]
 pub enum ConditionalRead {
-    /// Its type and its state as an operand: the arms are typed, and none
-    /// is evaluated.
-    Type,
+    /// Its type and its state as an operand. Check referenced function
+    /// bodies here if no value pass will follow.
+    Type { check_calls: bool },
     /// Its value in a context of `width` bits and the signedness `sign`,
     /// each `None` for the conditional's own.
     Value {
@@ -1852,30 +1852,37 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         ty,
         operand_two_state,
         ..
-    } = cx.scope.conditional(node, ConditionalRead::Type);
+    } = cx.scope.conditional(
+        node,
+        ConditionalRead::Type {
+            check_calls: !cx.want_value,
+        },
+    );
     let state = State {
         of_type: ty.is_integral() && ty.is_two_state(),
         operand: operand_two_state,
         known: true,
     };
+    if !cx.want_value {
+        // Shape-only operands, including those nested in an array query,
+        // need the type's dimensions without running either branch.
+        let value = crate::typing::Value::initial(&ty)
+            .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
+            .unwrap_or(Value::Error);
+        return (Prepared::Value(value), state);
+    }
     let (Some(width), Some(sign)) = (ty.bit_width(), ty.sign()) else {
-        let value = if cx.want_value {
-            cx.scope
-                .conditional(
-                    node,
-                    ConditionalRead::Value {
-                        width: None,
-                        sign: None,
-                    },
-                )
-                .value
-        } else {
-            // An arm a known condition leaves is typed and not evaluated:
-            // the value stands for the shape of the type alone.
-            crate::typing::Value::initial(&ty)
-                .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
-        }
-        .unwrap_or(Value::Error);
+        let value = cx
+            .scope
+            .conditional(
+                node,
+                ConditionalRead::Value {
+                    width: None,
+                    sign: None,
+                },
+            )
+            .value
+            .unwrap_or(Value::Error);
         return (Prepared::Value(value), state);
     };
     (
@@ -2920,28 +2927,21 @@ fn array_query(
     let number = match rest {
         [] => None,
         [argument] => {
-            let Some((at, number)) = argument_value(cx, argument) else {
+            // Check a static dimension even when only the query's type is
+            // needed. As in typing, defer a dimension that calls a function.
+            let want_number = cx.want_value || !Evaluator::calls_a_function(argument);
+            let mut dimension = Preparation {
+                scope: cx.scope,
+                want_value: want_number,
+            };
+            let Some((at, number)) = argument_value(&mut dimension, argument) else {
                 return invalid(
                     cx.scope,
                     argument.syntax(),
                     "the dimension shall be a positive constant",
                 );
             };
-            // In an untaken arm, an integral argument that reads a
-            // function's result may be only the shape of that value. The
-            // query's type does not depend on which dimension it reads, and
-            // any other dimension is checked as in a taken arm.
-            if !cx.want_value
-                && matches!(number, Value::Int(..))
-                && std::iter::once(at.clone())
-                    .chain(at.descendants())
-                    .any(|inner| {
-                        inner.kind() == CALL
-                            && iapyx_syntax::ast::Call::from_syntax(inner)
-                                .callee()
-                                .is_some_and(|callee| !callee.is_system())
-                    })
-            {
+            if !want_number && matches!(number, Value::Int(..)) {
                 return Value::int32(0);
             }
             match number.to_i128() {

@@ -184,16 +184,14 @@ impl Evaluator<'_> {
         self.call_function(call, function, false)
     }
 
-    /// [`Self::type_of`] for an operand that a known condition leaves in a
-    /// conditional another layer reads (IEEE 1800-2017 §11.4.11): the
-    /// constant functions it calls are checked without running, as the
-    /// branches of a conditional this evaluator reads are.
-    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
-        let ty = self.type_of(operand);
+    /// Type an unevaluated operand and check the bodies of the constant
+    /// functions it references without running them.
+    pub(crate) fn type_with_checked_calls(&mut self, operand: &SyntaxNode) -> Evaluated {
+        let typed = self.eval(operand, SELF, false);
         if !self.check_untaken_calls(&SyntaxElement::Node(operand.clone())) {
-            return DataType::Error;
+            return Self::poison();
         }
-        ty
+        typed
     }
 
     /// The conditional has already typed both operands. Check the function
