@@ -239,30 +239,33 @@ impl<'a> Probe<'a> {
 
     /// What a name the blocks around the call declares is to the resolver
     /// the typing layer reads with: a label or a variable of a block hides
-    /// the name of the module, and a parameter of a block is the constant
-    /// of the instance the process stands in, with the type the design
-    /// gave it (IEEE 1364-2005 §9.8.1).
+    /// the name of the module. Variables supply their lowered types for
+    /// type queries, and parameters supply their types and instance values
+    /// (IEEE 1364-2005 §9.8.1).
     fn site_declaration(&self, name: &str) -> Option<Declaration> {
         match self.local(name)? {
             Local::Block => Some(Declaration::Other),
-            Local::Object { block, decl, .. } if decl.kind() == PARAM_DECL => {
+            Local::Object { block, decl, .. } => {
                 let name = super::simple_name(name);
                 Some(
                     self.lowered_block(block)
                         .and_then(|(elaborated, scope)| {
                             let design = &elaborated.design;
                             let object = design.lookup(scope, &name)?;
-                            let ty = design.r#type(design.object(object).ty);
-                            let value = crate::elab::decl::constant_of(design, object)?.value;
-                            Some(Declaration::LoweredConstant {
-                                ty: super::data_type(ty),
-                                value,
-                            })
+                            let ty = super::data_type(design.r#type(design.object(object).ty));
+                            match decl.kind() {
+                                PARAM_DECL => {
+                                    let value =
+                                        crate::elab::decl::constant_of(design, object)?.value;
+                                    Some(Declaration::LoweredConstant { ty, value })
+                                }
+                                VAR_DECL => Some(Declaration::LoweredVariable(ty)),
+                                _ => Some(Declaration::Other),
+                            }
                         })
                         .unwrap_or(Declaration::Other),
                 )
             }
-            Local::Object { .. } => Some(Declaration::Other),
         }
     }
 
@@ -530,6 +533,7 @@ impl Constants for Reader<'_> {
             node,
             None,
             &|_| None,
+            false,
             want_value,
         );
         eval::Called {
@@ -642,6 +646,7 @@ impl Constants for Probe<'_> {
             node,
             Some(self.reference),
             &|name| self.site_declaration(name),
+            true,
             want_value,
         );
         self.errors.extend(

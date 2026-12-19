@@ -1260,8 +1260,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
             node,
             self.reference_position(),
             &|name| self.site_declaration(name),
+            false,
             want_value,
         );
+        self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }

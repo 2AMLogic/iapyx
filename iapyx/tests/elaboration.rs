@@ -14780,3 +14780,69 @@ fn every_scope_of_elaboration_reads_an_index_of_a_string_through_the_typing_laye
     );
     assert_eq!(lines.unwrap(), ["top 98 98"]);
 }
+
+#[test]
+fn string_index_in_a_declaration_bound_records_the_constant_function() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            function int idx(); return 1; endfunction
+            wire [S[idx()]:0] w;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let w = found.design.object(object(&found, "top.w"));
+    assert_eq!(found.design.r#type(w.ty).width(), Some(99));
+}
+
+#[test]
+fn string_index_in_a_probe_reads_the_type_of_the_block_variable() {
+    let program = r#"module top;
+        localparam string S = "abc";
+        localparam int v = 0;
+        initial begin : b
+            bit v;
+            $display("%m %0d", S[$bits(v)]);
+            begin : inner_b
+                bit [1:0] v;
+                $display("%m %0d", S[$bits(v)]);
+            end
+        end
+    endmodule"#;
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top.b 98", "top.b.inner_b 99"]
+    );
+}
+
+#[test]
+fn string_index_in_a_probe_reads_a_specparam_subject_to_declaration_order() {
+    let program = r#"module top;
+        localparam string S = "ab";
+        specparam I = 1;
+        initial $display("%m %0d", S[I]);
+        initial $display("%m %0d", S[J]);
+        specify specparam J = 0; endspecify
+    endmodule"#;
+    assert_eq!(block_probe(program).unwrap(), ["top 98", "top 97"]);
+
+    let program = r#"module top;
+        localparam string S = "ab";
+        initial $display("%m %0d", S[I]);
+        specparam I = 1;
+    endmodule"#;
+    assert!(block_probe(program)
+        .unwrap_err()
+        .contains("`I` is used before its specparam declaration"));
+
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            specparam I = 1;
+            wire [S[I]:0] w;
+        endmodule"#,
+    );
+    assert!(found
+        .render()
+        .contains("`I` is a specparam: its value is unavailable"));
+}

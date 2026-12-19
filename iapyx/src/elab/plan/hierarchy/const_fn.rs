@@ -312,9 +312,9 @@ struct Scopes<'a, 'b> {
     site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Source order is enforced at procedural call and range sites only.
     reference: Option<Loc>,
-    /// Whether the call stands in the expression of a specparam, whose
-    /// arguments may read the other specparams of the scope.
-    in_specparam: bool,
+    /// Whether specparam values are visible at the site, in an expression
+    /// of a specparam or a procedural display probe.
+    allow_specparam_values: bool,
 }
 
 impl Scopes<'_, '_> {
@@ -357,7 +357,7 @@ impl Scopes<'_, '_> {
         });
         let declared = ScopeView {
             scopes: Self {
-                in_specparam: false,
+                allow_specparam_values: false,
                 site_declaration: &|_| None,
                 reference: None,
                 ..self
@@ -403,7 +403,7 @@ impl Scopes<'_, '_> {
     /// needed for an inferred type or for another specparam's expression.
     fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
         let binding_of = |value: &Value, ty: &ResolvedType| {
-            if self.in_specparam {
+            if self.allow_specparam_values {
                 binding(value, ty)
             } else {
                 parameter_type(value, ty).map(Binding::variable)
@@ -412,7 +412,7 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
             let ty = builder.resolve_specparam_type(self.plan, id, index);
-            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred { .. }) {
+            if !self.allow_specparam_values && !matches!(ty, ResolvedType::Inferred { .. }) {
                 return binding_of(&Value::Error, &ty);
             }
             builder.resolve_specparam(self.plan, id, index, None);
@@ -523,7 +523,7 @@ impl Resolver for ScopeView<'_, '_> {
                 | Declaration::Index(_)
                 | Declaration::LoweredConstant { .. },
             )) => ConstantName::ConstantOrType,
-            Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
+            Some((_, Declaration::Specparam { .. })) if self.scopes.allow_specparam_values => {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
@@ -537,7 +537,7 @@ impl Resolver for ScopeView<'_, '_> {
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         Self {
             scopes: Scopes {
-                in_specparam: false,
+                allow_specparam_values: false,
                 ..self.scopes
             },
             ..*self
@@ -844,7 +844,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
     };
     scopes.with_evaluator(
         cx.scope,
@@ -878,7 +878,7 @@ pub(super) fn operand_bits(
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            allow_specparam_values: cx.in_specparam,
         },
         cx.scope,
         node,
@@ -901,7 +901,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            allow_specparam_values: false,
         },
         scope,
         node,
@@ -990,7 +990,7 @@ pub(super) fn call(
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        allow_specparam_values: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
     let builder = builder.into_inner();
@@ -1018,7 +1018,7 @@ pub(in crate::elab) fn call_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            allow_specparam_values: false,
         },
         scope,
         call.syntax(),
@@ -1211,7 +1211,7 @@ pub(super) fn string_index(
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            allow_specparam_values: cx.in_specparam,
         },
         cx.scope,
         node,
@@ -1234,6 +1234,7 @@ pub(in crate::elab) fn string_index_resolved(
     node: &SyntaxNode,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
     want_value: bool,
 ) -> CallResult {
     read_string_index(
@@ -1242,7 +1243,7 @@ pub(in crate::elab) fn string_index_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            allow_specparam_values,
         },
         scope,
         node,
