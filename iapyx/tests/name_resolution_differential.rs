@@ -118,6 +118,17 @@
 //! outside the class, which belongs to an object (§8.7); the resolver
 //! reports it, and the same test holds each to its own verdict.
 //!
+//! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
+//! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
+//! another name of that class, so both references accept a class extending
+//! one and reading a member of the class it names in a method, and both
+//! refuse a member that class lacks and a typedef of a type that is no
+//! class. Icarus Verilog 13.0 faults on a class member `$display` reads,
+//! `v.m`, with a direct base as with a typedef, so the member is read in a
+//! method. A class extending a typedef of a specialization is in
+//! `parameterized_classes_agree_with_verilator`, Icarus Verilog 13.0
+//! reading no parameterized class.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -408,6 +419,20 @@ const ACCEPTED: &[(&str, &str)] = &[
             "endmodule\n",
         ),
     ),
+    // A typedef of a class type is another name of that class (§6.18,
+    // §8.26), so a class extending it reads the members of the class it
+    // names. Icarus Verilog 13.0 faults on a class member `$display` reads,
+    // `v.m`, with a direct base as with a typedef, so the member is read in
+    // a method.
+    (
+        "base_class_named_through_a_typedef",
+        concat!(
+            "class D; int m; endclass\n",
+            "typedef D B;\n",
+            "class X extends B; function int f(); return m; endfunction endclass\n",
+            "module top; X v; initial $display(v.f()); endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -631,6 +656,27 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; mid #(.N(3)) m(); wire y = m.g[3].u[2].z; wire w = m.g[1].u[1].z; endmodule\n",
         ),
         &["index 1 of instance array `u` is out of range: its elements are indexed 0 (m.g[1].u[1].z)"],
+    ),
+    // The class a typedef names gives a class extending it no other member
+    // (§8.26), and a typedef of a type that is no class is no base (§6.18).
+    (
+        "base_class_named_through_a_typedef_lacks_the_member",
+        concat!(
+            "class D; int m; endclass\n",
+            "typedef D B;\n",
+            "class X extends B; function int f(); return nope; endfunction endclass\n",
+            "module top; X v; initial $display(v.f()); endmodule\n",
+        ),
+        &["`nope` is not declared"],
+    ),
+    (
+        "typedef_of_a_type_that_is_no_class_as_a_base",
+        concat!(
+            "typedef int B;\n",
+            "class X extends B; endclass\n",
+            "module top; initial $display(1); endmodule\n",
+        ),
+        &["`B` is not a class and cannot be extended"],
     ),
 ];
 
@@ -2751,7 +2797,9 @@ fn out_of_block_methods_agree_with_verilator() {
 /// type of the parameter. They refuse a member the specialization does not
 /// declare, the unadorned name of a class with no default specialization
 /// (§8.25), a parameter the class does not declare, a local parameter of
-/// the class and a value given to a type parameter. Outside the class, the
+/// the class and a value given to a type parameter. A class extends a
+/// typedef of a specialization as it extends that specialization (§6.18,
+/// §8.26). Outside the class, the
 /// unadorned name before `::` is illegal (§8.25.1): Verilator 5.054 warns,
 /// `%Warning-NONSTD`, and passes the program, so `name_resolution.rs` covers
 /// that rule alone.
@@ -2804,6 +2852,20 @@ fn parameterized_classes_agree_with_verilator() {
             "module top; typedef C #(D) CD_t; CD_t a; initial $display(a.x.m); endmodule\n",
             &[],
             &[],
+        ),
+        (
+            "base_class_named_through_a_typedef_of_a_specialization",
+            "typedef C#(D) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "base_class_named_through_a_typedef_of_a_specialization_rejects_a_member_of_the_default",
+            "typedef C#(D) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["`x` is a variable and has no member `n` (v.x.n)"],
         ),
         (
             "member_through_the_default_type_of_a_type_parameter",
