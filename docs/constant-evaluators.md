@@ -212,9 +212,10 @@ loses those constructs.
 Two typings-side readings are silent, with no diagnostic: `NAN ? 1 : 2`
 returns no value and reports nothing (elaboration and Verilator give 1);
 and a named argument to a system function (`$signed(.x(1))`,
-`$clog2(.x(1))`, `$bits(.x(1))`, `$size(.x(A))`) and a
-scoped system name (`$signed.with(1)`) are accepted, where elaboration and
-Verilator reject them (IEEE 1800-2017 Annex A.8.2). The mathematical
+`$clog2(.x(1))`, `$bits(.x(1))`, `$size(.x(A))`) is accepted, where
+elaboration and Verilator reject it (IEEE 1800-2017 Annex A.8.2).
+The parser now rejects the measured scoped system name
+`$signed.with(1)` (#547). The mathematical
 functions and the conversions no longer take a named, an empty or a type
 argument, or a longer callee: #524 made the typing evaluator report each
 where it stands, as elaboration did.

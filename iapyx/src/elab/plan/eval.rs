@@ -324,8 +324,9 @@ pub trait Constants {
 
     /// Read a constant expression through the typing evaluator in this scope.
     /// Concatenations, replications, their selects, bit-vector queries, math
-    /// functions and numeric conversions share this entry point. An untaken operand is checked without running
-    /// it. A scope without a typing evaluator returns `None`.
+    /// functions and numeric conversions share this entry point. An untaken
+    /// operand is checked without running it. A scope without a typing
+    /// evaluator returns `None`.
     fn typed_expression(
         &mut self,
         _node: &SyntaxNode,

@@ -13137,10 +13137,7 @@ fn a_mathematical_function_and_a_conversion_refuse_a_malformed_call() {
         ("$pow(2, 3, 4)", "`$pow` takes two arguments"),
         ("$pow(2,)", "`$pow` takes two arguments"),
         ("$itor(1, 2)", "`$itor` takes one argument"),
-        (
-            "$ln.with(1.0)",
-            "`$ln` requires a bare system function identifier",
-        ),
+        ("$ln(1.0) with (1)", "`$ln` does not accept a `with` clause"),
         (
             "$ln.extra(1.0)",
             "`$ln` requires a bare system function identifier",
@@ -13154,6 +13151,9 @@ fn a_mathematical_function_and_a_conversion_refuse_a_malformed_call() {
         );
         assert_eq!(diagnostics.messages(), [message], "{call}");
     }
+    // The parser rejects the reserved method name after a dot (#547).
+    let parsed = Language::SystemVerilog.parse("module m; localparam X = $ln.with(1.0); endmodule");
+    assert!(!parsed.is_ok(), "{}", parsed.render("expr.sv"));
 }
 
 /// A constant function returns from inside a loop, runs the `else` of an
