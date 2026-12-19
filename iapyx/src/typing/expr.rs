@@ -538,8 +538,6 @@ impl Evaluator<'_> {
     /// parentheses and the context-determined unary `+`, `-` and `~` alone
     /// (Table 5-22), which pass their context to the operand. The width is
     /// decided by what the index is, not by how its first token is spelled.
-    /// The elaborator's own evaluator asks the same of the index of a
-    /// string (`crate::elab::plan::eval`).
     pub(crate) fn is_unbased_in_context(node: &SyntaxNode) -> bool {
         // Iterative over a finite tree, so no depth bound is needed here: the
         // evaluator reports its own configured limit when the nesting reaches it.
@@ -596,14 +594,16 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
-    /// Reads the index of a string through `getc_index`, the reading the
-    /// elaborator's own evaluator gives it too. `Str[index]` is equivalent
-    /// to `getc` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an
-    /// `int` (§6.16.3): the index is cut to 32 signed bits before it is
-    /// read, so the bits above the 32nd are dropped, known or not, and an
-    /// unknown bit among the 32 kept makes the index unknown. An unbased
-    /// literal (`'1`) takes the width of that `int`; any other index is
-    /// self-determined, as the index of a bit-select is (§11.6.1).
+    /// Reads the index of a string through `getc_index`, the one reading of
+    /// it: elaboration reads the whole of `S[i]` through this evaluator, as
+    /// it reads a constant function, so no other evaluator reads the index.
+    /// `Str[index]` is equivalent to `getc` (IEEE 1800-2017 §6.16,
+    /// Table 6-9), whose argument is an `int` (§6.16.3): the index is cut
+    /// to 32 signed bits before it is read, so the bits above the 32nd are
+    /// dropped, known or not, and an unknown bit among the 32 kept makes
+    /// the index unknown. An unbased literal (`'1`) takes the width of that
+    /// `int`; any other index is self-determined, as the index of a
+    /// bit-select is (§11.6.1).
     fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
         let unbased = Self::is_unbased_in_context(node);
         let ctx = if unbased {
@@ -885,6 +885,19 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Elaboration checks the whole value or callee path before resolving its
+    /// first segment. A type reference has its own rule (§6.23).
+    pub(super) fn hierarchical_constant_reference(
+        &mut self,
+        path: &SyntaxNode,
+    ) -> Option<Evaluated> {
+        if self.in_type_reference {
+            return None;
+        }
+        let message = crate::typing::scope::hierarchical_name_error(path, self.has_value_name?)?;
+        Some(self.error(path.text_range(), message))
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
@@ -946,6 +959,9 @@ impl Evaluator<'_> {
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
         let node = path.syntax();
+        if let Some(error) = self.hierarchical_constant_reference(node) {
+            return error;
+        }
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
         let names: Vec<_> = node

@@ -178,7 +178,7 @@ impl Evaluator<'_> {
         call: &ast::Call,
         function: &ast::FunctionDecl,
     ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+        if !self.check_constant_expression(call.syntax(), true) {
             return Self::poison();
         }
         self.call_function(call, function, false)
@@ -190,32 +190,69 @@ impl Evaluator<'_> {
     /// branches of a conditional this evaluator reads are.
     pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
         let ty = self.type_of(operand);
-        if !self.check_untaken_calls(&SyntaxElement::Node(operand.clone())) {
+        if ty != DataType::Error && !self.check_constant_expression(operand, true) {
             return DataType::Error;
         }
         ty
     }
 
-    /// A select in an elaboration-time conditional needs its type in both
-    /// arms. Only the selected arm needs the value of a variable-position index.
+    /// Check value reads, including those in skipped branches, while
+    /// permitting type-query operands to name variables. A skipped call's
+    /// body is checked without executing it.
+    pub(crate) fn check_constant_expression(
+        &mut self,
+        node: &SyntaxNode,
+        check_bodies: bool,
+    ) -> bool {
+        self.check_call_bodies(validate::constant_expression(
+            node,
+            self.scope,
+            check_bodies,
+        ))
+    }
+
+    /// A select in an elaboration-time constant expression requires constant
+    /// operands even when the index has a conditional that leaves a branch unread.
+    /// Only a select whose value is needed evaluates a variable-position index.
     pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
         let mut selected = self.value_of_node(path, SELF, want_value);
-        if !want_value && selected.ty != DataType::Error {
-            if !self.check_call_bodies(validate::selection_tree(path, self.scope)) {
-                return Self::poison();
-            }
+        if selected.ty == DataType::Error {
+            return selected;
+        }
+        if !self.check_constant_expression(path, !want_value) {
+            return Self::poison();
+        }
+        if !want_value {
             selected.value = Value::initial(&selected.ty);
         }
         selected
     }
 
-    /// The conditional has already typed both operands. Check the function
-    /// bodies referenced by the skipped operand without requesting its value.
-    pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
+    /// The conditional has already typed both operands. Check the skipped
+    /// operand's calls and any required constant reads without evaluating it.
+    pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        let bodies = if self.in_elaboration_constant {
+            validate::constant_expression(node, self.scope, true)
+        } else {
+            validate::typed_call_tree(node, self.scope)
+        };
+        self.check_call_bodies(bodies)
+    }
+
+    /// Read a query operand for its type. Elaboration also needs to know
+    /// which function declarations this use checks, including nested callees.
+    pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        let operand = self.eval(node, SELF, false);
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        {
+            return Self::poison();
+        }
+        operand
     }
 
     /// Check each referenced body once, including calls reached through
@@ -1010,7 +1047,7 @@ impl Frame {
                         .collect();
                     for call in calls {
                         let element = SyntaxElement::Node(call.syntax().clone());
-                        if !evaluator.check_untaken_calls(&element) {
+                        if !evaluator.check_untaken_expression(&element) {
                             return Err(());
                         }
                     }

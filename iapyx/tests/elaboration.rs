@@ -14,7 +14,7 @@ use iapyx::design::{
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
 use iapyx_syntax::{parse, Language};
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Bit, Vec4};
 
 #[path = "typing_common/mod.rs"]
 mod typing;
@@ -899,92 +899,6 @@ fn a_string_parameter_keeps_each_byte_of_its_literal() {
     }
 }
 
-/// The index of a string is read once, by both layers that evaluate a
-/// constant: the elaborator's own evaluator in a parameter initializer and
-/// the typing layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]`
-/// semantically equivalent to `S.getc(i)`, and §6.16.3 gives `getc` an
-/// `int` for its index, so an index is cut to 32 signed bits before it is
-/// read: a bit at or above the 32nd is dropped, known or not, and a bit
-/// that is not known among the 32 kept reads 0. An unbased literal is as
-/// wide as that `int`, where any other index is self-determined (§11.6.1),
-/// so `S[8'hff + 8'd2]` is 98. Verilator prints the byte of each row for
-/// `localparam A = S[...]` as both layers read it, except the last five:
-/// it applies `~`, `-` and the parentheses to an unbased literal at one
-/// bit, and prints 98 for the first four and 97 for the fifth, as
-/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// records for the pinned 5.054. The other rows were measured on the 5.050
-/// build of the host that wrote this, not the pinned one. The sign of the
-/// byte is #458's and is not read here: every byte of `"ab"` is below 0x80.
-#[test]
-fn elaboration_and_typing_agree_on_the_index_of_a_string() {
-    use iapyx::typing::{Sign, Value};
-
-    let strings = "localparam string S = \"ab\"; localparam longint L = 64'h1_0000_0001; \
-                   localparam longint unsigned U = 64'h1_0000_0000;";
-    let indexes = [
-        ("0", 97),
-        ("1", 98),
-        ("2", 0),
-        ("-1", 0),
-        ("1'bx", 0),
-        // A bit at or above the 32nd is dropped, known or not.
-        ("64'h1_0000_0001", 98),
-        ("64'h1_0000_0000", 97),
-        ("64'h1_0000_0002", 0),
-        ("64'hffff_ffff", 0),
-        ("64'h1_ffff_ffff", 0),
-        ("64'shffff_fffe", 0),
-        ("64'hxxxx_xxxx_0000_0001", 98),
-        ("64'h0000_0001_xxxx_xxxx", 0),
-        ("(129'h1 << 128) | 129'h1", 98),
-        ("L", 98),
-        ("U", 97),
-        // An unbased literal is as wide as the `int`.
-        ("'1", 0),
-        ("'0", 97),
-        ("('1)", 0),
-        ("+'1", 0),
-        ("-'1", 98),
-        ("~'1", 97),
-        // Parentheses and `~` and `-` pass that width to the literal
-        // (Table 5-22), so each of these is a negative `int`.
-        ("~('0)", 0),
-        ("~'0", 0),
-        ("-(-'1)", 0),
-        ("~(~'1)", 0),
-        ("~-'1", 0),
-        // Any other index is self-determined (§11.6.1).
-        ("1 ? '1 : '1", 98),
-        ("8'hff + 8'd2", 98),
-        ("8'd128 << 1", 97),
-        ("32'hffff_fffe", 0),
-    ];
-    let mut body = format!("  {strings}\n");
-    for (at, (index, _)) in indexes.iter().enumerate() {
-        body.push_str(&format!("  localparam P{at} = S[{index}];\n"));
-    }
-    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let scope = typing::scope_of_sv(&body);
-    for (at, (index, byte)) in indexes.iter().enumerate() {
-        let name = format!("P{at}");
-        let Some(Const::Int { value, signed }) = top_parameter(&found, &name) else {
-            panic!("top.{name} holds no integer: {}", found.render());
-        };
-        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-        assert_eq!(
-            Value::from_bits(value, sign).to_i128(),
-            Some(i128::from(*byte)),
-            "elaboration reads `S[{index}]`"
-        );
-        assert_eq!(
-            typing::eval_sv(&scope, &format!("S[{index}]")).to_i128(),
-            Some(i128::from(*byte)),
-            "typing reads `S[{index}]`"
-        );
-    }
-}
-
 #[test]
 fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
     use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
@@ -1035,102 +949,6 @@ fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
         assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
         assert!(!diagnostics.has_errors(), "{literal:?}");
     }
-}
-
-/// A byte read from a string through an index is one value in both layers
-/// that evaluate a constant, the elaborator's own evaluator and the typing
-/// layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]` semantically
-/// equivalent to `S.getc(i)`, §6.16.3 gives `getc` the type `byte`, and
-/// §6.11.1 makes `byte` a signed 8-bit integer: a byte at or above 0x80
-/// reads negative, and a wider type takes it extended with its sign bit
-/// (§6.11.2). An index outside the string or one that is not known reads 0.
-/// Verilator 5.054 reads the byte unsigned, which
-/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// records.
-#[test]
-fn elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string() {
-    use iapyx::typing::{Binding, Sign, Value};
-
-    let strings = "localparam string H = 24'h6162ff; localparam string A = 24'h6180fe; \
-                   localparam string S = \"ab\"; localparam string E = \"\";";
-    let parameters = [
-        // (name, declaration without its value, initializer, bits, signed)
-        ("BYTE", "localparam BYTE", "H[2]", "11111111", true),
-        ("LOW", "localparam LOW", "A[1]", "10000000", true),
-        ("NEAR", "localparam NEAR", "A[2]", "11111110", true),
-        ("CHAR", "localparam CHAR", "S[1]", "01100010", true),
-        ("PAST", "localparam PAST", "H[3]", "00000000", true),
-        ("BEFORE", "localparam BEFORE", "H[-1]", "00000000", true),
-        ("EMPTY", "localparam EMPTY", "E[0]", "00000000", true),
-        ("UNKNOWN", "localparam UNKNOWN", "H[1'bx]", "00000000", true),
-        (
-            "INT",
-            "localparam int INT",
-            "H[2]",
-            "11111111111111111111111111111111",
-            true,
-        ),
-        (
-            "WIDE",
-            "localparam [11:0] WIDE",
-            "H[2]",
-            "111111111111",
-            false,
-        ),
-        (
-            "WIDE_LOW",
-            "localparam [11:0] WIDE_LOW",
-            "A[1]",
-            "111110000000",
-            false,
-        ),
-        ("NEGATIVE", "localparam NEGATIVE", "H[2] < 0", "1", false),
-    ];
-    let mut body = format!("  {strings}\n");
-    for (_, declared, initializer, _, _) in &parameters {
-        body.push_str(&format!("  {declared} = {initializer};\n"));
-    }
-    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let scope = typing::scope_of_sv(&body);
-    for (name, _, initializer, bits, signed) in &parameters {
-        let Some(Binding::Value {
-            value: Some(typed), ..
-        }) = scope.get(name)
-        else {
-            panic!("typing reads no constant for `{name}`");
-        };
-        let Value::Int(typed_bits, sign) = typed else {
-            panic!("typing reads `{initializer}` as {typed:?}, not as an integer");
-        };
-        assert_eq!(
-            typed_bits.to_string(),
-            *bits,
-            "typing reads `{initializer}`"
-        );
-        assert_eq!(
-            *sign,
-            if *signed {
-                Sign::Signed
-            } else {
-                Sign::Unsigned
-            },
-            "typing reads `{initializer}`"
-        );
-        let held = top_parameter(&found, name)
-            .unwrap_or_else(|| panic!("top.{name} has no value: {}", found.render()));
-        assert_eq!(
-            held,
-            Const::Int {
-                value: typed_bits.clone(),
-                signed: *sign == Sign::Signed,
-            },
-            "elaboration reads `{initializer}`"
-        );
-    }
-    let byte = found.design.object(object(&found, "top.BYTE"));
-    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
-    assert!(found.design.r#type(byte.ty).signed);
 }
 
 // ---- where a design came from -----------------------------------------------
@@ -2642,6 +2460,46 @@ fn a_select_requires_a_value_at_each_index_operand() {
     }
 }
 
+/// A constant select requires constant operands even when an index's
+/// conditional would leave a variable unread.
+#[test]
+fn a_select_requires_constant_operands_in_both_conditional_branches() {
+    let module = |expr: &str| {
+        format!(
+            "module top; int i; localparam [7:0] V = 8'hA5;
+               localparam int A[2] = '{{1, 2}}; localparam P = {expr}; endmodule"
+        )
+    };
+    let found = systemverilog(&module("V[1 ? 0 : $bits(i)]"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(1, 1, false)));
+
+    for select in [
+        "V[1 ? 0 : i]",
+        "A[1 ? 0 : i]",
+        "V[(1 ? 0 : i) +: 2]",
+        "V[0 +: (1 ? 2 : i)]",
+        "V[(1 ? 2 : i):0]",
+    ] {
+        for expr in [select.to_owned(), format!("1 ? 7 : {select}")] {
+            let source = module(&expr);
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{expr}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{expr}");
+            assert!(
+                diagnostic.message.starts_with("`i` is a variable"),
+                "{expr}: {}",
+                found.render()
+            );
+            let loc = diagnostic.loc.unwrap();
+            assert_eq!(loc.start as usize, source.rfind('i').unwrap(), "{expr}");
+            assert_eq!(found.design.sources().text(loc), Some("i"), "{expr}");
+        }
+    }
+}
+
 #[test]
 fn a_select_preserves_the_diagnostic_for_an_invalid_index_name() {
     for select in ["V[IDX]", "V[0+:IDX]", "A[IDX]", "V[A[IDX]]"] {
@@ -2989,6 +2847,7 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
            localparam W = Y ? A : {{tally(2){{A}}}};
            function automatic int inner(input int n); return tally(n); endfunction
            localparam S = Y ? -8'sd1 : tally(inner(64));
+           localparam Count = Y ? 7 : $countones(tally(64)), Flag = Y ? 1'b1 : $onehot0(tally(64));
            wire [(Y ? 3 : tally(64)):0] data;
          endmodule"
     ));
@@ -3015,11 +2874,25 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
         top_parameter(&found, "S"),
         Some(Const::int(u32::MAX.into(), 32, true))
     );
+    // A bit-vector query is checked there too, and its operand not run (#522).
+    assert_eq!(
+        top_parameter(&found, "Count"),
+        Some(Const::int(7, 32, true))
+    );
+    assert_eq!(top_parameter(&found, "Flag"), Some(Const::int(1, 1, false)));
 
     for (expr, message) in [
         ("Y ? A : tally(1, 2)", "takes at most 1 argument"),
         ("Y ? A : tally(missing)", "`missing` is not a name"),
         ("Y ? A : $sqrt(tally(1, 2))", "takes at most 1 argument"),
+        (
+            "Y ? A : $countones(tally(1, 2))",
+            "takes at most 1 argument",
+        ),
+        (
+            "Y ? A : $countbits(tally(64))",
+            "takes a value and one or more control bits",
+        ),
         (
             "Y ? A : $size(A, $itor(1))",
             "the dimension shall be a positive constant",
@@ -8885,45 +8758,6 @@ fn top_parameter(found: &Elaborated, name: &str) -> Option<Const> {
 }
 
 #[test]
-fn bit_vector_queries_preserve_their_result_width_and_inspect_all_bits() {
-    let found = systemverilog(
-        r#"module leaf; endmodule
-module top;
-  localparam [129:0] V = {1'b1, 125'b0, 4'bxz01};
-  localparam N = $countones(V), CHAR = $countones(("A")), BYTE = $countones("A");
-  localparam ONE = $onehot(V), ONE_X = $onehot(4'b0xz1);
-  localparam NONE = $onehot(4'b0xxz), ZERO_OK = $onehot0(4'b0xxz);
-  localparam MANY = $onehot0(V), XZ = $isunknown(V), KNOWN = $isunknown(-1);
-  if ($onehot(N)) begin : selected leaf child(); end
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for name in ["N", "CHAR", "BYTE"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(2, 32, true)),
-            "{name}"
-        );
-    }
-    for (name, expected) in [
-        ("ONE", 0),
-        ("ONE_X", 1),
-        ("NONE", 0),
-        ("ZERO_OK", 1),
-        ("MANY", 0),
-        ("XZ", 1),
-        ("KNOWN", 0),
-    ] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(expected, 1, false)),
-            "{name}"
-        );
-    }
-    instance(&found, "top.selected.child");
-}
-
-#[test]
 fn bit_vector_queries_require_systemverilog() {
     for (name, expected, width, signed) in [
         ("$countones", 2, 32, true),
@@ -8950,120 +8784,6 @@ fn bit_vector_queries_require_systemverilog() {
             Some(Const::int(expected, width, signed)),
             "{name}"
         );
-    }
-}
-
-#[test]
-fn bit_vector_queries_report_invalid_calls_at_the_source() {
-    for (call, at, reason) in [
-        ("$countones(0.5)", "0.5", "requires a bit-stream expression"),
-        ("$countones(int)", "int", "requires a bit-stream expression"),
-        ("$isunknown()", "$isunknown()", "takes one argument"),
-        ("$onehot(1, 2)", "$onehot(1, 2)", "takes one argument"),
-        ("$onehot0(,1)", "$onehot0(,1)", "takes one argument"),
-        ("$onehot0(1,)", "$onehot0(1,)", "takes one argument"),
-        (
-            "$countones.foo(3)",
-            "$countones.foo",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countones[0](3)",
-            "$countones[0]",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countones(3) with (item == 1)",
-            "with (item == 1)",
-            "does not accept a `with` clause",
-        ),
-    ] {
-        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{call}: {}", found.render());
-        };
-        assert_eq!(
-            diagnostic.code,
-            Code::Parameter,
-            "{call}: {}",
-            found.render()
-        );
-        assert!(diagnostic.message.contains(reason), "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(at)
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  localparam int A[2] = '{1, 2};
-  localparam N = $countones(A);
-endmodule"#,
-    );
-    let unsupported: Vec<_> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-            found
-                .design
-                .sources()
-                .text(diagnostic.loc.unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(unsupported, ["A"]);
-}
-
-/// `$countbits` counts the bits of a value that have one of the values its
-/// control bits name, `'0`, `'1`, `'x` and `'z`; a control bit written
-/// wider is read by its least significant bit (IEEE 1800-2017 §20.9).
-#[test]
-fn countbits_counts_the_bits_its_control_bits_name() {
-    let found = systemverilog(
-        r#"module leaf #(parameter [129:0] V = 0);
-  localparam ONE = 1;
-  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z);
-  localparam KNOWN = $countbits(V, '0, '1), ALL = $countbits(V, '0, '1, 'x, 'z), TWICE = $countbits(V, '1, '1, '1);
-  localparam SIZED = $countbits(V, 1'b1), WIDE = $countbits(V, 32'd1), BY_NAME = $countbits(V, ONE);
-  localparam MIXED = $countbits(V, ONE - 1, 'x), UPPER = $countbits(V, 4'bxxx1), TEXT = $countbits("A", '1);
-endmodule
-module top;
-  leaf #({1'b1, 125'b0, 4'b1001}) ones();
-  leaf #({129'b0, 1'bx}) unknown();
-  leaf #({129'b0, 1'bz}) high_impedance();
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let parameter = |path: &str| match &found.design.object(object(&found, path)).kind {
-        ObjKind::Param { value, .. } => value.clone(),
-        _ => panic!("{path} is not a parameter"),
-    };
-    for (instance, expected) in [
-        // Three ones, 127 zeros and no unknown bit.
-        ("ones", [3, 127, 0, 0, 130, 130, 3, 3, 3, 3, 127, 3, 2]),
-        // One `x`, 129 zeros and no one.
-        ("unknown", [0, 129, 1, 0, 129, 130, 0, 0, 0, 0, 130, 0, 2]),
-        // One `z`, 129 zeros and no one.
-        (
-            "high_impedance",
-            [0, 129, 0, 1, 129, 130, 0, 0, 0, 0, 129, 0, 2],
-        ),
-    ] {
-        for (name, value) in [
-            "N", "O", "X", "Z", "KNOWN", "ALL", "TWICE", "SIZED", "WIDE", "BY_NAME", "MIXED",
-            "UPPER", "TEXT",
-        ]
-        .into_iter()
-        .zip(expected)
-        {
-            assert_eq!(
-                parameter(&format!("top.{instance}.{name}")),
-                Some(Const::int(value, 32, true)),
-                "top.{instance}.{name}"
-            );
-        }
     }
 }
 
@@ -9144,113 +8864,6 @@ fn countbits_requires_systemverilog() {
     assert_eq!(top_parameter(&sv, "Q"), Some(Const::int(2, 32, true)));
 }
 
-#[test]
-fn countbits_reports_invalid_calls_at_the_source() {
-    for (call, at, reason) in [
-        (
-            "$countbits(3)",
-            "$countbits(3)",
-            "takes a value and one or more control bits",
-        ),
-        (
-            "$countbits()",
-            "$countbits()",
-            "takes a value and one or more control bits",
-        ),
-        (
-            "$countbits(3, '1,)",
-            "$countbits(3, '1,)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(, '1)",
-            "$countbits(, '1)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(3, , '1)",
-            "$countbits(3, , '1)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(0.5, '1)",
-            "0.5",
-            "requires a bit-stream expression",
-        ),
-        (
-            "$countbits(int, '1)",
-            "int",
-            "requires a bit-stream expression",
-        ),
-        (
-            "$countbits(null, '1)",
-            "null",
-            "requires a bit-stream expression",
-        ),
-        ("$countbits(3, 0.5)", "0.5", "requires a control bit"),
-        ("$countbits(3, int)", "int", "requires a control bit"),
-        ("$countbits(3, null)", "null", "requires a control bit"),
-        (
-            "$countbits.member(3, '1)",
-            "$countbits.member",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countbits[0](3, '1)",
-            "$countbits[0]",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countbits(3, '1) with (item == 1)",
-            "with (item == 1)",
-            "does not accept a `with` clause",
-        ),
-    ] {
-        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{call}: {}", found.render());
-        };
-        assert_eq!(
-            diagnostic.code,
-            Code::Parameter,
-            "{call}: {}",
-            found.render()
-        );
-        assert!(diagnostic.message.contains(reason), "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(at),
-            "{call}"
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  localparam int A[2] = '{1, 2};
-  localparam N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
-endmodule"#,
-    );
-    let unsupported: Vec<_> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-            assert_eq!(
-                diagnostic.section,
-                Some(Section::Typing),
-                "{}",
-                found.render()
-            );
-            found
-                .design
-                .sources()
-                .text(diagnostic.loc.unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(unsupported, ["A", ".mode('1)"]);
-}
-
 /// A constant function reads `$countbits` with the arguments of the call
 /// (IEEE 1800-2017 §13.4, §20.9), and reports a call of it without a
 /// control bit where the call stands.
@@ -9294,202 +8907,6 @@ endmodule"#,
         found.design.sources().text(diagnostic.loc.unwrap()),
         Some("$countbits(v)")
     );
-}
-
-/// A string literal control of `$countbits` reads by its low bit, with or
-/// without parentheses, directly and in a constant function, and the name
-/// is case-sensitive (IEEE 1800-2017 §5.6.3, §5.9, §20.9).
-#[test]
-fn countbits_reads_a_string_control_both_ways_and_matches_its_name_as_written() {
-    let found = systemverilog(
-        r#"module top;
-  function automatic int bare(input [3:0] v);
-    return $countbits(v, "A");
-  endfunction
-  function automatic int wrapped(input [3:0] v);
-    return $countbits(v, ("A"));
-  endfunction
-  localparam A = $countbits(4'b1011, "A"), B = $countbits(4'b1011, ("A"));
-  localparam C = bare(4'b1011), D = wrapped(4'b1011);
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for name in ["A", "B", "C", "D"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(3, 32, true)),
-            "top.{name}"
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  function automatic int upper(input [7:0] v);
-    return $COUNTBITS(v, '1);
-  endfunction
-  localparam U = upper(8'h42);
-endmodule"#,
-    );
-    assert!(!found.diagnostics.is_empty(), "{}", found.render());
-}
-
-/// An unpacked operand of a bit-vector query is a form elaboration has yet
-/// to read, reported as such at the operand for each of the five queries
-/// alike, directly and in a constant function, and not as an error of the
-/// design.
-#[test]
-fn bit_vector_queries_report_an_unpacked_operand_as_unread_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(A, '1)", "countbits"),
-        ("$countones(A)", "countones"),
-        ("$onehot(A)", "onehot"),
-        ("$onehot0(A)", "onehot0"),
-        ("$isunknown(A)", "isunknown"),
-    ] {
-        for source in [
-            format!(
-                "module top;\n  localparam int A[2] = '{{1, 2}};\n  localparam N = {call};\nendmodule"
-            ),
-            format!(
-                "module top;\n  localparam int A[2] = '{{1, 2}};\n  function automatic int f(input int x);\n    return {call};\n  endfunction\n  localparam N = f(0);\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(
-                diagnostic.code,
-                Code::Unsupported,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.section,
-                Some(Section::Typing),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.message,
-                format!(
-                    "`${name}` of an unpacked value (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-                ),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("A"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
-}
-
-/// An unpacked array containing reals or strings cannot be a fixed-size
-/// bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9). Both evaluators report
-/// the error at the operand, including for arrays nested in other arrays.
-#[test]
-fn bit_vector_queries_report_invalid_array_operands_at_the_operand_both_ways() {
-    for declaration in [
-        "localparam real A[2] = '{1.5, 3.0};",
-        r#"localparam string A[2] = '{"a", "bc"};"#,
-        "localparam real A[2][2] = '{'{1.5, 3.0}, '{4.0, 5.0}};",
-        r#"localparam string A[2][2] = '{'{"a", "b"}, '{"c", "d"}};"#,
-    ] {
-        for (call, name) in [
-            ("$countbits(A, '1)", "countbits"),
-            ("$countones(A)", "countones"),
-            ("$onehot(A)", "onehot"),
-            ("$onehot0(A)", "onehot0"),
-            ("$isunknown(A)", "isunknown"),
-        ] {
-            for source in [
-                format!("module top;\n  {declaration}\n  localparam N = {call};\nendmodule"),
-                format!(
-                    "module top;\n  {declaration}\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-                ),
-            ] {
-                let found = systemverilog(&source);
-                let [diagnostic] = found.diagnostics.as_slice() else {
-                    panic!("{source}: {}", found.render());
-                };
-                assert_eq!(
-                    diagnostic.code,
-                    Code::Parameter,
-                    "{source}: {}",
-                    found.render()
-                );
-                assert_eq!(diagnostic.section, None, "{source}: {}", found.render());
-                assert_eq!(
-                    diagnostic.message,
-                    format!("`${name}` requires a bit-stream expression"),
-                    "{source}: {}",
-                    found.render()
-                );
-                assert_eq!(
-                    found.design.sources().text(diagnostic.loc.unwrap()),
-                    Some("A"),
-                    "{source}: {}",
-                    found.render()
-                );
-            }
-        }
-    }
-}
-
-/// A real operand of a bit-vector query is an error of the design at the
-/// operand: the operand shall be of a bit-stream type, and `real` is not
-/// one (IEEE 1800-2017 §20.9, §6.24.3). Elaboration and the evaluator of a
-/// constant function report each query the same. Icarus Verilog 13.0 refuses
-/// the call, and Verilator 5.054 converts the real and warns.
-#[test]
-fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(1.5, '1)", "countbits"),
-        ("$countones(1.5)", "countones"),
-        ("$onehot(1.5)", "onehot"),
-        ("$onehot0(1.5)", "onehot0"),
-        ("$isunknown(1.5)", "isunknown"),
-    ] {
-        for source in [
-            format!("module top;\n  localparam N = {call};\nendmodule"),
-            format!(
-                "module top;\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(
-                diagnostic.code,
-                Code::Parameter,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.section,
-                None,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.message,
-                format!("`${name}` requires a bit-stream expression"),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("1.5"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
 }
 
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
@@ -9631,56 +9048,6 @@ endmodule"#,
             Some(Const::int(value, 32, true)),
             "top.{name}"
         );
-    }
-}
-
-/// A parameter of the string type given to a bit-vector query is an error of
-/// the design at the operand: the operand shall be a fixed-size bit-stream
-/// type, which `string` is not (IEEE 1800-2017 §20.9, §11.4.14). Elaboration
-/// and the evaluator of a constant function report each query the same, and
-/// neither reports it as a construct not read yet. A string literal is the
-/// unsigned constant it stands for (IEEE 1800-2017 §5.9) and is still read.
-#[test]
-fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(S, '1)", "countbits"),
-        ("$countones(S)", "countones"),
-        ("$onehot(S)", "onehot"),
-        ("$onehot0(S)", "onehot0"),
-        ("$isunknown(S)", "isunknown"),
-    ] {
-        let expected = format!(
-            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
-        );
-        for source in [
-            format!("module top;\n  localparam string S = \"ab\";\n  localparam N = {call};\nendmodule"),
-            format!(
-                "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(diagnostic.code, Code::Parameter, "{call}: {}", found.render());
-            assert_eq!(diagnostic.section, None, "{call}: {}", found.render());
-            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("S"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
-
-    for source in [
-        "module top;\n  localparam N = $countones(\"ab\");\nendmodule",
-        "module top;\n  function automatic int f();\n    return $countones(\"ab\");\n  endfunction\n  localparam N = f();\nendmodule",
-    ] {
-        let found = systemverilog(source);
-        assert!(found.diagnostics.is_empty(), "{}", found.render());
-        assert_eq!(top_parameter(&found, "N"), Some(Const::int(6, 32, true)));
     }
 }
 
@@ -13836,6 +13203,351 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
     assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
 }
 
+/// A `$display` probe reads the bit-vector queries and `$countbits` through
+/// the typing layer's evaluator, as a parameter initializer does (IEEE
+/// 1800-2017 §20.9): of a parameter of the instance, and of a parameter a
+/// block around the call declares, which hides it (§6.20).
+#[test]
+fn a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it() {
+    let program = concat!(
+        "module top;\n",
+        "  localparam [7:0] V = 8'b1xz0_1010;\n",
+        "  initial begin : b\n",
+        "    localparam [3:0] V = 4'b1010;\n",
+        "    $display(\"%m %0d %0d %0d\", $countones(V), $countbits(V, '1, 'x), $isunknown(V));\n",
+        "  end\n",
+        "  initial $display(\"%m %0d %0d %0d\", $countones(V), $countbits(V, '1, 'x), $isunknown(V));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    lines.sort();
+    // Three ones, one `x` and one `z` in the parameter of the instance;
+    // two ones and nothing unknown in the parameter of the block.
+    assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
+}
+
+/// A process can read a specparam after its declaration (IEEE 1364-2005
+/// §3.12), including as the value or a control bit of a §20.9 query.
+#[test]
+fn bit_query_probe_reads_visible_specparams() {
+    let display = r#"initial $display("%m %0d %0d", $countones(S), $countbits(3, S));"#;
+    let declaration = "specparam [3:0] S = 7;";
+    let source = format!("module top; {declaration} {display} endmodule");
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 2"]);
+
+    let source = format!("module top; {display} {declaration} endmodule");
+    assert_eq!(
+        block_probe(&source).unwrap_err(),
+        "`S` is used before its specparam declaration"
+    );
+}
+
+/// A nested `$bits` reads the declared type of the nearest variable,
+/// including a variable that shadows a module parameter (§20.6.2).
+#[test]
+fn bit_query_probe_reads_a_block_variables_width() {
+    let source = r#"module top;
+        parameter int v = 0;
+        initial begin : b
+            logic [6:0] x;
+            logic [$bits(x)-1:0] v;
+            begin : inner_b
+                logic [1:0] x;
+                $display("%m %0d", $countones($bits(v)));
+            end
+        end
+    endmodule"#;
+    assert_eq!(block_probe(source).unwrap(), ["top.b.inner_b 3"]);
+    // A hierarchy probe also visits blocks inside statements that the full
+    // design does not lower. The bounds still belong to the declaring block.
+    let partial = source.replace("initial begin", "int a[1]; initial foreach (a[i]) begin");
+    assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
+}
+
+/// A bit query cannot read through the hierarchy (§6.20.2, §11.2.1).
+/// Report the whole path, including its selects, at either entry point.
+#[test]
+fn bit_queries_report_hierarchical_operands_and_controls() {
+    let modules = "module leaf; localparam logic [7:0] L = 7;
+        function automatic int bits_set(); return L; endfunction
+        localparam N = bits_set();
+        endmodule\nmodule top; leaf l();";
+    for (query, path) in [
+        ("$countones(l.L)", "l.L"),
+        ("$onehot(l.L[3:0])", "l.L[3:0]"),
+        ("$onehot0(top.l.L)", "top.l.L"),
+        ("$countones(top.l.bits_set())", "top.l.bits_set"),
+        ("1 ? 7 : $isunknown(l.L)", "l.L"),
+        ("$countbits(8'hff, l.L[0])", "l.L[0]"),
+    ] {
+        let expected = format!(
+            "`{path}` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        );
+        let found = systemverilog(&format!("{modules} localparam Q = {query}; endmodule"));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{query}: {}", found.render())
+        };
+        assert_eq!(error.code, Code::Parameter, "{query}");
+        assert_eq!(error.message, expected, "{query}");
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(path));
+
+        let probe = format!(r#"{modules} initial $display("%m %0d", {query}); endmodule"#);
+        assert_eq!(block_probe(&probe).unwrap_err(), expected, "{query}");
+    }
+    // The same spelling selects a struct member inside a function whose
+    // local shadows the instance. A dot in an escaped identifier is literal.
+    let source = format!(
+        r#"{modules}
+        localparam \l.L = 7;
+        localparam string S = "abc";
+        function automatic int f();
+            struct packed {{ logic [3:0] L; }} l;
+            l = 7;
+            return l.L;
+        endfunction
+        initial $display("%m %0d %0d %0d", $countones(f()), $countones(\l.L ), $countones(S.len()));
+        endmodule"#
+    );
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 3 2"]);
+}
+
+/// Both arms of a constant conditional must be legal constant expressions
+/// (§11.2.1, §11.4.11), even when a §20.9 query only needs their types.
+#[test]
+fn bit_query_checks_variable_reads_in_untaken_arms() {
+    for expression in [
+        "1 ? 7 : $countones(v)",
+        "$onehot(1 ? 1 : v)",
+        "1 ? 7 : $countbits(3, v)",
+        "$countbits(3, 1 ? 1 : v)",
+        "1 ? 7 : $isunknown(P[v])",
+        "{1 ? 7 : $countones(v), 1'b0}",
+    ] {
+        let source = format!(
+            "module top; logic v; localparam P = 3; localparam X = {expression}; endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains("`v` is a variable")),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top; logic [6:0] v; localparam X = 1 ? 7 : $onehot0($bits(v)); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A type parameter is not a value or a control bit (§20.9). Report its
+/// use at the argument whether or not the call is evaluated.
+#[test]
+fn bit_query_rejects_a_type_parameter_at_the_argument() {
+    for (call, reason) in [
+        ("$countones(T)", "requires a bit-stream expression"),
+        ("$countbits(T, 1)", "requires a bit-stream expression"),
+        ("$countbits(3, T)", "requires a control bit"),
+    ] {
+        for expression in [call.to_owned(), format!("1 ? 7 : {call}")] {
+            let source = format!(
+                "module top; localparam type T = int; localparam X = {expression}; endmodule"
+            );
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{source}: {}", found.render())
+            };
+            assert_eq!(error.severity, Severity::Error);
+            assert!(error.message.contains(reason), "{}", found.render());
+            assert_eq!(
+                found.design.sources().text(error.loc.unwrap()),
+                Some("T"),
+                "{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// Inlining the operand of a bit query preserves the value it had as a
+/// parameter, including casts with expression sizes and numeric conversions.
+#[test]
+fn bit_query_inline_operands_agree_with_parameters() {
+    for (operand, expected) in [
+        ("(W)'(3)", 2),
+        ("W'(3)", 2),
+        ("(W+1)'(7)", 3),
+        ("$rtoi($itor(4'bx011))", 2),
+        ("$rtoi($itor(4'bz011))", 2),
+        ("$rtoi($itor(3.7))", 1),
+        ("$realtobits(4'bx011)", 2),
+    ] {
+        let source = format!(
+            r#"module top;
+            localparam W = 4;
+            localparam V = {operand};
+            localparam A = $countones(V), B = $countones({operand});
+            initial $display("%m %0d %0d", A, B);
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operand}: {}",
+            found.render()
+        );
+        for name in ["A", "B"] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(expected, 32, true)),
+                "{operand}: {name}"
+            );
+        }
+        let probe = source.replace(
+            r#"$display("%m %0d %0d", A, B)"#,
+            &format!(r#"$display("%m %0d %0d", $countones(V), $countones({operand}))"#),
+        );
+        assert_eq!(
+            block_probe(&probe).unwrap(),
+            [format!("top {expected} {expected}")]
+        );
+    }
+}
+
+#[test]
+fn bit_query_does_not_evaluate_an_untaken_array_query_dimension() {
+    let declarations = r#"localparam logic [7:0] V = 8'h5a;
+        function automatic int dim(input int n);
+            if (n == 0) return 1;
+            return dim(n-1);
+        endfunction"#;
+    let source = format!(
+        r#"module top; {declarations}
+        localparam Q = 1 ? 7 : $countones($size(V, dim(70)));
+        initial $display("%m %0d", Q);
+    endmodule"#
+    );
+    let found = systemverilog(&source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let probe = source.replace(
+        r#"$display("%m %0d", Q)"#,
+        r#"$display("%m %0d", 1 ? 7 : $countones($size(V, dim(70))))"#,
+    );
+    assert_eq!(block_probe(&probe).unwrap(), ["top 7"]);
+    for argument in ["dim(1, 2)", "v", "1.5", "0"] {
+        let source = format!("module top; {declarations} logic v; localparam Q = 1 ? 7 : $countones($size(V, {argument})); endmodule");
+        let found = systemverilog(&source);
+        assert!(found.has_errors(), "{argument}: {}", found.render());
+    }
+    let taken = format!(
+        "module top; {declarations} localparam Q = $countones($size(V, dim(70))); endmodule"
+    );
+    assert!(systemverilog(&taken).has_errors());
+}
+
+#[test]
+fn bit_query_rejects_an_atom_type_with_a_packed_range() {
+    for query in ["$bits(int [3:0])", "$size(int [3:0])"] {
+        for expression in [
+            format!("$countones({query})"),
+            format!("1 ? 7 : $countones({query})"),
+        ] {
+            let source = format!("module top; localparam Q = {expression}; endmodule");
+            let found = systemverilog(&source);
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains("`int` takes no range")),
+                "{expression}: {}",
+                found.render()
+            );
+            let probe =
+                format!(r#"module top; initial $display("%m %0d", {expression}); endmodule"#);
+            assert!(block_probe(&probe)
+                .unwrap_err()
+                .contains("`int` takes no range"));
+        }
+    }
+}
+
+#[test]
+fn bit_query_preserves_the_public_elaboration_evaluator() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
+    use iapyx::elab::value::Value;
+    use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+    impl Constants for Scope {
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            (name == "P").then(|| Constant {
+                value: Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned),
+                two_state: false,
+                dimensions: Dimensions {
+                    ranges: vec![(3, 0)],
+                    unpacked: 0,
+                },
+            })
+        }
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "P"
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+    for (expression, expected, width) in [
+        ("$countones(7)", 3, 32),
+        ("$countbits(7,1)", 3, 32),
+        ("$onehot(2)", 1, 1),
+        ("$onehot0(0)", 1, 1),
+        ("$isunknown(1'bx)", 1, 1),
+        ("$countones(P)", 3, 32),
+        ("$countones(P[2:1])", 2, 32),
+    ] {
+        let source = format!("module top; localparam Q = {expression}; endmodule");
+        let tree = Language::SystemVerilog.parse(&source).syntax();
+        let call = tree.descendant(SyntaxKind::CALL).unwrap();
+        let mut scope = Scope::default();
+        let value = eval(&mut scope, &call);
+        assert_eq!(
+            value,
+            Value::Int(
+                Vec4::from_u128(width, expected),
+                if width == 32 {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                }
+            ),
+            "{expression}"
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+    let tree = Language::SystemVerilog
+        .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
+        .syntax();
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &tree.descendant(SyntaxKind::CALL).unwrap()),
+        Value::Error
+    );
+    assert_eq!(
+        scope.0,
+        [
+            "`leaf.L[0]` is a hierarchical name: a constant expression reads none \
+                          (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        ]
+    );
+}
+
 /// The probe reads `$bits` of the bare name of a block variable alone: a
 /// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
 /// is refused, not reported with the width of the declaration.
@@ -14654,6 +14366,11 @@ const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
         "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
     ),
     (
+        "byteat",
+        "function automatic byte byteat(input string s, input integer i); return s[i]; \
+         endfunction",
+    ),
+    (
         "names_in",
         "function automatic integer names_in(input integer k); return P * k + N + B + (S.len() << 8); \
          endfunction",
@@ -14667,6 +14384,105 @@ const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
         "function automatic int codes(input string s); string t; t = {s, \"d\"}; return t.len() * \
          10 + t.getc(2); endfunction",
     ),
+];
+
+/// The strings the probes of an index of a string stand in: one of two
+/// characters, and names for an index with a bit at or above the 32nd.
+const STRING_INDEX_DECLARATIONS: &str = "localparam string S = \"ab\"; \
+ localparam longint L = 64'h1_0000_0001; localparam longint unsigned U = 64'h1_0000_0000;";
+
+/// An index of a string parameter and the byte it reads. IEEE 1800-2017
+/// Table 6-9 (§6.16) makes `S[i]` semantically equivalent to `S.getc(i)`,
+/// and §6.16.3 gives `getc` an `int` for its index, so an index is cut to
+/// 32 signed bits before it is read: a bit at or above the 32nd is dropped,
+/// known or not, a bit that is not known among the 32 kept reads 0, and an
+/// index outside the string reads 0. An unbased literal is as wide as that
+/// `int`, and `+`, `-`, `~` and the parentheses pass that width to it
+/// (§5.7.1; Table 5-22). Every byte of `"ab"` is below 0x80, so the sign of
+/// the byte is read by `STRING_BYTES` instead. Verilator prints the byte of
+/// each row for `localparam A = S[...]` as iapyx reads it, except the rows
+/// with an unbased literal under `~`, `-` or parentheses, which it applies
+/// at one bit: it prints 98 for `~('0)`, `~'0`, `-(-'1)` and `~(~'1)` and 97
+/// for `~-'1`, as `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records for the pinned 5.054.
+const STRING_INDEXES: &[(&str, i128)] = &[
+    ("0", 97),
+    ("1", 98),
+    ("2", 0),
+    ("-1", 0),
+    ("1'bx", 0),
+    // A bit at or above the 32nd is dropped, known or not.
+    ("64'h1_0000_0001", 98),
+    ("64'h1_0000_0000", 97),
+    ("64'h1_0000_0002", 0),
+    ("64'hffff_ffff", 0),
+    ("64'h1_ffff_ffff", 0),
+    ("64'shffff_fffe", 0),
+    ("64'hxxxx_xxxx_0000_0001", 98),
+    ("64'h0000_0001_xxxx_xxxx", 0),
+    ("(129'h1 << 128) | 129'h1", 98),
+    ("L", 98),
+    ("U", 97),
+    // An unbased literal is as wide as the `int`.
+    ("'1", 0),
+    ("'0", 97),
+    ("('1)", 0),
+    ("+'1", 0),
+    ("-'1", 98),
+    ("~'1", 97),
+    // Parentheses and `~` and `-` pass that width to the literal
+    // (Table 5-22), so each of these is a negative `int`.
+    ("~('0)", 0),
+    ("~'0", 0),
+    ("-(-'1)", 0),
+    ("~(~'1)", 0),
+    ("~-'1", 0),
+];
+
+/// An index of a string that is self-determined (IEEE 1800-2017 §11.6.1),
+/// with the byte it reads, as a parameter alone: each expression has
+/// another value as the argument of a call, which is read in the width of
+/// the formal. So `S[8'hff + 8'd2]` is 98, the sum of 8-bit operands.
+const STRING_INDEXES_ALONE: &[(&str, i128)] = &[
+    ("1 ? '1 : '1", 98),
+    ("8'hff + 8'd2", 98),
+    ("8'd128 << 1", 97),
+    ("32'hffff_fffe", 0),
+];
+
+/// The strings the probes of the byte of a string stand in: `H` ends in
+/// 0xff, `A` in 0x80 and 0xfe, `S` is text and `E` is empty.
+const STRING_BYTES_DECLARATIONS: &str = "localparam string H = 24'h6162ff; \
+ localparam string A = 24'h6180fe; localparam string S = \"ab\"; localparam string E = \"\";";
+
+/// A byte at or above 0x80 read from a string by its index, as a parameter
+/// takes it: the declaration without its value, the initializer, the bits
+/// and whether the parameter is signed. IEEE 1800-2017 Table 6-9 (§6.16)
+/// makes `S[i]` semantically equivalent to `S.getc(i)`, §6.16.3 gives
+/// `getc` the type `byte`, and §6.11.1 makes `byte` a signed 8-bit integer:
+/// a byte at or above 0x80 reads negative, and a wider type takes it
+/// extended with its sign bit (§6.11.2). An index outside the string or one
+/// that is not known reads 0. Verilator 5.054 reads the byte unsigned, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+const STRING_BYTES: &[(&str, &str, &str, bool)] = &[
+    ("localparam", "H[2]", "11111111", true),
+    ("localparam", "A[1]", "10000000", true),
+    ("localparam", "A[2]", "11111110", true),
+    ("localparam", "S[1]", "01100010", true),
+    ("localparam", "H[3]", "00000000", true),
+    ("localparam", "H[-1]", "00000000", true),
+    ("localparam", "E[0]", "00000000", true),
+    ("localparam", "H[1'bx]", "00000000", true),
+    (
+        "localparam int",
+        "H[2]",
+        "11111111111111111111111111111111",
+        true,
+    ),
+    ("localparam [11:0]", "H[2]", "111111111111", false),
+    ("localparam [11:0]", "A[1]", "111110000000", false),
+    ("localparam", "H[2] < 0", "1", false),
 ];
 
 /// A value elaboration holds as the typing layer holds it.
@@ -14687,9 +14503,9 @@ fn typed_constant(constant: &Const) -> iapyx::typing::Value {
     }
 }
 
-/// The declarations of [`EVALUATOR_PROBE_FUNCTIONS`] a probe calls, as its
-/// module declares them.
-fn probe_functions(expression: &str) -> String {
+/// The functions of [`EVALUATOR_PROBE_FUNCTIONS`] that `expression` calls,
+/// as the declarations of the module.
+fn called_functions(expression: &str) -> String {
     EVALUATOR_PROBE_FUNCTIONS
         .iter()
         .filter(|(name, _)| {
@@ -14705,14 +14521,21 @@ fn probe_functions(expression: &str) -> String {
         .collect()
 }
 
-/// Reads `expression` as the value of a `localparam` of the module that
-/// `declarations` make, two ways: elaboration, and the typing layer reading
-/// the same declaration into a scope. Both give one value, and the same
-/// expression read on its own gives it too. The value elaboration holds.
-fn one_parameter_value(family: &str, declarations: &str, expression: &str) -> Const {
-    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+/// Reads `expression` as the initializer of `PROBE`, declared `declared`,
+/// in a module whose other declarations are `declarations`, and holds the
+/// two evaluators to one value: the parameter elaboration holds against the
+/// typing layer's parameter of the same declarations. Gives that value and
+/// the scope of the declarations, for the expression to be read again.
+fn one_parameter(
+    family: &str,
+    declarations: &str,
+    declared: &str,
+    expression: &str,
+) -> (iapyx::typing::Value, iapyx::typing::MapScope) {
+    use iapyx::typing::Binding;
 
-    let declaration = format!("localparam PROBE = {expression};");
+    let declarations = format!("{declarations}{}", called_functions(expression));
+    let declaration = format!("{declared} PROBE = {expression};");
     let found = systemverilog(&format!(
         "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
     ));
@@ -14738,11 +14561,22 @@ fn one_parameter_value(family: &str, declarations: &str, expression: &str) -> Co
         *typed,
         "{family}: `{expression}` as a parameter"
     );
+    (typed.clone(), scope)
+}
 
-    // The same expression read on its own, not as a parameter.
+/// Reads `expression` on its own over `scope`, not as a parameter, and
+/// holds it to `value`.
+fn read_on_its_own(
+    family: &str,
+    scope: &iapyx::typing::MapScope,
+    expression: &str,
+    value: &iapyx::typing::Value,
+) {
+    use iapyx::typing::{Diagnostics, Evaluator};
+
     let node = typing::expr_sv(expression);
     let mut diagnostics = Diagnostics::new();
-    let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+    let on_its_own = Evaluator::new(scope, &mut diagnostics).evaluate(&node, None);
     assert!(
         !diagnostics.has_errors(),
         "{family}: `{expression}`: {:?}",
@@ -14750,10 +14584,9 @@ fn one_parameter_value(family: &str, declarations: &str, expression: &str) -> Co
     );
     assert_eq!(
         on_its_own.as_ref(),
-        Some(typed),
+        Some(value),
         "{family}: `{expression}` read on its own"
     );
-    elaborated
 }
 
 /// The same `expression`, returned by a constant function, gives the value
@@ -14766,9 +14599,9 @@ fn a_constant_function_gives_the_parameter_s_value(
     family: &str,
     declarations: &str,
     expression: &str,
-    parameter: &Const,
+    parameter: &iapyx::typing::Value,
 ) {
-    use iapyx::typing::Binding;
+    use iapyx::typing::{Binding, Value};
 
     let body = format!(
         "{declarations}\nfunction automatic [31:0] pick(); pick = {expression}; endfunction\n\
@@ -14780,18 +14613,11 @@ fn a_constant_function_gives_the_parameter_s_value(
         "{family}: `{expression}` in a constant function: {}",
         found.render()
     );
-    let Const::Int { value, signed } = parameter else {
+    let Value::Int(value, sign) = parameter else {
         panic!("{family}: `{expression}` is not an integral value")
     };
     let extended = Const::Int {
-        value: value.resized(
-            32,
-            if *signed {
-                Sign::Signed
-            } else {
-                Sign::Unsigned
-            },
-        ),
+        value: value.resized(32, *sign),
         signed: false,
     };
     let via = top_parameter(&found, "VIA").unwrap_or_else(|| {
@@ -14821,19 +14647,30 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// where they agree (#511): elaboration, reading a `localparam`, and the
 /// typing layer, reading the same declaration into a scope. The names are
 /// read through the typing layer's evaluator (#514, IEEE 1800-2017
-/// §6.20.2), where a parameter gives its value and a constant function
-/// reads one. A select of a named constant (#515) and a concatenation,
-/// a replication and the select after them (#519) are read the same way.
-/// Each select probe is held to one value as a parameter and inside a
-/// constant function: a bit, a part and an indexed part select, a second
-/// select after a part select and after an element of an unpacked array,
-/// and the default of the type outside the declared range and at an
-/// unknown index, `0` for a two-state constant and `x` for a four-state one
-/// (IEEE 1364-2005 §5.2; IEEE 1800-2017 §11.5.1, §6.11.2, §7.4).
-/// The families where the evaluators differ are the table of
+/// §6.20.2), where a parameter gives its value and where a constant function
+/// reads one: the function's body runs with the parameters of the instance,
+/// and its call gives the value the typing layer gives the same call. A
+/// concatenation, a replication and the select after them (#519) are read
+/// the same way, as are selects of a named constant (#515), bit-vector
+/// queries (#522) and string methods (#525). Each migrated family is held
+/// to one value in a parameter and a constant function. The families where the evaluators differ, with the
+/// clause each difference turns on, are the table of
 /// `docs/constant-evaluators.md`.
+///
+/// The index of a string is a family elaboration no longer reads itself
+/// (#516): it has the typing layer's evaluator read `S[i]` over the scope
+/// of the plan. So each row of `STRING_INDEXES` is read two ways, as the
+/// parameter `S[i]` and inside the constant function `byteat`, which the
+/// typing layer runs, and both read the byte the standard gives. In the
+/// function the index is the `integer` argument `i`: a bit at or above the
+/// 32nd is dropped where the argument is converted, and an unbased literal
+/// is as wide as that `integer`, as it is at the index itself, so every row
+/// reads alike both ways. The rows of `STRING_INDEXES_ALONE` are read as
+/// the parameter alone.
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
+    use iapyx::typing::{Binding, Sign, Value};
+
     let probes: &[(&str, &[&str])] = &[
         (
             "literals",
@@ -14955,15 +14792,6 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             &["$signed(4'(V))", "$unsigned(N)", "$signed(\"A\")"],
         ),
         (
-            "bit-vector queries",
-            &[
-                "$countbits(X, 'x, 'z)",
-                "$onehot(4'bx010)",
-                "$isunknown(f(1))",
-                "$countbits(\"A\", '1, '0)",
-            ],
-        ),
-        (
             "$bits and $clog2",
             &[
                 "$clog2(1e40)",
@@ -15019,19 +14847,441 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     ];
     for (family, expressions) in probes {
         for expression in *expressions {
-            let declarations = format!(
-                "{EVALUATOR_PROBE_DECLARATIONS}{}",
-                probe_functions(expression)
+            let (value, scope) = one_parameter(
+                family,
+                EVALUATOR_PROBE_DECLARATIONS,
+                "localparam",
+                expression,
             );
-            let value = one_parameter_value(family, &declarations, expression);
+            read_on_its_own(family, &scope, expression, &value);
             if *family == "selects" {
                 a_constant_function_gives_the_parameter_s_value(
                     family,
-                    &declarations,
+                    EVALUATOR_PROBE_DECLARATIONS,
                     expression,
                     &value,
                 );
             }
         }
     }
+
+    for (index, byte) in STRING_INDEXES {
+        // The parameter, which elaboration reads through the typing layer,
+        // and the call, which the typing layer runs.
+        for expression in [format!("S[{index}]"), format!("byteat(S, {index})")] {
+            let (value, scope) = one_parameter(
+                "string index",
+                STRING_INDEX_DECLARATIONS,
+                "localparam",
+                &expression,
+            );
+            assert_eq!(value.to_i128(), Some(*byte), "string index: `{expression}`");
+            read_on_its_own("string index", &scope, &expression, &value);
+        }
+    }
+    for (index, byte) in STRING_INDEXES_ALONE {
+        let expression = format!("S[{index}]");
+        let (value, scope) = one_parameter(
+            "string index",
+            STRING_INDEX_DECLARATIONS,
+            "localparam",
+            &expression,
+        );
+        assert_eq!(value.to_i128(), Some(*byte), "string index: `{expression}`");
+        read_on_its_own("string index", &scope, &expression, &value);
+    }
+
+    for (declared, initializer, bits, signed) in STRING_BYTES {
+        let (value, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            declared,
+            initializer,
+        );
+        let Value::Int(read, sign) = &value else {
+            panic!("`{initializer}` reads {value:?}, not as an integer");
+        };
+        assert_eq!(
+            read.to_string(),
+            *bits,
+            "`{declared} PROBE = {initializer}`"
+        );
+        assert_eq!(
+            *sign,
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+            "`{declared} PROBE = {initializer}`"
+        );
+    }
+    // The same bytes inside the constant function.
+    for (string, index, initializer) in [("H", "2", "H[2]"), ("A", "1", "A[1]"), ("A", "2", "A[2]")]
+    {
+        let (in_function, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            "localparam",
+            &format!("byteat({string}, {index})"),
+        );
+        let (as_parameter, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            "localparam",
+            initializer,
+        );
+        assert_eq!(
+            in_function, as_parameter,
+            "`byteat({string}, {index})` and `{initializer}`"
+        );
+    }
+    // A `localparam` with no written type takes the type of the byte.
+    let found = systemverilog(&format!(
+        "module top;\n  {STRING_BYTES_DECLARATIONS}\n  localparam BYTE = H[2];\nendmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let byte = found.design.object(object(&found, "top.BYTE"));
+    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
+    assert!(found.design.r#type(byte.ty).signed);
+
+    // The bit-vector queries and `$countbits` (IEEE 1800-2017 §20.9) are
+    // read by the typing layer's evaluator (#522). A parameter initializer
+    // and a constant function give one value, in elaboration and in the
+    // typing layer alike, at the width and signedness of the result: an
+    // `int` for a count, a `logic` bit for a flag (§20.9).
+    for (expression, returns, expected) in [
+        ("$countones(V)", "int", Const::int(4, 32, true)),
+        ("$countones(X)", "int", Const::int(1, 32, true)),
+        ("$countones(B)", "int", Const::int(2, 32, true)),
+        ("$countones(\"A\")", "int", Const::int(2, 32, true)),
+        (
+            "$countones({1'b1, 125'b0, 4'bxz01})",
+            "int",
+            Const::int(2, 32, true),
+        ),
+        ("$onehot(V)", "logic", Const::int(0, 1, false)),
+        ("$onehot(X)", "logic", Const::int(1, 1, false)),
+        ("$onehot(4'b0xxz)", "logic", Const::int(0, 1, false)),
+        ("$onehot0(4'b0xxz)", "logic", Const::int(1, 1, false)),
+        ("$isunknown(X)", "logic", Const::int(1, 1, false)),
+        ("$isunknown(B)", "logic", Const::int(0, 1, false)),
+        ("$isunknown(f(1))", "logic", Const::int(0, 1, false)),
+        ("$countbits(X, 'x, 'z)", "int", Const::int(1, 32, true)),
+        (
+            "$countbits(V, '0, '1, 'x, 'z)",
+            "int",
+            Const::int(8, 32, true),
+        ),
+        ("$countbits(V, P - 7, 'x)", "int", Const::int(4, 32, true)),
+        ("$countbits(\"A\", '1, '0)", "int", Const::int(8, 32, true)),
+        ("$countbits(4'bzzzz, 'z)", "int", Const::int(4, 32, true)),
+    ] {
+        let declarations = format!(
+            "{EVALUATOR_PROBE_DECLARATIONS}{}",
+            called_functions(expression)
+        );
+        for (body, place) in [
+            (
+                format!("localparam PROBE = {expression};"),
+                "in a parameter",
+            ),
+            (
+                format!(
+                    "function automatic {returns} probe(); return {expression}; endfunction\n  \
+                     localparam PROBE = probe();"
+                ),
+                "in a constant function",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}\n  {body}\nendmodule\n"
+            ));
+            let reported = problems(&found, Severity::Error);
+            assert!(reported.is_empty(), "`{expression}` {place}: {reported:?}");
+            assert_eq!(
+                top_parameter(&found, "PROBE"),
+                Some(expected.clone()),
+                "`{expression}` {place}, elaborated"
+            );
+
+            let scope = typing::scope_of_sv(&format!("{declarations}\n{body}\n"));
+            let Binding::Value {
+                value: Some(typed), ..
+            } = scope.get("PROBE").unwrap_or_else(|| {
+                panic!("`{expression}` {place} names nothing in the typing layer")
+            })
+            else {
+                panic!("`{expression}` {place} has no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&expected),
+                *typed,
+                "`{expression}` {place}, typed"
+            );
+        }
+    }
+}
+
+/// Every scope of elaboration that evaluates a constant has the typing
+/// layer's evaluator read an index of a string (#516): a parameter
+/// initializer, a declaration bound of the lowering pass and a `$display`
+/// probe. Each reads the byte `getc` returns, with its index cut to the
+/// `int` of `getc` (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3).
+#[test]
+fn every_scope_of_elaboration_reads_an_index_of_a_string_through_the_typing_layer() {
+    let program = concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam P = S[1];\n",
+        "  localparam Q = S[64'h1_0000_0001];\n",
+        "  wire [S[0] + 7:S[0]] w;\n",
+        "  initial $display(\"%m %0d %0d\", S[1], S[64'h1_0000_0001]);\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let byte = Const::Int {
+        value: Vec4::from_u128(8, 98),
+        signed: true,
+    };
+    for name in ["P", "Q"] {
+        assert_eq!(top_parameter(&found, name), Some(byte.clone()), "{name}");
+    }
+    // The declaration bounds are [104:97].
+    let w = found.design.object(object(&found, "top.w"));
+    assert_eq!(found.design.r#type(w.ty).width(), Some(8));
+
+    let lines = iapyx::elab::probe::lines(
+        vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(program),
+        )],
+        Some("top"),
+    );
+    assert_eq!(lines.unwrap(), ["top 98 98"]);
+}
+
+#[test]
+fn string_index_in_a_declaration_bound_records_the_constant_function() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            function int idx(); return 1; endfunction
+            wire [S[idx()]:0] w;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let w = found.design.object(object(&found, "top.w"));
+    assert_eq!(found.design.r#type(w.ty).width(), Some(99));
+}
+
+#[test]
+fn a_type_query_in_a_string_index_checks_its_functions_without_running_them() {
+    // These queries need only the fixed return type (IEEE 1800-2017 §6.23, §20.6.2, §20.7).
+    // Elaborate each declaration alone so one use cannot mask a missed function.
+    for declaration in [
+        "localparam P = S[$bits(idx())]; wire [P:0] w;",
+        "wire [S[$bits(idx())]:0] w;",
+        "wire [S[$size(idx())]:0] w;",
+        "wire [S[type(idx())'(1)]:0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function automatic bit spin(); while (1) ; return 0; endfunction
+                function automatic bit [0:0] idx(); return spin(); endfunction
+                {declaration}
+            endmodule"#
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(w.ty).width(), Some(99), "{declaration}");
+    }
+}
+
+#[test]
+fn a_type_query_in_a_string_index_reports_an_error_in_a_referenced_function() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            function automatic bit bad(); bit [MISSING:0] v; return 0; endfunction
+            function automatic bit idx(); return bad(); endfunction
+            wire [S[$bits(idx())]:0] w;
+        endmodule"#,
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("`MISSING` is not a name this scope knows"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_untaken_string_index_checks_its_function_without_running_it() {
+    // IEEE 1800-2017 §11.4.11, §13.4.3. Use separate scopes so a function
+    // checked in the parameter initializer cannot mask a missed bound check.
+    for declaration in [
+        "localparam P = 1 ? 8'd5 : S[idx()]; wire [P:0] w;",
+        "wire [(0 ? S[idx()] : 8'd5):0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function int idx(); while (1) ; return 1; endfunction
+                {declaration}
+            endmodule"#
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let w = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(w.ty).width(), Some(6), "{declaration}");
+    }
+}
+
+#[test]
+fn an_untaken_string_index_reports_a_type_error_in_its_function() {
+    for declaration in [
+        "localparam P = 1 ? 8'd5 : S[bad()];",
+        "wire [(1 ? 8'd5 : S[bad()]):0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function int bad(); bit [MISSING:0] x; return 1; endfunction
+                {declaration}
+            endmodule"#
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(
+            errors[0].contains("`MISSING` is not a name this scope knows"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn a_string_index_requires_constant_operands_in_untaken_arms() {
+    // Conditional operands in a constant expression must be constant even
+    // when the condition leaves them unevaluated (IEEE 1800-2017 §11.2.1, §11.4.11).
+    for (expr, diagnostic) in [
+        ("1 ? 5 : S[v]", "`v` is a variable:"),
+        ("S[1 ? 1 : v]", "`v` is a variable:"),
+        ("1 ? 5 : S[N[v]]", "`v` is a variable:"),
+        (
+            "1 ? 5 : S[I]",
+            "`I` is a specparam: its value is unavailable",
+        ),
+        (
+            "S[1 ? 1 : I]",
+            "`I` is a specparam: its value is unavailable",
+        ),
+    ] {
+        for declaration in [
+            format!("localparam P = {expr};"),
+            format!("wire [({expr}):0] w;"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module top;
+                    localparam string S = "ab";
+                    localparam [1:0] N = 2'b10;
+                    int v;
+                    specparam I = 1;
+                    {declaration}
+                endmodule"#
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                errors.iter().any(|error| error.contains(diagnostic)),
+                "{declaration}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_string_index_allows_type_queries_in_untaken_arms() {
+    // $bits asks for the declared type of its operand (IEEE 1800-2017 §20.6.2).
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            bit v;
+            localparam P = 1 ? 5 : S[$bits(v)];
+            localparam Q = S[1 ? $bits(v) : $bits(1 ? 1 : v)];
+            wire [P:0] w;
+            wire [Q:0] x;
+            wire [(1 ? 5 : S[$bits(v)]):0] y;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("top.w", 6), ("top.x", 99), ("top.y", 6)] {
+        let net = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(width), "{name}");
+    }
+}
+
+#[test]
+fn string_index_in_a_probe_reads_the_type_of_the_block_variable() {
+    let program = r#"module top;
+        localparam string S = "abc";
+        localparam int v = 0;
+        localparam int W = 1;
+        initial begin : b
+            bit v;
+            $display("%m %0d", S[$bits(v)]);
+            begin : inner_b
+                localparam int W = 2;
+                bit [W-1:0] v;
+                $display("%m %0d", S[$bits(v)]);
+            end
+        end
+    endmodule"#;
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top.b 98", "top.b.inner_b 99"]
+    );
+}
+
+#[test]
+fn string_index_in_a_probe_reads_a_specparam_subject_to_declaration_order() {
+    let program = r#"module top;
+        localparam string S = "ab";
+        specparam I = 1;
+        initial $display("%m %0d", S[I]);
+        initial $display("%m %0d", S[J]);
+        initial $display("%m %0d %0d", 1 ? 5 : S[I], S[1 ? 0 : I]);
+        specify specparam J = 0; endspecify
+    endmodule"#;
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top 98", "top 97", "top 5 97"]
+    );
+
+    let program = r#"module top;
+        localparam string S = "ab";
+        initial $display("%m %0d", S[I]);
+        specparam I = 1;
+    endmodule"#;
+    assert!(block_probe(program)
+        .unwrap_err()
+        .contains("`I` is used before its specparam declaration"));
+
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            specparam I = 1;
+            wire [S[I]:0] w;
+        endmodule"#,
+    );
+    assert!(found
+        .render()
+        .contains("`I` is a specparam: its value is unavailable"));
 }

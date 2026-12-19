@@ -35,7 +35,7 @@ enum Local {
 enum Access {
     /// A value is read, so a variable of the scope is an error.
     Read,
-    /// A constant initializer also requires constant operands in its selects.
+    /// A constant expression must also read constant values in its selects.
     Constant,
     /// A name shall resolve and need not have a constant value: a type
     /// reference, or a select of a path, whose index has a value only where
@@ -94,38 +94,25 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check the calls in an untaken expression, including their transitively
-/// referenced bodies and any defaults they use, without running a body.
-/// Each function is visited once, even through mutual recursion.
-pub(super) fn call_tree(
-    call: &ast::Call,
-    site: &dyn Resolver,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    expression_tree(call.syntax(), Access::Read, site)
-}
-
-/// Check the names and calls of a select in an untaken constant initializer.
-/// An index must still be a constant expression, including indices nested in it.
-pub(super) fn selection_tree(
-    path: &SyntaxNode,
-    site: &dyn Resolver,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    expression_tree(path, Access::Constant, site)
-}
-
-fn expression_tree(
+/// Check a constant expression's operands. For a call that will not execute,
+/// also check its referenced bodies and defaults without running them.
+pub(super) fn constant_expression(
     node: &SyntaxNode,
-    access: Access,
     site: &dyn Resolver,
+    check_bodies: bool,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
-        vec![Visit::Node(node.clone(), access)],
+        vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, site)
+    if check_bodies {
+        referenced_bodies(calls, site)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -227,7 +214,7 @@ fn walk(
 ) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
-        let (node, access) = match visit {
+        let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::Declare(name, kind) => {
                 locals.push((name, kind));
@@ -279,6 +266,7 @@ fn walk(
             TF_PORT | ATTRIBUTE => continue,
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
+                access = path_access(&node, access, scope);
                 if calls.is_some() && path.is_system() {
                     // A system call names no declaration, and a call tree
                     // that is not run reads it for a value.
@@ -305,20 +293,14 @@ fn walk(
                 node.children()
                     .map(|child| Visit::Node(child, Access::Names)),
             ),
-            PATH_EXPR => {
-                // The selects of a path are checked for the names in them.
-                // The value of an index is required only where the statement
-                // runs, which the evaluator checks. A write in an index is
-                // checked unless a type query leaves the path unevaluated.
-                pending.extend(node.children().map(|child| {
-                    let access = if child.kind() == SELECT {
-                        select_access(access)
-                    } else {
-                        access
-                    };
-                    Visit::Node(child, access)
-                }))
-            }
+            PATH_EXPR => pending.extend(node.children().map(|child| {
+                let access = if child.kind() == SELECT {
+                    select_access(access)
+                } else {
+                    access
+                };
+                Visit::Node(child, access)
+            })),
             FOREACH_STMT => {
                 // The loop variables are variables of the body alone. Visits
                 // pushed here run in the order pushed, all before the body
@@ -439,13 +421,26 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     Some(target)
 }
 
-/// The access of a select of a path: its names only, in the operand of a type
-/// query, which is not evaluated, and otherwise an index that is evaluated
-/// where the statement runs.
+/// The access of a path's select. A type query needs no value, a constant
+/// expression requires a constant index, and a statement evaluates the
+/// index when it runs.
 fn select_access(path: Access) -> Access {
     match path {
         Access::Names | Access::Constant => path,
-        Access::Read | Access::Index | Access::Write => Access::Index,
+        _ => Access::Index,
+    }
+}
+
+/// An enum query reads its receiver and any selects only for their type.
+fn path_access(node: &SyntaxNode, access: Access, scope: &dyn Resolver) -> Access {
+    if access == Access::Constant
+        && node
+            .child_text(PATH_NAME)
+            .is_some_and(|name| enum_type_query(node, name, scope))
+    {
+        Access::Names
+    } else {
+        access
     }
 }
 
@@ -471,6 +466,7 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
+        let access = path_access(callee.syntax(), access, scope);
         // A method that writes the string it is called on assigns to what
         // precedes it in the callee, as the left-hand side of an assignment
         // does (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Its name
@@ -491,9 +487,7 @@ fn call_children(
             access
         };
         check_path(callee.syntax(), access, locals, scope)?;
-        // A name in an index of the receiver is checked even when the branch
-        // is not run; the value of the index is required only where the
-        // statement runs.
+        // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
             callee
                 .selects()

@@ -269,6 +269,9 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
+    /// A constant expression delegated by elaboration checks constant reads
+    /// in untaken arms and records functions used only in type queries.
+    pub(super) in_elaboration_constant: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -277,6 +280,9 @@ pub struct Evaluator<'a> {
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    /// Elaboration can distinguish a dotted path into another scope from
+    /// member selection on a value declared in this lexical scope.
+    pub(crate) has_value_name: Option<&'a dyn Fn(&str) -> bool>,
     pub(crate) spendings: Rc<Spendings>,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -301,10 +307,12 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags,
             lookup_site: None,
             on_undefined_escape: None,
+            has_value_name: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
             function_returns: scope
@@ -350,6 +358,25 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         result.value.map(|value| value.convert_to(target))
+    }
+
+    /// [`Self::evaluate`] of `expr` with no target, and the type the
+    /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
+    /// what elaboration asks for a construct family it reads through this
+    /// evaluator, since it keeps the state type of each value it holds.
+    /// Check types, constant operands and referenced function bodies in
+    /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
+    pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
+        let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
+        let evaluated = if want {
+            self.assignment_pattern(expr, None, true)
+                .or_else(|| self.new_array(expr, None, true))
+                .unwrap_or_else(|| self.eval(expr, SELF, true))
+        } else {
+            Evaluated::new(self.type_of_untaken(expr), None)
+        };
+        self.in_elaboration_constant = saved;
+        evaluated
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`
@@ -432,10 +459,13 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
+            // A function's local declarations can shadow a module instance.
+            has_value_name: None,
             spendings: Rc::clone(&self.spendings),
             selector_reads: None,
             function_returns: Cow::Borrowed(
@@ -453,7 +483,9 @@ impl<'a> Evaluator<'a> {
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let has_value_name = self.has_value_name;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.has_value_name = has_value_name;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner

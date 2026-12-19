@@ -3490,7 +3490,9 @@ impl CastExpr {
     /// The expression cast.
     pub fn expression(&self) -> Option<SyntaxNode> {
         self.0
-            .children()
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != APOSTROPHE)
+            .filter_map(SyntaxElement::into_node)
             .find(|node| matches!(node.kind(), PAREN_EXPR | MIN_TYP_MAX))
     }
 }
