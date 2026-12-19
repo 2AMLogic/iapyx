@@ -538,19 +538,34 @@ impl Evaluator<'_> {
                         Ok(false) => self.positional_pattern(
                             pattern,
                             target,
-                            count,
+                            Some(count),
                             std::iter::repeat(&element),
                             &items,
                             want,
                         ),
                     }
                 }
-                Some(ArrayDimension::Dynamic) => self.unsupported(
-                    node.text_range(),
-                    "an assignment pattern for a dynamic array",
-                ),
-                Some(ArrayDimension::Queue { .. }) => {
-                    self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                // A dynamic array or a queue takes as many elements as a
+                // positional pattern has values (IEEE 1800-2017 §10.9,
+                // §7.5.1, §7.10.1). A keyed pattern names its elements by
+                // index, and the array has no range to place them in.
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    let element = array.element_type();
+                    match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => self.unsupported(
+                            node.text_range(),
+                            "a keyed assignment pattern for a dynamic array or a queue",
+                        ),
+                        Ok(false) => self.positional_pattern(
+                            pattern,
+                            target,
+                            None,
+                            std::iter::repeat(&element),
+                            &items,
+                            want,
+                        ),
+                    }
                 }
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => self
                     .unsupported(
@@ -567,7 +582,7 @@ impl Evaluator<'_> {
                 Ok(false) => self.positional_pattern(
                     pattern,
                     target,
-                    record.members.len() as u128,
+                    Some(record.members.len() as u128),
                     record.members.iter().map(|member| &member.ty),
                     &items,
                     want,
@@ -588,7 +603,7 @@ impl Evaluator<'_> {
                             self.positional_pattern(
                                 pattern,
                                 target,
-                                count,
+                                Some(count),
                                 std::iter::repeat(&element),
                                 &items,
                                 want,
@@ -749,7 +764,7 @@ impl Evaluator<'_> {
                 }
             };
             if let Some(value) = value {
-                bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
+                bits += value.unaccounted_bits_of(element, keyed.declared) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
@@ -842,8 +857,8 @@ impl Evaluator<'_> {
             for (ty, indices) in &groups {
                 match keyed.cache.read(self, item, ty, want) {
                     Ok(Some(value)) => {
-                        bits += value.additional_string_bits(keyed.included_bytes)
-                            * indices.len() as u128;
+                        bits +=
+                            value.unaccounted_bits_of(ty, keyed.declared) * indices.len() as u128;
                         given.push((indices, value.clone()));
                     }
                     Ok(None) => {}
@@ -902,7 +917,7 @@ impl Evaluator<'_> {
             target: target.clone(),
             bits,
             // The declared width already reserves one byte for each string.
-            included_bytes: usize::from(declared_bits.is_some()),
+            declared: declared_bits.is_some(),
         };
         for item in items {
             match key_of(item) {
@@ -928,7 +943,7 @@ impl Evaluator<'_> {
                     }
                     keyed.named[slot] = true;
                     if let Some(value) = evaluated.value {
-                        keyed.bits += value.additional_string_bits(keyed.included_bytes);
+                        keyed.bits += value.unaccounted_bits_of(ty, keyed.declared);
                         if let Err(message) = checked_total(keyed.bits, "the constant") {
                             return Err(self.error(node.text_range(), message));
                         }
@@ -975,8 +990,7 @@ impl Evaluator<'_> {
                 keyed.named[slot] = true;
             }
             if let Some(value) = value {
-                keyed.bits +=
-                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
+                keyed.bits += value.unaccounted_bits_of(ty, keyed.declared) * of_type.len() as u128;
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
                     return Err(self.error(node.text_range(), message));
                 }
@@ -1037,7 +1051,7 @@ impl Evaluator<'_> {
             typed: &keyed.typed,
             default,
             bits: keyed.bits,
-            included_bytes: keyed.included_bytes,
+            declared: keyed.declared,
             cache: &mut keyed.cache,
         };
         let mut rest = Vec::new();
@@ -1212,7 +1226,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<Value>, Evaluated> {
         let value = keys.cache.read(self, item, ty, want)?;
         if let Some(value) = value {
-            keys.bits += value.additional_string_bits(keys.included_bytes);
+            keys.bits += value.unaccounted_bits_of(ty, keys.declared);
             if let Err(message) = checked_total(keys.bits, "the constant") {
                 return Err(self.error(node.text_range(), message));
             }
@@ -1266,7 +1280,8 @@ impl Evaluator<'_> {
     }
 
     /// A positional assignment pattern at `pattern` for a value of
-    /// `target` with `count` elements or members: one value per element or
+    /// `target` with `count` elements or members, or with as many as the
+    /// pattern has values when `count` is `None`: one value per element or
     /// member from `items`, in order, each typed as `parts` gives it (IEEE
     /// 1800-2017 §10.9). A replication `N { value, ... }` gives the values
     /// of its list `N` times over, where it stands. Each value is read once
@@ -1276,7 +1291,7 @@ impl Evaluator<'_> {
         &mut self,
         pattern: &ast::AssignPattern,
         target: &DataType,
-        count: u128,
+        count: Option<u128>,
         parts: impl Iterator<Item = &'a DataType>,
         items: &[ast::PatternItem],
         want: bool,
@@ -1287,14 +1302,25 @@ impl Evaluator<'_> {
             Err(reported) => return reported,
         };
         let declared_bits = target.value_bits();
+        // A variable-size aggregate has no declared width: what it stores is
+        // counted instead.
         let mut bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
             return self.error(node.text_range(), message);
         }
         // The declared width already reserves one byte for each string.
-        let included_bytes = usize::from(declared_bits.is_some());
+        let declared = declared_bits.is_some();
         let mut copies = EntryCache::default();
         let mut values = Vec::new();
+        let capacity = match target {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                    Some(ArrayDimension::bounded_queue_capacity(*bound))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         for (placed, part) in placed.iter().zip(parts) {
             let value = match placed {
                 Placed::Entry(item) => self.pattern_value(item, part, want),
@@ -1307,11 +1333,22 @@ impl Evaluator<'_> {
                 return value;
             }
             if let Some(value) = value.value {
-                bits += value.additional_string_bits(included_bytes);
-                if let Err(message) = checked_total(bits, "the constant") {
-                    return self.error(node.text_range(), message);
+                // Every value is checked above, but a bounded queue keeps,
+                // and so charges, only the first `bound + 1` of them.
+                if capacity.is_none_or(|capacity| values.len() < capacity) {
+                    bits = bits.saturating_add(value.unaccounted_bits_of(part, declared));
+                    if let Err(message) = checked_total(bits, "the constant") {
+                        return self.error(node.text_range(), message);
+                    }
+                    values.push(value);
                 }
-                values.push(value);
+            }
+        }
+        // A bounded queue given more values keeps the first `bound + 1` of
+        // them (IEEE 1800-2017 §7.10.3).
+        if let DataType::Array(array) = target {
+            if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
+                values.truncate(ArrayDimension::bounded_queue_capacity(*bound));
             }
         }
         let values = want.then_some(values);
@@ -1320,21 +1357,22 @@ impl Evaluator<'_> {
 
     /// The values of the positional assignment pattern at `node`, of
     /// `items`, for a value of `target` with `count` elements or members,
-    /// each with the entry it is written in: the entries in order, and a
-    /// replication as many copies of each value of its list as its count
-    /// (IEEE 1800-2017 §10.9). The counts are read before any value is,
-    /// each as the count of a replicated concatenation is (§11.4.12): a
-    /// constant, known, nonnegative integer, and one that is not is an
-    /// error at the count. A count of zero gives no value where another
-    /// entry gives one, and is an error at the replication otherwise. A
-    /// pattern with other than `count` values is an error at the pattern.
-    /// `Err` is what was reported.
+    /// or with as many as the pattern has values when `count` is `None`,
+    /// each with the entry it is written in: the entries
+    /// in order, and a replication as many copies of each value of its list
+    /// as its count (IEEE 1800-2017 §10.9). The counts are read before any
+    /// value is, each as the count of a replicated concatenation is
+    /// (§11.4.12): a constant, known, nonnegative integer, and one that is
+    /// not is an error at the count. A count of zero gives no value where
+    /// another entry gives one, and is an error at the replication
+    /// otherwise. A pattern with other than `count` values is an error at
+    /// the pattern. `Err` is what was reported.
     fn placed_values<'i>(
         &mut self,
         node: &SyntaxNode,
         target: &DataType,
         items: &'i [ast::PatternItem],
-        count: u128,
+        count: Option<u128>,
     ) -> Result<Vec<Placed<'i>>, Evaluated> {
         // The values are placed only once the pattern is known to have as
         // many as the target has slots: a replication may name more than
@@ -1381,7 +1419,7 @@ impl Evaluator<'_> {
         if let Some(at) = zero.filter(|_| total == 0) {
             return Err(self.error(at.text_range(), "a replication count shall be positive"));
         }
-        if total != count {
+        if count.is_some_and(|count| count != total) {
             let values = total;
             let members = matches!(target, DataType::Struct(_));
             return Err(self.error(
@@ -1389,14 +1427,14 @@ impl Evaluator<'_> {
                 format!(
                     "the assignment pattern has {values} value{}, and `{target}` has {} {}",
                     if values == 1 { "" } else { "s" },
-                    count,
+                    count.unwrap_or_default(),
                     if members { "members" } else { "elements" },
                 ),
             ));
         }
         // Every value is held, so the count is bounded as the bits of a
         // constant are.
-        if count > u128::from(MAX_WIDTH) {
+        if total > u128::from(MAX_WIDTH) {
             return Err(self.error(
                 node.text_range(),
                 "the assignment pattern has too many values",
@@ -1639,11 +1677,10 @@ struct Keyed<'a> {
     cache: EntryCache<'a>,
     /// The type the pattern gives a value to.
     target: DataType,
-    /// The bits of the constant so far: its declared width and the bytes of
-    /// the strings beyond one that each explicit entry gives.
+    /// The width reserved so far, including each entry's unaccounted bits.
     bits: u128,
-    /// The bytes of each string its declared width already counts.
-    included_bytes: usize,
+    /// Whether the declared width was reserved before reading the entries.
+    declared: bool,
 }
 
 impl Keyed<'_> {
@@ -1779,11 +1816,10 @@ struct Keys<'k, 'i> {
     /// Type keys in source order.
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
-    /// The bits of the constant so far: its declared width and the bytes of
-    /// the strings beyond one that each value read gives.
+    /// The width reserved so far, including each entry's unaccounted bits.
     bits: u128,
-    /// The bytes of each string its declared width already counts.
-    included_bytes: usize,
+    /// Whether the declared width was reserved before reading the entries.
+    declared: bool,
     cache: &'k mut EntryCache<'i>,
 }
 
