@@ -595,7 +595,12 @@ impl Elaborator<'_> {
 
     /// Apply the port-kind defaults of IEEE 1800 §23.2.2.3. An explicit
     /// data type implies a variable only for an output port.
-    fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
+    pub(crate) fn port_view(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        direction: Option<Direction>,
+    ) -> View {
         let scan = self.scan(node);
         let variable = scan.variable
             || direction == Some(Direction::Ref)

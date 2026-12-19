@@ -2102,6 +2102,167 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
     }
 }
 
+/// What Icarus Verilog does with a program.
+#[derive(Clone, Copy)]
+enum Icarus {
+    /// Refuses it, printing this text.
+    Rejects(&'static str),
+    /// Accepts it and prints these lines.
+    Prints(&'static str),
+}
+
+/// An `input`, an `inout` and an `output` net declared in the body of a module
+/// whose header lists names take names alone (IEEE 1364-2005 A.2.1.2), and the
+/// non-ANSI `input_declaration` takes none in IEEE 1800-2017 either
+/// (A.2.1.2); an initializer belongs to an output variable, the declaration
+/// assignment of a variable. Icarus Verilog 13.0 rejects an initializer of an
+/// input, of an output net and of an inout, and reads one of an output
+/// variable; Verilator 5.054 reads each as a default port value, except an
+/// inout, which it refuses: the disagreement `elaboration-coverage.md`
+/// records. Elaboration follows the standard and Icarus Verilog 13.0, and
+/// lowers the initializer of an output variable as both references read it.
+#[test]
+fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "nonansi-initializer");
+    let cases = [
+        (
+            "an input",
+            concat!(
+                "module leaf(a, y);\n",
+                "  input wire [3:0] a = 4'h6;\n",
+                "  output wire [3:0] y;\n",
+                "  assign y = a;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(, z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:22: error: the non-ANSI `input` port `a` takes no initializer \
+                 (IEEE 1364-2005 A.2.1.2; IEEE 1800 A.2.1.2)"),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "an output net",
+            concat!(
+                "module leaf(y);\n",
+                "  output wire [3:0] y = 4'h6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:23: error: the non-ANSI `output` port `y` is a net and takes no \
+                 initializer: only an output variable takes one (IEEE 1364-2005 A.2.1.2)"),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "an inout",
+            concat!(
+                "module leaf(y);\n",
+                "  inout wire y = 1'b0;\n",
+                "endmodule\n",
+                "module top; wire z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err(
+                "top.sv:2:16: error: the non-ANSI `inout` port `y` takes no initializer \
+                 (IEEE 1364-2005 A.2.1.2)",
+            ),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Refuses("Unsupported: Default value on module inout/ref/constref: 'y'"),
+        ),
+        (
+            "an output variable",
+            concat!(
+                "module leaf(y);\n",
+                "  output reg [3:0] y = 4'h6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Ok("y = 4'd6;"),
+            Icarus::Prints("z=0110"),
+            Verilator::Prints("z=0110"),
+        ),
+    ];
+    for (index, (what, program, ours, icarus, verilator)) in cases.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{what}: {}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match ours {
+            Err(expected) => assert!(
+                elaborated.render().contains(expected),
+                "{what}: {expected} is not in:\n{}",
+                elaborated.render()
+            ),
+            Ok(statement) => {
+                assert!(!elaborated.has_errors(), "{what}: {}", elaborated.render());
+                let Some(Found::Instance(leaf)) = elaborated.design.find("top.u") else {
+                    panic!("{what}: `top.u` is not an instance");
+                };
+                let processes: Vec<String> = elaborated
+                    .design
+                    .processes_of(leaf)
+                    .map(|process| match &elaborated.design.process(process).kind {
+                        ProcessKind::Procedural { body, .. } => elaborated.design.stmt_text(*body),
+                        ProcessKind::Continuous { .. } | ProcessKind::Gate { .. } => String::new(),
+                    })
+                    .collect();
+                assert_eq!(
+                    processes,
+                    [statement.to_string()],
+                    "{what}: iapyx reads the initializer otherwise"
+                );
+            }
+        }
+        for (simulator, _path, version) in &references {
+            let changed = format!(
+                "{simulator} {version} reads an initializer of {what} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            );
+            if *simulator == "iverilog" {
+                match (icarus, run_iverilog(&source, work.path(), index)) {
+                    (Icarus::Rejects(text), Err(error)) => {
+                        assert!(error.contains(text), "{changed}: {error}");
+                    }
+                    (Icarus::Prints(expected), Ok(printed)) => {
+                        assert_eq!(lines(&printed), lines(expected), "{changed}");
+                    }
+                    (_, other) => panic!("{changed}: {other:?}"),
+                }
+            } else {
+                match verilator {
+                    Verilator::Prints(expected) => {
+                        let printed = run_verilator(&source, work.path(), index)
+                            .unwrap_or_else(|error| panic!("{changed}: {error}"));
+                        assert_eq!(
+                            lines(&printed),
+                            lines(expected),
+                            "{changed}: {:?}",
+                            lines(&printed)
+                        );
+                    }
+                    Verilator::Refuses(text) => {
+                        let (accepted, printed) = reference_stderr(
+                            simulator,
+                            &[
+                                "--lint-only",
+                                "--timing",
+                                "-Wno-fatal",
+                                "--top-module",
+                                "top",
+                            ],
+                            &source,
+                            &model,
+                        );
+                        assert!(!accepted && printed.contains(text), "{changed}: {printed}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A control bit of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
 /// 1800-2017 §20.9), not a real. Icarus Verilog 13.0 rejects a real control
 /// bit and Verilator 5.054 converts it to an integer, which is the
