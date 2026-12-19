@@ -13727,6 +13727,363 @@ fn class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides(
     );
 }
 
+// ---- aggregate types given to type parameters (§8.25, §7.2, §7.3, §6.19)
+
+// Any type can be supplied as a type parameter (§8.25), an aggregate
+// written in place included. Its members are read as a declaration's are
+// (§7.2, §7.3): by name, by position, in the default of the parameter,
+// through a typedef of one, and through a field of a named type.
+#[test]
+fn a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read() {
+    let design = resolve(concat!(
+        "class D; int m; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "class C #(type T = int); T x; T y; endclass\n",
+        "class F #(type V = struct packed {int a; N n;}); V z; endclass\n",
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  C #(.T(struct packed {int a; bit [W-1:0] b;})) s;\n",
+        "  C #(union packed {bit [7:0] a; bit [7:0] c;}) u;\n",
+        "  typedef struct {int q; D d;} S;\n",
+        "  C #(S) t;\n",
+        "  F f;\n",
+        "  initial $display(s.x.a, s.x.b, s.y.b, u.x.c, t.x.q, t.x.d.m, f.z.a, f.z.n.b);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for (path, member) in [
+        ("s.x.a", "a"),
+        ("s.x.b", "b"),
+        ("s.y.b", "b"),
+        ("u.x.c", "c"),
+        ("t.x.q", "q"),
+        ("t.x.d.m", "m"),
+        ("f.z.a", "a"),
+        ("f.z.n.b", "b"),
+    ] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member, "{path}");
+    }
+    // The aggregate declares its members once: `x` and `y` have one type.
+    assert_eq!(target(&design, "s.x.b"), target(&design, "s.y.b"));
+    // A member of a class is declared in the class, and a member of a
+    // typedef in the typedef.
+    let Target::Member(member) = target(&design, "t.x.d.m") else {
+        panic!("`t.x.d.m` must resolve to a member");
+    };
+    assert_eq!(design.symbol(member).scope, body(&design, "D"));
+    let Target::Member(member) = target(&design, "f.z.n.b") else {
+        panic!("`f.z.n.b` must resolve to a member");
+    };
+    let inner = design.symbols_of(design.unit())["N"];
+    assert_eq!(
+        design.symbol(member).scope,
+        design.symbol(inner).members.unwrap()
+    );
+}
+
+#[test]
+fn a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type T = int); T x; endclass\n",
+        "class F #(type V = struct packed {int a;}); V z; endclass\n",
+    );
+    for (declaration, read, owner, member) in [
+        ("C #(struct packed {int a;}) s; ", "s.x.q", "x", "q"),
+        (
+            "C #(union packed {bit [7:0] a; bit [7:0] c;}) u; ",
+            "u.x.q",
+            "x",
+            "q",
+        ),
+        ("C #(S) t; ", "t.x.q", "x", "q"),
+        ("C #(struct packed {N n;}) n; ", "n.x.n.q", "n", "q"),
+        ("C #(struct {D d;}) d; ", "d.x.d.q", "d", "q"),
+        ("F f; ", "f.z.q", "z", "q"),
+    ] {
+        let program =
+            format!("{classes}module top; {declaration}initial $display({read}); endmodule\n");
+        error_at(
+            &program,
+            6,
+            &format!("{member});"),
+            &[&format!(
+                "`{owner}` is a variable and has no member `{member}` ({read})"
+            )],
+        );
+    }
+}
+
+// The aggregate is read where it is written: the type of a field is a type
+// there, and a field is declared once in it.
+#[test]
+fn the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written() {
+    let classes = "class C #(type T = int); T x; endclass\n";
+    let program = format!("{classes}module top; C #(struct packed {{Q q; int a;}}) s; endmodule\n");
+    error_at(&program, 2, "Q q", &["`Q` is not declared"]);
+    let program =
+        format!("{classes}module top; wire w; C #(struct packed {{w a; int b;}}) s; endmodule\n");
+    error_at(&program, 2, "w a", &["`w` is a net, not a type"]);
+    let program =
+        format!("{classes}module top; C #(struct packed {{int a; int a;}}) s; endmodule\n");
+    error_at(
+        &program,
+        2,
+        "a;})",
+        &[
+            "`a` is already declared in this scope as a variable",
+            "the first declaration is at 2:",
+        ],
+    );
+    // A field of a named type keeps the type's members.
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "module top; C #(struct packed {N n; int a;}) s; initial $display(s.x.a, s.x.n.b); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn inline_aggregate_fields_use_the_enclosing_type_override() {
+    let declarations = concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type T = int); T x; endclass\n",
+    );
+    let program = |default, actual| {
+        format!(
+            "{declarations}class Outer #(type U = {default}); C #(struct packed {{U field;}}) value; endclass\n\
+             module top; Outer #({actual}) v; initial $display(v.value.x.field.a); endmodule\n"
+        )
+    };
+    let design = resolve(&program("int", "S"));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(target(&design, "v.value.x.field.a"), Target::Member(member));
+    error_at(
+        &program("S", "int"),
+        4,
+        "a);",
+        &["`field` is a variable and has no member `a` (v.value.x.field.a)"],
+    );
+}
+
+#[test]
+fn inline_aggregate_defaults_and_nested_fields_keep_the_enclosing_specialization() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type U = int, type T = struct packed {struct packed {U field;} nested;});\n",
+        "  T x; endclass\n",
+        "module top; C #(S) v; initial $display(v.x.nested.field.a); endmodule\n",
+    ));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(
+        target(&design, "v.x.nested.field.a"),
+        Target::Member(member)
+    );
+}
+
+#[test]
+fn inline_aggregate_fields_keep_the_specialization_for_local_member_access() {
+    let program = |actual| {
+        format!(
+            "class Box #(type T = int); T x; endclass\n\
+             class C #(type P = int); local int s;\n\
+             function int f(); Box #(struct {{C #({actual}) obj;}}) b; return b.x.obj.s; endfunction\n\
+             endclass\n\
+             module top; C #(bit) c; initial $display(c.f()); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("P")));
+    error_at(
+        &program("int"),
+        3,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+}
+
+#[test]
+fn nested_inline_aggregate_type_arguments_resolve_their_field_types() {
+    let classes = concat!(
+        "class Inner #(type T = int); T x; endclass\n",
+        "class Outer #(type T = int); T x; endclass\n",
+    );
+    let bad = format!(
+        "{classes}module top; wire w; Outer #(struct {{Inner #(struct {{w d;}}) inner;}}) outer; endmodule\n"
+    );
+    error_at(&bad, 3, "w d;", &["`w` is a net, not a type"]);
+    let design = resolve(&format!(
+        "{classes}class D; int a; endclass\n\
+         module top; Outer #(struct {{Inner #(struct {{D d;}}) inner;}}) outer;\n\
+         initial $display(outer.x.inner.x.d.a); endmodule\n"
+    ));
+    clean(&design);
+    let member = design.symbols_of(body(&design, "D"))["a"];
+    assert_eq!(
+        target(&design, "outer.x.inner.x.d.a"),
+        Target::Member(member)
+    );
+}
+
+// A built-in type has no member, and the names of an enum are declared in
+// the scope the enum is written in (§6.19), not in a value of its type.
+#[test]
+fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member() {
+    let classes = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef enum {RED, GREEN} E;\n",
+    );
+    for (argument, member) in [
+        ("int", "m"),
+        ("bit [7:0]", "m"),
+        ("enum {RED, GREEN}", "RED"),
+        ("E", "GREEN"),
+    ] {
+        let program = format!(
+            "{classes}module top; C #({argument}) a; initial $display(a.x.{member}); endmodule\n"
+        );
+        error_at(
+            &program,
+            3,
+            &format!("{member})"),
+            &[&format!(
+                "`x` is a variable and has no member `{member}` (a.x.{member})"
+            )],
+        );
+    }
+    error_at(
+        concat!(
+            "class C #(type T = int); T x; endclass\n",
+            "typedef C #(enum {RED, GREEN}) TD;\n",
+            "class X extends TD; endclass\n",
+            "module top; TD e; initial $display(RED, e.x.RED); endmodule\n",
+        ),
+        4,
+        "RED);",
+        &["`x` is a variable and has no member `RED` (e.x.RED)"],
+    );
+    clean(&resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(enum {RED, GREEN}) e; initial $display(e.x == RED, e.x == GREEN, e.x.next(), e.x.name()); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class G #(type T = enum {ON, OFF}); T x; function void f(); x = ON; endfunction endclass\n",
+        "module top; G g; initial $display(g.x.name()); endmodule\n",
+    )));
+    error_at(
+        "class G #(type T = enum {ON, OFF}); T x; endclass\nmodule top; G g; initial $display(ON); endmodule\n",
+        2,
+        "ON",
+        &["`ON` is not declared"],
+    );
+}
+
+// A method of the generic class reads the member in the aggregate that is
+// the default of the parameter.
+#[test]
+fn a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default() {
+    let classes = concat!(
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "class C #(type T = struct packed {int a; N n;});\n",
+        "  T x;\n",
+        "  function int f(); return x.a + x.n.b; endfunction\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C c; initial $display(c.x.a, c.f()); endmodule\n"
+    ));
+    clean(&design);
+    for (path, member) in [("x.a", "a"), ("x.n.b", "b"), ("c.x.a", "a")] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member, "{path}");
+    }
+    let design = resolve(concat!(
+        "class C #(type T = struct packed {int a;}); T x;\n",
+        "  function int f(); return x.q; endfunction\n",
+        "endclass\n",
+        "module top; C c; initial $display(c.f()); endmodule\n",
+    ));
+    one_error(&design, &["`x` is a variable and has no member `q` (x.q)"]);
+}
+
+// A type is read again where it is first met: an `extends` clause binds
+// the base a typedef names before the typedef's own type is read. The
+// aggregate it gives the parameter declares its members once, and the names
+// inside it are read once.
+#[test]
+fn an_aggregate_given_to_a_type_parameter_declares_its_members_once() {
+    let classes = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef C #(struct packed {int a;}) CD_t;\n",
+        "class X extends CD_t; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; CD_t e; X v; initial $display(e.x.a, v.x.a); endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "e.x.a"), target(&design, "v.x.a"));
+    let declared: Vec<_> = design
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.name == "a")
+        .collect();
+    assert_eq!(declared.len(), 1, "the field is declared once");
+    let scopes = design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.kind == ScopeKind::Struct)
+        .count();
+    assert_eq!(scopes, 1, "the aggregate has one scope of members");
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef C #(struct packed {Q q;}) CD_t;\n",
+        "class X extends CD_t; endclass\n",
+        "module top; X v; initial $display(v.x.q); endmodule\n",
+    ));
+    one_error(&design, &["`Q` is not declared"]);
+}
+
+// A type argument of a module instantiation is read with the names of the
+// instantiation, once the instance tree stands: the names inside the
+// aggregate are read where it is written, once. A member of a value of that
+// type is read in the class as the class is written, where the parameter
+// has its default; the type each instance gives it is not read there.
+#[test]
+fn an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once() {
+    let program =
+        "module leaf #(type T = int); endmodule\nmodule top; leaf #(.T(struct packed {Q q; int a;})) u(); endmodule\n";
+    error_at(program, 2, "Q q", &["`Q` is not declared"]);
+    let program =
+        "module leaf #(type T = int); endmodule\nmodule top; leaf #(.T(struct packed {int a; int a;})) u(); endmodule\n";
+    error_at(
+        program,
+        2,
+        "a;}))",
+        &["`a` is already declared in this scope as a variable"],
+    );
+    let program = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n",
+        "typedef struct packed {int a;} S;\n",
+        "module top; leaf #(S) u(); leaf #(.T(struct packed {int a;})) v(); endmodule\n",
+    );
+    one_error(
+        &resolve(program),
+        &["`x` is a variable and has no member `a` (c.x.a)"],
+    );
+}
+
 // A default referring to another type parameter is evaluated in the
 // specialization's bindings (§8.25).
 #[test]
