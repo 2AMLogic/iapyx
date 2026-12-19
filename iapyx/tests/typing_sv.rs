@@ -14748,6 +14748,37 @@ fn dynamic_arrays_and_queues_have_values() {
     );
 }
 
+/// Keyed entries charge each stored shortreal at its destination width,
+/// including copies of a default and recursively matched type keys.
+#[test]
+fn keyed_patterns_charge_shortreals_at_their_stored_width() {
+    let scope = scope_of_sv(
+        "typedef shortreal samples_t[];
+         typedef struct { samples_t samples; } rec_t;
+         function automatic int named(); rec_t s = '{samples:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int default_member(); rec_t s = '{default:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int default_row(); shortreal s[1][] = '{default:'{16385{1.0}}}; return s[0].size(); endfunction
+         function automatic int type_key(); rec_t s = '{samples_t:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int recursive_key(); rec_t s[1] = '{samples_t:'{16385{1.0}}}; return s[0].samples.size(); endfunction
+         function automatic int copies(); shortreal s[2][] = '{default:'{16385{1.0}}}; return s[1].size(); endfunction",
+    );
+    for call in [
+        "named()",
+        "default_member()",
+        "default_row()",
+        "type_key()",
+        "recursive_key()",
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(16385), "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "copies()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048640 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
 /// A constant function reads and writes an element of a dynamic array or of
 /// a queue of its own, of an argument it received and of a member of a
 /// struct (IEEE 1800-2017 §13.4, §7.5.1, §7.10.1, §7.6): a write in range
@@ -14910,6 +14941,8 @@ fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
 #[test]
 fn a_queue_append_counts_against_the_width_limit() {
     for declarations in [
+        "typedef struct { bit [65535:0] payload; int field; } rec_t;
+         function automatic int f(); rec_t q[$]; for (int i = 0; i < 16; i++) q[i].field = 1; return q.size(); endfunction",
         "function automatic int f(); int q[$]; for (int i = 0; i < 40000; i++) q[i] = i; return q.size(); endfunction",
         "function automatic int f(); logic [65535:0] q[$]; logic [65535:0] w = 'x; \
          for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
@@ -15070,7 +15103,12 @@ fn variable_size_aggregates_count_against_the_width_limit() {
 #[test]
 fn queue_append_operators_read_the_default_element() {
     let scope = scope_of_sv(
-        "function automatic int compound(); int q[$]; q[q.size()] += 4;
+        "typedef struct { int x; int y; } rec_t;
+         function automatic int bounded_members();
+           rec_t q[$:0]; q[q.size()].x = 7 + q.size(); q[0].y += 3;
+           q[q.size()].x++; q[5].y = 9;
+           return 100 * q.size() + 10 * q[0].x + q[0].y; endfunction
+         function automatic int compound(); int q[$]; q[q.size()] += 4;
            return 100 * q.size() + q[0]; endfunction
          function automatic int increment(); int q[$]; q[q.size()]++;
            return 100 * q.size() + q[0]; endfunction
@@ -15084,6 +15122,7 @@ fn queue_append_operators_read_the_default_element() {
         ("compound()", 104),
         ("increment()", 101),
         ("bounded()", 204),
+        ("bounded_members()", 173),
         ("decrement()", 99),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");

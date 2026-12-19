@@ -4448,7 +4448,7 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
     }
     let fixture = Fixture {
         language: Language::SystemVerilog,
-        declarations: "",
+        declarations: "typedef struct { int x; int y; } rec_t;",
         functions: r#"function automatic int filled();
                         int d[] = '{7, 8, 9};
                         int e[];
@@ -4547,6 +4547,32 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
                         q[q.size()][3:0] = 4'd5;
                         return 100 * q.size() + q[0];
                       endfunction
+                      function automatic int member_append(input int increment);
+                        rec_t q[$];
+                        if (increment) q[q.size()].x++;
+                        else q[q.size()].x = 7;
+                        return 100 * q.size() + 10 * q[0].y + q[0].x;
+                      endfunction
+                      function automatic int row_append();
+                        int q[$][2];
+                        q[q.size()][1] = 7;
+                        return 100 * q.size() + 10 * q[0][0] + q[0][1];
+                      endfunction
+                      function automatic int nested_queue_append();
+                        int q[$][$];
+                        q[q.size()][0] += 7;
+                        return 100 * q.size() + 10 * q[0].size() + q[0][0];
+                      endfunction
+                      function automatic int dynamic_row_append();
+                        int q[$][];
+                        q[q.size()][0] = 7;
+                        return 100 * q.size() + q[0].size();
+                      endfunction
+                      function automatic int string_append();
+                        string q[$];
+                        q[q.size()][0] = 65;
+                        return 100 * q.size() + q[0].len();
+                      endfunction
                       function automatic int dynamic_append();
                         int d[] = '{7};
                         d[d.size()] = 8;
@@ -4564,6 +4590,12 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "bounded_append()",
         "dynamic_append()",
         "part_append()",
+        "member_append(0)",
+        "member_append(1)",
+        "row_append()",
+        "nested_queue_append()",
+        "dynamic_row_append()",
+        "string_append()",
         "filled()",
         "queued()",
         "element(1, 9)",

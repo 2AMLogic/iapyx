@@ -1743,10 +1743,9 @@ impl Frame {
     /// Resolve each select and each member name once, using the type the
     /// ones before it give: an element of an unpacked array, a member of a
     /// struct, then the bits of the integral value they lead to. A member of
-    /// a packed struct is a part select of its bits. An index outside the
-    /// declared range, past the elements a dynamic array or a queue holds,
-    /// or one with an `x` or a `z`, names no element, and the target reaches
-    /// none.
+    /// a packed struct is a part select of its bits. The next index of a
+    /// queue with room to grow selects a new element. Further selections
+    /// apply to its default value.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1755,10 +1754,8 @@ impl Frame {
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Target::default();
-        // The value the parts so far reach: an index of a dynamic array or a
-        // queue names an element only while the value holds one there (IEEE
-        // 1800-2017 §7.5.1, §7.10.1).
         let mut reached = self.binding(name).and_then(Binding::value);
+        let mut in_new_element = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if !member
@@ -1793,38 +1790,32 @@ impl Frame {
                     ty = selected_type;
                 }
                 Selected::Element(position) => {
-                    let unfixed = matches!(
-                        ty.array().and_then(|array| array.dims.first()),
-                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
-                    );
-                    // The index just past the last element of a queue names
-                    // the place of a new one, for the last select of a write
-                    // or for one followed only by selects of the bits of a
-                    // packed element (IEEE 1800-2017 §7.10.2); an index past
-                    // it, and any other index past a dynamic array, names
-                    // none.
-                    let element = ty.array().map(|array| array.element_type());
-                    let appends = matches!(
-                        ty.array().and_then(|array| array.dims.first()),
-                        Some(ArrayDimension::Queue { bound })
-                            if (step == steps.last().expect("a step")
-                                || element.as_ref().is_some_and(|e| e.bit_width().is_some()))
-                                && bound.is_none_or(|bound| {
-                                    reached_len(&reached).is_some_and(|len| (len as i128) <= bound)
-                                })
-                    );
-                    let position = match (position, reached) {
-                        (Some(position), Some(Value::Array(elements))) if unfixed => {
-                            path.append = appends && position == elements.len();
-                            if path.append {
-                                path.appended = element;
-                            }
-                            (position < elements.len() || path.append).then_some(position)
-                        }
-                        (position, _) => position,
+                    let array = ty.array().expect("an array");
+                    let element = array.element_type();
+                    // Below an append, a dynamic array or queue in the new
+                    // element's default value starts empty (§7.5.1, §7.10.2).
+                    let len = match reached {
+                        Some(Value::Array(elements)) => Some(elements.len()),
+                        _ if in_new_element => Some(0),
+                        _ => None,
                     };
-                    path.parts.push(Part::Element(position));
-                    ty = ty.array().expect("an array").element_type();
+                    let part = match (position, len, array.dims.first()) {
+                        (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
+                            if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
+                        {
+                            in_new_element = true;
+                            Part::Append(element.clone())
+                        }
+                        (
+                            Some(pos),
+                            Some(len),
+                            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }),
+                        ) if pos >= len => Part::Missing(element.clone()),
+                        (Some(pos), _, _) => Part::Element(pos),
+                        (None, _, _) => Part::Missing(element.clone()),
+                    };
+                    path.parts.push(part);
+                    ty = element;
                 }
                 Selected::Member(index, member_type) => {
                     path.parts.push(Part::Member(index));
@@ -1836,9 +1827,7 @@ impl Frame {
                 }
             }
             reached = reached.and_then(|value| match (path.parts.last(), value) {
-                (Some(Part::Element(Some(position))), Value::Array(elements)) => {
-                    elements.get(*position)
-                }
+                (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
                 (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
                 _ => None,
             });
@@ -1853,22 +1842,6 @@ impl Frame {
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
-        if path.append {
-            let initial = path
-                .appended
-                .as_ref()
-                .and_then(Value::initial)
-                .ok_or_else(|| {
-                    evaluator
-                        .diags
-                        .error(range, "the queue element has no default constant value");
-                })?;
-            return if path.bits.is_empty() {
-                Ok(initial)
-            } else {
-                path.read_bits(initial)
-            };
-        }
         let Some(mut value) = self.binding(name).and_then(Binding::value) else {
             return report(
                 evaluator,
@@ -1876,9 +1849,18 @@ impl Frame {
                 "the left-hand side of the assignment is not a value",
             );
         };
+        let mut initial;
         for part in &path.parts {
             value = match (part, value) {
-                (Part::Element(Some(position)), Value::Array(elements)) => {
+                (Part::Append(ty) | Part::Missing(ty), _) => {
+                    initial = Value::initial(ty).ok_or_else(|| {
+                        evaluator
+                            .diags
+                            .error(range, "the array element has no default constant value");
+                    })?;
+                    &initial
+                }
+                (Part::Element(position), Value::Array(elements)) => {
                     elements.get(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
@@ -2008,8 +1990,11 @@ impl Frame {
         }
         // The type of the part reached, to charge a value at its own width.
         let mut reached_ty = ty.clone();
-        for part in &path.parts {
+        let mut parts = path.parts.iter();
+        while let Some(part) = parts.next() {
             let inner_ty = match part {
+                Part::Missing(_) => return Ok(Flow::Next),
+                Part::Append(ty) => Some(ty.clone()),
                 Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
                 Part::Member(index) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
@@ -2019,37 +2004,34 @@ impl Frame {
             };
             reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
-                // An index that names no element gives nothing a value.
-                (Part::Element(None), _) => return Ok(Flow::Next),
-                (Part::Element(Some(position)), Value::Array(elements)) => {
-                    // The place just past the last element of a queue takes
-                    // a new one.
-                    if *position == elements.len() {
-                        // Selects of the bits of the new element write into
-                        // its default value.
-                        let value = if path.bits.is_empty() {
-                            value
-                        } else {
-                            let Some(Value::Int(mut base, sign)) =
-                                path.appended.as_ref().and_then(Value::initial)
-                            else {
-                                return Err(());
-                            };
-                            Selection::store(&path.bits, &mut base, value.bits().ok_or(())?);
-                            Value::Int(base, sign)
-                        };
+                (Part::Append(ty), Value::Array(elements)) => {
+                    let mut push = |element: Value| -> Result<(), ()> {
                         if let Some(size) = size {
-                            let grown = size.bits.saturating_add(
-                                value.unaccounted_bits_of(&reached_ty, size.declared),
-                            );
-                            if let Err(message) = checked_total(grown, "the constant") {
-                                return fail(evaluator, range, message);
-                            }
+                            let grown = size
+                                .bits
+                                .saturating_add(element.unaccounted_bits_of(ty, size.declared));
+                            checked_total(grown, "the constant")
+                                .map_err(|message| evaluator.diags.error(range, message))?;
                             size.bits = grown;
                         }
-                        elements.push(value);
+                        elements.push(element);
+                        Ok(())
+                    };
+                    if parts.as_slice().is_empty() && path.bits.is_empty() {
+                        push(value)?;
                         return Ok(Flow::Next);
                     }
+                    let Some(initial) = Value::initial(ty) else {
+                        return fail(
+                            evaluator,
+                            range,
+                            "the queue element has no default constant value",
+                        );
+                    };
+                    push(initial)?;
+                    elements.last_mut().expect("just appended")
+                }
+                (Part::Element(position), Value::Array(elements)) => {
                     elements.get_mut(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => {
@@ -2078,14 +2060,6 @@ impl Frame {
             Selection::store(&path.bits, base, value.bits().ok_or(())?);
         }
         Ok(Flow::Next)
-    }
-}
-
-/// The number of elements of an array value.
-fn reached_len(value: &Option<&Value>) -> Option<usize> {
-    match value {
-        Some(Value::Array(elements)) => Some(elements.len()),
-        _ => None,
     }
 }
 
@@ -2235,25 +2209,22 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 /// The selects of the left-hand side of an assignment in a constant
 /// function: the elements of the unpacked arrays and the members of the
 /// unpacked structs it descends through, in source order, then the bits of
-/// the integral value they lead to. An element that is `None` names no
-/// element: an index outside the declared range, or one with an `x` or a
-/// `z`, gives no element a value (IEEE 1800-2017 §11.5.1).
+/// the integral value they lead to.
 #[derive(Default)]
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
-    /// The last select writes a new element at the end of a queue.
-    append: bool,
-    /// The type of that new element.
-    appended: Option<DataType>,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value
 /// of a constant function.
 enum Part {
-    /// An element of an unpacked array at its position in the declared
-    /// range; `None` where an index names no element.
-    Element(Option<usize>),
+    /// An existing element at its position in the unpacked array.
+    Element(usize),
+    /// The next element of a queue with room to grow.
+    Append(DataType),
+    /// An invalid index reads the element type's default and ignores writes.
+    Missing(DataType),
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
@@ -2269,12 +2240,17 @@ impl Target {
         Ok(value)
     }
 
-    /// Whether every select names an element, a member or bits of the
-    /// variable.
+    /// An append grows the queue even if a later select of the new
+    /// element is out of range. A missing element before it ignores the write.
     fn reaches(&self) -> bool {
-        self.parts
-            .iter()
-            .all(|part| !matches!(part, Part::Element(None)))
+        for part in &self.parts {
+            match part {
+                Part::Append(_) => return true,
+                Part::Missing(_) => return false,
+                _ => {}
+            }
+        }
+        true
     }
 }
 

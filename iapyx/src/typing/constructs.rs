@@ -764,7 +764,7 @@ impl Evaluator<'_> {
                 }
             };
             if let Some(value) = value {
-                bits += value.unaccounted_bits(keyed.declared) * missing.len() as u128;
+                bits += value.unaccounted_bits_of(element, keyed.declared) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
@@ -857,7 +857,8 @@ impl Evaluator<'_> {
             for (ty, indices) in &groups {
                 match keyed.cache.read(self, item, ty, want) {
                     Ok(Some(value)) => {
-                        bits += value.unaccounted_bits(keyed.declared) * indices.len() as u128;
+                        bits +=
+                            value.unaccounted_bits_of(ty, keyed.declared) * indices.len() as u128;
                         given.push((indices, value.clone()));
                     }
                     Ok(None) => {}
@@ -942,7 +943,7 @@ impl Evaluator<'_> {
                     }
                     keyed.named[slot] = true;
                     if let Some(value) = evaluated.value {
-                        keyed.bits += value.unaccounted_bits(keyed.declared);
+                        keyed.bits += value.unaccounted_bits_of(ty, keyed.declared);
                         if let Err(message) = checked_total(keyed.bits, "the constant") {
                             return Err(self.error(node.text_range(), message));
                         }
@@ -989,7 +990,7 @@ impl Evaluator<'_> {
                 keyed.named[slot] = true;
             }
             if let Some(value) = value {
-                keyed.bits += value.unaccounted_bits(keyed.declared) * of_type.len() as u128;
+                keyed.bits += value.unaccounted_bits_of(ty, keyed.declared) * of_type.len() as u128;
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
                     return Err(self.error(node.text_range(), message));
                 }
@@ -1225,7 +1226,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<Value>, Evaluated> {
         let value = keys.cache.read(self, item, ty, want)?;
         if let Some(value) = value {
-            keys.bits += value.unaccounted_bits(keys.declared);
+            keys.bits += value.unaccounted_bits_of(ty, keys.declared);
             if let Err(message) = checked_total(keys.bits, "the constant") {
                 return Err(self.error(node.text_range(), message));
             }

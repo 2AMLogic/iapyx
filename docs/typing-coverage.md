@@ -1894,11 +1894,12 @@ pattern or an assignment of another array gives them (IEEE 1800-2017
 elements (§7.5.3, §7.10.2). An index past the elements the array holds, a
 negative one or one that is not known reads the default value of the
 element type. A write at the index just past a queue's last element
-appends it if the queue has room, including a write to a select of the bits
-of that element, which the new element takes in its default value
-(§7.10.2). Other out-of-range writes give no element a value. The
-last-element index `q[$]` is not read yet and is reported as unsupported. A bounded queue holds elements up to its bound as an
-index, and keeps the first of any more (§7.10.3). Neither reference reads
+appends it if the queue has room (§7.10.2). A write to part of that
+element starts with its default value, then applies the remaining member,
+array, string or packed selects. Other out-of-range writes give no element
+a value. The last-element index `q[$]` is reported as unsupported. A
+bounded queue holds elements up to its bound as an index, and keeps the
+first of any more (§7.10.3). Neither reference reads
 a constant of either type:
 
 | Construct | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
@@ -1909,7 +1910,7 @@ a constant of either type:
 | `q.push_back(1)`, `d.delete()` | not measured | reads them at run time | unsupported at the method |
 
 `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
-compares 21 calls with Verilator alone (pinned to 5.054 in CI), at run
+compares 28 calls with Verilator alone (pinned to 5.054 in CI), at run
 time there and as constants here. The values of module-scope constants
 of either type, larger bounds and diagnostics are checked against the
 standard by the rule tests in `tests/typing_sv.rs`.
@@ -1983,12 +1984,13 @@ standard by the rule tests in `tests/typing_sv.rs`.
   5.054 on 34 calls. It also checked both outputs for nine disagreements
   (four on byte signedness and five on unary index width), and the output
   of Icarus Verilog 13.0 for three plain indexes.
-- On 2026-12-19, Verilator 5.054 matched iapyx on all 21 calls in
+- On 2026-12-19, Verilator 5.054 matched iapyx on all 28 calls in
   `dynamic_arrays_and_queues_match_verilator_at_runtime`, including compound
-  assignment and increment at the end of an empty queue and a full bounded
-  queue. Verilator runs the functions at run time. Icarus Verilog 13.0
-  aborts on an assertion when running them, and neither reference reads a
-  parameter of either type. To reproduce the comparison from the repository
+  assignment and increment, a full bounded queue, and appends through
+  members, fixed and variable-size arrays, strings and packed part selects.
+  Verilator runs the functions at run time. Icarus Verilog 13.0 aborts on
+  an assertion when running them, and neither reference reads a parameter
+  of either type. To reproduce the comparison from the repository
   root, run
 
   ```sh
