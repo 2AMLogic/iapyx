@@ -277,8 +277,8 @@ value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
-array the value in parentheses names, or that value itself (IEEE 1800-2017
-§7.5.1); the size is a constant, known, nonnegative integer. `$` selects
+array the value in parentheses names, which shall be one array the
+target takes (IEEE 1800-2017 §7.5.1); the size is a constant, known, nonnegative integer. `$` selects
 the last element of a queue, on either side of an assignment (§7.10.1).
 A `case` whose selector, or one of the expressions of an arm, is of the
 string type compares the selector with each of them in order by `==`, by

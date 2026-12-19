@@ -578,7 +578,7 @@ impl Evaluator<'_> {
         else {
             return self.error(brackets.text_range(), "the size of `new` is one expression");
         };
-        let size = match self.index_for(&count, want) {
+        let size = match self.new_size_for(&count, want) {
             Index::Known { number } => Some(number),
             Index::Unknown if want => {
                 // A size that is known but past what an index can hold
@@ -608,70 +608,52 @@ impl Evaluator<'_> {
         if let Some(list) = node.args() {
             let trailing = list.has_trailing_comma();
             let args: Vec<ast::Arg> = list.args().collect();
-            if trailing
-                || args.len() > 1
-                || args
-                    .iter()
-                    .any(|arg| arg.is_empty() || arg.name().is_some())
-            {
+            let [arg] = args.as_slice() else {
                 return self.error(
                     list.syntax().text_range(),
-                    "`new` takes at most one value in parentheses, the source of its elements",
+                    "`new` takes one array in parentheses, the source of its elements",
+                );
+            };
+            if trailing || arg.is_empty() || arg.name().is_some() {
+                return self.error(
+                    list.syntax().text_range(),
+                    "`new` takes one array in parentheses, the source of its elements",
                 );
             }
-            if let Some(arg) = args.first() {
-                let at = arg.syntax().text_range();
-                let text = arg.syntax().text().to_owned();
-                let evaluated = self.argument(arg, SELF, want);
-                if evaluated.ty == DataType::Error {
+            let at = arg.syntax().text_range();
+            let text = arg.syntax().text().to_owned();
+            let evaluated = self.argument(arg, SELF, want);
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            if want && evaluated.value.is_none() {
+                return self.error(at, "the value in parentheses of `new` is not a constant");
+            }
+            // The value is an array the target takes (§7.5.1, §7.6), copied
+            // element by element: truncated, or padded with the default.
+            if evaluated.ty.array().is_none() || !ty.accepts_aggregate_assignment(&evaluated.ty) {
+                self.cannot_take(at, &text, &evaluated.ty, ty);
+                return Self::poison();
+            }
+            if let Some(value) = &evaluated.value {
+                if !value.fits(ty) {
+                    self.cannot_take(at, &text, &evaluated.ty, ty);
                     return Self::poison();
                 }
-                if want && evaluated.value.is_none() {
-                    return self.error(at, "the value in parentheses of `new` is not a constant");
-                }
-                // An array the target takes is copied, element by element
-                // (§7.6); any other value is the value of each element.
-                let array = evaluated.ty.array().is_some();
-                if array && ty.accepts_aggregate_assignment(&evaluated.ty) {
-                    if let Some(value) = &evaluated.value {
-                        if !value.fits(ty) {
-                            self.cannot_take(at, &text, &evaluated.ty, ty);
-                            return Self::poison();
-                        }
-                        let Value::Array(copied) = value else {
-                            return Self::poison();
-                        };
-                        source = Some(NewSource::Copied(
-                            copied
-                                .iter()
-                                .map(|value| value.convert_to(&element))
-                                .collect(),
-                        ));
-                    }
-                } else {
-                    if evaluated.incompatible_assignment(&element, want) {
-                        // An array of another element type is reported
-                        // against the array it was to give its elements.
-                        self.cannot_take(
-                            at,
-                            &text,
-                            &evaluated.ty,
-                            if array { ty } else { &element },
-                        );
-                        return Self::poison();
-                    }
-                    if let Some(value) = &evaluated.value {
-                        let converted = value.convert_to(&element);
-                        if !converted.fits(&element) {
-                            self.cannot_take(at, &text, &evaluated.ty, &element);
-                            return Self::poison();
-                        }
-                        source = Some(NewSource::Each(converted));
-                    }
-                }
+                let Value::Array(copied) = value else {
+                    return Self::poison();
+                };
+                source = Some(
+                    copied
+                        .iter()
+                        .map(|value| value.convert_to(&element))
+                        .collect::<Vec<_>>(),
+                );
             }
         }
-        let Some(size) = size else {
+        // A declaration at run time reads the type alone: its elements are
+        // not made, and no constant budget is charged.
+        let Some(size) = size.filter(|_| want) else {
             return Evaluated::new(ty.clone(), None);
         };
         if size > i128::from(MAX_WIDTH) {
@@ -686,14 +668,10 @@ impl Evaluator<'_> {
         let mut bits = 0u128;
         let mut values = Vec::new();
         for position in 0..size {
-            let value = match &source {
-                Some(NewSource::Copied(copied)) => copied
-                    .get(position as usize)
-                    .cloned()
-                    .unwrap_or_else(|| default.clone()),
-                Some(NewSource::Each(value)) => value.clone(),
-                None => default.clone(),
-            };
+            let value = source
+                .as_ref()
+                .and_then(|copied| copied.get(position as usize).cloned())
+                .unwrap_or_else(|| default.clone());
             bits = bits.saturating_add(value.unaccounted_bits_of(&element, false));
             if let Err(message) = checked_total(bits, "the constant") {
                 return self.error(range, message);
@@ -1777,14 +1755,6 @@ impl Evaluator<'_> {
 /// A pattern that gives some elements by position and others by key, which
 /// is not read.
 const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
-
-/// What the value in parentheses after the size of a `new` gives the
-/// elements of the new array (IEEE 1800-2017 §7.5.1): the elements of a
-/// source array, in the element's type, or one value for each of them.
-enum NewSource {
-    Copied(Vec<Value>),
-    Each(Value),
-}
 
 /// The key of an element of an assignment pattern: what stands before its
 /// value (IEEE 1800-2017 §10.9.1).

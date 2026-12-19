@@ -16013,11 +16013,11 @@ const SIZED: &str = r#"localparam N = 3;
              return d.size() * 1000 + d[0] * 100 + d[2] * 10 + d[5];
            endfunction
            function automatic int initialized();
-             int d[] = new[2](7);
+             int a[] = '{7}; int d[] = new[2](a);
              return d.size() * 100 + d[0] * 10 + d[1];
            endfunction
            function automatic int parenthesized();
-             int d[]; d = (new[3](1));
+             int a[] = '{1}; int d[]; d = (new[3](a));
              return 100 * d.size() + d[0];
            endfunction
            function automatic int in_loop();
@@ -16027,7 +16027,7 @@ const SIZED: &str = r#"localparam N = 3;
            endfunction
            function automatic int in_block();
              int n;
-             begin int d[] = new[2](4); n = 10 * d.size() + d[1]; end
+             begin int a[] = '{4, 5}; int d[] = new[2](a); n = 10 * d.size() + d[1]; end
              return n;
            endfunction
            function automatic int sized(input int n);
@@ -16061,41 +16061,41 @@ const SIZED: &str = r#"localparam N = 3;
              return 100 * d.size() + 10 * d[3] + d[1];
            endfunction
            function automatic int each_kept();
-             int d[] = new[3](7);
+             int a[] = '{7, 7, 7}; int d[] = new[3](a);
              d[0] = 1;
              return 100 * d.size() + 10 * d[1] + d[0];
            endfunction
            function automatic int each_converted();
-             byte d[]; d = new[2](300);
+             byte a[] = '{44, 44}; byte d[]; d = new[2](a);
              return 10 * d[0] + d[1];
            endfunction
            function automatic int each_string();
-             string d[]; d = new[2]("ab");
+             string a[] = '{"ab", "ab"}; string d[]; d = new[2](a);
              d[0] = "cde";
              return 10 * d[0].len() + d[1].len();
            endfunction
            function automatic int each_real();
-             real d[]; d = new[2](1.5);
+             real a[] = '{1.5, 1.5}; real d[]; d = new[2](a);
              return 10 * d.size() + int'(d[1]);
            endfunction
            function automatic int each_unbased();
-             logic d[]; d = new[2]('x);
+             logic a[] = '{'x, 'x}; logic d[]; d = new[2](a);
              return 10 * (d[0] === 1'bx) + (d[1] === 1'bx);
            endfunction
            function automatic int each_struct();
              rec_t r = '{1, 2};
-             rec_t d[]; d = new[3](r);
+             rec_t a[] = '{r, r, r}; rec_t d[]; d = new[3](a);
              d[2].x = 9;
              return 1000 * d.size() + 100 * d[2].x + 10 * d[0].y + d[1].x;
            endfunction
            function automatic int each_row();
              int x[] = '{5, 6};
-             row_t d[]; d = new[2](x);
+             row_t a[] = '{x, x}; row_t d[]; d = new[2](a);
              d[1][0] = 7;
              return 100 * d.size() + 10 * d[1][0] + d[0][1];
            endfunction
            function automatic int each_expression();
-             int d[]; d = new[2](N - 1);
+             int a[] = '{N - 1, N - 1}; int d[]; d = new[2](a);
              return 10 * d.size() + d[1];
            endfunction
            function automatic int from_dynamic();
@@ -16139,6 +16139,10 @@ const SIZED: &str = r#"localparam N = 3;
              row_t d[]; d = new[3](a);
              return 1000 * d.size() + 100 * d[0].size() + 10 * d[1].size() + d[2].size();
            endfunction
+           function automatic int wide_size();
+             int d[]; d = new[4'd15 + 4'd1];
+             return d.size();
+           endfunction
            function automatic int untaken(input int b);
              int d[] = '{9};
              if (b) d = new[2];
@@ -16159,7 +16163,7 @@ fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
         ("assigned()", 3000),
         ("parenthesized()", 301),
         ("in_loop()", 567),
-        ("in_block()", 24),
+        ("in_block()", 25),
         ("sized(0)", 77),
         ("sized(1)", 100),
         ("sized(7)", 700),
@@ -16168,6 +16172,7 @@ fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
         ("resized()", 500),
         ("grown_again()", 100),
         ("written_after()", 498),
+        ("wide_size()", 16),
         ("untaken(0)", 1),
         ("untaken(1)", 2),
     ] {
@@ -16177,14 +16182,13 @@ fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
 
 /// The value in parentheses after the size of `new` gives the new array
 /// its elements (IEEE 1800-2017 §7.5.1, §7.6): an array the target takes
-/// gives its elements in order, and the rest take the default value; any
-/// other value, converted to the element type, is the value of each
-/// element. A copy shares nothing with its source.
+/// gives its elements in order, and the rest take the default value, so
+/// that a longer source is cut short. A copy shares nothing with its source.
 #[test]
 fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
     let scope = scope_of_sv(SIZED);
     for (text, expected) in [
-        ("initialized()", 277),
+        ("initialized()", 270),
         ("each_kept()", 371),
         ("each_converted()", 484),
         ("each_string()", 32),
@@ -16281,17 +16285,27 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
         (
             "int d[]; d = new[2](1, 2);",
             "(1, 2)",
-            "`new` takes at most one value in parentheses, the source of its elements",
+            "`new` takes one array in parentheses, the source of its elements",
         ),
         (
             "int d[]; d = new[2](,);",
             "(,)",
-            "`new` takes at most one value in parentheses, the source of its elements",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2]();",
+            "()",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2](7);",
+            "7",
+            "`7` is a value of type `logic signed [31:0]`, and the target has type `int $ []`",
         ),
         (
             "int d[]; string s = \"a\"; d = new[2](s);",
             "s",
-            "`s` is a value of type `string`, and the target has type `int`",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
         ),
         (
             "int d[]; byte a[2]; d = new[2](a);",
@@ -16366,11 +16380,13 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
 fn new_is_typed_where_a_runtime_variable_is_initialized() {
     let scope = scope_of_sv(
         "int n; int q[$]; byte a[2]; string s; \
-         int d[] = new[n]; int e[] = new[3](n); int f[] = new[2](q); bit [7:0] v[] = new[2];",
+         int d[] = new[n]; int f[] = new[2](q); int e[] = new[3](f); int g[] = new[40000]; \
+         bit [7:0] v[] = new[2];",
     );
     let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
     assert_eq!(ty("d"), ty("e"));
     assert_eq!(ty("f"), ty("d"));
+    assert_eq!(ty("g"), ty("d"));
     assert_eq!(
         ty("v"),
         DataType::Array(ArrayType {
@@ -16397,7 +16413,7 @@ fn new_is_typed_where_a_runtime_variable_is_initialized() {
         (
             "string s; int d[] = new[2](s);",
             "s",
-            "`s` is a value of type `string`, and the target has type `int`",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
         ),
     ] {
         assert_eq!(

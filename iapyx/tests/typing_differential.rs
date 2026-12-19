@@ -5078,6 +5078,37 @@ fn new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime() {
     }
 }
 
+/// The size of `new` is read in the context of a `longint` (IEEE 1800-2017
+/// §7.5.1), so `new[4'd15 + 4'd1]` gives sixteen elements, not the none a
+/// four-bit sum that wrapped would give. Icarus Verilog 13.0 gives sixteen;
+/// Verilator 5.054 wraps the sum to 0, which the standard does not say, so
+/// this crate follows Icarus Verilog here and the standard decides.
+#[test]
+fn the_size_of_new_is_read_in_a_wide_context_as_icarus_verilog_does_at_runtime() {
+    if !have_reference("iverilog", "compare the size of `new`") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int new_wide_size();
+                      int d[];
+                      d = new[4'd15 + 4'd1];
+                      return d.size();
+                    endfunction",
+    };
+    let cases = cases_of(&["new_wide_size()"]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "new-wide-size");
+    let output = run_iverilog(&dir, "new_wide_size", &runtime);
+    let (mismatches, comparisons) = compare("iverilog", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The last element of a queue through `$`, and `new` for elements and
 /// sources Icarus Verilog 13.0 does not read (IEEE 1800-2017 §7.5.1, §7.6,
 /// §7.10.1, §7.10.2): `q[$]` reads and writes the last element a queue

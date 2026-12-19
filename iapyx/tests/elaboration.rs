@@ -3402,6 +3402,33 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
     );
 }
 
+/// A `new` in a body a call does not run is typed against the left-hand side
+/// it is assigned to (IEEE 1800-2017 §7.5.1), as it is when the call runs.
+#[test]
+fn an_untaken_constant_call_types_a_new_against_its_target() {
+    let found = systemverilog(
+        "module top;
+           function automatic int bad_target(); int x; x = new[2]; return 5; endfunction
+           localparam P = 0 ? bad_target() : 7;
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("`new` gives a dynamic array its elements")),
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(
+        "module top;
+           function automatic int fine(); int x[]; x = new[2]; return 5; endfunction
+           localparam P = 0 ? fine() : 7;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;

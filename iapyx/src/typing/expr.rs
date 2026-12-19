@@ -527,6 +527,19 @@ impl Evaluator<'_> {
         }
     }
 
+    /// The size of a `new`, read in the context of the `longint` it is
+    /// (IEEE 1800-2017 §7.5.1): its operands take 64 bits before any
+    /// arithmetic, so a sum of narrow operands does not wrap.
+    pub(crate) fn new_size_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        let ctx = Context {
+            width: Some(64),
+            ..SELF
+        };
+        let evaluated = self.value_of_node(node, ctx, want);
+        self.index_of(evaluated, &SyntaxElement::Node(node.clone()), want)
+            .unwrap_or(Index::Unknown)
+    }
+
     /// Reads the index of a string through `getc_index`, the reading the
     /// elaborator's own evaluator gives it too. `Str[index]` is equivalent
     /// to `getc` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an

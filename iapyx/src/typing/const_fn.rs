@@ -239,6 +239,15 @@ impl Evaluator<'_> {
         for root in validate::body_expressions(function, &nested) {
             frame.read_declarations(self, |inner| inner.type_of(&root));
         }
+        // A `new` takes the type of the left-hand side it is assigned to.
+        for (lvalue, value) in validate::new_assignments(function, &nested) {
+            frame.read_declarations(self, |inner| {
+                let target = inner.type_of(&lvalue);
+                if target != DataType::Error {
+                    inner.check_assignment(&value, &target);
+                }
+            });
+        }
         self.diags.error_count() == errors
     }
 

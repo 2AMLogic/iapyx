@@ -418,6 +418,71 @@ pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) 
     roots
 }
 
+/// The assignments `lvalue = new [ size ] ...` of a body whose two sides name
+/// nothing declared in a nested scope: the left-hand side gives the `new` its
+/// target (IEEE 1800-2017 §7.5.1), so a type-only read can check a
+/// constructor in a branch a call does not take.
+pub(super) fn new_assignments(
+    function: &ast::FunctionDecl,
+    nested: &[String],
+) -> Vec<(SyntaxNode, SyntaxNode)> {
+    let names_nested = |node: &SyntaxNode| {
+        std::iter::once(node.clone())
+            .chain(node.descendants())
+            .any(|inner| {
+                matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
+                    || (inner.kind() == PATH_EXPR
+                        && inner
+                            .child_text(PATH_NAME)
+                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
+            })
+    };
+    let mut found = Vec::new();
+    for assignment in function
+        .syntax()
+        .descendants()
+        .filter_map(ast::BlockingAssign::cast)
+    {
+        // A compound assignment does not give `new` a target.
+        let compound = assignment
+            .syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| token.kind().compound_assignment_operator().is_some());
+        let (Some(lvalue), Some(mut value)) = (assignment.lvalue(), assignment.value()) else {
+            continue;
+        };
+        // Through the wrapper node of an expression and grouping parentheses.
+        let outer = value.clone();
+        loop {
+            let inner = if value.kind() == PAREN_EXPR {
+                ast::ParenExpr::from_syntax(value.clone()).inner()
+            } else if value.kind() == EXPR && value.children().count() == 1 {
+                value.children().next()
+            } else {
+                None
+            };
+            let Some(inner) = inner else { break };
+            value = inner;
+        }
+        // The left-hand side is wrapped in a node of its own.
+        let lvalue = lvalue.syntax().clone();
+        let lvalue = if ast::is_expr(&lvalue) {
+            lvalue
+        } else {
+            match lvalue.children().find(ast::is_expr) {
+                Some(inner) => inner,
+                None => continue,
+            }
+        };
+        if compound || value.kind() != NEW_EXPR || names_nested(&lvalue) || names_nested(&outer) {
+            continue;
+        }
+        found.push((lvalue, outer));
+    }
+    found
+}
+
 /// Resolve the first name lexically. Any remaining names must descend
 /// through named blocks enclosing this statement in the same function.
 fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
