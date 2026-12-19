@@ -23,7 +23,7 @@ use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
 use crate::elab::plan::param::{Declared, ResolvedType};
-use crate::elab::plan::{loc, simple_name, Plan, Value};
+use crate::elab::plan::{loc, simple_name, Parameter, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
@@ -368,8 +368,7 @@ impl Scopes<'_, '_> {
             let param = &builder.scopes[id].params[index];
             binding(param.resolved.as_ref()?, &param.ty)
         } else {
-            let param = &self.plan.scopes[id].params[index];
-            binding(&param.value, &param.ty)
+            self.plan.scopes[id].params[index].binding()
         }
     }
 
@@ -511,15 +510,7 @@ impl Resolver for ScopeView<'_, '_> {
         let name = simple_name(name);
         let (id, declared) = self.scopes.declaration(self.id, &name)?;
         match declared {
-            Declaration::Index(value) => {
-                let Value::Int(bits, sign) = Value::integer(value) else {
-                    return None;
-                };
-                Some(Binding::constant(
-                    DataType::vector(bits.width(), sign),
-                    Typed::Int(bits, sign),
-                ))
-            }
+            Declaration::Index(value) => index_binding(value),
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
@@ -694,6 +685,59 @@ fn typed_value(value: &Value) -> Option<Typed> {
             elements.iter().map(typed_value).collect::<Option<_>>()?,
         )),
         Value::Type(_) | Value::Error => None,
+    }
+}
+
+impl Plan {
+    /// Bindings at an active site, from its innermost generate to its module.
+    /// A generated binding carries the source range of its owning construct.
+    pub(crate) fn enclosing_parameters(
+        &self,
+        site: ScopeId,
+    ) -> impl Iterator<Item = (Option<TextRange>, &str, Binding)> {
+        std::iter::successors(Some(site), |&id| self.scopes[id].lexical_parent()).flat_map(|id| {
+            let scope = &self.scopes[id];
+            let construct = scope
+                .lexical_parent()
+                .and(scope.node.as_ref())
+                .map(SyntaxNode::text_range);
+            scope
+                .parameter_bindings()
+                .map(move |(name, binding)| (construct, name, binding))
+        })
+    }
+}
+
+impl Scope {
+    /// Include the implicit local parameter holding a generate loop's index (§27.4).
+    fn parameter_bindings(&self) -> impl Iterator<Item = (&str, Binding)> {
+        let index = match &self.kind {
+            ScopeKind::Generate {
+                genvar: Some((name, value)),
+                ..
+            } => index_binding(*value).map(|binding| (name.as_str(), binding)),
+            _ => None,
+        };
+        self.params
+            .iter()
+            .filter_map(|p| Some((p.name.as_str(), p.binding()?)))
+            .chain(index)
+    }
+}
+
+fn index_binding(value: i128) -> Option<Binding> {
+    let Value::Int(bits, sign) = Value::integer(value) else {
+        return None;
+    };
+    Some(Binding::constant(
+        DataType::vector(bits.width(), sign),
+        Typed::Int(bits, sign),
+    ))
+}
+
+impl Parameter {
+    fn binding(&self) -> Option<Binding> {
+        binding(&self.value, &self.ty)
     }
 }
 
