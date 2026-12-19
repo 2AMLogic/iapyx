@@ -16000,3 +16000,698 @@ fn methods_that_write_an_array_count_against_the_width_limit() {
     );
     assert_eq!(eval_sv(&scope, "again()").to_i128(), Some(16));
 }
+
+// ---- `new` and the last element of a queue (IEEE 1800-2017 §7.5.1, §7.10.1) -------
+
+/// The functions that give a dynamic array its elements with `new` and
+/// then read them.
+const SIZED: &str = r#"localparam N = 3;
+           typedef int row_t[];
+           typedef struct { int x; byte y; } rec_t;
+           function automatic int assigned();
+             int d[]; d = new[3];
+             return d.size() * 1000 + d[0] * 100 + d[2] * 10 + d[5];
+           endfunction
+           function automatic int initialized();
+             int a[] = '{7}; int d[] = new[2](a);
+             return d.size() * 100 + d[0] * 10 + d[1];
+           endfunction
+           function automatic int parenthesized();
+             int a[] = '{1}; int d[]; d = (new[3](a));
+             return 100 * d.size() + d[0];
+           endfunction
+           function automatic int in_loop();
+             int total = 0;
+             for (int d[] = new[3], i = 0; i < 3; i++) begin d[i] = i + 5; total = total * 10 + d[i]; end
+             return total;
+           endfunction
+           function automatic int in_block();
+             int n;
+             begin int a[] = '{4, 5}; int d[] = new[2](a); n = 10 * d.size() + d[1]; end
+             return n;
+           endfunction
+           function automatic int sized(input int n);
+             int d[]; d = new[n];
+             return d.size() * 100 + (d.size() > 0 ? d[0] : 77);
+           endfunction
+           function automatic int computed();
+             int d[]; int m = N;
+             d = new[m * 2 + sized(0) / 77];
+             return d.size();
+           endfunction
+           function automatic int defaults();
+             byte b[]; real r[]; string s[]; bit k[]; logic v[]; rec_t a[]; row_t rows[];
+             b = new[1]; r = new[1]; s = new[1]; k = new[1]; v = new[1]; a = new[2]; rows = new[2];
+             return b[0] * 10000000 + int'(r[0] != 0.0) * 1000000 + s[0].len() * 100000 +
+                    k[0] * 10000 + (v[0] === 1'bx) * 1000 + a[1].y * 100 + a[0].x * 10 + rows[1].size();
+           endfunction
+           function automatic int resized();
+             int d[] = '{1, 2, 3};
+             d = new[5];
+             return d.size() * 100 + d[0] * 10 + d[4];
+           endfunction
+           function automatic int grown_again();
+             int d[]; d[0] = 5; d[1] = 6;
+             d = new[1];
+             return d.size() * 100 + d[0] * 10 + d[1];
+           endfunction
+           function automatic int written_after();
+             int d[] = new[4];
+             d[3] = 9; d[1] = 8;
+             return 100 * d.size() + 10 * d[3] + d[1];
+           endfunction
+           function automatic int each_kept();
+             int a[] = '{7, 7, 7}; int d[] = new[3](a);
+             d[0] = 1;
+             return 100 * d.size() + 10 * d[1] + d[0];
+           endfunction
+           function automatic int each_converted();
+             byte a[] = '{44, 44}; byte d[]; d = new[2](a);
+             return 10 * d[0] + d[1];
+           endfunction
+           function automatic int each_string();
+             string a[] = '{"ab", "ab"}; string d[]; d = new[2](a);
+             d[0] = "cde";
+             return 10 * d[0].len() + d[1].len();
+           endfunction
+           function automatic int each_real();
+             real a[] = '{1.5, 1.5}; real d[]; d = new[2](a);
+             return 10 * d.size() + int'(d[1]);
+           endfunction
+           function automatic int each_unbased();
+             logic a[] = '{'x, 'x}; logic d[]; d = new[2](a);
+             return 10 * (d[0] === 1'bx) + (d[1] === 1'bx);
+           endfunction
+           function automatic int each_struct();
+             rec_t r = '{1, 2};
+             rec_t a[] = '{r, r, r}; rec_t d[]; d = new[3](a);
+             d[2].x = 9;
+             return 1000 * d.size() + 100 * d[2].x + 10 * d[0].y + d[1].x;
+           endfunction
+           function automatic int each_row();
+             int x[] = '{5, 6};
+             row_t a[] = '{x, x}; row_t d[]; d = new[2](a);
+             d[1][0] = 7;
+             return 100 * d.size() + 10 * d[1][0] + d[0][1];
+           endfunction
+           function automatic int each_expression();
+             int a[] = '{N - 1, N - 1}; int d[]; d = new[2](a);
+             return 10 * d.size() + d[1];
+           endfunction
+           function automatic int from_dynamic();
+             int a[] = '{1, 2, 3};
+             int d[]; d = new[5](a);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_dynamic_short();
+             int a[] = '{1, 2, 3, 4};
+             int d[]; d = new[2](a);
+             return d.size() * 1000 + d[0] * 100 + d[1] * 10 + d[2];
+           endfunction
+           function automatic int from_fixed();
+             int a[3] = '{7, 8, 9};
+             int d[]; d = new[5](a);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_queue();
+             int q[$] = '{1, 2};
+             int d[]; d = new[2](q);
+             return 100 * d.size() + 10 * d[0] + d[1];
+           endfunction
+           function automatic int from_self();
+             int d[] = '{1, 2, 3};
+             d = new[5](d);
+             return d.size() * 100000 + d[0] * 10000 + d[1] * 1000 + d[2] * 100 + d[3] * 10 + d[4];
+           endfunction
+           function automatic int from_self_short();
+             int d[] = '{1, 2, 3};
+             d = new[2](d);
+             return d.size() * 1000 + d[0] * 100 + d[1] * 10 + d[2];
+           endfunction
+           function automatic int copy_independent();
+             int a[] = '{1, 2};
+             int d[]; d = new[2](a);
+             d[0] = 9;
+             return 10 * a[0] + d[0];
+           endfunction
+           function automatic int from_rows();
+             row_t a[2] = '{'{1}, '{2, 3}};
+             row_t d[]; d = new[3](a);
+             return 1000 * d.size() + 100 * d[0].size() + 10 * d[1].size() + d[2].size();
+           endfunction
+           function automatic int wide_size();
+             int d[]; d = new[4'd15 + 4'd1];
+             return d.size();
+           endfunction
+           function automatic int untaken(input int b);
+             int d[] = '{9};
+             if (b) d = new[2];
+             return d.size();
+           endfunction
+           function automatic int wide_input(input logic [64:0] n);
+             int d[] = new[n];
+             return d.size();
+           endfunction"#;
+
+/// `new [ size ]` gives a dynamic array `size` elements in a constant
+/// function, by an assignment, in the initializer of a local, of a `for`
+/// loop's declaration and of a block's (IEEE 1800-2017 §7.5.1, §13.4):
+/// each element is the default value of the element type, and the array
+/// it held before is given up. The size is a constant expression, a
+/// local's value or a call's result. A queue and a fixed-size array take
+/// no `new`, which Verilator 5.054 rejects too.
+#[test]
+fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
+    let scope = scope_of_sv(SIZED);
+    for (text, expected) in [
+        ("assigned()", 3000),
+        ("parenthesized()", 301),
+        ("in_loop()", 567),
+        ("in_block()", 25),
+        ("sized(0)", 77),
+        ("sized(1)", 100),
+        ("sized(7)", 700),
+        ("computed()", 7),
+        ("defaults()", 1000),
+        ("resized()", 500),
+        ("grown_again()", 100),
+        ("written_after()", 498),
+        ("wide_size()", 16),
+        ("wide_input(65'h1_0000_0000_0000_0003)", 3),
+        ("untaken(0)", 1),
+        ("untaken(1)", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The value in parentheses after the size of `new` gives the new array
+/// its elements (IEEE 1800-2017 §7.5.1, §7.6): an array the target takes
+/// gives its elements in order, and the rest take the default value, so
+/// that a longer source is cut short. A copy shares nothing with its source.
+#[test]
+fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
+    let scope = scope_of_sv(SIZED);
+    for (text, expected) in [
+        ("initialized()", 270),
+        ("each_kept()", 371),
+        ("each_converted()", 484),
+        ("each_string()", 32),
+        ("each_real()", 22),
+        ("each_unbased()", 11),
+        ("each_struct()", 3921),
+        ("each_row()", 276),
+        ("each_expression()", 22),
+        ("from_dynamic()", 512300),
+        ("from_dynamic_short()", 2120),
+        ("from_fixed()", 578900),
+        ("from_queue()", 212),
+        ("from_self()", 512300),
+        ("from_self_short()", 2120),
+        ("copy_independent()", 19),
+        ("from_rows()", 3120),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The diagnostics a module body reports, with its source.
+fn reported(body: &str) -> (String, Diagnostics) {
+    let source = format!("module m;\n{body}\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (source, diagnostics)
+}
+
+/// The one diagnostic of `body`: its message and the text it is about.
+fn one_diagnostic(body: &str) -> (String, String) {
+    let (source, diagnostics) = reported(body);
+    let every = diagnostics.all();
+    let [one] = every.as_slice() else {
+        panic!("{body}: {:?}", diagnostics.messages())
+    };
+    let (start, end) = one.range.as_usize();
+    (one.message.clone(), source[start..end].to_owned())
+}
+
+/// A `new` that breaks a rule is an error where it is written (IEEE 1364-2005
+/// §4; IEEE 1800-2017 §7.5.1, §7.6): at a size that is negative, not known
+/// or not an integer; at the `new` whose target is not a dynamic array,
+/// whose elements would be too wide or too many, or which stands in a
+/// parameter initializer, `new` being no constant expression outside a
+/// constant function; at the parentheses that hold other than one value; and
+/// at a source that is not an assignment-compatible array. A `new` that is
+/// an operand or an argument is unsupported at the `new`, as Verilator
+/// 5.054 does not parse it as an argument.
+#[test]
+fn new_reports_what_breaks_a_rule_where_it_is_written() {
+    for (statements, construct, message) in [
+        (
+            "int d[]; d = new[-2];",
+            "-2",
+            "the size of `new` shall not be negative",
+        ),
+        (
+            "int d[]; d = new[1'bx];",
+            "1'bx",
+            "the size of `new` shall be a known integer",
+        ),
+        ("int d[]; d = new[2.5];", "2.5", "`real` is not an integer"),
+        (
+            "int d[]; string s = \"a\"; d = new[s];",
+            "s",
+            "`string` is not an integer",
+        ),
+        (
+            "int d[]; d = new[1:2];",
+            "[1:2]",
+            "the size of `new` is one expression",
+        ),
+        (
+            "int q[$]; q = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [$]`",
+        ),
+        (
+            "int a[3]; a = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "int x = 1; x = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int`",
+        ),
+        (
+            "int d[]; d = new[2](1, 2);",
+            "(1, 2)",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2](,);",
+            "(,)",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2]();",
+            "()",
+            "`new` takes one array in parentheses, the source of its elements",
+        ),
+        (
+            "int d[]; d = new[2](7);",
+            "7",
+            "`7` is a value of type `logic signed [31:0]`, and the target has type `int $ []`",
+        ),
+        (
+            "int d[]; string s = \"a\"; d = new[2](s);",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
+        ),
+        (
+            "int d[]; byte a[2]; d = new[2](a);",
+            "a",
+            "`a` is a value of type `byte $ [0:1]`, and the target has type `int $ []`",
+        ),
+        (
+            "logic [65535:0] d[]; d = new[17];",
+            "new[17]",
+            "the constant would be 1114112 bits wide: the widest a value may be is 1048576",
+        ),
+        (
+            "int d[][]; d = new[1048577];",
+            "new[1048577]",
+            "the new array would have too many elements",
+        ),
+        (
+            "int d[]; d = new[{200{1'b1}}];",
+            "{200{1'b1}}",
+            // The low 64 bits are all ones: the `longint` is -1.
+            "the size of `new` shall not be negative",
+        ),
+        (
+            "int d[][string]; d = new[2];",
+            "new[2]",
+            "`new` gives no value to an element of type `int $ [string]`",
+        ),
+    ] {
+        let (found, at) = one_diagnostic(&format!(
+            "function automatic int f(); {statements} return 1; endfunction \
+             localparam int R = f();"
+        ));
+        assert_eq!(found, message, "{statements}");
+        assert_eq!(
+            at, construct,
+            "{statements}: the range is not `{construct}`"
+        );
+    }
+    // A parameter initializer is no constant function: `new` is an error there,
+    // and at the `new`.
+    assert_eq!(
+        one_diagnostic("localparam int D[] = new[3];"),
+        (
+            "`new` gives a dynamic array its elements at run time, and a constant expression \
+             outside a constant function cannot hold it"
+                .to_owned(),
+            "new[3]".to_owned()
+        )
+    );
+    // What is not read is unsupported at the `new` alone.
+    let unsupported = "a `new` expression that is not the whole of an initializer or of the \
+                       right-hand side of an assignment is not supported yet";
+    let (found, at) = one_diagnostic(
+        "function automatic int f(); int x; int d[]; x = 1 + new[3]; return x; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(found, unsupported);
+    assert_eq!(at, "new[3]");
+    let (source, diagnostics) = reported(
+        "function automatic int g(input int d[]); return d.size(); endfunction \
+         function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
+    );
+    assert_eq!(diagnostics.messages(), [unsupported], "{source}");
+    let (start, end) = diagnostics.unsupported_constructs()[0].range.as_usize();
+    assert_eq!(&source[start..end], "new[2]");
+}
+
+/// Where a variable is initialized at run time, `new` is typed and gives no
+/// value. Its size must be integral and its optional source must be an
+/// assignment-compatible array, as in a constant function.
+#[test]
+fn new_is_typed_where_a_runtime_variable_is_initialized() {
+    let scope = scope_of_sv(
+        "int n; int q[$]; byte a[2]; string s; \
+         int d[] = new[n]; int f[] = new[2](q); int e[] = new[3](f); int g[] = new[40000]; \
+         bit [7:0] v[] = new[2];",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("d"), ty("e"));
+    assert_eq!(ty("f"), ty("d"));
+    assert_eq!(ty("g"), ty("d"));
+    assert_eq!(
+        ty("v"),
+        DataType::Array(ArrayType {
+            element: Box::new(vector(
+                ElementType::Bit,
+                Sign::Unsigned,
+                &[Range::new(7, 0)]
+            )),
+            dims: vec![ArrayDimension::Dynamic],
+        })
+    );
+    for (declarations, construct, message) in [
+        (
+            "int q[$] = new[3];",
+            "new[3]",
+            "`new` gives a dynamic array its elements, and the target has type `int $ [$]`",
+        ),
+        ("int d[] = new[2.5];", "2.5", "`real` is not an integer"),
+        (
+            "byte a[2]; int d[] = new[2](a);",
+            "a",
+            "`a` is a value of type `byte $ [0:1]`, and the target has type `int $ []`",
+        ),
+        (
+            "string s; int d[] = new[2](s);",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int $ []`",
+        ),
+    ] {
+        assert_eq!(
+            one_diagnostic(declarations),
+            (message.to_owned(), construct.to_owned())
+        );
+    }
+    // A `new` with no size constructs an object of a class, which is not read.
+    assert_eq!(
+        one_diagnostic("function automatic int f(); int d[]; d = new; return 1; endfunction localparam int R = f();"),
+        ("`new` is not supported yet".to_owned(), "new".to_owned())
+    );
+}
+
+/// The constants and the functions that read and write the last element of
+/// a queue through `$`.
+const LASTS: &str = r#"localparam int Q[$] = '{3, 7, 9};
+           typedef struct { int q[$]; int z; } holder_t;
+           int w[$];
+           int pos;
+           function automatic int read();
+             int q[$] = '{3, 7, 9};
+             return q[$];
+           endfunction
+           function automatic int grown();
+             int q[$];
+             q[0] = 1; q[1] = 2; q.push_back(3);
+             return 100 * q.size() + q[$];
+           endfunction
+           function automatic int shrunk();
+             int q[$] = '{1, 2, 3};
+             int x = q.pop_back();
+             return 10 * q.size() + q[$];
+           endfunction
+           function automatic int emptied();
+             int q[$] = '{1, 2, 3};
+             q.delete();
+             return q[$];
+           endfunction
+           function automatic int argument(input int q[$]); return q[$]; endfunction
+           function automatic int argument_call(); int q[$] = '{2, 3}; return argument(q); endfunction
+           function automatic int member();
+             holder_t s; s.q = '{4, 5, 6};
+             return 10 * s.q.size() + s.q[$];
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             return 100 * qq[$].size() + qq[$][$];
+           endfunction
+           function automatic int selected();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             return 10 * q[$][3:0] + q[$][7];
+           endfunction
+           function automatic int method();
+             string q[$] = '{"ab", "cde"};
+             int qq[$][$];
+             qq = '{'{1}, '{2, 3}};
+             return 100 * q[$].len() + 10 * qq[$].size() + qq[0][$];
+           endfunction
+           function automatic int in_expression();
+             int q[$] = '{3, 7, 9};
+             return q[$] * 10 + q[0];
+           endfunction
+           function automatic int condition(input int b);
+             int q[$];
+             if (b) q.push_back(4);
+             return q[$] ? 1 : 0;
+           endfunction
+           function automatic int empty();
+             int q[$]; logic v[$]; string s[$];
+             return 100 * q[$] + 10 * (v[$] === 1'bx) + s[$].len();
+           endfunction
+           function automatic int constant(); return Q[$]; endfunction
+           function automatic int written();
+             int q[$] = '{3, 7, 9};
+             q[$] = 5;
+             return 1000 * q.size() + 100 * q[0] + 10 * q[1] + q[2];
+           endfunction
+           function automatic int compound();
+             int q[$] = '{3, 7, 9};
+             q[$] += 5; q[$]++;
+             return 100 * q.size() + q[2];
+           endfunction
+           function automatic int part_written();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             q[$][3:0] = 4'd5;
+             return 10 * q.size() + int'(q[1]);
+           endfunction
+           function automatic int nested_written();
+             int qq[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             qq[$][$] = 9; qq[0][$] = 7;
+             return 10 * qq[1][2] + qq[0][1];
+           endfunction
+           function automatic int member_written();
+             holder_t s; s.q = '{4, 5, 6}; s.q[$] = 7;
+             return 10 * s.q.size() + s.q[2];
+           endfunction
+           function automatic int empty_written();
+             int q[$]; logic v[$];
+             q[$] = 5; q[$] += 5; q[$]++;
+             v[$] = 1;
+             return 100 * q.size() + v.size();
+           endfunction
+           function automatic int empty_nested_increment();
+             int qq[$][$];
+             qq[$][0]++;
+             return qq.size();
+           endfunction
+           function automatic int empty_nested_add_pop();
+             int qq[$][$]; int q[$] = '{4, 5};
+             qq[$][0] += q.pop_back();
+             return 100 * qq.size() + 10 * q.size() + q[0];
+           endfunction
+           function automatic int still_read();
+             int q[$];
+             q[$] = pos;
+             return 1;
+           endfunction
+           function automatic int pop_back_right();
+             int q[$] = '{1, 2, 3};
+             q[$] = q.pop_back();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int pop_front_right();
+             int q[$] = '{1, 2, 3};
+             q[$] = q.pop_front();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int pop_compound_right();
+             int q[$] = '{1, 2, 3};
+             q[$] += q.pop_back();
+             return 100 * q.size() + 10 * q[0] + q[1];
+           endfunction
+           function automatic int bounded_written();
+             int q[$:1] = '{1, 2};
+             q[$] = 3;
+             return 10 * q.size() + q[1];
+           endfunction
+           function automatic int bounded_pop_right();
+             int q[$:1] = '{1, 2};
+             q[$] = q.pop_back();
+             return 10 * q.size() + q[0];
+           endfunction
+           function automatic int after_push();
+             int q[$] = '{1, 2};
+             q[$] = 3; q.push_back(4);
+             return 10 * q.size() + q[$];
+           endfunction"#;
+
+/// `$` is the index of the last element a queue holds (IEEE 1800-2017
+/// §7.10.1): a read takes that element of a local, an argument, a
+/// constant of the scope, a member of a struct, a queue inside a queue,
+/// after the queue has grown or shrunk, with a select inside the element
+/// and as the receiver of a method. A queue that holds no element has none
+/// for `$` to name, and the read takes the default value of the element
+/// type. The type of `q[$]` is the element's where no value is read.
+#[test]
+fn the_last_element_of_a_queue_is_read_through_a_dollar() {
+    let scope = scope_of_sv(LASTS);
+    for (text, expected) in [
+        ("read()", 9),
+        ("grown()", 303),
+        ("shrunk()", 22),
+        ("emptied()", 0),
+        ("argument_call()", 3),
+        ("member()", 36),
+        ("nested()", 305),
+        ("selected()", 40),
+        ("method()", 321),
+        ("in_expression()", 93),
+        ("condition(0)", 0),
+        ("condition(1)", 1),
+        ("empty()", 10),
+        ("constant()", 9),
+        ("Q[$]", 9),
+        ("Q[$] + Q[0]", 12),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(typed_sv(&scope, "w[$]"), DataType::int());
+}
+
+/// `$` on the left-hand side of an assignment names the last element the
+/// queue holds when the write happens (IEEE 1800-2017 §7.10.1, §7.10.2):
+/// a write, a compound assignment and `++` give it its value through a
+/// select of its bits and a member, and a pop on the
+/// right-hand side is read first, so that `$` names the element that is
+/// last after it, as Verilator 5.054 reads it. A queue that holds no
+/// element takes no element from the write, and the right-hand side is
+/// still read.
+#[test]
+fn the_last_element_of_a_queue_is_written_through_a_dollar() {
+    let scope = scope_of_sv(LASTS);
+    for (text, expected) in [
+        ("written()", 3375),
+        ("compound()", 315),
+        ("part_written()", 73),
+        ("nested_written()", 97),
+        ("member_written()", 37),
+        ("empty_written()", 0),
+        ("empty_nested_increment()", 0),
+        ("empty_nested_add_pop()", 14),
+        ("pop_back_right()", 213),
+        ("pop_front_right()", 221),
+        ("pop_compound_right()", 216),
+        ("bounded_written()", 23),
+        ("bounded_pop_right()", 12),
+        ("after_push()", 34),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The right-hand side is read through a `$` that names no element.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "still_read()", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`pos`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// `$` is the last-element index of a queue alone (IEEE 1800-2017 §7.10.1):
+/// on a dynamic array and on a fixed-size array it is an error at the `$`,
+/// and Verilator 5.054 rejects it there too. A slice of a queue, `q[msb:lsb]`,
+/// is not read yet and is unsupported at the select.
+#[test]
+fn a_dollar_names_no_element_of_another_array() {
+    for (statements, ty) in [
+        ("int d[] = '{3, 7}; return d[$];", "int $ []"),
+        ("int a[2] = '{3, 7}; return a[$];", "int $ [0:1]"),
+    ] {
+        assert_eq!(
+            one_diagnostic(&format!(
+                "function automatic int f(); {statements} endfunction localparam int R = f();"
+            )),
+            (
+                format!("`$` selects the last element of a queue, and `{ty}` is not a queue"),
+                "$".to_owned()
+            )
+        );
+    }
+    assert_eq!(
+        one_diagnostic("localparam int D[] = '{3, 7}; localparam int R = D[$];"),
+        (
+            "`$` selects the last element of a queue, and `int $ []` is not a queue".to_owned(),
+            "$".to_owned()
+        )
+    );
+    // The `$` reported is the one in the select, after the `[`.
+    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (start, end) = diagnostics.all()[0].range.as_usize();
+    assert_eq!(&source[start - 1..end], "[$");
+    for (statements, construct) in [
+        (
+            "int q[$] = '{3, 7, 9}; int b[$]; b = q[0:1]; return b.size();",
+            "[0:1]",
+        ),
+        (
+            "int q[$] = '{3, 7, 9}; int b[$]; b = q[1:$]; return b.size();",
+            "[1:$]",
+        ),
+    ] {
+        let (found, at) = one_diagnostic(&format!(
+            "function automatic int f(); {statements} endfunction localparam int R = f();"
+        ));
+        assert_eq!(
+            found, "a slice of a queue is not supported yet",
+            "{statements}"
+        );
+        assert_eq!(at, construct, "{statements}");
+    }
+}

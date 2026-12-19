@@ -12,6 +12,22 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #463**: Bump Repo Skills 0.29.15 -> 0.29.23
+- **PR #507**: feat: elaborate parameters and localparams declared in a block
+- **PR #502**: feat(typing): read the methods that write a dynamic array and a queue
+- **PR #508**: test(names): share the verdict checks of the class differential tests
+- **PR #505**: docs(typing): correct the IEEE clause cited for foreach
+- **PR #466**: feat(elab): declare block and for-header variables in their own scopes
+- **PR #503**: test: share one version banner reader in tools/oracle/pin.rs
+- **PR #493**: feat(names): check class member access and static method reads
+- **PR #498**: docs(typing): record the foreach divergence over a resized queue
+- **PR #496**: fix(names): report each set of mutually extending classes once
+- **PR #482**: feat(typing): read the value of a dynamic array and of a queue
+- **Issue #506** (closed): Share the class differential verdict checks in the name-resolution harness
+- **Issue #501** (closed): Correct the IEEE foreach clause cited in docs/typing.md
+- **Issue #499** (closed): Use the shared oracle version flags for differential test banner logging
+- **Issue #497** (closed): Record the foreach-over-a-growing-queue divergence from Verilator 5.054
+- **Issue #494** (closed): Cycle reporting in check_base_cycles is factorial in a mutually-extending class cluster
 - **PR #490**: fix(names): report a class extending itself or a class derived from it
 - **Issue #486** (closed): A class that extends itself, or a cycle of extends clauses, is not reported (§8.13)
 - **PR #484**: feat(names): check the scope operator after a class name
