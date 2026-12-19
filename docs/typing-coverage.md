@@ -166,13 +166,24 @@ compared with neither.
 |---|---|---|---|
 | `5000000000` | 34 bits, `5000000000` | 33 bits, `-3589934592` | 32 bits, `705032704` |
 | `'h1_0000_0000` | 34 bits, `4294967296` | 32 bits, `0` | 36 bits, `4294967296` |
+| `'d4294967296` | 33 bits, `4294967296` | 33 bits, `4294967296` | 33 bits, `4294967296` |
+| `'d4_294_967_297` | 33 bits, `4294967297` | 33 bits, `4294967297` | 33 bits, `4294967297` |
+| `'d8589934593` | 34 bits, `8589934593` | 34 bits, `8589934593` | 34 bits, `8589934593` |
+| `'d18446744073709551615` | 64 bits, `18446744073709551615` | 64 bits, `18446744073709551615` | 64 bits, `18446744073709551615` |
+| `'sd4294967296` | 34 bits, `4294967296` | 33 bits, `-4294967296` | 33 bits, `-4294967296` |
 
 Table 5-22 gives an unsized constant number the width of an integer, 32
 bits, and this crate truncates the decimal literal to it. An unsized based
-number is at least 32 bits and as wide as its digits: here the crate and
-Icarus Verilog agree on the value, and Verilator truncates. Neither is in
-the differential test; `tests/typing_differential.rs` records what each
-reference printed and fails when a pin moves and the answer moves with it.
+number is at least 32 bits and as wide as its digits (IEEE 1800-2017
+§5.7.1). For the hexadecimal literal above, the crate and Icarus Verilog
+agree on the value, and Verilator truncates. For an unsigned based decimal
+(`'d`), all three preserve the magnitude. A signed based decimal (`'sd`)
+takes that same width and interprets its highest bit as the sign, as
+Verilator does; Icarus adds a clear sign bit in the example above.
+The based decimal measurements were taken on 2026-12-19 using untyped
+parameters printed with `%0d` and `$bits`. The differential test
+`tests/typing_differential.rs::known_expressions_match_both_references`
+also compares the unsigned based decimals with both references.
 A literal in a constant expression of elaboration, a parameter initializer,
 a range bound or a generate condition, is read by the same evaluator, so
 elaboration gives these values too; what each reference prints for a

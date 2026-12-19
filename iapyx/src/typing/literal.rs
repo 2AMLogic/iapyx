@@ -71,7 +71,7 @@ pub fn based(
         return Err(LiteralError::BadDigit);
     }
     let needed = u32::try_from(bits.len()).unwrap_or(u32::MAX);
-    let width = if base == 10 {
+    if base == 10 {
         // Typing accepts decimal magnitudes through 128 bits. A decimal x or
         // z is valid only when every digit denotes that same unknown value.
         if needed > u128::BITS {
@@ -85,10 +85,8 @@ pub fn based(
         {
             return Err(LiteralError::BadDigit);
         }
-        size.unwrap_or(32)
-    } else {
-        size.unwrap_or(needed.max(32))
-    };
+    }
+    let width = size.unwrap_or(needed.max(32));
     if width > MAX_WIDTH {
         return Err(LiteralError::TooWide(width));
     }
