@@ -995,7 +995,11 @@ impl RangeConstants<'_, '_> {
                 .contains(&object.scope)
                 .then_some(id)
         })?;
-        let alone = node.kind() == PATH_EXPR && names.len() == 1;
+        // A select or a concatenation of the name is an expression of its own
+        // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
+        let alone = node.kind() == PATH_EXPR
+            && names.len() == 1
+            && node.children().all(|child| child.kind() == PATH_NAME);
         let design = self.elaborator.design();
         let object = design.object(local);
         let bits = alone

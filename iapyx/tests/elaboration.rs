@@ -10974,6 +10974,26 @@ fn a_declaration_range_in_a_block_reads_the_names_of_the_block() {
     }
 }
 
+/// `$bits` of a select or a concatenation of a variable of a block is the
+/// width of that expression, not of the declaration (IEEE 1800 §20.6.2); both
+/// references read 4 and 16. The elaborator does not read them yet: it
+/// reports the operand and leaves no range of the wrong width behind.
+#[test]
+fn a_bits_of_a_select_of_a_block_variable_is_not_the_width_of_the_declaration() {
+    for operand in ["P[3:0]", "{P, P}"] {
+        let found = systemverilog(&format!(
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    logic [$bits({operand})-1:0] y;\n  end\nendmodule\n"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|problem| problem.contains("a variable of a block")),
+            "{operand}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A variable declared in the header of a `for` takes its first value from
 /// its initializer (IEEE 1800 §12.7.1): one without it is an error, and an
 /// empty initial clause of a loop on a variable declared elsewhere is not.
@@ -11040,6 +11060,27 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
     let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
     lines.sort();
     assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
+}
+
+/// The probe reads `$bits` of the bare name of a block variable alone: a
+/// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
+/// is refused, not reported with the width of the declaration.
+#[test]
+fn a_display_probe_refuses_bits_of_a_select_of_a_block_variable() {
+    for operand in ["P[3:0]", "{P, P}"] {
+        let program = format!(
+            "module top;\n  initial begin : b\n    bit [7:0] P;\n    $display(\"%0d\", $bits({operand}));\n  end\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        assert!(
+            lines.is_err() || lines.as_ref().is_ok_and(|l| !l.iter().any(|l| l == "8")),
+            "{operand}: {lines:?}"
+        );
+    }
 }
 
 /// `$bits` of a string value, `inside` with a string and a `case` with a

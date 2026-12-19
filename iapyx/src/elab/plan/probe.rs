@@ -202,6 +202,15 @@ impl Probe<'_> {
                 format!("`$bits` of the block variable `{name}`: {what}"),
             ))
         };
+        // A select or a concatenation of the name is an expression of its
+        // own width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
+        let alone =
+            node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
+        if !alone {
+            return Some(fail(
+                "only the bare name of a variable is read in a probe, not a select or an expression of it",
+            ));
+        }
         let element = match decl.kind() {
             VAR_DECL => {
                 let declaration = iapyx_syntax::ast::VarDecl::from_syntax(decl.clone());
