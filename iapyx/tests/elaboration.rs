@@ -10913,7 +10913,15 @@ fn a_for_header_that_declares_opens_a_scope_for_the_loop() {
         found.design.scope(loop_scope).parent,
         Some(found.design.object(module_j).scope)
     );
-    assert_eq!(found.design.object_path(loop_j), "j");
+    let loop_path = found.design.object_path(loop_j);
+    assert!(
+        loop_path.ends_with(".j") && loop_path.contains("unnamedblk"),
+        "{loop_path}"
+    );
+    assert!(
+        matches!(found.design.find(&loop_path), Some(Found::Object(again)) if again == loop_j),
+        "{loop_path}"
+    );
     let Const(Const::Int {
         value,
         signed: true,
@@ -11191,6 +11199,79 @@ fn named_blocks_of_one_name_in_distinct_unnamed_blocks_have_distinct_paths() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_ne!(lines[0], lines[1]);
     assert_eq!(lines[0], "top.b");
+}
+
+/// A named block directly in a named scope owns the plain path even when a
+/// block of the same name nested in a block without a name comes first, and
+/// the path finds that block and its variable, not the other's.
+#[test]
+fn a_direct_named_block_is_found_by_its_path_after_an_indirect_one_of_its_name() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin : outer\n",
+        "    begin int i; begin : b int v; v = 1; $display(\"%m %0d\", v); end end\n",
+        "    begin : b int v; v = 2; $display(\"%m %0d\", v); end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut seen = Vec::new();
+    for (index, scope) in design.scopes().iter().enumerate() {
+        if scope.name != "b" {
+            continue;
+        }
+        let id = iapyx::design::ScopeId::from(index as u32);
+        let path = design.scope_path(id);
+        assert!(
+            matches!(design.find(&path), Some(Found::Scope(again)) if again == id),
+            "{path}"
+        );
+        let v = design.lookup(id, "v").expect("v");
+        let v_path = design.object_path(v);
+        assert!(
+            matches!(design.find(&v_path), Some(Found::Object(again)) if again == v),
+            "{v_path}"
+        );
+        seen.push(path);
+    }
+    seen.sort();
+    assert_eq!(seen, ["top.outer.b", "top.outer.unnamedblk1.b"]);
+}
+
+/// The variables of two blocks without a name have distinct paths under the
+/// `unnamedblk<n>` segment of their block, and each is found by its path.
+#[test]
+fn variables_of_blocks_without_a_name_have_paths_that_find_them() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin int i; $display(\"%m\"); end\n",
+        "  initial begin int i; $display(\"%m\"); end\n",
+        "  initial for (int k = 0; k < 1; k++) $display(\"%m\");\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut paths = Vec::new();
+    for (index, object) in design.objects().iter().enumerate() {
+        if !["i", "k"].contains(&object.name.as_ref()) {
+            continue;
+        }
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert!(path.starts_with("top.unnamedblk"), "{path}");
+        assert!(
+            matches!(design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        paths.push(path);
+    }
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 3, "{paths:?}");
 }
 
 /// The bounds of a block variable are read where it is declared: a variable

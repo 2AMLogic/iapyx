@@ -851,17 +851,24 @@ impl Design {
             .count()
     }
 
+    /// The path of what a scope holds: the path of a scope with a name, and
+    /// for one without, the path of the scope around it with the
+    /// `unnamedblk<n>` segment both references make up for it, so two blocks
+    /// without a name do not share one.
+    fn container_path(&self, scope: ScopeId) -> String {
+        let mut path = self.scope_path(scope);
+        if self.scope(scope).name.is_empty() {
+            path.push_str(&format!(".unnamedblk{}", self.unnamed_ordinal(scope)));
+        }
+        path
+    }
+
     /// The hierarchical name of an object, through its enclosing scopes. A
-    /// variable of a scope without a name, a loop's, has no place in the
-    /// hierarchy, so it has the name of the object alone.
+    /// variable of a scope without a name, a block's or a loop's, is named
+    /// through the `unnamedblk<n>` segment of that scope.
     pub fn object_path(&self, object: ObjectId) -> String {
         let object = self.object(object);
-        if self.scope(object.scope).name.is_empty() {
-            let mut path = String::new();
-            Self::write_path_name(&mut path, &object.name);
-            return path;
-        }
-        let mut path = self.scope_path(object.scope);
+        let mut path = self.container_path(object.scope);
         path.push('.');
         Self::write_path_name(&mut path, &object.name);
         path
@@ -891,14 +898,20 @@ impl Design {
         let (last, parent) = wanted.split_last()?;
         for (index, scope) in self.scopes.iter().enumerate() {
             let id = ScopeId::from(index as u32);
-            if scope.name.is_empty() {
-                continue;
-            }
+            let named = !scope.name.is_empty();
             let own = segments_of(id)?;
-            if own == wanted {
+            if named && own == wanted {
                 return Some(Found::Scope(id));
             }
-            if own == parent {
+            let holder = if named {
+                own
+            } else {
+                path_segments(&self.container_path(id))?
+                    .iter()
+                    .map(PathSegment::local_name)
+                    .collect()
+            };
+            if holder == parent {
                 if let Some(object) = self.lookup(id, last) {
                     return Some(Found::Object(object));
                 }
@@ -935,11 +948,14 @@ impl Design {
                 })
             {
                 found = Found::Instance(child);
-            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(_, candidate)| {
+            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(id, candidate)| {
                 // A scope without a name is no segment of a path, so what
                 // it holds is named through the scope around it, as
-                // `scope_path` writes it.
-                candidate.name == *segment && self.named_parent(candidate.parent) == Some(scope)
+                // `scope_path` writes it. Of several of one name the one
+                // that owns the plain path is the one this path names.
+                candidate.name == *segment
+                    && self.named_parent(candidate.parent) == Some(scope)
+                    && self.owns_plain_path(ScopeId::from(*id as u32))
             }) {
                 found = Found::Scope(ScopeId::from(id as u32));
             } else if index + 1 == rest.len() {

@@ -462,8 +462,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   [scheduling.md](specs/scheduling.md) §S4). A `for` header that declares
   opens a scope without a name for the loop, and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
-  on each entry (IEEE 1800 §12.7.1). A loop variable has no place in the
-  hierarchy: its path is its name alone. A parameter or a localparam
+  on each entry (IEEE 1800 §12.7.1). A variable of a scope without a name, a
+  loop's or a block's, is named through the `unnamedblk<n>` segment of that
+  scope, as both references name it (`top.unnamedblk1.i`), so two such
+  variables have distinct paths that `Design::find` resolves. A parameter or a localparam
   declared in a block is reported. Read as Verilog-2005, a declaration
   assignment in a block and a declaration in a block without a name are
   errors where they stand, which Icarus Verilog 13.0 makes too.
