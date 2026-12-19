@@ -39,9 +39,10 @@
 //! becomes a real by its bits, an `x` or a `z` bit reading 0, as the
 //! references read it.
 //!
-//! The index of a string, `S[i]`, is read as the typing layer reads it, the
-//! `int` argument of `getc` (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3):
-//! `crate::typing::getc_index` gives both layers one value.
+//! The index of a string, `S[i]`, is not read here: the scope has the
+//! typing layer's `Evaluator` read it whole ([`Constants::string_index`]),
+//! as it has a constant function run, so both layers give one value (IEEE
+//! 1800-2017 §6.16, Table 6-9).
 //!
 //! A method of a string value, `len`, `getc`, `tolower`, `toupper`,
 //! `compare`, `icompare` and `substr` (IEEE 1800-2017 §6.16.1, §6.16.3 to
@@ -60,13 +61,11 @@ use super::param;
 use super::value::Value;
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::digits;
-use crate::typing::string_byte;
 use crate::typing::system::{
     array_query as query_dimensions, bitstoreal, clog2_of, control_bit, count_matching_bits,
     is_array_query, math_arguments, math_value, rtoi, rtoi_integral, string_operand, ArrayQuery,
     BitQuery, Dimension, COUNTBITS_ARGUMENTS,
 };
-use crate::typing::{getc_index, Evaluator, GETC_INDEX_WIDTH};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -232,18 +231,17 @@ fn dimensions_of(ty: &DataType, value: &Value) -> Dimensions {
     }
 }
 
-/// A call of a constant function, as the scope that runs it answers: the
-/// value, and whether the function's return type is two-state when the call
-/// read it. A call that reported something, or whose type the scope does not
-/// read, gives `None`, and the call counts as four-state where it stands as
-/// an operand.
+/// A construct the scope has the typing layer's evaluator read: a call of a
+/// constant function, a string method or a string index. It holds the value
+/// and whether the type of the result is two-state when the read gave it.
+/// A read that reported something, or whose type the scope does not read,
+/// gives `None` there, and counts as four-state where it stands as an operand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Called {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of the declared return type, which the array
-    /// query functions read (IEEE 1800-2017 §20.7); `None` when the call
-    /// did not read the type or a dimension has no fixed bounds.
+    /// The fixed dimensions of a result for the array query functions
+    /// (IEEE 1800-2017 §20.7); `None` when they are unnecessary or unavailable.
     pub dimensions: Option<Dimensions>,
 }
 
@@ -321,6 +319,23 @@ pub trait Constants {
         name: &str,
     ) -> Called {
         self.unsupported(node, &format!("the return type of the function `{name}`"));
+        Called {
+            value: Value::Error,
+            two_state: None,
+            dimensions: None,
+        }
+    }
+
+    /// The value of an index of a string, `S[i]`, where `node` is the whole
+    /// path (IEEE 1800-2017 §6.16, Table 6-9): read by the typing layer's
+    /// evaluator over the scope, as a constant function is, so that layer
+    /// alone reads the index. `want_value` is clear where no value can be
+    /// reached, as in the arm of a conditional that a known condition
+    /// leaves: the value is then the initial value of the byte's type. A
+    /// scope that reads none reports the index and gives an error value of
+    /// no read type.
+    fn string_index(&mut self, node: &SyntaxNode, _want_value: bool) -> Called {
+        self.unsupported(node, "an index of a string");
         Called {
             value: Value::Error,
             two_state: None,
@@ -543,13 +558,6 @@ impl State {
         of_type: false,
         operand: false,
         known: false,
-    };
-
-    /// A two-state type of a known value.
-    const TWO_STATE: Self = Self {
-        of_type: true,
-        operand: true,
-        known: true,
     };
 
     /// The state of a name, of a select of one, of a concatenation, of a
@@ -1118,9 +1126,14 @@ fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
             [] => value,
             [select] => match &value {
                 Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
-                Value::Str(bytes) => {
-                    // A character of a string is a two-state byte.
-                    return (string_index(cx, bytes, select), State::TWO_STATE);
+                // A character of a string is a two-state byte, which the
+                // typing layer reads (IEEE 1800-2017 §6.16, Table 6-9).
+                Value::Str(_) => {
+                    let Called {
+                        value, two_state, ..
+                    } = cx.scope.string_index(node, cx.want_value);
+                    let state = State::of_type(two_state.unwrap_or(false), &value);
+                    return (value, state);
                 }
                 _ => unsupported(
                     cx.scope,
@@ -1245,39 +1258,6 @@ fn part_select(
         return unsupported(cx.scope, select, "an indexed part select of a constant");
     };
     indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
-}
-
-/// A string subscript reads one byte, starting at its leftmost character:
-/// the signed `byte` that `getc` returns, through the reading the typing
-/// layer gives it (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3; §6.11.1). An
-/// unknown or out-of-bounds index reads zero (§6.16.3).
-fn string_index(
-    cx: &mut Preparation<'_, impl Constants>,
-    bytes: &[u8],
-    select: &SyntaxNode,
-) -> Value {
-    let mut bounds = iapyx_syntax::ast::exprs(select);
-    let (Some(index), None) = (bounds.next(), bounds.next()) else {
-        return invalid(
-            cx.scope,
-            select,
-            "a string subscript shall select one character",
-        );
-    };
-    // The index is the `int` argument of `getc` (IEEE 1800-2017 §6.16,
-    // Table 6-9; §6.16.3), as the typing layer reads it: an unbased literal
-    // is as wide as that `int` (§5.7.1), and `getc_index` cuts it to 32
-    // signed bits, where a bit that is not known reads 0.
-    let unbased = Evaluator::is_unbased_in_context(&index);
-    let value = cx.operand_in(&index, unbased.then_some(GETC_INDEX_WIDTH));
-    match value {
-        Value::Int(bits, sign) => {
-            let (bits, sign) = string_byte(bytes, getc_index(&bits, sign));
-            Value::Int(bits, sign)
-        }
-        Value::Error => Value::Error,
-        _ => invalid(cx.scope, &index, "a string index shall be an integer"),
-    }
 }
 
 /// `[msb:lsb]` or `[index]` of an integral constant.
