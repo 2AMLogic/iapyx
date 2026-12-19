@@ -68,6 +68,7 @@ pub use data_type::{
     Range, RealType, StructType, VectorType,
 };
 pub use diagnostics::Diagnostics;
+pub(crate) use evaluator::{Evaluated, SELF};
 pub use evaluator::{Evaluator, Options};
 pub use iapyx_value::Sign;
 pub(crate) use methods::{getc_index, string_byte, GETC_INDEX_WIDTH};
