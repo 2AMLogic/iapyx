@@ -765,12 +765,12 @@ pub(crate) const GETC_INDEX_WIDTH: u32 = 32;
 /// not; `None` when a bit kept is not known, which reads 0, as an index
 /// outside the string does (§6.16.3).
 ///
-/// Both layers that evaluate a constant read an index of a string through
-/// this function, the typing layer (`Evaluator::string_index_for` in
-/// `expr.rs`) and the elaborator's own evaluator (`string_index` in
-/// `crate::elab::plan::eval`), so they give one value. Each reads an
-/// unbased literal as [`GETC_INDEX_WIDTH`] bits wide first
-/// (`Evaluator::is_unbased_in_context`); any other index is
+/// `Evaluator::string_index_for` in `expr.rs` reads an index of a string
+/// through this function, in a constant expression of a scope and in the
+/// body of a constant function. Elaboration reads no index of a string
+/// itself: it has this evaluator read the whole of `S[i]`, so the index is
+/// read here alone. An unbased literal is read as [`GETC_INDEX_WIDTH`] bits
+/// wide first (`Evaluator::is_unbased_in_context`); any other index is
 /// self-determined (§11.6.1).
 pub(crate) fn getc_index(bits: &Vec4, sign: Sign) -> Option<i128> {
     let index = bits.resized(GETC_INDEX_WIDTH, sign);
@@ -798,9 +798,9 @@ fn second_int(args: &[Option<Value>]) -> i128 {
 /// is negative or past the end of the string reads 0 (§6.16.3), and so does
 /// one that is not known.
 ///
-/// The elaborator's own constant evaluator reads a byte through this same
-/// function (`crate::elab::plan::eval`), so the two layers cannot part ways
-/// on it: each wraps the bits and their sign in the `Value` of its own.
+/// Elaboration reads an index of a string through the evaluator too
+/// (`crate::elab::plan::hierarchy::const_fn.rs`), so no second reader of
+/// this function exists, and the two layers cannot part ways on the byte.
 pub(crate) fn string_byte(bytes: &[u8], index: Option<i128>) -> (Vec4, Sign) {
     let byte = index
         .and_then(|index| usize::try_from(index).ok())

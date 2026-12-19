@@ -189,7 +189,7 @@ enum Local {
     },
 }
 
-impl Probe<'_> {
+impl<'a> Probe<'a> {
     /// The declaration of `name` in the blocks around the call, when one
     /// declares it.
     fn local(&self, name: &str) -> Option<Local> {
@@ -215,19 +215,55 @@ impl Probe<'_> {
         })
     }
 
-    /// The value of a parameter a block around the call declares, from the
-    /// elaborated design that lowered the block once per instance (IEEE
-    /// 1364-2005 §9.8.1). A design with an error reads none here.
-    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+    /// The design that lowered the blocks around the call once per
+    /// instance (IEEE 1364-2005 §9.8.1), and the scope it lowered one of
+    /// them into. A design with an error reads none here.
+    fn lowered_block(&self, block: TextRange) -> Option<(&'a Elaborated, crate::design::ScopeId)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
         if elaborated.has_errors() {
             return None;
         }
-        let scope = blocks.get(&(self.scope, block))?.scope?;
+        Some((elaborated, blocks.get(&(self.scope, block))?.scope?))
+    }
+
+    /// The value of a parameter a block around the call declares, from the
+    /// elaborated design that lowered the block once per instance (IEEE
+    /// 1364-2005 §9.8.1).
+    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        let (elaborated, scope) = self.lowered_block(block)?;
         let design = &elaborated.design;
         crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
+    }
+
+    /// What a name the blocks around the call declares is to the resolver
+    /// the typing layer reads with: a label or a variable of a block hides
+    /// the name of the module, and a parameter of a block is the constant
+    /// of the instance the process stands in, with the type the design
+    /// gave it (IEEE 1364-2005 §9.8.1).
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        match self.local(name)? {
+            Local::Block => Some(Declaration::Other),
+            Local::Object { block, decl, .. } if decl.kind() == PARAM_DECL => {
+                let name = super::simple_name(name);
+                Some(
+                    self.lowered_block(block)
+                        .and_then(|(elaborated, scope)| {
+                            let design = &elaborated.design;
+                            let object = design.lookup(scope, &name)?;
+                            let ty = design.r#type(design.object(object).ty);
+                            let value = crate::elab::decl::constant_of(design, object)?.value;
+                            Some(Declaration::LoweredConstant {
+                                ty: super::data_type(ty),
+                                value,
+                            })
+                        })
+                        .unwrap_or(Declaration::Other),
+                )
+            }
+            Local::Object { .. } => Some(Declaration::Other),
+        }
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -487,6 +523,22 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            None,
+            &|_| None,
+            want_value,
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -581,6 +633,28 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+            want_value,
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

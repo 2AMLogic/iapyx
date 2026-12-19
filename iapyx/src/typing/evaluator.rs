@@ -328,6 +328,21 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
+    /// [`Self::evaluate`] of `expr` with no target, and the type the
+    /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
+    /// what elaboration asks for a construct family it reads through this
+    /// evaluator, since it keeps the state type of each value it holds.
+    /// Without `want`, only the type is read and no constant function runs.
+    pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
+        if let Some(evaluated) = self.assignment_pattern(expr, None, want) {
+            return evaluated;
+        }
+        if let Some(evaluated) = self.new_array(expr, None, want) {
+            return evaluated;
+        }
+        self.eval(expr, SELF, want)
+    }
+
     /// Types `expr` as the right-hand side of an assignment to `target`
     /// without asking for a value: an initializer of a variable or a net is
     /// not a constant expression, so only its type is checked. An assignment

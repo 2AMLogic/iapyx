@@ -8,6 +8,10 @@
 //! hand: a parameter the body reads is resolved when it is read, so it
 //! takes the value this instance gives it, and a cycle through the call is
 //! reported as one.
+//!
+//! The index of a string, `S[i]`, in the same places is read through that
+//! evaluator too (IEEE 1800-2017 §6.16, Table 6-9): elaboration evaluates
+//! no part of the family itself.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -957,13 +961,14 @@ fn bits(
     }))
 }
 
-/// The value of a call, with any diagnostics and the declarations it checked,
-/// and whether the function's return type is two-state when the call read
-/// it.
+/// The value of a call of a constant function or of an index of a string,
+/// each read through the typing layer's evaluator, with any diagnostics and
+/// the declarations it checked, and whether the type of the result is
+/// two-state when the read gave it.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of the declared return type.
+    /// The fixed dimensions of the declared return type of a call.
     pub dimensions: Option<super::super::eval::Dimensions>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
@@ -1077,6 +1082,35 @@ fn run(
             evaluator.constant_call_type(call, &function)
         }
     });
+    let mut reported = reported(file, &evaluation, &diagnostics);
+    let (value, two_state) = held(
+        &evaluated.ty,
+        evaluated.value,
+        want_value,
+        diagnostics.has_errors(),
+        location,
+        &format!("the call of `{name}` gave no value"),
+        &mut reported,
+    );
+    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
+        .filter(|_| !matches!(value, Value::Error))
+        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
+    CallResult {
+        dimensions,
+        two_state,
+        value,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// The diagnostics of one read through the typing layer, as the plan
+/// reports them: an error of the typing layer as an error of a parameter at
+/// its range in `file`, an escape sequence a string literal writes that
+/// neither standard defines at its backslash (IEEE 1364-2005 §2.6.1; IEEE
+/// 1800-2017 §5.9.2), and a construct the typing layer does not read as
+/// unsupported where it stands, under typing.
+fn reported(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> Vec<Diagnostic> {
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
@@ -1106,45 +1140,148 @@ fn run(
                 .in_section(Section::Typing)
             }),
     );
-    // Preparation needs the return shape for an untaken arm. Its default
-    // supplies that shape without executing the body or its arguments.
-    let value = if want_value || diagnostics.has_errors() {
-        evaluated.value
+    reported
+}
+
+/// What elaboration holds of one read through the typing layer: the value
+/// in the type it read, and whether that type is two-state where it is
+/// integral. `value` is the value the read gave and `reported_error`
+/// whether the read reported an error. Where no value was wanted and none
+/// was reported, as in the arm of a conditional that a known condition
+/// leaves, the initial value of the type supplies the shape of the result
+/// without running anything. A read that gave no value and reported nothing
+/// is an error at `location` saying `what`, and a value elaboration has no
+/// kind for is reported unsupported there.
+fn held(
+    ty: &DataType,
+    value: Option<Typed>,
+    want_value: bool,
+    reported_error: bool,
+    location: Loc,
+    what: &str,
+    reported: &mut Vec<Diagnostic>,
+) -> (Value, Option<bool>) {
+    let value = if want_value || reported_error {
+        value
     } else {
-        Typed::initial(&evaluated.ty)
+        Typed::initial(ty)
     };
     let two_state = value
         .as_ref()
-        .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
+        .map(|_| ty.is_integral() && ty.is_two_state());
     let value = match value {
-        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+        Some(value) => value_of(ty, value).unwrap_or_else(|kind| {
             reported.push(
                 Diagnostic::error(
                     Code::Unsupported,
                     location,
-                    format!("not supported yet in a constant expression: {what}"),
+                    format!("not supported yet in a constant expression: {kind}"),
                 )
                 .in_section(Section::Typing),
             );
             Value::Error
         }),
         None => {
-            if !diagnostics.has_errors() {
+            if !reported_error {
                 reported.push(Diagnostic::error(
                     Code::Parameter,
                     location,
-                    format!("the call of `{name}` gave no value"),
+                    what.to_owned(),
                 ));
             }
             Value::Error
         }
     };
-    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
-        .filter(|_| !matches!(value, Value::Error))
-        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
+    let is_error = matches!(value, Value::Error);
+    (value, two_state.filter(|_| !is_error))
+}
+
+/// The value of an index of a string, `S[i]`, in the scopes being built:
+/// read through the typing layer's evaluator, with its diagnostics and the
+/// functions it checked recorded in the builder.
+pub(super) fn string_index(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    want_value: bool,
+) -> super::Called {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_string_index(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+        },
+        cx.scope,
+        node,
+        want_value,
+    );
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Called {
+        value: result.value,
+        two_state: result.two_state,
+        dimensions: None,
+    }
+}
+
+/// [`string_index`] in a finished plan.
+pub(in crate::elab) fn string_index_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    want_value: bool,
+) -> CallResult {
+    read_string_index(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam: false,
+        },
+        scope,
+        node,
+        want_value,
+    )
+}
+
+/// Elaboration does not read the index of a string itself. `S[i]` is
+/// `S.getc(i)` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an
+/// `int` (§6.16.3) and whose result is a signed `byte` (§6.11.1): the
+/// typing layer reads the whole of it, the name through the resolver of the
+/// scope, so the index is cut to 32 signed bits and an unbased literal
+/// takes the width of that `int` there alone (§5.7.1; §11.6.1).
+fn read_string_index(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    want_value: bool,
+) -> CallResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        evaluator.evaluate_with_type(node, want_value)
+    });
+    let mut reported = reported(file, &evaluation, &diagnostics);
+    let (value, two_state) = held(
+        &evaluated.ty,
+        evaluated.value,
+        want_value,
+        diagnostics.has_errors(),
+        location,
+        "the index of the string gave no value",
+        &mut reported,
+    );
     CallResult {
-        dimensions,
-        two_state: two_state.filter(|_| !matches!(value, Value::Error)),
+        dimensions: None,
+        two_state,
         value,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),

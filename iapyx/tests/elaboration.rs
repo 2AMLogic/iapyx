@@ -899,92 +899,6 @@ fn a_string_parameter_keeps_each_byte_of_its_literal() {
     }
 }
 
-/// The index of a string is read once, by both layers that evaluate a
-/// constant: the elaborator's own evaluator in a parameter initializer and
-/// the typing layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]`
-/// semantically equivalent to `S.getc(i)`, and §6.16.3 gives `getc` an
-/// `int` for its index, so an index is cut to 32 signed bits before it is
-/// read: a bit at or above the 32nd is dropped, known or not, and a bit
-/// that is not known among the 32 kept reads 0. An unbased literal is as
-/// wide as that `int`, where any other index is self-determined (§11.6.1),
-/// so `S[8'hff + 8'd2]` is 98. Verilator prints the byte of each row for
-/// `localparam A = S[...]` as both layers read it, except the last five:
-/// it applies `~`, `-` and the parentheses to an unbased literal at one
-/// bit, and prints 98 for the first four and 97 for the fifth, as
-/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// records for the pinned 5.054. The other rows were measured on the 5.050
-/// build of the host that wrote this, not the pinned one. The sign of the
-/// byte is #458's and is not read here: every byte of `"ab"` is below 0x80.
-#[test]
-fn elaboration_and_typing_agree_on_the_index_of_a_string() {
-    use iapyx::typing::{Sign, Value};
-
-    let strings = "localparam string S = \"ab\"; localparam longint L = 64'h1_0000_0001; \
-                   localparam longint unsigned U = 64'h1_0000_0000;";
-    let indexes = [
-        ("0", 97),
-        ("1", 98),
-        ("2", 0),
-        ("-1", 0),
-        ("1'bx", 0),
-        // A bit at or above the 32nd is dropped, known or not.
-        ("64'h1_0000_0001", 98),
-        ("64'h1_0000_0000", 97),
-        ("64'h1_0000_0002", 0),
-        ("64'hffff_ffff", 0),
-        ("64'h1_ffff_ffff", 0),
-        ("64'shffff_fffe", 0),
-        ("64'hxxxx_xxxx_0000_0001", 98),
-        ("64'h0000_0001_xxxx_xxxx", 0),
-        ("(129'h1 << 128) | 129'h1", 98),
-        ("L", 98),
-        ("U", 97),
-        // An unbased literal is as wide as the `int`.
-        ("'1", 0),
-        ("'0", 97),
-        ("('1)", 0),
-        ("+'1", 0),
-        ("-'1", 98),
-        ("~'1", 97),
-        // Parentheses and `~` and `-` pass that width to the literal
-        // (Table 5-22), so each of these is a negative `int`.
-        ("~('0)", 0),
-        ("~'0", 0),
-        ("-(-'1)", 0),
-        ("~(~'1)", 0),
-        ("~-'1", 0),
-        // Any other index is self-determined (§11.6.1).
-        ("1 ? '1 : '1", 98),
-        ("8'hff + 8'd2", 98),
-        ("8'd128 << 1", 97),
-        ("32'hffff_fffe", 0),
-    ];
-    let mut body = format!("  {strings}\n");
-    for (at, (index, _)) in indexes.iter().enumerate() {
-        body.push_str(&format!("  localparam P{at} = S[{index}];\n"));
-    }
-    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let scope = typing::scope_of_sv(&body);
-    for (at, (index, byte)) in indexes.iter().enumerate() {
-        let name = format!("P{at}");
-        let Some(Const::Int { value, signed }) = top_parameter(&found, &name) else {
-            panic!("top.{name} holds no integer: {}", found.render());
-        };
-        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-        assert_eq!(
-            Value::from_bits(value, sign).to_i128(),
-            Some(i128::from(*byte)),
-            "elaboration reads `S[{index}]`"
-        );
-        assert_eq!(
-            typing::eval_sv(&scope, &format!("S[{index}]")).to_i128(),
-            Some(i128::from(*byte)),
-            "typing reads `S[{index}]`"
-        );
-    }
-}
-
 #[test]
 fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
     use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
@@ -1035,102 +949,6 @@ fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
         assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
         assert!(!diagnostics.has_errors(), "{literal:?}");
     }
-}
-
-/// A byte read from a string through an index is one value in both layers
-/// that evaluate a constant, the elaborator's own evaluator and the typing
-/// layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]` semantically
-/// equivalent to `S.getc(i)`, §6.16.3 gives `getc` the type `byte`, and
-/// §6.11.1 makes `byte` a signed 8-bit integer: a byte at or above 0x80
-/// reads negative, and a wider type takes it extended with its sign bit
-/// (§6.11.2). An index outside the string or one that is not known reads 0.
-/// Verilator 5.054 reads the byte unsigned, which
-/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// records.
-#[test]
-fn elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string() {
-    use iapyx::typing::{Binding, Sign, Value};
-
-    let strings = "localparam string H = 24'h6162ff; localparam string A = 24'h6180fe; \
-                   localparam string S = \"ab\"; localparam string E = \"\";";
-    let parameters = [
-        // (name, declaration without its value, initializer, bits, signed)
-        ("BYTE", "localparam BYTE", "H[2]", "11111111", true),
-        ("LOW", "localparam LOW", "A[1]", "10000000", true),
-        ("NEAR", "localparam NEAR", "A[2]", "11111110", true),
-        ("CHAR", "localparam CHAR", "S[1]", "01100010", true),
-        ("PAST", "localparam PAST", "H[3]", "00000000", true),
-        ("BEFORE", "localparam BEFORE", "H[-1]", "00000000", true),
-        ("EMPTY", "localparam EMPTY", "E[0]", "00000000", true),
-        ("UNKNOWN", "localparam UNKNOWN", "H[1'bx]", "00000000", true),
-        (
-            "INT",
-            "localparam int INT",
-            "H[2]",
-            "11111111111111111111111111111111",
-            true,
-        ),
-        (
-            "WIDE",
-            "localparam [11:0] WIDE",
-            "H[2]",
-            "111111111111",
-            false,
-        ),
-        (
-            "WIDE_LOW",
-            "localparam [11:0] WIDE_LOW",
-            "A[1]",
-            "111110000000",
-            false,
-        ),
-        ("NEGATIVE", "localparam NEGATIVE", "H[2] < 0", "1", false),
-    ];
-    let mut body = format!("  {strings}\n");
-    for (_, declared, initializer, _, _) in &parameters {
-        body.push_str(&format!("  {declared} = {initializer};\n"));
-    }
-    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let scope = typing::scope_of_sv(&body);
-    for (name, _, initializer, bits, signed) in &parameters {
-        let Some(Binding::Value {
-            value: Some(typed), ..
-        }) = scope.get(name)
-        else {
-            panic!("typing reads no constant for `{name}`");
-        };
-        let Value::Int(typed_bits, sign) = typed else {
-            panic!("typing reads `{initializer}` as {typed:?}, not as an integer");
-        };
-        assert_eq!(
-            typed_bits.to_string(),
-            *bits,
-            "typing reads `{initializer}`"
-        );
-        assert_eq!(
-            *sign,
-            if *signed {
-                Sign::Signed
-            } else {
-                Sign::Unsigned
-            },
-            "typing reads `{initializer}`"
-        );
-        let held = top_parameter(&found, name)
-            .unwrap_or_else(|| panic!("top.{name} has no value: {}", found.render()));
-        assert_eq!(
-            held,
-            Const::Int {
-                value: typed_bits.clone(),
-                signed: *sign == Sign::Signed,
-            },
-            "elaboration reads `{initializer}`"
-        );
-    }
-    let byte = found.design.object(object(&found, "top.BYTE"));
-    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
-    assert!(found.design.r#type(byte.ty).signed);
 }
 
 // ---- where a design came from -----------------------------------------------
@@ -14468,6 +14286,110 @@ const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
         "bits",
         "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
     ),
+    (
+        "byteat",
+        "function automatic byte byteat(input string s, input integer i); return s[i]; \
+         endfunction",
+    ),
+];
+
+/// The strings the probes of an index of a string stand in: one of two
+/// characters, and names for an index with a bit at or above the 32nd.
+const STRING_INDEX_DECLARATIONS: &str = "localparam string S = \"ab\"; \
+ localparam longint L = 64'h1_0000_0001; localparam longint unsigned U = 64'h1_0000_0000;";
+
+/// An index of a string parameter and the byte it reads. IEEE 1800-2017
+/// Table 6-9 (§6.16) makes `S[i]` semantically equivalent to `S.getc(i)`,
+/// and §6.16.3 gives `getc` an `int` for its index, so an index is cut to
+/// 32 signed bits before it is read: a bit at or above the 32nd is dropped,
+/// known or not, a bit that is not known among the 32 kept reads 0, and an
+/// index outside the string reads 0. An unbased literal is as wide as that
+/// `int`, and `+`, `-`, `~` and the parentheses pass that width to it
+/// (§5.7.1; Table 5-22). Every byte of `"ab"` is below 0x80, so the sign of
+/// the byte is read by `STRING_BYTES` instead. Verilator prints the byte of
+/// each row for `localparam A = S[...]` as iapyx reads it, except the rows
+/// with an unbased literal under `~`, `-` or parentheses, which it applies
+/// at one bit: it prints 98 for `~('0)`, `~'0`, `-(-'1)` and `~(~'1)` and 97
+/// for `~-'1`, as `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records for the pinned 5.054.
+const STRING_INDEXES: &[(&str, i128)] = &[
+    ("0", 97),
+    ("1", 98),
+    ("2", 0),
+    ("-1", 0),
+    ("1'bx", 0),
+    // A bit at or above the 32nd is dropped, known or not.
+    ("64'h1_0000_0001", 98),
+    ("64'h1_0000_0000", 97),
+    ("64'h1_0000_0002", 0),
+    ("64'hffff_ffff", 0),
+    ("64'h1_ffff_ffff", 0),
+    ("64'shffff_fffe", 0),
+    ("64'hxxxx_xxxx_0000_0001", 98),
+    ("64'h0000_0001_xxxx_xxxx", 0),
+    ("(129'h1 << 128) | 129'h1", 98),
+    ("L", 98),
+    ("U", 97),
+    // An unbased literal is as wide as the `int`.
+    ("'1", 0),
+    ("'0", 97),
+    ("('1)", 0),
+    ("+'1", 0),
+    ("-'1", 98),
+    ("~'1", 97),
+    // Parentheses and `~` and `-` pass that width to the literal
+    // (Table 5-22), so each of these is a negative `int`.
+    ("~('0)", 0),
+    ("~'0", 0),
+    ("-(-'1)", 0),
+    ("~(~'1)", 0),
+    ("~-'1", 0),
+];
+
+/// An index of a string that is self-determined (IEEE 1800-2017 §11.6.1),
+/// with the byte it reads, as a parameter alone: each expression has
+/// another value as the argument of a call, which is read in the width of
+/// the formal. So `S[8'hff + 8'd2]` is 98, the sum of 8-bit operands.
+const STRING_INDEXES_ALONE: &[(&str, i128)] = &[
+    ("1 ? '1 : '1", 98),
+    ("8'hff + 8'd2", 98),
+    ("8'd128 << 1", 97),
+    ("32'hffff_fffe", 0),
+];
+
+/// The strings the probes of the byte of a string stand in: `H` ends in
+/// 0xff, `A` in 0x80 and 0xfe, `S` is text and `E` is empty.
+const STRING_BYTES_DECLARATIONS: &str = "localparam string H = 24'h6162ff; \
+ localparam string A = 24'h6180fe; localparam string S = \"ab\"; localparam string E = \"\";";
+
+/// A byte at or above 0x80 read from a string by its index, as a parameter
+/// takes it: the declaration without its value, the initializer, the bits
+/// and whether the parameter is signed. IEEE 1800-2017 Table 6-9 (§6.16)
+/// makes `S[i]` semantically equivalent to `S.getc(i)`, §6.16.3 gives
+/// `getc` the type `byte`, and §6.11.1 makes `byte` a signed 8-bit integer:
+/// a byte at or above 0x80 reads negative, and a wider type takes it
+/// extended with its sign bit (§6.11.2). An index outside the string or one
+/// that is not known reads 0. Verilator 5.054 reads the byte unsigned, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+const STRING_BYTES: &[(&str, &str, &str, bool)] = &[
+    ("localparam", "H[2]", "11111111", true),
+    ("localparam", "A[1]", "10000000", true),
+    ("localparam", "A[2]", "11111110", true),
+    ("localparam", "S[1]", "01100010", true),
+    ("localparam", "H[3]", "00000000", true),
+    ("localparam", "H[-1]", "00000000", true),
+    ("localparam", "E[0]", "00000000", true),
+    ("localparam", "H[1'bx]", "00000000", true),
+    (
+        "localparam int",
+        "H[2]",
+        "11111111111111111111111111111111",
+        true,
+    ),
+    ("localparam [11:0]", "H[2]", "111111111111", false),
+    ("localparam [11:0]", "A[1]", "111110000000", false),
+    ("localparam", "H[2] < 0", "1", false),
 ];
 
 /// A value elaboration holds as the typing layer holds it.
@@ -14488,14 +14410,111 @@ fn typed_constant(constant: &Const) -> iapyx::typing::Value {
     }
 }
 
+/// The functions of [`EVALUATOR_PROBE_FUNCTIONS`] that `expression` calls,
+/// as the declarations of the module.
+fn called_functions(expression: &str) -> String {
+    EVALUATOR_PROBE_FUNCTIONS
+        .iter()
+        .filter(|(name, _)| {
+            expression
+                .match_indices(&format!("{name}("))
+                .any(|(at, _)| {
+                    !expression[..at].chars().next_back().is_some_and(|last| {
+                        last == '$' || last == '_' || last.is_ascii_alphanumeric()
+                    })
+                })
+        })
+        .map(|(_, declared)| *declared)
+        .collect()
+}
+
+/// Reads `expression` as the initializer of `PROBE`, declared `declared`,
+/// in a module whose other declarations are `declarations`, and holds the
+/// two evaluators to one value: the parameter elaboration holds against the
+/// typing layer's parameter of the same declarations. Gives that value and
+/// the scope of the declarations, for the expression to be read again.
+fn one_parameter(
+    family: &str,
+    declarations: &str,
+    declared: &str,
+    expression: &str,
+) -> (iapyx::typing::Value, iapyx::typing::MapScope) {
+    use iapyx::typing::Binding;
+
+    let declarations = format!("{declarations}{}", called_functions(expression));
+    let declaration = format!("{declared} PROBE = {expression};");
+    let found = systemverilog(&format!(
+        "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{family}: `{expression}`: {}",
+        found.render()
+    );
+    let elaborated = top_parameter(&found, "PROBE")
+        .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
+
+    let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
+    let Binding::Value {
+        value: Some(typed), ..
+    } = scope
+        .get("PROBE")
+        .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
+    else {
+        panic!("{family}: `{expression}` has no value in the typing layer");
+    };
+    assert_eq!(
+        typed_constant(&elaborated),
+        *typed,
+        "{family}: `{expression}` as a parameter"
+    );
+    (typed.clone(), scope)
+}
+
+/// Reads `expression` on its own over `scope`, not as a parameter, and
+/// holds it to `value`.
+fn read_on_its_own(
+    family: &str,
+    scope: &iapyx::typing::MapScope,
+    expression: &str,
+    value: &iapyx::typing::Value,
+) {
+    use iapyx::typing::{Diagnostics, Evaluator};
+
+    let node = typing::expr_sv(expression);
+    let mut diagnostics = Diagnostics::new();
+    let on_its_own = Evaluator::new(scope, &mut diagnostics).evaluate(&node, None);
+    assert!(
+        !diagnostics.has_errors(),
+        "{family}: `{expression}`: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        on_its_own.as_ref(),
+        Some(value),
+        "{family}: `{expression}` read on its own"
+    );
+}
+
 /// The two constant evaluators give one value in every construct family
 /// where they agree (#511): elaboration, reading a `localparam`, and the
 /// typing layer, reading the same declaration into a scope. The families
 /// where they differ, with the clause each difference turns on, are the
 /// table of `docs/constant-evaluators.md`.
+///
+/// The index of a string is a family elaboration no longer reads itself
+/// (#516): it has the typing layer's evaluator read `S[i]` over the scope
+/// of the plan. So each row of `STRING_INDEXES` is read two ways, as the
+/// parameter `S[i]` and inside the constant function `byteat`, which the
+/// typing layer runs, and both read the byte the standard gives. In the
+/// function the index is the `integer` argument `i`: a bit at or above the
+/// 32nd is dropped where the argument is converted, and an unbased literal
+/// is as wide as that `integer`, as it is at the index itself, so every row
+/// reads alike both ways. The rows of `STRING_INDEXES_ALONE` are read as
+/// the parameter alone.
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
-    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+    use iapyx::typing::{Sign, Value};
 
     let probes: &[(&str, &[&str])] = &[
         (
@@ -14632,61 +14651,132 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     ];
     for (family, expressions) in probes {
         for expression in *expressions {
-            let called: String = EVALUATOR_PROBE_FUNCTIONS
-                .iter()
-                .filter(|(name, _)| {
-                    expression
-                        .match_indices(&format!("{name}("))
-                        .any(|(at, _)| {
-                            !expression[..at].chars().next_back().is_some_and(|last| {
-                                last == '$' || last == '_' || last.is_ascii_alphanumeric()
-                            })
-                        })
-                })
-                .map(|(_, declared)| *declared)
-                .collect();
-            let declarations = format!("{EVALUATOR_PROBE_DECLARATIONS}{called}");
-            let declaration = format!("localparam PROBE = {expression};");
-            let found = systemverilog(&format!(
-                "module top;\n  {declarations}\n  {declaration}\nendmodule\n"
-            ));
-            assert!(
-                problems(&found, Severity::Error).is_empty(),
-                "{family}: `{expression}`: {}",
-                found.render()
+            let (value, scope) = one_parameter(
+                family,
+                EVALUATOR_PROBE_DECLARATIONS,
+                "localparam",
+                expression,
             );
-            let elaborated = top_parameter(&found, "PROBE")
-                .unwrap_or_else(|| panic!("{family}: `{expression}` has no value"));
-
-            let scope = typing::scope_of_sv(&format!("{declarations}\n{declaration}"));
-            let Binding::Value {
-                value: Some(typed), ..
-            } = scope
-                .get("PROBE")
-                .unwrap_or_else(|| panic!("{family}: `{expression}` names nothing"))
-            else {
-                panic!("{family}: `{expression}` has no value in the typing layer");
-            };
-            assert_eq!(
-                typed_constant(&elaborated),
-                *typed,
-                "{family}: `{expression}` as a parameter"
-            );
-
-            // The same expression read on its own, not as a parameter.
-            let node = typing::expr_sv(expression);
-            let mut diagnostics = Diagnostics::new();
-            let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-            assert!(
-                !diagnostics.has_errors(),
-                "{family}: `{expression}`: {:?}",
-                diagnostics.messages()
-            );
-            assert_eq!(
-                on_its_own.as_ref(),
-                Some(typed),
-                "{family}: `{expression}` read on its own"
-            );
+            read_on_its_own(family, &scope, expression, &value);
         }
     }
+
+    for (index, byte) in STRING_INDEXES {
+        // The parameter, which elaboration reads through the typing layer,
+        // and the call, which the typing layer runs.
+        for expression in [format!("S[{index}]"), format!("byteat(S, {index})")] {
+            let (value, scope) = one_parameter(
+                "string index",
+                STRING_INDEX_DECLARATIONS,
+                "localparam",
+                &expression,
+            );
+            assert_eq!(value.to_i128(), Some(*byte), "string index: `{expression}`");
+            read_on_its_own("string index", &scope, &expression, &value);
+        }
+    }
+    for (index, byte) in STRING_INDEXES_ALONE {
+        let expression = format!("S[{index}]");
+        let (value, scope) = one_parameter(
+            "string index",
+            STRING_INDEX_DECLARATIONS,
+            "localparam",
+            &expression,
+        );
+        assert_eq!(value.to_i128(), Some(*byte), "string index: `{expression}`");
+        read_on_its_own("string index", &scope, &expression, &value);
+    }
+
+    for (declared, initializer, bits, signed) in STRING_BYTES {
+        let (value, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            declared,
+            initializer,
+        );
+        let Value::Int(read, sign) = &value else {
+            panic!("`{initializer}` reads {value:?}, not as an integer");
+        };
+        assert_eq!(
+            read.to_string(),
+            *bits,
+            "`{declared} PROBE = {initializer}`"
+        );
+        assert_eq!(
+            *sign,
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+            "`{declared} PROBE = {initializer}`"
+        );
+    }
+    // The same bytes inside the constant function.
+    for (string, index, initializer) in [("H", "2", "H[2]"), ("A", "1", "A[1]"), ("A", "2", "A[2]")]
+    {
+        let (in_function, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            "localparam",
+            &format!("byteat({string}, {index})"),
+        );
+        let (as_parameter, _) = one_parameter(
+            "the byte of a string",
+            STRING_BYTES_DECLARATIONS,
+            "localparam",
+            initializer,
+        );
+        assert_eq!(
+            in_function, as_parameter,
+            "`byteat({string}, {index})` and `{initializer}`"
+        );
+    }
+    // A `localparam` with no written type takes the type of the byte.
+    let found = systemverilog(&format!(
+        "module top;\n  {STRING_BYTES_DECLARATIONS}\n  localparam BYTE = H[2];\nendmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let byte = found.design.object(object(&found, "top.BYTE"));
+    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
+    assert!(found.design.r#type(byte.ty).signed);
+}
+
+/// Every scope of elaboration that evaluates a constant has the typing
+/// layer's evaluator read an index of a string (#516): a parameter
+/// initializer, a declaration bound of the lowering pass and a `$display`
+/// probe. Each reads the byte `getc` returns, with its index cut to the
+/// `int` of `getc` (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3).
+#[test]
+fn every_scope_of_elaboration_reads_an_index_of_a_string_through_the_typing_layer() {
+    let program = concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam P = S[1];\n",
+        "  localparam Q = S[64'h1_0000_0001];\n",
+        "  wire [S[0] + 7:S[0]] w;\n",
+        "  initial $display(\"%m %0d %0d\", S[1], S[64'h1_0000_0001]);\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let byte = Const::Int {
+        value: Vec4::from_u128(8, 98),
+        signed: true,
+    };
+    for name in ["P", "Q"] {
+        assert_eq!(top_parameter(&found, name), Some(byte.clone()), "{name}");
+    }
+    // The declaration bounds are [104:97].
+    let w = found.design.object(object(&found, "top.w"));
+    assert_eq!(found.design.r#type(w.ty).width(), Some(8));
+
+    let lines = iapyx::elab::probe::lines(
+        vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(program),
+        )],
+        Some("top"),
+    );
+    assert_eq!(lines.unwrap(), ["top 98 98"]);
 }

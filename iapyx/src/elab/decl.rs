@@ -1253,6 +1253,25 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::plan::string_index_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            want_value,
+        );
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
+    }
+
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
             .error(self.code, self.elaborator.range(range), message);
