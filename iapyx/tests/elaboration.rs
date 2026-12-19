@@ -899,6 +899,92 @@ fn a_string_parameter_keeps_each_byte_of_its_literal() {
     }
 }
 
+/// The index of a string is read once, by both layers that evaluate a
+/// constant: the elaborator's own evaluator in a parameter initializer and
+/// the typing layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]`
+/// semantically equivalent to `S.getc(i)`, and §6.16.3 gives `getc` an
+/// `int` for its index, so an index is cut to 32 signed bits before it is
+/// read: a bit at or above the 32nd is dropped, known or not, and a bit
+/// that is not known among the 32 kept reads 0. An unbased literal is as
+/// wide as that `int`, where any other index is self-determined (§11.6.1),
+/// so `S[8'hff + 8'd2]` is 98. Verilator prints the byte of each row for
+/// `localparam A = S[...]` as both layers read it, except the last five:
+/// it applies `~`, `-` and the parentheses to an unbased literal at one
+/// bit, and prints 98 for the first four and 97 for the fifth, as
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records for the pinned 5.054. The other rows were measured on the 5.050
+/// build of the host that wrote this, not the pinned one. The sign of the
+/// byte is #458's and is not read here: every byte of `"ab"` is below 0x80.
+#[test]
+fn elaboration_and_typing_agree_on_the_index_of_a_string() {
+    use iapyx::typing::{Sign, Value};
+
+    let strings = "localparam string S = \"ab\"; localparam longint L = 64'h1_0000_0001; \
+                   localparam longint unsigned U = 64'h1_0000_0000;";
+    let indexes = [
+        ("0", 97),
+        ("1", 98),
+        ("2", 0),
+        ("-1", 0),
+        ("1'bx", 0),
+        // A bit at or above the 32nd is dropped, known or not.
+        ("64'h1_0000_0001", 98),
+        ("64'h1_0000_0000", 97),
+        ("64'h1_0000_0002", 0),
+        ("64'hffff_ffff", 0),
+        ("64'h1_ffff_ffff", 0),
+        ("64'shffff_fffe", 0),
+        ("64'hxxxx_xxxx_0000_0001", 98),
+        ("64'h0000_0001_xxxx_xxxx", 0),
+        ("(129'h1 << 128) | 129'h1", 98),
+        ("L", 98),
+        ("U", 97),
+        // An unbased literal is as wide as the `int`.
+        ("'1", 0),
+        ("'0", 97),
+        ("('1)", 0),
+        ("+'1", 0),
+        ("-'1", 98),
+        ("~'1", 97),
+        // Parentheses and `~` and `-` pass that width to the literal
+        // (Table 5-22), so each of these is a negative `int`.
+        ("~('0)", 0),
+        ("~'0", 0),
+        ("-(-'1)", 0),
+        ("~(~'1)", 0),
+        ("~-'1", 0),
+        // Any other index is self-determined (§11.6.1).
+        ("1 ? '1 : '1", 98),
+        ("8'hff + 8'd2", 98),
+        ("8'd128 << 1", 97),
+        ("32'hffff_fffe", 0),
+    ];
+    let mut body = format!("  {strings}\n");
+    for (at, (index, _)) in indexes.iter().enumerate() {
+        body.push_str(&format!("  localparam P{at} = S[{index}];\n"));
+    }
+    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let scope = typing::scope_of_sv(&body);
+    for (at, (index, byte)) in indexes.iter().enumerate() {
+        let name = format!("P{at}");
+        let Some(Const::Int { value, signed }) = top_parameter(&found, &name) else {
+            panic!("top.{name} holds no integer: {}", found.render());
+        };
+        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
+        assert_eq!(
+            Value::from_bits(value, sign).to_i128(),
+            Some(i128::from(*byte)),
+            "elaboration reads `S[{index}]`"
+        );
+        assert_eq!(
+            typing::eval_sv(&scope, &format!("S[{index}]")).to_i128(),
+            Some(i128::from(*byte)),
+            "typing reads `S[{index}]`"
+        );
+    }
+}
+
 #[test]
 fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
     use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};

@@ -71,7 +71,7 @@ pub use diagnostics::Diagnostics;
 pub use evaluator::{Evaluator, Options};
 pub(crate) use expr::{integral_bits, specparam_read};
 pub use iapyx_value::Sign;
-pub(crate) use methods::string_byte;
+pub(crate) use methods::{getc_index, string_byte, GETC_INDEX_WIDTH};
 pub use scope::{Binding, MapScope, Resolver};
 pub(crate) use system::bits_of;
 pub use time::{Measure, TimeScale, TimeUnit};

@@ -15,7 +15,9 @@ use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
 };
 use crate::typing::literal;
-use crate::typing::methods::{dotted_method_name, string_byte, EnumMethod, Method};
+use crate::typing::methods::{
+    dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
+};
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
@@ -473,7 +475,9 @@ impl Evaluator<'_> {
     /// parentheses and the context-determined unary `+`, `-` and `~` alone
     /// (Table 5-22), which pass their context to the operand. The width is
     /// decided by what the index is, not by how its first token is spelled.
-    fn is_unbased_in_context(node: &SyntaxNode) -> bool {
+    /// The elaborator's own evaluator asks the same of the index of a
+    /// string (`crate::elab::plan::eval`).
+    pub(crate) fn is_unbased_in_context(node: &SyntaxNode) -> bool {
         // Iterative over a finite tree, so no depth bound is needed here: the
         // evaluator reports its own configured limit when the nesting reaches it.
         let mut node = node.clone();
@@ -507,18 +511,19 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Reads the index of a string. `Str[index]` is equivalent to `getc`
-    /// (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an `int`
-    /// (§6.16.3): the index is cut to 32 signed bits before it is read, so
-    /// the bits above the 32nd are dropped, known or not, and an unknown
-    /// bit among the 32 kept makes the index unknown. An unbased literal
-    /// (`'1`) takes the width of that `int`; any other index is
+    /// Reads the index of a string through `getc_index`, the reading the
+    /// elaborator's own evaluator gives it too. `Str[index]` is equivalent
+    /// to `getc` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an
+    /// `int` (§6.16.3): the index is cut to 32 signed bits before it is
+    /// read, so the bits above the 32nd are dropped, known or not, and an
+    /// unknown bit among the 32 kept makes the index unknown. An unbased
+    /// literal (`'1`) takes the width of that `int`; any other index is
     /// self-determined, as the index of a bit-select is (§11.6.1).
     fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
         let unbased = Self::is_unbased_in_context(node);
         let ctx = if unbased {
             Context {
-                width: Some(32),
+                width: Some(GETC_INDEX_WIDTH),
                 ..SELF
             }
         } else {
@@ -528,7 +533,10 @@ impl Evaluator<'_> {
         let mut evaluated = self.value_of_node(node, ctx, want);
         if evaluated.ty.is_integral() {
             if let Some(Value::Int(bits, sign)) = &evaluated.value {
-                evaluated.value = Some(Value::Int(bits.resized(32, *sign), Sign::Signed));
+                let Some(number) = getc_index(bits, *sign) else {
+                    return Index::Unknown;
+                };
+                evaluated.value = Some(Value::int(number, GETC_INDEX_WIDTH, Sign::Signed));
             }
         }
         // An index of 32 bits is inside i128.
