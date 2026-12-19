@@ -129,6 +129,14 @@
 //! `parameterized_classes_agree_with_verilator`, Icarus Verilog 13.0
 //! reading no parameterized class.
 //!
+//! The programs with a class that extends itself (IEEE 1800 §8.13) have
+//! Verilator 5.054 as their one reference as well. It refuses the class at
+//! the name in its `extends` clause, as the resolver does, and both accept
+//! a chain of base classes that is no cycle. A cycle of two classes has no
+//! probe: Verilator 5.054 refuses it at each of its clauses and the
+//! resolver reports it once, which `docs/name-resolution-coverage.md`
+//! records.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -5389,4 +5397,79 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
             },
         ],
     );
+}
+
+/// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
+/// reference for a class that extends itself (IEEE 1800 §8.13). It refuses
+/// the class at the name in its `extends` clause, as the resolver does. A
+/// chain of base classes that is no cycle, both accept.
+#[test]
+fn a_class_that_extends_itself_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let itself = "Attempting to extend class 'A' from itself";
+    let reported = "`A` extends itself: a class cannot be its own base class";
+    let at_class = format!("top.sv:1:17: error: {reported}");
+    let at_interface = format!("top.sv:1:27: error: {reported}");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "class_extends_itself",
+            "class A extends A;\nendclass\nmodule top; endmodule\n",
+            &[itself],
+            &[at_class.as_str()],
+        ),
+        (
+            "interface_class_extends_itself",
+            "interface class A extends A; endclass\nmodule top; endmodule\n",
+            &[itself],
+            &[at_interface.as_str()],
+        ),
+        (
+            "a_chain_of_base_classes",
+            concat!(
+                "class C0; int m; endclass\n",
+                "class C1 extends C0; endclass\nclass C2 extends C1; endclass\n",
+                "module top; C2 v; initial $display(v.m); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "self-extending-class");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
