@@ -73,6 +73,11 @@ pub(super) enum TypeName {
     Inline {
         scope: ScopeId,
         node: SyntaxNode,
+        /// The scope of the members of a struct or a union written in
+        /// place (IEEE 1800 §7.2, §7.3). `None` for a built-in type and for
+        /// an enum, whose names are declared in `scope` (§6.19), so that a
+        /// value of that type has no member.
+        members: Option<ScopeId>,
     },
     /// The concrete type of a parameter in an elaborated module instance.
     Resolved(Box<crate::typing::DataType>),
@@ -257,6 +262,13 @@ pub(crate) struct Builder {
     /// a value whose type is a type parameter is read in the specialization
     /// of the parameterized class (IEEE 1800 §8.25).
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
+    /// The member scope of each aggregate type written in place where a
+    /// type parameter is given its type (IEEE 1800 §8.25), by where it is
+    /// written, so that a type read again declares its members once.
+    pub(super) inline_aggregates: HashMap<(FileId, TextRange), Option<ScopeId>>,
+    /// The named types of the fields of those aggregates, to be read once
+    /// the declarations of every scope have been read.
+    pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
     /// Class qualifiers and the scope in which their arguments are written.
     pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
     /// Member reads whose implicit object or visibility depends on specialization.
@@ -399,6 +411,8 @@ impl Builder {
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
             named_types: BTreeMap::new(),
+            inline_aggregates: HashMap::new(),
+            deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
             class_qualifiers: BTreeMap::new(),
             member_qualifiers: HashMap::new(),
@@ -1059,8 +1073,8 @@ impl Builder {
             };
             self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(ty) = &data_type {
-                self.symbols[symbol].members =
-                    *members.get_or_insert_with(|| self.inline_members(scope, file, symbol, ty));
+                self.symbols[symbol].members = *members
+                    .get_or_insert_with(|| self.inline_members(scope, file, Some(symbol), ty));
             }
             symbols.push(symbol);
         }
@@ -1077,13 +1091,15 @@ impl Builder {
         }
     }
 
-    /// The member scope of a type declared in place: a struct, a union or
-    /// an enum written in the declaration itself.
-    fn inline_members(
+    /// The members of a type declared in place: a struct, a union or an
+    /// enum written in the declaration itself. `owner` is the symbol whose
+    /// type it is, when a declaration writes it; `None` where a type
+    /// parameter is given the type.
+    pub(super) fn inline_members(
         &mut self,
         scope: ScopeId,
         file: FileId,
-        owner: SymbolId,
+        owner: Option<SymbolId>,
         data_type: &DataType,
     ) -> Option<ScopeId> {
         if let Some(structure) = data_type.struct_decl() {
@@ -1094,7 +1110,7 @@ impl Builder {
         }
         if let Some(enumeration) = data_type.enum_decl() {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
-            self.scopes[members].owner = Some(owner);
+            self.scopes[members].owner = owner;
             for literal in enumeration.names() {
                 if let Some(name) = literal.name() {
                     if let Some(range) = literal.range() {
@@ -1120,15 +1136,18 @@ impl Builder {
         None
     }
 
+    /// The scope of the members of a struct or a union written in place
+    /// (IEEE 1800 §7.2, §7.3). Its parent is the scope the type is written
+    /// in, where the types of its fields are read.
     fn member_scope(
         &mut self,
         parent: ScopeId,
         file: FileId,
-        owner: SymbolId,
+        owner: Option<SymbolId>,
         members: impl Iterator<Item = StructMember>,
     ) -> ScopeId {
         let scope = self.new_scope(ScopeKind::Struct, None, Some(parent), None, file);
-        self.scopes[scope].owner = Some(owner);
+        self.scopes[scope].owner = owner;
         for member in members {
             let mut symbols = Vec::new();
             for item in member.names() {
@@ -1687,7 +1706,7 @@ impl Builder {
                 interface_candidate: false,
                 class_type: ty.class_type().map(|class| class.syntax().clone()),
             });
-        } else if let Some(members) = self.inline_members(scope, file, first, &ty) {
+        } else if let Some(members) = self.inline_members(scope, file, Some(first), &ty) {
             for symbol in symbols {
                 self.symbols[symbol].members = Some(members);
             }
@@ -1719,20 +1738,22 @@ impl Builder {
                     .map(|class| class.syntax().clone()),
             });
         } else if !typedef.is_forward() {
+            let members = data_type
+                .as_ref()
+                .and_then(|data_type| self.inline_members(scope, file, Some(symbol), data_type));
             self.named_types.insert(
                 symbol,
                 TypeRef {
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
+                        members: members
+                            .filter(|&members| self.scopes[members].kind == ScopeKind::Struct),
                     },
                     arguments: Vec::new(),
                 },
             );
-            if let Some(members) = data_type
-                .as_ref()
-                .and_then(|data_type| self.inline_members(scope, file, symbol, data_type))
-            {
+            if let Some(members) = members {
                 self.symbols[symbol].members = Some(members);
                 self.symbols[symbol].kind = SymbolKind::Typedef {
                     members: Some(members),
@@ -2289,35 +2310,41 @@ impl Builder {
     /// list of its scopes.
     fn index_scopes(&mut self) {
         for scope in 0..self.scopes.len() {
-            let mut owner = self.scopes[scope].element;
-            let mut parent = self.scopes[scope].parent;
-            while owner.is_none() {
-                match parent {
-                    Some(next) => {
-                        owner = self.scopes[next].element;
-                        parent = self.scopes[next].parent;
-                    }
-                    None => break,
+            self.index_scope(scope);
+        }
+    }
+
+    /// [`Self::index_scopes`] for one scope, for a scope the third pass
+    /// declares after the builder has indexed the others.
+    pub(super) fn index_scope(&mut self, scope: ScopeId) {
+        let mut owner = self.scopes[scope].element;
+        let mut parent = self.scopes[scope].parent;
+        while owner.is_none() {
+            match parent {
+                Some(next) => {
+                    owner = self.scopes[next].element;
+                    parent = self.scopes[next].parent;
                 }
+                None => break,
             }
-            if let Some(element) = owner {
-                self.elements[element].scopes.push(scope);
-                // The scopes of a checker exist in each instance of the
-                // element it is declared in too: its names are resolved from
-                // there (§17.2), an upward hierarchical name included.
-                let mut checker = Some(element);
-                while let Some(declared) =
-                    checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
-                {
-                    let around = self.scopes[self.elements[declared].scope]
-                        .parent
-                        .and_then(|parent| element_of(self, parent));
-                    let Some(around) = around else {
-                        break;
-                    };
-                    self.elements[around].scopes.push(scope);
-                    checker = Some(around);
-                }
+        }
+        if let Some(element) = owner {
+            self.elements[element].scopes.push(scope);
+            // The scopes of a checker exist in each instance of the
+            // element it is declared in too: its names are resolved from
+            // there (§17.2), an upward hierarchical name included.
+            let mut checker = Some(element);
+            while let Some(declared) =
+                checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
+            {
+                let around = self.scopes[self.elements[declared].scope]
+                    .parent
+                    .and_then(|parent| element_of(self, parent));
+                let Some(around) = around else {
+                    break;
+                };
+                self.elements[around].scopes.push(scope);
+                checker = Some(around);
             }
         }
     }

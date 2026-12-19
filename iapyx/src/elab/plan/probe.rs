@@ -21,11 +21,11 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Called, Concatenated, Constant, Constants, Dimensions};
-use super::hierarchy::const_fn::Declaration;
+use super::eval::{self, Called, Concatenated, Constant, Constants};
+use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
-use super::{expression_resolved, render_path, system_function_resolved, Parameter, Plan, ScopeId};
-use crate::typing::DataType;
+use super::{data_type, expression_resolved, render_path, system_function_resolved, Plan, ScopeId};
+use crate::typing::data_type::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -214,55 +214,6 @@ impl Probe<'_> {
                     item,
                 })
         })
-    }
-
-    /// The value of a parameter a block around the call declares, from the
-    /// elaborated design that lowered the block once per instance (IEEE
-    /// 1364-2005 §9.8.1). A design with an error reads none here.
-    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
-        self.lowered_parameter(block, name)
-            .map(|(_, constant)| constant)
-    }
-
-    /// [`Self::lowered_constant`] with the type the parameter took in the
-    /// instance, as the typing layer reads it.
-    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Constant)> {
-        let (elaborated, blocks) = self
-            .lowered
-            .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
-            return None;
-        }
-        let scope = blocks.get(&(self.scope, block))?.scope?;
-        let design = &elaborated.design;
-        let id = design.lookup(scope, name)?;
-        let ty = super::data_type(design.r#type(design.object(id).ty));
-        Some((ty, crate::elab::decl::constant_of(design, id)?))
-    }
-
-    /// What a name the blocks around the call declares, for the resolver
-    /// of the typing layer (IEEE 1800 §6.20, §23.9): a parameter of a block
-    /// as the lowered design holds it, and a variable, an event or a block
-    /// label as a name no constant expression reads. `None` for a name they
-    /// do not declare, which the scope of the instance answers.
-    fn site_declaration(&self, name: &str) -> Option<Declaration> {
-        match self.local(name)? {
-            Local::Block => Some(Declaration::Other),
-            Local::Object { block, decl, .. } => {
-                if decl.kind() != PARAM_DECL {
-                    return Some(Declaration::Other);
-                }
-                Some(
-                    self.lowered_parameter(block, &super::simple_name(name))
-                        .map_or(Declaration::Other, |(ty, constant)| {
-                            Declaration::LoweredConstant {
-                                ty,
-                                value: constant.value,
-                            }
-                        }),
-                )
-            }
-        }
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -467,7 +418,7 @@ impl Plan {
     /// gives it, a specparam does not. `None` when the scope gives it none or
     /// the value is not an integer.
     pub(crate) fn constant(&self, scope: ScopeId, node: &SyntaxNode) -> Option<i128> {
-        let mut cx = Reader {
+        let mut cx = ScopeConstants {
             design: self,
             scope,
         };
@@ -479,43 +430,37 @@ impl Plan {
 }
 
 /// A scope of a finished plan, asked for the constants written in it.
-struct Reader<'a> {
+struct ScopeConstants<'a> {
     design: &'a Plan,
     scope: ScopeId,
 }
 
-/// A parameter of a finished plan, as a constant expression reads it.
-fn parameter(parameter: &Parameter) -> Constant {
-    Constant {
-        value: parameter.value.clone(),
-        range: parameter.packed_range,
-        two_state: parameter.ty.two_state(),
-        dimensions: parameter.ty.dimensions(&parameter.value),
-    }
-}
-
-impl Reader<'_> {
-    fn find(&self, name: &str) -> Option<Constant> {
-        let (scope, declared) = self
-            .design
-            .declaration(self.scope, &super::simple_name(name))?;
-        match declared {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => {
-                Some(parameter(&self.design.scopes[scope].params[index]))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Constants for Reader<'_> {
-    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
-        self.find(name)
+impl Constants for ScopeConstants<'_> {
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        const_fn::name_resolved(
+            self.design,
+            self.scope,
+            path,
+            before,
+            None,
+            &|_| None,
+            false,
+        )
+        .constant()
     }
 
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one; reports nothing.
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name).map(|constant| constant.value)
+        const_fn::lookup_resolved(
+            self.design,
+            self.scope,
+            name,
+            None,
+            &|_| None,
+            false,
+            |_| {},
+        )
     }
 
     fn has_value_name(&self, name: &str) -> bool {
@@ -575,81 +520,100 @@ impl Constants for Reader<'_> {
 }
 
 impl Probe<'_> {
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it: a loop index at its iteration, a parameter, or a
-    /// specparam, which a process expression may read.
-    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        match self.local(name) {
-            Some(Local::Block) => return None,
-            // A parameter of a block hides a parameter of the module, and
-            // its value is the one of the instance the process stands in.
-            Some(Local::Object { block, decl, .. }) => {
-                return if decl.kind() == PARAM_DECL {
-                    self.lowered_constant(block, &super::simple_name(name))
-                } else {
-                    None
-                };
-            }
-            None => {}
+    /// The value and the type of a parameter a block around the call
+    /// declares, from the elaborated design that lowered the block once per
+    /// instance (IEEE 1364-2005 §9.8.1). A design with an error reads none
+    /// here.
+    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Value)> {
+        let (elaborated, blocks) = self
+            .lowered
+            .get_or_init(|| super::super::lower(self.design));
+        if elaborated.has_errors() {
+            return None;
         }
+        let scope = blocks.get(&(self.scope, block))?.scope?;
+        let design = &elaborated.design;
+        let id = design.lookup(scope, name)?;
+        let constant = crate::elab::decl::constant_of(design, id)?;
+        let object = design.object(id);
+        Some((data_type(design.r#type(object.ty)), constant.value))
+    }
+
+    /// What the blocks and `for` headers around the call declare under a
+    /// name, for the resolver (IEEE 1800 §6.20, §23.9). A block label names
+    /// no value. A parameter of a block hides a parameter of the module and
+    /// gives the value of the instance the process stands in; a variable or
+    /// an event gives its declared type.
+    fn site(&self, name: &str) -> Option<Declaration> {
         let name = super::simple_name(name);
-        let reference = at.map_or(self.reference, |node| {
-            super::loc(self.design.scopes[self.scope].file, node.text_range())
-        });
-        let (scope, declaration) =
-            self.design
-                .declaration_at(self.scope, &name, Some(reference))?;
-        let scope = &self.design.scopes[scope];
-        match declaration {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => Some(parameter(&scope.params[index])),
-            Declaration::Specparam { index, declared } => {
-                let specparam = &scope.specparams[index];
-                if let Some(at) = at {
-                    let file = self.design.scopes[self.scope].file;
-                    if let Some(error) = super::specparam_order_error(
-                        &name,
-                        declared,
-                        super::loc(file, at.text_range()),
-                    ) {
-                        self.errors.push(error);
-                        return Some(Constant {
-                            value: Value::Error,
-                            range: None,
-                            two_state: false,
-                            dimensions: Dimensions::default(),
-                        });
-                    }
+        let no_value = |what: String| Some(Declaration::NoValue(what));
+        let unread = || {
+            no_value(format!(
+                "`{name}` does not name a parameter or a specparam of `{}`",
+                self.design.path(self.scope)
+            ))
+        };
+        match self.local(&name) {
+            Some(Local::Block) => no_value(format!(
+                "`{name}` names a block and cannot be used as a value"
+            )),
+            Some(Local::Object { block, decl, item }) => {
+                if decl.kind() == PARAM_DECL {
+                    return match self.lowered_parameter(block, &name) {
+                        Some((ty, value)) => Some(Declaration::LoweredConstant { ty, value }),
+                        None => unread(),
+                    };
                 }
-                Some(Constant {
-                    value: specparam.value.clone(),
-                    range: specparam.ty.range(),
-                    two_state: specparam.ty.two_state(),
-                    dimensions: specparam.ty.dimensions(&specparam.value),
+                let Some(declarator) = iapyx_syntax::ast::DeclItem::cast(item.clone()) else {
+                    return unread();
+                };
+                Some(Declaration::Object {
+                    base: decl.clone(),
+                    declarator,
                 })
             }
-            _ => None,
+            None => None,
         }
     }
 }
 
 impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
-        let found = self.find(name, Some(at));
-        if found.is_none() {
-            self.report(
-                at,
-                format!(
-                    "`{name}` does not name a parameter or a specparam of `{}`",
-                    self.design.path(self.scope)
-                ),
-            );
-        }
-        found
+    /// The value a parameter, a type parameter or a loop index denotes, when
+    /// the name is one; reports nothing. A parameter of a block gives the
+    /// value the instance the process stands in gave it.
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        const_fn::lookup_resolved(
+            self.design,
+            self.scope,
+            name,
+            Some(self.reference),
+            &|name| self.site(name),
+            true,
+            |_| {},
+        )
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|constant| constant.value)
+    /// The constant a name denotes in the scope, or in the generate blocks
+    /// that enclose it: a loop index at its iteration, a parameter, or a
+    /// specparam, which a process expression may read.
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        let reference = super::loc(self.design.scopes[self.scope].file, path.text_range());
+        let named = const_fn::name_resolved(
+            self.design,
+            self.scope,
+            path,
+            before,
+            Some(reference),
+            &|name| self.site(name),
+            true,
+        );
+        let messages: Vec<_> = named
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect();
+        self.errors.extend(messages);
+        named.constant()
     }
 
     fn has_value_name(&self, name: &str) -> bool {
@@ -681,7 +645,7 @@ impl Constants for Probe<'_> {
             name,
             want_value,
             Some(self.reference),
-            &|name| self.site_declaration(name),
+            &|name| self.site(name),
             // A probe is a process expression: it reads the value of a specparam.
             true,
         );
@@ -711,7 +675,7 @@ impl Constants for Probe<'_> {
             target,
             want_value,
             Some(self.reference),
-            &|name| self.site_declaration(name),
+            &|name| self.site(name),
             // A probe is a process expression: it reads the value of a specparam.
             true,
         );
