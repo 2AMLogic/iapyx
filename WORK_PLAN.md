@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T20:28:30Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T23:15:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -31,7 +31,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -48,28 +48,32 @@ Issues currently being built (`loom:building`).
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#513**: Retire the elaborator evaluator: number and string literals (#481)
-- **#514**: Retire the elaborator evaluator: names and hierarchical names (#481)
 - **#515**: Retire the elaborator evaluator: selects of a named constant (#481)
-- **#516**: Retire the elaborator evaluator: the index of a string (#481, prior context #472)
 - **#518**: Retire the elaborator evaluator: the conditional expression (#481)
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
 - **#522**: Retire the elaborator evaluator: bit-vector queries and $countbits (#481)
 - **#524**: Retire the elaborator evaluator: math functions and conversions (#481)
-- **#525**: Retire the elaborator evaluator: string methods (#481)
-- **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits
+- **#547**: syntax: read a select or a call after a call's argument list, f().x and u.f(1).g()
+- **#550**: Typing evaluator misreports a hierarchical name in a constant expression and leaks its `error` placeholder
+- **#552**: elab: a non-ANSI port declaration's initializer is dropped without a diagnostic
+- **#553**: names: resolving a long binary chain overflows the stack
+- **#555**: A `new` initializing a property of a parameterized class is read in the default specialization
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#532**: feat(typing): read array queries of a dynamic array and a queue
-- **#536**: refactor(elab): read bit-vector queries through the typing evaluator
+- **#534**: feat(elab): lower the default of an unconnected input port
 - **#537**: refactor(elab): read math functions and conversions through typing
 - **#538**: refactor(elab): read the conditional expression through the typing evaluator
-- **#542**: refactor(elab): read constant-expression names through the typing layer
-- **#544**: refactor(elab): read constant selects through the typing evaluator
+- **#541**: fix(elab): read literals in constant expressions via the typing layer
+- **#546**: feat(elab): read casts and $signed through the typing evaluator
+- **#554**: feat(syntax): read a member, a method call or a select after a call
+- **#556**: fix(typing): report a hierarchical name the evaluator reaches as one
+- **#557**: feat: read a pop of a queue as an operand of a larger expression in constant functions
 
 ## Approved (Awaiting Merge)
 
@@ -87,15 +91,16 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#513**: Retire the elaborator evaluator: number and string literals (#481) *(curated)*
-- **#514**: Retire the elaborator evaluator: names and hierarchical names (#481) *(curated)*
 - **#515**: Retire the elaborator evaluator: selects of a named constant (#481) *(curated)*
-- **#516**: Retire the elaborator evaluator: the index of a string (#481, prior context #472) *(curated)*
 - **#518**: Retire the elaborator evaluator: the conditional expression (#481) *(curated)*
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481) *(curated)*
-- **#522**: Retire the elaborator evaluator: bit-vector queries and $countbits (#481) *(curated)*
 - **#524**: Retire the elaborator evaluator: math functions and conversions (#481) *(curated)*
-- **#525**: Retire the elaborator evaluator: string methods (#481) *(curated)*
-- **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits *(curated)*
+- **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits *(curated)* *(held)*
+- **#547**: syntax: read a select or a call after a call's argument list, f().x and u.f(1).g() *(curated)*
+- **#550**: Typing evaluator misreports a hierarchical name in a constant expression and leaks its `error` placeholder *(curated)*
+- **#552**: elab: a non-ANSI port declaration's initializer is dropped without a diagnostic *(curated)*
+- **#553**: names: resolving a long binary chain overflows the stack *(curated)*
+- **#555**: A `new` initializing a property of a parameterized class is read in the default specialization *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -118,12 +123,12 @@ Issues carrying `loom:curated`.
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 16 |
-| Held, no other bucket | 5 |
-| PRs awaiting review | 6 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 18 |
+| Held, no other bucket | 6 |
+| PRs awaiting review | 8 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 13 |
+| Curated | 14 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
