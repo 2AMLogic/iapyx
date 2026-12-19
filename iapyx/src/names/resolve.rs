@@ -1420,6 +1420,113 @@ fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
         .map(|token| token.text_range())
 }
 
+/// Each set of classes that extend one another around a cycle: the
+/// strongly connected components of the resolved `extends` edges that have
+/// a cycle, a class that extends itself or two or more classes. `classes`
+/// are the classes with an `extends` clause by their declaration; each set
+/// and the sets follow that order, so the first class of a set is the one
+/// declared first. Two walks of Kosaraju's algorithm read each edge once,
+/// however many simple cycles the edges close.
+fn extending_sets(classes: &[ElementId], bases: &[BaseList]) -> Vec<Vec<ElementId>> {
+    let mut derived = vec![Vec::new(); bases.len()];
+    for (class, edges) in bases.iter().enumerate() {
+        for &base in edges.keys() {
+            derived[base].push(class);
+        }
+    }
+    // The order in which a walk of the base classes is done with each
+    // class.
+    let mut left = vec![false; bases.len()];
+    let mut order = Vec::with_capacity(classes.len());
+    for &root in classes {
+        if left[root] {
+            continue;
+        }
+        left[root] = true;
+        let mut stack = vec![(root, bases[root].keys())];
+        while let Some((class, edges)) = stack.last_mut() {
+            if let Some(&base) = edges.next() {
+                if !left[base] {
+                    left[base] = true;
+                    stack.push((base, bases[base].keys()));
+                }
+            } else {
+                order.push(*class);
+                stack.pop();
+            }
+        }
+    }
+    // A walk of the classes that extend each class, started from the class
+    // a walk of the bases left last, stays in one component.
+    let mut component = vec![usize::MAX; bases.len()];
+    let mut count = 0;
+    for &root in order.iter().rev() {
+        if component[root] != usize::MAX {
+            continue;
+        }
+        component[root] = count;
+        count += 1;
+        let mut stack = vec![root];
+        while let Some(class) = stack.pop() {
+            for &subclass in &derived[class] {
+                if component[subclass] == usize::MAX {
+                    component[subclass] = component[root];
+                    stack.push(subclass);
+                }
+            }
+        }
+    }
+    let mut position = vec![usize::MAX; count];
+    let mut sets = Vec::new();
+    for &class in classes {
+        let at = &mut position[component[class]];
+        if *at == usize::MAX {
+            *at = sets.len();
+            sets.push(Vec::new());
+        }
+        sets[*at].push(class);
+    }
+    sets.retain(|set| set.len() > 1 || bases[set[0]].contains_key(&set[0]));
+    sets
+}
+
+/// A shortest cycle through the first class of `set`, a set of classes
+/// that extend one another: that class, then the classes it extends to
+/// return to it. A walk of the bases that reads each class at its shortest
+/// distance from the first meets the first edge back to it on a shortest
+/// cycle; of two of a length it names the one whose classes were reached
+/// first.
+fn shortest_cycle(set: &[ElementId], bases: &[BaseList]) -> Vec<ElementId> {
+    let index: BTreeMap<_, _> = set
+        .iter()
+        .enumerate()
+        .map(|(position, &class)| (class, position))
+        .collect();
+    let mut before = vec![None; set.len()];
+    let mut reached = vec![0];
+    let mut next = 0;
+    while let Some(&position) = reached.get(next) {
+        next += 1;
+        for base in bases[set[position]]
+            .keys()
+            .filter_map(|base| index.get(base))
+        {
+            if *base == 0 {
+                let mut cycle: Vec<_> = std::iter::successors(Some(position), |&at| before[at])
+                    .map(|at| set[at])
+                    .collect();
+                cycle.reverse();
+                return cycle;
+            }
+            if before[*base].is_none() {
+                before[*base] = Some(position);
+                reached.push(*base);
+            }
+        }
+    }
+    unreachable!("each class of a set that extends one another is on a cycle")
+}
+
 impl Builder {
     fn tables(&self) -> Tables<'_> {
         Tables {
@@ -5313,18 +5420,14 @@ impl Builder {
         done.insert(element);
     }
 
-    /// Report each simple cycle of resolved `extends` edges once (§8.13,
-    /// §8.26). Removing classes with no derived classes peels an acyclic
-    /// hierarchy in one pass, including diamonds with many paths to a base.
+    /// Report each set of classes that extend one another around a cycle
+    /// once (§8.13, §8.26): a shortest cycle through the class of the set
+    /// that is declared first, at the name in its clause, then each other
+    /// class of the set. The simple cycles a set closes grow factorially
+    /// with its classes, so a report follows a set, never a cycle. An
+    /// acyclic hierarchy, a diamond with many paths to a base included,
+    /// closes none.
     fn check_base_cycles(&mut self, bases: &[BaseList]) {
-        let mut derived = vec![Vec::new(); bases.len()];
-        for (class, edges) in bases.iter().enumerate() {
-            for &base in edges.keys() {
-                derived[base].push(class);
-            }
-        }
-        let mut incoming: Vec<_> = derived.iter().map(Vec::len).collect();
-        let mut leaves: Vec<_> = (0..bases.len()).filter(|&id| incoming[id] == 0).collect();
         let mut classes: Vec<_> = (0..bases.len())
             .filter(|&id| !bases[id].is_empty())
             .collect();
@@ -5332,94 +5435,67 @@ impl Builder {
             let class = &self.elements[id];
             (class.file, class.node.text_range().start)
         });
-        let mut removed = vec![false; bases.len()];
-        for first in classes {
-            while let Some(leaf) = leaves.pop() {
-                removed[leaf] = true;
-                for &base in bases[leaf].keys() {
-                    incoming[base] -= 1;
-                    if incoming[base] == 0 && !removed[base] {
-                        leaves.push(base);
-                    }
-                }
-            }
-            if removed[first] {
-                continue;
-            }
-            // Follow only bases with a path back to first. Once its cycles
-            // have been reported, remove first so no rotation is reported.
-            let mut returns = BTreeSet::new();
-            let mut pending = vec![first];
-            while let Some(class) = pending.pop() {
-                if !removed[class] && returns.insert(class) {
-                    pending.extend(&derived[class]);
-                }
-            }
-            self.report_cycles_from(first, bases, &returns);
-            leaves.push(first);
+        for set in extending_sets(&classes, bases) {
+            let cycle = shortest_cycle(&set, bases);
+            let site = bases[cycle[0]][cycle.get(1).unwrap_or(&cycle[0])];
+            let named = BTreeSet::from_iter(cycle.iter().copied());
+            let others = set
+                .iter()
+                .copied()
+                .filter(|class| !named.contains(class))
+                .collect::<Vec<_>>();
+            self.report_base_cycle(&cycle, &others, site);
         }
     }
 
-    fn report_cycles_from(
-        &mut self,
-        first: ElementId,
-        bases: &[BaseList],
-        returns: &BTreeSet<ElementId>,
-    ) {
-        let mut path = vec![first];
-        let mut active = BTreeSet::from([first]);
-        let mut edges = vec![bases[first].keys()];
-        while let Some(branch) = edges.last_mut() {
-            let Some(&base) = branch.next() else {
-                edges.pop();
-                active.remove(&path.pop().unwrap());
-                continue;
-            };
-            if base == first {
-                let first_base = path.get(1).unwrap_or(&first);
-                self.report_base_cycle(&path, bases[first][first_base]);
-            } else if returns.contains(&base) && active.insert(base) {
-                path.push(base);
-                edges.push(bases[base].keys());
-            }
+    fn report_base_cycle(&mut self, cycle: &[ElementId], others: &[ElementId], site: TextRange) {
+        let first = &self.elements[cycle[0]];
+        let mut counts = BTreeMap::new();
+        for &id in cycle.iter().chain(others) {
+            *counts.entry(&self.elements[id].name).or_insert(0) += 1;
         }
-    }
-
-    fn report_base_cycle(&mut self, members: &[ElementId], site: TextRange) {
-        let first = &self.elements[members[0]];
-        let message = if members.len() == 1 {
+        let name = |id: ElementId| {
+            let class = &self.elements[id];
+            if counts[&class.name] == 1 {
+                return format!("`{}`", class.name);
+            }
+            let mut scopes: Vec<_> =
+                std::iter::successors(Some(class.scope), |&s| self.scopes[s].parent)
+                    .filter_map(|s| self.scopes[s].name.as_deref())
+                    .collect();
+            scopes.reverse();
+            format!("`{}`", scopes.join("::"))
+        };
+        let mut message = if cycle.len() == 1 {
             format!(
-                "`{}` extends itself: a class cannot be its own base class",
-                first.name
+                "{} extends itself: a class cannot be its own base class",
+                name(cycle[0])
             )
         } else {
-            let mut counts = BTreeMap::new();
-            for &id in members {
-                *counts.entry(&self.elements[id].name).or_insert(0) += 1;
-            }
-            let name = |id: ElementId| {
-                let class = &self.elements[id];
-                if counts[&class.name] == 1 {
-                    return format!("`{}`", class.name);
-                }
-                let mut scopes: Vec<_> =
-                    std::iter::successors(Some(class.scope), |&s| self.scopes[s].parent)
-                        .filter_map(|s| self.scopes[s].name.as_deref())
-                        .collect();
-                scopes.reverse();
-                format!("`{}`", scopes.join("::"))
-            };
-            let chain = members[1..]
+            let chain = cycle[1..]
                 .iter()
-                .chain(&members[..1])
+                .chain(&cycle[..1])
                 .map(|&id| name(id))
                 .collect::<Vec<_>>()
                 .join(", which extends ");
             format!(
                 "{} extends {chain}: a class cannot extend a class derived from it",
-                name(members[0])
+                name(cycle[0])
             )
         };
+        let others = others.iter().map(|&id| name(id)).collect::<Vec<_>>();
+        match others.as_slice() {
+            [] => {}
+            [only] => {
+                message.push_str(&format!("; {only} is in the same cycle"));
+            }
+            [head @ .., last] => {
+                message.push_str(&format!(
+                    "; {} and {last} are in the same cycle",
+                    head.join(", ")
+                ));
+            }
+        }
         self.error(first.file, site, message);
     }
 
