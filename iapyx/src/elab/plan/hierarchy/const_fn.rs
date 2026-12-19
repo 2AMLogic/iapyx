@@ -64,12 +64,16 @@ pub(in crate::elab) enum Declaration {
     },
     /// A named event or a genvar outside its loop iteration.
     Nonconstant,
+    /// A name the site declares that is no value to read here: a block, a
+    /// generate block, an instance, or a parameter of a block whose value the
+    /// lowered design does not hold. The string is the error of reading it.
+    NoValue(String),
     Other,
 }
 
 impl Declaration {
     pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
-        !matches!(self, Self::Other)
+        !matches!(self, Self::Other | Self::NoValue(_))
     }
 }
 
@@ -311,6 +315,9 @@ struct Scopes<'a, 'b> {
     /// Whether the call stands in the expression of a specparam, whose
     /// arguments may read the other specparams of the scope.
     in_specparam: bool,
+    /// The name a read of this scope stands at, where a parameter seen
+    /// while it is being resolved is reported as a cycle.
+    read_at: Option<&'a SyntaxNode>,
 }
 
 impl Scopes<'_, '_> {
@@ -356,6 +363,7 @@ impl Scopes<'_, '_> {
                 in_specparam: false,
                 site_declaration: &|_| None,
                 reference: None,
+                read_at: None,
                 ..self
             },
             id: module,
@@ -373,6 +381,36 @@ impl Scopes<'_, '_> {
         site.with_evaluator(diagnostics, evaluate)
     }
 
+    /// The value a name denotes in the scope `id`, by the resolver alone:
+    /// nothing is evaluated and nothing is reported. A type parameter gives
+    /// its data type as elaboration holds it; a parameter, a loop index or a
+    /// specparam read where its value is given gives its value; and a
+    /// parameter whose value could not be evaluated gives `Value::Error`,
+    /// whose own diagnostic stands. Any other name gives `None`. The
+    /// functions the declared type of a net or a variable calls are recorded
+    /// in `evaluation`.
+    fn resolve(self, id: ScopeId, name: &str, evaluation: &Evaluation) -> Option<Value> {
+        let name = simple_name(name);
+        let declared = self.declaration(id, &name);
+        let binding = self
+            .alone(id, evaluation)
+            .lookup(std::slice::from_ref(&name.as_str()));
+        let value = match binding? {
+            Binding::Type(_) => {
+                self.named_type(declared.as_ref().map(|(id, declared)| (*id, declared)))
+            }
+            Binding::Value {
+                ty,
+                value: Some(value),
+            } => value_of(&ty, value).ok(),
+            Binding::Value { value: None, .. } | Binding::Function(_) => None,
+        };
+        value.or_else(|| {
+            self.names_no_value(declared.as_ref().map(|(id, declared)| (*id, declared)))
+                .then_some(Value::Error)
+        })
+    }
+
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
         if let Some(declaration) = (self.site_declaration)(name) {
             return Some((id, declaration));
@@ -387,11 +425,24 @@ impl Scopes<'_, '_> {
     fn parameter(&self, id: ScopeId, index: usize) -> Option<Binding> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
-            builder.resolve(self.plan, id, index, None);
+            builder.resolve(self.plan, id, index, self.read_at);
             let param = &builder.scopes[id].params[index];
             binding(param.resolved.as_ref()?, &param.ty)
         } else {
             self.plan.scopes[id].params[index].binding()
+        }
+    }
+
+    /// The value a parameter holds, the one [`Self::parameter`] binds: a
+    /// data type for a type parameter, as elaboration holds it.
+    fn parameter_value(&self, id: ScopeId, index: usize) -> Option<Value> {
+        if let Some(builder) = self.building {
+            builder
+                .borrow_mut()
+                .resolve(self.plan, id, index, self.read_at);
+            builder.borrow().scopes[id].params[index].resolved.clone()
+        } else {
+            Some(self.plan.scopes[id].params[index].value.clone())
         }
     }
 
@@ -411,7 +462,7 @@ impl Scopes<'_, '_> {
             if !self.in_specparam && !matches!(ty, ResolvedType::Inferred { .. }) {
                 return binding_of(&Value::Error, &ty);
             }
-            builder.resolve_specparam(self.plan, id, index, None);
+            builder.resolve_specparam(self.plan, id, index, self.read_at);
             let specparam = &builder.scopes[id].specparams[index];
             binding_of(specparam.resolved.as_ref()?, &ty)
         } else {
@@ -484,6 +535,7 @@ impl ScopeView<'_, '_> {
             scopes: Scopes {
                 site_declaration: &|_| None,
                 reference: None,
+                read_at: None,
                 ..self.scopes
             },
             id,
@@ -506,6 +558,7 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Specparam { declared, .. } => {
                 crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
             }
+            Declaration::NoValue(error) => Some(error),
             _ => None,
         }
     }
@@ -563,9 +616,10 @@ impl Resolver for ScopeView<'_, '_> {
                 &base,
                 &declarator,
             ))),
-            Declaration::DefiningParameter | Declaration::Nonconstant | Declaration::Other => {
-                Some(Binding::variable(DataType::Error))
-            }
+            Declaration::DefiningParameter
+            | Declaration::Nonconstant
+            | Declaration::NoValue(_)
+            | Declaration::Other => Some(Binding::variable(DataType::Error)),
         }
     }
 
@@ -841,6 +895,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
         site_declaration: &|_| None,
         reference: None,
         in_specparam: cx.in_specparam,
+        read_at: None,
     };
     scopes.with_evaluator(
         cx.scope,
@@ -875,6 +930,7 @@ pub(super) fn operand_bits(
             site_declaration: &|_| None,
             reference: None,
             in_specparam: cx.in_specparam,
+            read_at: None,
         },
         cx.scope,
         node,
@@ -898,6 +954,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             site_declaration,
             reference,
             in_specparam: false,
+            read_at: None,
         },
         scope,
         node,
@@ -957,6 +1014,251 @@ fn bits(
     }))
 }
 
+impl<'a, 'b> Scopes<'a, 'b> {
+    /// The scope `id` on its own, for a reader that asks what a name
+    /// denotes without evaluating an expression: no function is called from
+    /// it, so no declaring scope and no scale of time are bound.
+    fn alone<'e>(self, id: ScopeId, evaluation: &'e Evaluation) -> ScopeView<'e, 'b>
+    where
+        'a: 'e,
+    {
+        ScopeView {
+            scopes: self,
+            id,
+            file: self.with_scope(id, |scope| scope.file),
+            time_scale: TimeScale::DEFAULT,
+            evaluation,
+            declared_in: None,
+        }
+    }
+}
+
+/// A name as the typing layer's evaluator read it in a scope of the
+/// hierarchy: the constant it denotes and its type, with the diagnostics of
+/// the read. A name that denotes no value gives `Value::Error`.
+pub(in crate::elab) struct Named {
+    pub value: Value,
+    pub ty: DataType,
+    pub diagnostics: Vec<Diagnostic>,
+    /// The functions the read checked, as the declared type of a net or a
+    /// variable calls one in its bounds.
+    pub ran: HashSet<Loc>,
+}
+
+impl Named {
+    /// The constant the name denotes, as a constant expression holds it;
+    /// `None` when it denotes no value.
+    pub(in crate::elab) fn constant(&self) -> Option<super::super::eval::Constant> {
+        (!matches!(self.value, Value::Error))
+            .then(|| super::super::eval::Constant::of_type(&self.ty, self.value.clone()))
+    }
+}
+
+/// The first name of a path, as a simple identifier.
+fn first_name(path: &SyntaxNode) -> Option<String> {
+    let name = path.child_nodes(PATH_NAME).next()?;
+    Some(simple_name(name.first_token_text()?))
+}
+
+impl Scopes<'_, '_> {
+    /// The data type a name denotes, as elaboration holds it: what the type
+    /// parameter or the lowered constant it names resolved to.
+    fn named_type(&self, declared: Option<(ScopeId, &Declaration)>) -> Option<Value> {
+        let (id, declared) = declared?;
+        match declared {
+            Declaration::Parameter(index) => self.parameter_value(id, *index),
+            Declaration::LoweredConstant { value, .. } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a declaration names a parameter, a type parameter or a
+    /// specparam whose value could not be evaluated. Its own diagnostic
+    /// stands; the evaluator's word that the name names nothing is not
+    /// added to it.
+    fn names_no_value(&self, declared: Option<(ScopeId, &Declaration)>) -> bool {
+        match declared {
+            Some((scope, Declaration::Parameter(index))) => self.parameter(scope, *index).is_none(),
+            Some((scope, Declaration::Specparam { index, .. })) => {
+                self.in_specparam && self.specparam(scope, *index).is_none()
+            }
+            Some((_, Declaration::LoweredConstant { value, .. })) => {
+                matches!(value, Value::Error)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Reads the name a path starts with through the typing layer's evaluator:
+/// the constant it denotes in the scope `id` and its type. The read stops
+/// before `before`, a select of the path or the name a method call writes
+/// after its receiver.
+fn read_name(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    path: &SyntaxNode,
+    before: Option<&SyntaxNode>,
+) -> Named {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let name = first_name(path);
+    let declared = name
+        .as_deref()
+        .and_then(|name| scopes.declaration(id, name));
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        evaluator.path_name(path, before)
+    });
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let value = if evaluated.is_type {
+        scopes
+            .named_type(declared.as_ref().map(|(id, declared)| (*id, declared)))
+            .unwrap_or(Value::Error)
+    } else {
+        evaluated
+            .value
+            .and_then(|value| match value_of(&evaluated.ty, value) {
+                Ok(value) => Some(value),
+                Err(what) => {
+                    reported.push(
+                        Diagnostic::error(
+                            Code::Unsupported,
+                            loc(file, path.text_range()),
+                            format!("not supported yet in a constant expression: {what}"),
+                        )
+                        .in_section(Section::Typing),
+                    );
+                    None
+                }
+            })
+            .unwrap_or(Value::Error)
+    };
+    if matches!(value, Value::Error) && !evaluated.is_type {
+        if let Some((_, Declaration::Nonconstant | Declaration::Other)) = declared {
+            // An instance, a generate block, an event or a genvar outside
+            // its loop is no value to read at all. The resolver binds it as
+            // a variable of no type, so that a type query stops quietly; a
+            // read of its value says what it names.
+            let at = reported.first().and_then(|diagnostic| diagnostic.loc);
+            reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
+            if let (Some(at), Some(name)) = (at, name) {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    at,
+                    format!(
+                        "`{name}` does not name a parameter or a loop index variable in this scope"
+                    ),
+                ));
+            }
+        } else if scopes.names_no_value(declared.as_ref().map(|(id, declared)| (*id, declared))) {
+            reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
+        }
+    }
+    Named {
+        value,
+        ty: evaluated.ty,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// The name a path starts with, read in the scopes being built, with its
+/// diagnostics and the functions it checked recorded in the builder.
+pub(super) fn name(cx: &mut Context<'_>, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Named {
+    let builder = RefCell::new(&mut *cx.builder);
+    let named = read_name(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            in_specparam: cx.in_specparam,
+            read_at: Some(path),
+        },
+        cx.scope,
+        path,
+        before,
+    );
+    let builder = builder.into_inner();
+    let mut diagnostics = named.diagnostics.clone();
+    builder.diagnostics.append(&mut diagnostics);
+    builder.ran.extend(named.ran.iter().cloned());
+    named
+}
+
+/// [`name`] in a finished plan. `reference` is where the name stands, where
+/// source order binds; `site_declaration` answers for the blocks around it;
+/// and a specparam gives its value only where `in_specparam` is set, as a
+/// `$display` probe reads them.
+pub(in crate::elab) fn name_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    path: &SyntaxNode,
+    before: Option<&SyntaxNode>,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
+) -> Named {
+    read_name(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam,
+            read_at: Some(path),
+        },
+        scope,
+        path,
+        before,
+    )
+}
+
+/// The value a name denotes in the scopes being built, by the resolver
+/// alone ([`Scopes::resolve`]): for the data type a type parameter names
+/// (IEEE 1800 §6.20.3) and for the type a cast names (§6.24.1).
+pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
+    let builder = RefCell::new(&mut *cx.builder);
+    let evaluation = Evaluation::default();
+    let value = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        in_specparam: cx.in_specparam,
+        read_at: None,
+    }
+    .resolve(cx.scope, name, &evaluation);
+    builder.into_inner().ran.extend(evaluation.ran.into_inner());
+    value
+}
+
+/// [`lookup`] in a finished plan, with the arguments of [`name_resolved`] and
+/// `report` for each function the read checked.
+pub(in crate::elab) fn lookup_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    name: &str,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
+    report: impl FnMut(Loc),
+) -> Option<Value> {
+    let evaluation = Evaluation::default();
+    let value = Scopes {
+        plan,
+        building: None,
+        site_declaration,
+        reference,
+        in_specparam,
+        read_at: None,
+    }
+    .resolve(scope, name, &evaluation);
+    evaluation.ran.into_inner().into_iter().for_each(report);
+    value
+}
+
 /// The value of a call, with any diagnostics and the declarations it checked,
 /// and whether the function's return type is two-state when the call read
 /// it.
@@ -986,6 +1288,7 @@ pub(super) fn call(
         site_declaration: &|_| None,
         reference: None,
         in_specparam: cx.in_specparam,
+        read_at: None,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
     let builder = builder.into_inner();
@@ -1014,6 +1317,7 @@ pub(in crate::elab) fn call_resolved(
             site_declaration,
             reference,
             in_specparam: false,
+            read_at: None,
         },
         scope,
         call.syntax(),
@@ -1087,6 +1391,7 @@ pub(super) fn expression(
         site_declaration: &|_| None,
         reference: None,
         in_specparam: cx.in_specparam,
+        read_at: None,
     };
     let result = read(scopes, cx.scope, node, target, want_value);
     let builder = builder.into_inner();
@@ -1119,6 +1424,7 @@ pub(in crate::elab) fn expression_resolved(
             site_declaration,
             reference,
             in_specparam,
+            read_at: None,
         },
         scope,
         node,
