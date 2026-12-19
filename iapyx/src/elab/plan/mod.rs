@@ -146,6 +146,9 @@ pub struct Scope {
     pub specparams: Vec<Specparam>,
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
+    /// The names the scope's own items declare: variables, nets, events,
+    /// parameters, genvars and ports.
+    pub declared_names: std::collections::HashSet<String>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,

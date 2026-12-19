@@ -10969,6 +10969,10 @@ fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
             "module top;\n  initial begin : b\n    integer i;\n    int i;\n  end\nendmodule\n",
             "top.sv:4:9: `i` is declared twice in one scope",
         ),
+        (
+            "module top;\n  initial begin : outer_b\n    int item;\n    begin : item int v; end\n  end\nendmodule\n",
+            "top.sv:4:5: `item` is declared twice in one scope",
+        ),
     ] {
         let found = systemverilog(text);
         assert_eq!(
@@ -11272,6 +11276,82 @@ fn variables_of_blocks_without_a_name_have_paths_that_find_them() {
     paths.sort();
     paths.dedup();
     assert_eq!(paths.len(), 3, "{paths:?}");
+}
+
+/// A block named like a child instance, or like a variable of the module,
+/// inside a block that declares does not take the path of that instance or
+/// variable: each block, instance and variable is found by its own path, and
+/// the probe prints the block's resulting path.
+#[test]
+fn a_nested_block_does_not_take_the_path_of_an_instance_or_a_module_variable() {
+    let program = concat!(
+        "module child;\n  int v;\nendmodule\n",
+        "module top;\n",
+        "  int status;\n",
+        "  child u();\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : u int v; $display(\"%m\"); end\n",
+        "    begin : status int w; $display(\"%m\"); end\n",
+        "    $finish;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut blocks = Vec::new();
+    for (index, scope) in design.scopes().iter().enumerate() {
+        if scope.name != "u" && scope.name != "status" {
+            continue;
+        }
+        let id = iapyx::design::ScopeId::from(index as u32);
+        let path = design.scope_path(id);
+        if path == "top.u" {
+            // The child instance keeps its path.
+            assert!(
+                matches!(design.find(&path), Some(Found::Instance(_))),
+                "{path}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(design.find(&path), Some(Found::Scope(again)) if again == id),
+            "{path}"
+        );
+        blocks.push(path);
+    }
+    blocks.sort();
+    assert_eq!(blocks, ["top.unnamedblk1.status", "top.unnamedblk1.u"]);
+    let mut variables = Vec::new();
+    for (index, object) in design.objects().iter().enumerate() {
+        if !["v", "w", "status"].contains(&object.name.as_ref()) {
+            continue;
+        }
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert!(
+            matches!(design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        variables.push(path);
+    }
+    variables.sort();
+    assert_eq!(
+        variables,
+        [
+            "top.status",
+            "top.u.v",
+            "top.unnamedblk1.status.w",
+            "top.unnamedblk1.u.v",
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines, ["top.unnamedblk1.u", "top.unnamedblk1.status"]);
 }
 
 /// The bounds of a block variable are read where it is declared: a variable

@@ -120,6 +120,15 @@ impl Elaborator<'_> {
         let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
         if let Some(name) = &name {
+            // The block's name is declared in the scope it stands in, next
+            // to the variables of that scope (IEEE 1800 §6.20, §9.3.4).
+            // Hierarchy elaboration reports a name the module scope holds.
+            if self.block_scopes.contains(&ctx.scope) {
+                if let Some(previous) = self.design().lookup(ctx.scope, name) {
+                    let first = self.design().object(previous).loc;
+                    self.duplicate_object(name, loc, first);
+                }
+            }
             let scope = self.builder.add_scope(Scope {
                 name: name.clone(),
                 parent: Some(ctx.scope),

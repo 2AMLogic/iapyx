@@ -812,13 +812,27 @@ impl Design {
     }
 
     /// Whether the scope has the path without a segment for the blocks
-    /// without a name around it: no other scope of its name stands in the
+    /// without a name around it: the named scope holds no object or child
+    /// instance of its name, no other scope of its name stands in the
     /// same named scope and comes before it, a scope directly in the named
     /// scope first, then the others in the order they were declared.
     fn owns_plain_path(&self, scope: ScopeId) -> bool {
         let found = self.scope(scope);
         let named = self.named_parent(found.parent);
         let direct = self.is_direct(scope);
+        // What the named scope already holds under the name has the plain
+        // path: a child instance, an object, or a module object's own path.
+        // A block inside a block without a name does not take it.
+        if let (false, Some(named)) = (direct, named) {
+            let held = self.lookup(named, &found.name).is_some()
+                || self.children(found.instance).iter().any(|&child| {
+                    let child = self.instance(child);
+                    child.parent_scope == Some(named) && child.name == found.name
+                });
+            if held {
+                return false;
+            }
+        }
         !self.scopes.iter().enumerate().any(|(index, other)| {
             let other_id = ScopeId::from(index as u32);
             other_id != scope

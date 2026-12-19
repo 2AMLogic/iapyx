@@ -321,6 +321,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                     declared: specparam.declared.clone(),
                 })
                 .collect(),
+            declared_names: state.declared_names,
             ..state.scope
         })
         .collect();
@@ -945,6 +946,7 @@ impl Builder {
             params: Vec::new(),
             specparams: Vec::new(),
             genvars: Vec::new(),
+            declared_names: HashSet::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation,
@@ -1621,6 +1623,7 @@ impl Builder {
                 params: Vec::new(),
                 specparams: Vec::new(),
                 genvars: Vec::new(),
+                declared_names: HashSet::new(),
                 processes: Vec::new(),
                 items: Vec::new(),
                 instantiation: None,
@@ -1849,6 +1852,7 @@ impl Builder {
             params: Vec::new(),
             specparams: Vec::new(),
             genvars: Vec::new(),
+            declared_names: HashSet::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -2105,6 +2109,7 @@ impl Builder {
                     params: Vec::new(),
                     specparams: Vec::new(),
                     genvars: Vec::new(),
+                    declared_names: HashSet::new(),
                     processes: Vec::new(),
                     items: Vec::new(),
                     instantiation: Some(target.instantiation.clone()),

@@ -47,7 +47,7 @@ impl Plan {
                     // `%m` names each after the scope of the process (IEEE
                     // 1364-2005 §17.1.1.2, §9.8.1). A block without a name
                     // is no segment of the path.
-                    let blocks = block_names(&self.scopes[scope].processes, &call);
+                    let blocks = block_names(self, scope, &call);
 
                     // What the blocks and the `for` headers around the call
                     // declare, innermost first: a name they declare hides
@@ -143,7 +143,9 @@ impl Opener {
 /// block that shares its path with another one, as `Design::scope_path`
 /// writes them: the one directly in its named scope, or else the first, keeps
 /// the plain path.
-fn block_names(processes: &[SyntaxNode], call: &iapyx_syntax::ast::Call) -> Vec<String> {
+fn block_names(plan: &Plan, scope: ScopeId, call: &iapyx_syntax::ast::Call) -> Vec<String> {
+    let plan_scope = &plan.scopes[scope];
+    let processes = plan_scope.processes.as_slice();
     let mut all: Vec<Opener> = Vec::new();
     for (index, each) in processes.iter().enumerate() {
         for node in each.descendants() {
@@ -174,9 +176,36 @@ fn block_names(processes: &[SyntaxNode], call: &iapyx_syntax::ast::Call) -> Vec<
             .copied()
     };
     let direct = |chain: &[usize]| chain.last().is_none_or(|&last| all[last].name.is_some());
+    // Whether the named scope around a block already holds something under
+    // the block's name: a child instance, an item the module declares, or
+    // a variable of the named block.
+    let held = |named: Option<usize>, name: &str| -> bool {
+        match named {
+            None => {
+                plan_scope.declared_names.contains(name)
+                    || plan_scope
+                        .children
+                        .iter()
+                        .any(|&child| plan.scopes[child].identifier() == name)
+            }
+            Some(index) => all[index].node.child_nodes(BLOCK_ITEM).any(|item| {
+                item.children().next().is_some_and(|decl| {
+                    matches!(decl.kind(), VAR_DECL | EVENT_DECL)
+                        && decl.child_nodes(DECL_ITEM).any(|declared| {
+                            declared
+                                .child_text(NAME)
+                                .is_some_and(|text| super::simple_name(text) == name)
+                        })
+                })
+            }),
+        }
+    };
     let owns_plain = |of: &Opener| -> bool {
         let chain = chain_of(of);
         let (named, is_direct) = (named_ancestor(&chain), direct(&chain));
+        if !is_direct && of.name.as_deref().is_some_and(|name| held(named, name)) {
+            return false;
+        }
         !all.iter().any(|other| {
             if other.order == of.order || other.name != of.name {
                 return false;
