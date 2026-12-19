@@ -1466,6 +1466,7 @@ impl Builder {
             self.resolve_imports(scope);
         }
         self.resolve_bases_and_wildcards(&other, Vec::new());
+        self.check_base_cycles();
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -5276,6 +5277,79 @@ impl Builder {
         }
         active.remove(&element);
         done.insert(element);
+    }
+
+    /// A class whose `extends` clause names itself, or a class that derives
+    /// from it, has no base class to inherit from (IEEE 1800 §8.13). Each
+    /// cycle is reported once, at the name in the `extends` clause of the
+    /// class of the cycle that is declared first. The bases are followed
+    /// from each class once, and they stay bound: a walk of them stops at a
+    /// repeat by its own guard.
+    fn check_base_cycles(&mut self) {
+        let mut walked = BTreeSet::new();
+        for class in 0..self.elements.len() {
+            let mut path: Vec<ElementId> = Vec::new();
+            let mut at = BTreeMap::new();
+            let mut current = Some(class);
+            while let Some(element) = current {
+                if let Some(&start) = at.get(&element) {
+                    let first = *path[start..]
+                        .iter()
+                        .min_by_key(|&&member| {
+                            let class = &self.elements[member];
+                            (class.file, class.node.text_range().start)
+                        })
+                        .expect("a cycle has a class");
+                    self.report_base_cycle(first);
+                    break;
+                }
+                if walked.contains(&element) {
+                    break;
+                }
+                at.insert(element, path.len());
+                path.push(element);
+                current = self.elements[element].base;
+            }
+            walked.extend(path);
+        }
+    }
+
+    /// The cycle of base classes `first` is in, named from `first` along
+    /// its bases and back to it.
+    fn report_base_cycle(&mut self, first: ElementId) {
+        let mut members = vec![first];
+        while let Some(base) = self.elements[*members.last().unwrap()].base {
+            if base == first || members.contains(&base) {
+                break;
+            }
+            members.push(base);
+        }
+        let name = |member: ElementId| format!("`{}`", self.elements[member].name);
+        let mut message = String::new();
+        if members.len() == 1 {
+            message.push_str(&format!(
+                "{} extends itself: a class cannot be its own base class",
+                name(first)
+            ));
+        } else {
+            for (index, &member) in members.iter().chain(Some(&first)).enumerate() {
+                message.push_str(match index {
+                    0 => "",
+                    1 => " extends ",
+                    _ => ", which extends ",
+                });
+                message.push_str(&name(member));
+            }
+            message.push_str(": a class cannot extend a class derived from it");
+        }
+        let class = &self.elements[first];
+        let (file, declared) = (class.file, class.node.text_range());
+        let written = ClassDecl::cast(class.node.clone())
+            .and_then(|class| class.extends().next())
+            .and_then(|extends| extends.path())
+            .and_then(|path| path.syntax().child_nodes(PATH_NAME).last())
+            .map_or(declared, |name| name.text_range());
+        self.error(file, written, message);
     }
 
     fn base_path(&self, scope: ScopeId) -> Option<(ElementId, ast::PathExpr)> {
