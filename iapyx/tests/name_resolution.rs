@@ -14223,8 +14223,11 @@ fn a_diamond_of_specialized_interface_bases_is_legal() {
 }
 
 #[test]
-fn overlapping_interface_extends_cycles_are_each_reported_once() {
-    // The two paths from A to D close different cycles (§8.13, §8.26).
+fn overlapping_interface_extends_cycles_are_reported_once() {
+    // The two paths from A to D close different cycles through one set of
+    // classes (§8.13, §8.26). The set is reported once, at the class of it
+    // that is declared first: a shortest cycle through that class, then each
+    // class of the set the cycle does not name.
     let design = resolve(concat!(
         "module top;\n",
         "  interface class A extends B, C; endclass\n",
@@ -14235,10 +14238,21 @@ fn overlapping_interface_extends_cycles_are_each_reported_once() {
     ));
     assert_eq!(
         rendered(&design),
-        [
-            "t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
-            "t.sv:2:32: error: `A` extends `C`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
-        ]
+        ["t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it; `C` is in the same cycle"],
+    );
+    // The cycle named is the shortest, not the first a walk of the bases
+    // finds: `B` is written before `C` in the clause of `A`.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  interface class A extends B, C; endclass\n",
+        "  interface class B extends D; endclass\n",
+        "  interface class C extends A; endclass\n",
+        "  interface class D extends A; endclass\n",
+        "endmodule\n"
+    ));
+    assert_eq!(
+        rendered(&design),
+        ["t.sv:2:32: error: `A` extends `C`, which extends `A`: a class cannot extend a class derived from it; `B` and `D` are in the same cycle"],
     );
 }
 
@@ -14253,6 +14267,86 @@ fn an_extends_cycle_qualifies_classes_with_the_same_name() {
         1,
         "A;",
         &["`p::A` extends `q::A`, which extends `p::A`"],
+    );
+}
+
+/// `k` interface classes of one package, each extending every other class
+/// of it. At least (k - 1)! simple cycles run through the class declared
+/// first alone.
+fn cluster(k: usize) -> String {
+    let names: Vec<String> = (0..k).map(|index| format!("C{index}")).collect();
+    let mut program = String::from("package p;\n");
+    for (index, name) in names.iter().enumerate() {
+        let others = names
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, other)| other.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        program.push_str(&format!(
+            "  interface class {name} extends {others}; endclass\n"
+        ));
+    }
+    program.push_str("endpackage\nmodule top; endmodule\n");
+    program
+}
+
+#[test]
+fn a_cluster_of_classes_that_extend_each_other_is_reported_once() {
+    // Every class of a cluster in which each extends the others extends a
+    // class derived from it (§8.13, §8.26): one mistake to its author,
+    // however many simple cycles it closes. The cluster is one diagnostic,
+    // whose count follows its classes and never its cycles: the shortest
+    // cycle through the class declared first, then each other class.
+    for k in 2..=12 {
+        let errors = rendered(&resolved(&cluster(k)));
+        assert_eq!(errors.len(), 1, "k = {k}: {errors:#?}");
+        let others = (2..k)
+            .map(|index| format!("`C{index}`"))
+            .collect::<Vec<_>>();
+        let same = match others.as_slice() {
+            [] => String::new(),
+            [only] => format!("; {only} is in the same cycle"),
+            [head @ .., last] => format!("; {} and {last} are in the same cycle", head.join(", ")),
+        };
+        assert_eq!(
+            errors[0],
+            format!(
+                "t.sv:2:30: error: `C0` extends `C1`, which extends `C0`: a class cannot extend a class derived from it{same}"
+            ),
+            "k = {k}"
+        );
+    }
+}
+
+#[test]
+fn each_set_of_classes_that_extend_one_another_is_reported_once() {
+    // Each set of classes that extend one another around a cycle is its own
+    // report, at the class of the set that is declared first (§8.13, §8.26).
+    // A class that extends into a set without being in it is not reported,
+    // a class of a set that extends itself is reported as such, and names
+    // written alike are qualified.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  class X extends A; endclass\n",
+        "  class A extends B, A; endclass\n",
+        "  class B extends A; endclass\n",
+        "  interface class D; endclass\n",
+        "  interface class E extends F; endclass\n",
+        "  interface class F extends E, D; endclass\n",
+        "endmodule\n",
+        "package p; class C extends q::C; endclass endpackage\n",
+        "package q; class C extends p::C; endclass endpackage\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:3:22: error: `A` extends itself: a class cannot be its own base class; `B` is in the same cycle",
+            "t.sv:6:29: error: `E` extends `F`, which extends `E`: a class cannot extend a class derived from it",
+            "t.sv:9:31: error: `p::C` extends `q::C`, which extends `p::C`: a class cannot extend a class derived from it",
+        ],
+        "{design}"
     );
 }
 
