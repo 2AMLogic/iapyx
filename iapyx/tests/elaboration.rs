@@ -10008,8 +10008,8 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
 /// defparam. The operand is read as the right side of an assignment to the
 /// size is (IEEE 1364-2005 §5.5.2): a context-determined operation computes
 /// in at least that many bits, and the result takes the low bits. The size
-/// is a constant expression (IEEE 1800 Annex A.8.5): a literal, the name of
-/// a parameter, and one in parentheses. A real is rounded to the nearest
+/// is a constant expression (IEEE 1800 Annex A.8.5), including a parameter
+/// name or a constant function call. A real is rounded to the nearest
 /// integer, away from zero at a half (IEEE 1364-2005 §4.8.2), and that
 /// integer is signed, as Verilator 5.054 reads it; a string literal is the
 /// unsigned constant it stands for (IEEE 1364-2005 §2.6.1). Elaboration
@@ -10025,6 +10025,8 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
         "  localparam [7:0] A = 8'hAB;\n",
         "  localparam signed [7:0] S = -8'sd5;\n",
         "  localparam W = 4;\n",
+        "  function automatic int width_of_nibble(); return 4; endfunction\n",
+        "  localparam BY_BITS = $bits(4'b0)'(A), BY_FUNCTION = width_of_nibble()'(A);\n",
         "  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);\n",
         "  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), OF_NAME = A'(0);\n",
         "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
@@ -10053,6 +10055,8 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
         ("WIDE", Const::int(0xAB, 12, false)),
         ("SIGNED_WIDE", Const::int(0xFFB, 12, true)),
         ("BY_NAME", Const::int(0xB, 4, false)),
+        ("BY_BITS", Const::int(0xB, 4, false)),
+        ("BY_FUNCTION", Const::int(0xB, 4, false)),
         ("PARENTHESIZED", Const::int(0xAB, 12, false)),
         ("NESTED", Const::int(0xB, 4, false)),
         // The size is the value of the name: `A` is 171, and the signedness

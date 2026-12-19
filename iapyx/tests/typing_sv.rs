@@ -1167,6 +1167,32 @@ fn the_size_of_a_size_cast_is_a_constant_expression() {
     assert_eq!(diagnostics.messages(), [format!("{RULE}, and this is 0")]);
 }
 
+#[test]
+fn a_wide_size_cast_parameter_is_checked_by_value() {
+    let scope =
+        scope_of_sv("localparam [255:0] W = 4, OVER = 1048577, HIGH = (256'd1 << 200) | 4;");
+    assert_eq!(
+        eval_sv(&scope, "W'(8'hAB)"),
+        Value::int(11, 4, Sign::Unsigned)
+    );
+    for (name, message) in [
+        ("OVER", "the size of a cast would be 1048577 bits wide"),
+        ("HIGH", "the size of a cast is too large"),
+    ] {
+        let expression = format!("{name}'(NOPE)");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &expression, &mut diagnostics).is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("{message}: the widest a value may be is 1048576")
+        );
+        assert_eq!(reported_text(&expression, error.range), name);
+    }
+}
+
 /// A cast to a real type reads an integral value by its known bits, an `x`
 /// or a `z` reading 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes,
 /// the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE

@@ -16,9 +16,10 @@ use crate::typing::data_type::{
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_repeat, checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
+    checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
 use crate::typing::expr::Index;
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::operator_name;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
@@ -223,8 +224,8 @@ impl Evaluator<'_> {
 
     /// The size of a size cast written as a constant expression (IEEE
     /// 1800-2017 §6.24.1, Annex A.8.5): the one expression before the
-    /// apostrophe, a literal, `8'(x)` or `4'bx'(x)`, one in parentheses,
-    /// `(W + 1)'(x)`, or the name of a value, `W'(x)`. A name of a type
+    /// apostrophe, such as a literal, a function call, an expression in
+    /// parentheses or the name of a value. A name of a type
     /// casts to the type, and a keyword or a range writes a type.
     pub(super) fn cast_size_written(&self, cast: &ast::CastExpr) -> Option<SyntaxNode> {
         let mut before = cast
@@ -239,7 +240,7 @@ impl Evaluator<'_> {
             return None;
         }
         let is_size = match size.kind() {
-            SyntaxKind::NUMBER | SyntaxKind::PAREN_EXPR => true,
+            SyntaxKind::NUMBER | SyntaxKind::PAREN_EXPR | SyntaxKind::CALL => true,
             SyntaxKind::PATH_EXPR => {
                 let path = path_of(&size);
                 let path: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -275,15 +276,21 @@ impl Evaluator<'_> {
                 .unwrap_or_default();
             return invalid(self, number);
         }
-        // A size wider than 128 bits is wider than any value.
-        let number = bits.to_u128().unwrap_or(u128::MAX);
-        match checked_width(
-            u32::try_from(number).unwrap_or(u32::MAX),
-            "the size of a cast",
-        ) {
-            Ok(width) => Ok(width),
-            Err(message) => Err(self.error(size.text_range(), message)),
+        // A positive two-state integer has at least one word. Leading zero
+        // words do not contribute to the width it requests.
+        let words = bits.one_plane();
+        if words[1..].iter().any(|&word| word != 0) {
+            return Err(self.error(
+                size.text_range(),
+                format!(
+                    "the size of a cast is too large: the widest a value may be is {MAX_WIDTH}"
+                ),
+            ));
         }
+        let width = words[0];
+        checked_total(u128::from(width), "the size of a cast")
+            .map_err(|message| self.error(size.text_range(), message))?;
+        Ok(width as u32)
     }
 
     /// A keyword type key is a simple_type (§10.9, §A.2.2.1). Also accept

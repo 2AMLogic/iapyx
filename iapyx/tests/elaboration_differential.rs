@@ -662,7 +662,9 @@ module inner #(parameter V = 0); initial $display("%m V=%0d", V); endmodule
 module top;
   localparam [7:0] A = 8'hAB;
   localparam signed [7:0] S = -8'sd5;
-  localparam W = 4;
+  localparam [255:0] W = 4;
+  function automatic int width_of_nibble(); return 4; endfunction
+  localparam BY_BITS = $bits(4'b0)'(A), BY_FUNCTION = width_of_nibble()'(A);
   localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);
   localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), MINUS = 4'(-3);
   localparam FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx), TEXT = 16'("AB"), TEXT_LOW = 8'("ABC");
@@ -688,6 +690,7 @@ module top;
   end
   initial $display("%m NARROW=%0d SIGNED_NARROW=%0d WIDE=%0d SIGNED_WIDE=%0d", NARROW, SIGNED_NARROW, WIDE, SIGNED_WIDE);
   initial $display("%m BY_NAME=%0d PARENTHESIZED=%0d NESTED=%0d MINUS=%0d", BY_NAME, PARENTHESIZED, NESTED, MINUS);
+  initial $display("%m BY_BITS=%0d BY_FUNCTION=%0d WIDTHS=%0d/%0d/%0d", BY_BITS, BY_FUNCTION, $bits(BY_NAME), $bits(BY_BITS), $bits(BY_FUNCTION));
   initial $display("%m FILLED=%0d ZERO=%0d UNKNOWN=%0d TEXT=%0d TEXT_LOW=%0d", FILLED, ZERO, UNKNOWN, TEXT, TEXT_LOW);
   initial $display("%m CONCAT=%0d SHIFT=%0d ARITHMETIC=%0d", CONCAT, SHIFT, ARITHMETIC);
   initial $display("%m SUM=%0d CARRY=%0d PRODUCT=%0d SIGNED_SUM=%0d SIGNED_DIFFERENCE=%0d", SUM, CARRY, PRODUCT, SIGNED_SUM, SIGNED_DIFFERENCE);
