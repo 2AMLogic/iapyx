@@ -2571,6 +2571,76 @@ fn every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer
     );
 }
 
+#[test]
+fn an_untaken_select_checks_the_index_without_executing_it() {
+    let source = "module top;
+           localparam [7:0] V = 8'hA5;
+           localparam int A[2] = '{1, 2};
+           function automatic int f(input int n);
+             int x[];
+             x = new[n];
+             return n;
+           endfunction
+           localparam B = 1 ? 7 : V[f(-1)];
+           localparam P = 0 ? V[f(-1)+:2] : 7;
+           localparam E = 1 ? 7 : A[f(-1)];
+           wire [(1 ? 7 : V[f(-1)]):0] w;";
+    let found = systemverilog(&format!("{source} endmodule"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let w = found.design.object(object(&found, "top.w"));
+    assert_eq!(found.design.r#type(w.ty).packed, [Dim::new(7, 0)]);
+    let probe = format!(r#"{source} initial $display("%m %0d", 1 ? 7 : A[f(-1)]); endmodule"#);
+    assert_eq!(block_probe(&probe).unwrap(), ["top 7"]);
+    for (name, signed) in [("B", false), ("P", false), ("E", true)] {
+        assert_eq!(top_parameter(&found, name), Some(Const::int(7, 32, signed)));
+    }
+
+    for (index, at, message) in [
+        ("1.5", "1.5", "`real` is not an integer"),
+        ("V[i]", "i", "`i` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; int i; localparam [7:0] V = 0; localparam P = 1 ? 7 : V[{index}]; endmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(diagnostic.message, message);
+        assert_eq!(found.design.sources().text(diagnostic.loc.unwrap()), Some(at));
+    }
+}
+
+#[test]
+fn a_select_preserves_the_diagnostic_for_an_invalid_index_name() {
+    for select in ["V[IDX]", "V[0+:IDX]", "A[IDX]", "V[A[IDX]]"] {
+        for (declarations, name, at, message) in [
+            (
+                "localparam BAD = missing;",
+                "BAD",
+                "missing",
+                "`missing` is not a name this scope knows",
+            ),
+            ("", "Q", "Q", "`Q` is used in its own definition"),
+        ] {
+            let select = select.replace("IDX", name);
+            let source = format!(
+                "module top; localparam [7:0] V = 0; localparam int A[2] = '{{1, 2}};
+                   {declarations} localparam Q = {select}; endmodule"
+            );
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{select}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{select}");
+            assert_eq!(diagnostic.message, message, "{select}");
+            let loc = diagnostic.loc.unwrap();
+            assert_eq!(loc.start as usize, source.rfind(at).unwrap(), "{select}");
+            assert_eq!(found.design.sources().text(loc), Some(at), "{select}");
+            assert_eq!(top_parameter(&found, "Q"), None, "{select}");
+        }
+    }
+}
+
 /// A real is no index of a select: the index, the base and the width of a
 /// select are integral expressions (IEEE 1800-2017 §11.5.1). Verilator 5.054
 /// rejects `V[R]` and converts the real for `A[R]`, reading `A[3]`, with a

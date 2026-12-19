@@ -253,6 +253,14 @@ pub(super) struct SelectorRead {
 
 pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
 
+/// A path lookup shared with a lazy elaboration resolver for the duration
+/// of the lookup. The resolver can report a cycle at the name and signal
+/// that an unavailable binding already has a diagnostic.
+pub(crate) struct LookupSite {
+    pub name: SyntaxNode,
+    pub diagnosed: bool,
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -265,6 +273,8 @@ pub struct Evaluator<'a> {
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
+    /// The name currently being resolved, for diagnostics from lazy elaboration.
+    pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
     pub(crate) spendings: Rc<Spendings>,
@@ -293,6 +303,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_type_reference: false,
             diags,
+            lookup_site: None,
             on_undefined_escape: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
@@ -423,6 +434,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_type_reference: false,
             diags: self.diags,
+            lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
             spendings: Rc::clone(&self.spendings),
             selector_reads: None,

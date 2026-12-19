@@ -1287,13 +1287,19 @@ impl eval::Constants for RangeConstants<'_, '_> {
         }
     }
 
-    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
         let result = self.typed(|site| {
             super::plan::selection_resolved(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 path,
+                want_value,
                 site,
             )
         });

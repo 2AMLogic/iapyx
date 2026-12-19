@@ -499,9 +499,16 @@ impl Constants for ScopeConstants<'_> {
         }
     }
 
-    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
         // The reader reports nothing, as it reports no name.
-        let read = self.typed(|site| selection_resolved(self.design, self.scope, node, path, site));
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
         (read.value, read.two_state)
     }
 
@@ -651,8 +658,15 @@ impl Constants for Probe<'_> {
         }
     }
 
-    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
-        let read = self.typed(|site| selection_resolved(self.design, self.scope, node, path, site));
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }

@@ -29,7 +29,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, Evaluator, Value as Typed, SELF};
+use crate::typing::{Diagnostics, Evaluator, LookupSite, Value as Typed};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -474,6 +474,7 @@ impl Scopes<'_, '_> {
 
 #[derive(Default)]
 struct Evaluation {
+    lookup_site: RefCell<Option<LookupSite>>,
     ran: RefCell<HashSet<Loc>>,
     typing_declarations: RefCell<Vec<(ScopeId, String)>>,
     /// A function may read the same literal on every iteration of a loop.
@@ -515,6 +516,7 @@ impl ScopeView<'_, '_> {
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
         evaluator.on_undefined_escape = Some(&report);
+        evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
     }
 
@@ -600,27 +602,41 @@ impl Resolver for ScopeView<'_, '_> {
         };
         let name = simple_name(name);
         let (id, declared) = self.scopes.declaration(self.id, &name)?;
-        match declared {
+        let site = self
+            .evaluation
+            .lookup_site
+            .borrow()
+            .as_ref()
+            .map(|site| site.name.clone());
+        let scopes = Scopes {
+            read_at: site.as_ref().or(self.scopes.read_at),
+            ..self.scopes
+        };
+        let binding = match declared {
             Declaration::Index(value) => index_binding(value),
-            Declaration::Parameter(index) => self.scopes.parameter(id, index),
-            Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
+            Declaration::Parameter(index) => scopes.parameter(id, index),
+            Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::LoweredVariable(ty) => Some(Binding::variable(ty)),
             Declaration::LoweredConstant { ty, value } => match value {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
-                value => Some(Binding::constant(ty, typed_value(&value)?)),
+                value => typed_value(&value).map(|value| Binding::constant(ty, value)),
             },
-            Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
-                id,
-                name,
-                &base,
-                &declarator,
-            ))),
+            Declaration::Object { base, declarator } => {
+                let ty = self.object_type(id, name, &base, &declarator);
+                Some(Binding::variable(ty))
+            }
             Declaration::DefiningParameter
             | Declaration::Nonconstant
             | Declaration::NoValue(_)
             | Declaration::Other => Some(Binding::variable(DataType::Error)),
+        };
+        if binding.is_none() {
+            if let Some(site) = self.evaluation.lookup_site.borrow_mut().as_mut() {
+                site.diagnosed = true;
+            }
         }
+        binding
     }
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
@@ -1536,6 +1552,7 @@ pub(super) fn selection(
     cx: &mut Context<'_>,
     select: &SyntaxNode,
     path: &SyntaxNode,
+    want_value: bool,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
@@ -1544,9 +1561,9 @@ pub(super) fn selection(
         site_declaration: &|_| None,
         reference: None,
         in_specparam: cx.in_specparam,
-        read_at: Some(path),
+        read_at: None,
     };
-    read_selection(scopes, cx.scope, select, path)
+    read_selection(scopes, cx.scope, select, path, want_value)
 }
 
 /// [`selection`] in a finished plan, where the select stands in `site`.
@@ -1555,9 +1572,16 @@ pub(in crate::elab) fn selection_resolved(
     scope: ScopeId,
     select: &SyntaxNode,
     path: &SyntaxNode,
+    want_value: bool,
     site: Site<'_>,
 ) -> ExpressionResult {
-    read_selection(Scopes::resolved(plan, &site), scope, select, path)
+    read_selection(
+        Scopes::resolved(plan, &site),
+        scope,
+        select,
+        path,
+        want_value,
+    )
 }
 
 /// Reads the select `select` of the path `path` by the typing layer's
@@ -1569,12 +1593,13 @@ fn read_selection(
     id: ScopeId,
     select: &SyntaxNode,
     path: &SyntaxNode,
+    want_value: bool,
 ) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        evaluator.value_of_node(path, SELF, true)
+        evaluator.constant_selection(path, want_value)
     });
     let mut reported = reports(file, &evaluation, &diagnostics);
     let value = if evaluated.ty == DataType::Error {

@@ -12,7 +12,8 @@ use crate::typing::data_type::{
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
+    checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
+    Unwrapped, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -963,6 +964,13 @@ impl Evaluator<'_> {
         {
             return self.error(node.text_range(), message);
         }
+        let previous = self.lookup_site.and_then(|site| {
+            let name = node.child_node(SyntaxKind::PATH_NAME);
+            site.replace(name.map(|name| LookupSite {
+                name,
+                diagnosed: false,
+            }))
+        });
         let mut found = None;
         for len in (1..=names.len()).rev() {
             let binding = if want {
@@ -973,6 +981,12 @@ impl Evaluator<'_> {
             if let Some(binding) = binding {
                 found = Some((len, binding));
                 break;
+            }
+        }
+        if let Some(site) = self.lookup_site {
+            let current = site.replace(previous);
+            if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
+                return Self::poison();
             }
         }
         let Some((len, binding)) = found else {

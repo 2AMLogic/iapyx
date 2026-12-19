@@ -414,8 +414,13 @@ impl Constants for Context<'_> {
         const_fn::expression(self, node, target, want_value)
     }
 
-    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
-        let result = const_fn::selection(self, node, path);
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let result = const_fn::selection(self, node, path, want_value);
         self.builder.diagnostics.extend(result.diagnostics);
         self.builder.ran.extend(result.ran);
         (result.value, result.two_state)

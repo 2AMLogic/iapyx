@@ -338,9 +338,15 @@ pub trait Constants {
     /// A select of a named constant (IEEE 1364-2005 §5.2; IEEE 1800-2017
     /// §11.5.1), `node`, of the name `path` with each select of it, read by
     /// the typing layer's evaluator over this scope: the value, and whether
-    /// a two-state type gives it (§6.11.2). A scope that reads no typing
+    /// a two-state type gives it (§6.11.2). An untaken select needs only
+    /// the shape of its value. A scope that reads no typing
     /// layer reports the select and gives an error value.
-    fn selection(&mut self, node: &SyntaxNode, _path: &SyntaxNode) -> (Value, bool) {
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        _path: &SyntaxNode,
+        _want_value: bool,
+    ) -> (Value, bool) {
         self.unsupported(node, "a select of a constant");
         (Value::Error, false)
     }
@@ -1088,7 +1094,7 @@ fn read_select(
     at: &SyntaxNode,
     path: &SyntaxNode,
 ) -> (Value, State) {
-    let (value, two_state) = cx.scope.selection(at, path);
+    let (value, two_state) = cx.scope.selection(at, path, cx.want_value);
     if matches!(value, Value::Error) {
         return (Value::Error, State::FOUR_STATE);
     }

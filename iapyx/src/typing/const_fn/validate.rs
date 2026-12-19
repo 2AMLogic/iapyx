@@ -35,6 +35,8 @@ enum Local {
 enum Access {
     /// A value is read, so a variable of the scope is an error.
     Read,
+    /// A constant initializer also requires constant operands in its selects.
+    Constant,
     /// A name shall resolve and need not have a constant value: a type
     /// reference, or a select of a path, whose index has a value only where
     /// the statement runs.
@@ -45,6 +47,12 @@ enum Access {
     Index,
     /// A value is assigned.
     Write,
+}
+
+impl Access {
+    fn reads_value(self) -> bool {
+        matches!(self, Self::Read | Self::Constant)
+    }
 }
 
 enum Visit {
@@ -93,9 +101,26 @@ pub(super) fn call_tree(
     call: &ast::Call,
     site: &dyn Resolver,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    expression_tree(call.syntax(), Access::Read, site)
+}
+
+/// Check the names and calls of a select in an untaken constant initializer.
+/// An index must still be a constant expression, including indices nested in it.
+pub(super) fn selection_tree(
+    path: &SyntaxNode,
+    site: &dyn Resolver,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    expression_tree(path, Access::Constant, site)
+}
+
+fn expression_tree(
+    node: &SyntaxNode,
+    access: Access,
+    site: &dyn Resolver,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
-        vec![Visit::Node(call.syntax().clone(), Access::Read)],
+        vec![Visit::Node(node.clone(), access)],
         Vec::new(),
         site,
         Some(&mut calls),
@@ -418,10 +443,9 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
 /// query, which is not evaluated, and otherwise an index that is evaluated
 /// where the statement runs.
 fn select_access(path: Access) -> Access {
-    if path == Access::Names {
-        Access::Names
-    } else {
-        Access::Index
+    match path {
+        Access::Names | Access::Constant => path,
+        Access::Read | Access::Index | Access::Write => Access::Index,
     }
 }
 
@@ -557,7 +581,7 @@ fn check_system_call(
 ) -> Result<(), BodyError> {
     let function = crate::typing::system::constant_function(name)
         .map_err(|message| BodyError::Invalid(range, message))?;
-    if values && access == Access::Read && function.is_none() {
+    if values && access.reads_value() && function.is_none() {
         return Err(BodyError::Invalid(
             range,
             format!("`{name}` is not a constant system function"),
@@ -610,7 +634,7 @@ fn check_path(
         message
     } else {
         match scope.constant_name(name) {
-            ConstantName::Variable if access == Access::Read => {
+            ConstantName::Variable if access.reads_value() => {
                 if enum_type_query(node, name, scope) {
                     return Ok(());
                 }
@@ -619,7 +643,7 @@ fn check_path(
                     crate::typing::expr::variable_read(name),
                 ));
             }
-            ConstantName::Specparam if access == Access::Read => {
+            ConstantName::Specparam if access.reads_value() => {
                 crate::typing::expr::specparam_read(name)
             }
             ConstantName::Other if hierarchical => {

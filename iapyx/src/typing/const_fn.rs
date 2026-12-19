@@ -196,6 +196,19 @@ impl Evaluator<'_> {
         ty
     }
 
+    /// A select in an elaboration-time conditional needs its type in both
+    /// arms. Only the selected arm needs the value of a variable-position index.
+    pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
+        let mut selected = self.value_of_node(path, SELF, want_value);
+        if !want_value && selected.ty != DataType::Error {
+            if !self.check_call_bodies(validate::selection_tree(path, self.scope)) {
+                return Self::poison();
+            }
+            selected.value = Value::initial(&selected.ty);
+        }
+        selected
+    }
+
     /// The conditional has already typed both operands. Check the function
     /// bodies referenced by the skipped operand without requesting its value.
     pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
