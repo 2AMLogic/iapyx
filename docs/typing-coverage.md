@@ -691,7 +691,7 @@ member is counted in the size of its struct.
 For `foreach (L[i])` in a constant function, the loop variable takes the
 indices of one dimension of the array from the left bound of its declared
 range to its right bound: 5, 4, 3, 2, 1 for `int L[5:1]` and -2, -1, 0, 1
-for `int L[-2:1]` (IEEE 1800-2017 §12.7.5, §13.4). The loop variables match
+for `int L[-2:1]` (IEEE 1800-2017 §12.7.3, §13.4). The loop variables match
 the unpacked dimensions of the array first and the packed dimensions of its
 element after, where an integer atom type has the implicit range of its
 width (§6.3.2): `foreach (v[i])` over an `int` runs 32 passes in Icarus
@@ -720,7 +720,7 @@ compares the rest with Verilator alone. Where the references do not follow:
 - A string: Verilator 5.054 iterates its characters (five passes for
   `"abcde"`), and Icarus Verilog 13.0 runs none. A real gives no pass in
   Icarus Verilog 13.0 and an error in Verilator 5.054. IEEE 1800-2017
-  §12.7.5 iterates the dimensions of an array, and `string` (§6.16) and the
+  §12.7.3 iterates the dimensions of an array, and `string` (§6.16) and the
   real types (§6.3.3) are not arrays. This crate reports an error at the
   name, as it does for a one-bit `logic` or `bit` and for a packed struct,
   which both references reject too.
@@ -728,13 +728,14 @@ compares the rest with Verilator alone. Where the references do not follow:
   holds, as the row of §7.5, §7.8, §7.10 reads them, and Verilator 5.054
   reads the same loop at run time for the examples
   `dynamic_arrays_and_queues_match_verilator_at_runtime` compares, whose
-  loop bodies change no array's size. For a body that appends to the queue
-  a loop iterates, Verilator 5.054 visits the appended element; IEEE
-  1800-2017 §12.7.5 has the loop iterate over the elements of the array
-  and gives no iteration bound for a loop whose own body resizes it. This
-  crate keeps the bound it takes when the loop starts, as the row of §13.4
-  reads; [Dynamic arrays and queues](#dynamic-arrays-and-queues) records
-  the measured results.
+  loop bodies change no array's size. In the example that appends to the
+  queue it iterates, Verilator 5.054 visits the appended element. IEEE
+  1800-2017 §12.7.3 defines the results as undefined if a dynamically
+  sized array changes dimensions during iteration and warns of possible
+  invalid indices. This crate chooses to keep the bound it takes when the
+  loop starts, as the row of §13.4 reads.
+  [Dynamic arrays and queues](#dynamic-arrays-and-queues) records the
+  measured results.
   Icarus Verilog 13.0 reports `sorry: I don't know how to initialize +d`
   where the function is a constant, and aborts on an assertion where it
   runs at run time. An associative array: Icarus Verilog 13.0 reports the
@@ -1931,15 +1932,14 @@ pinned builds, `verilator --binary -Wno-fatal -Wno-lint -Wno-style` and
 reference and evaluated as a constant here; in a parameter initializer
 Verilator 5.054 rejects each call (`Expecting expression to be constant,
 but can't determine constant for FUNCREF`). Each result is
-`100 * n + q.size()`, `n` counting the passes. IEEE 1800-2017 §12.7.5 has
-the loop iterate over the elements of the array and gives no iteration
-bound for a loop whose own body changes their number, so the standard
-fixes neither pass count. This crate keeps the bound it takes when the
-loop starts, as the row of §13.4 reads. Verilator 5.054 visits the element
-the body appends, and after the body deletes one it retains the pass count
-of the start, its last pass indexing past the end of the queue, so a loop
-that followed it through a growth would not follow it through a shrink.
-Neither loop is in a test.
+`100 * n + q.size()`, `n` counting the passes. IEEE 1800-2017 §12.7.3
+specifies undefined results when a dynamically sized array changes
+dimensions during iteration and warns that invalid indices may occur.
+This crate chooses to keep the bound it takes when the loop starts, as the
+row of §13.4 reads. In the growing example Verilator 5.054 visits the
+appended element; in the shrinking example it retains the original pass
+count, with the last loop index past the end of the queue. Neither loop
+is in a test.
 
 ## How the table is kept true
 
