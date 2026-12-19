@@ -7405,6 +7405,89 @@ fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
 }
 
 #[test]
+fn a_write_through_a_call_requires_a_member_that_can_name_a_variable() {
+    for (target, write) in [
+        ("f()[0]", "= 1"),
+        ("f()[0]", "+= 1"),
+        ("f()[0]", "<= 1"),
+        ("f()[0]", "++"),
+        ("make().g()", "= 1"),
+        ("make().g()[0][1]", "--"),
+        ("bag().unique", "= 1"),
+        ("bag().sum with (item)", "+= 1"),
+        ("{a, f()[0]}", "= 1"),
+        ("{>>{a, make().g()}}", "= 1"),
+    ] {
+        let source =
+            format!("module m; initial begin {target} {write}; next_stmt(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a call result is not a variable\n",
+                position(&source, write).1
+            ),
+            "{target} {write}"
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "next_stmt();");
+    }
+    for body in [
+        "initial ++f()[0];",
+        "initial out = f()[0]++;",
+        "initial out = --make().g();",
+        "initial out = (f()[0] = 0);",
+        "sequence s; (a, make().g() += 1); endsequence",
+    ] {
+        let parsed = round_trip(&format!("module m; {body} endmodule"));
+        assert!(
+            parsed
+                .render("test.sv")
+                .contains("a call result is not a variable"),
+            "{body}"
+        );
+    }
+    ok(concat!(
+        "module m; initial begin out = f()[0]; make().x[0] = 1; ",
+        "make().g()[0].x[f()]++; out = f()[0] <= 1; ",
+        "{a[f()], make().x} = 0; end endmodule",
+    ));
+}
+
+#[test]
+fn only_builtin_method_keywords_can_name_a_member_after_a_call() {
+    for receiver in ["make()", "obj", "$root.top", "$root.top.make()"] {
+        for member in ["endmodule", "if()", "this", "super", "new()"] {
+            let source = format!("module m; initial out = {receiver}.{member}; endmodule");
+            let parsed = round_trip(&source);
+            let column = position(&source, &format!(".{member}")).1 + 1;
+            assert!(
+                parsed
+                    .render("test.sv")
+                    .starts_with(&format!("test.sv:1:{column}: error: expected a name")),
+                "{source}\n{}",
+                parsed.render("test.sv")
+            );
+        }
+        for method in ["unique", "and", "or", "xor", "sum", r"\if "] {
+            ok(&format!(
+                "module m; initial out = {receiver}.{method}(); endmodule"
+            ));
+        }
+    }
+    let parsed = ok(concat!(
+        r"class C; function int \if (); return 1; endfunction endclass ",
+        r"module m; function C make(); make = new; endfunction int out; initial out = make().\if (); endmodule"
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.name(), Some(r"\if"));
+    assert!(member.args().is_some());
+    ok(concat!(
+        "class A; endclass class B extends A; function new(); super.new(); endfunction endclass ",
+        "module m; B b; initial b = B::new(); endmodule"
+    ));
+}
+
+#[test]
 fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     for (source, keyword, arms) in [
         (

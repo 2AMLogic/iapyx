@@ -620,6 +620,61 @@ fn is_unary_keyword(kind: SyntaxKind) -> bool {
     matches!(kind, KW_posedge | KW_negedge)
 }
 
+/// The alternatives to an identifier in an array method name (§A.8.2).
+fn is_array_method_keyword(kind: SyntaxKind) -> bool {
+    matches!(kind, KW_unique | KW_and | KW_or | KW_xor)
+}
+
+/// Advance past the children of the node whose start was just read.
+fn skip_node(events: &mut core::slice::Iter<'_, Event>) {
+    let mut depth = 1;
+    for event in events {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::Finish => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Event::Token(..) => {}
+        }
+    }
+}
+
+/// A select preserves its receiver's status as a variable (§A.8.5). A
+/// property of a returned handle can name storage, but a method returns a
+/// value. Inspect only the targets, skipping arguments, indices and ranges.
+fn writes_call_result(events: &[Event]) -> bool {
+    let mut events = events.iter();
+    while let Some(event) = events.next() {
+        match event {
+            Event::Start(CALL) => return true,
+            Event::Start(EXPR | PAREN_EXPR | SELECT_EXPR | CONCAT | STREAM_CONCAT) => {}
+            Event::Start(MEMBER_EXPR) => {
+                while let Some(child) = events.next() {
+                    match child {
+                        Event::Start(ARG_LIST | WITH_CLAUSE) => return true,
+                        Event::Start(PATH_NAME)
+                            if matches!(events.as_slice().first(),
+                                Some(Event::Token(name, _)) if is_array_method_keyword(*name)
+                            ) =>
+                        {
+                            return true
+                        }
+                        Event::Start(_) => skip_node(&mut events),
+                        Event::Finish => break,
+                        Event::Token(..) => {}
+                    }
+                }
+            }
+            Event::Start(_) => skip_node(&mut events),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
     kind.compound_assignment_operator().is_some()
@@ -1565,8 +1620,10 @@ impl<'s> Parser<'s> {
     /// A left-hand side: a hierarchical identifier with selects, or a
     /// concatenation (§A.4.2... §5.1).
     fn lvalue(&mut self) {
+        let target = self.range();
         let mark = self.start(LVALUE);
         self.lvalue_expr();
+        self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
 
@@ -3377,11 +3434,10 @@ impl<'s> Parser<'s> {
         self.flush_trivia();
         let start = self.events.len();
         self.lvalue_expr();
-        let end = self.events.len();
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
-                self.wrap_range(start, end, LVALUE);
+                self.wrap_lvalue(start);
                 self.bump();
                 self.delay_or_event_control();
                 self.expr();
@@ -3389,14 +3445,14 @@ impl<'s> Parser<'s> {
             }
             kind if is_compound_assignment(kind) => {
                 self.retype(mark, BLOCKING_ASSIGN);
-                self.wrap_range(start, end, LVALUE);
+                self.wrap_lvalue(start);
                 self.bump();
                 self.expr();
                 self.expect(SEMI);
             }
             LE => {
                 self.retype(mark, NONBLOCKING_ASSIGN);
-                self.wrap_range(start, end, LVALUE);
+                self.wrap_lvalue(start);
                 self.bump();
                 if self.is_sv() && self.at(HASH) && self.nth(1) == HASH {
                     self.statement_cycle_delay();
@@ -3408,7 +3464,7 @@ impl<'s> Parser<'s> {
             }
             PLUS2 | DASH2 => {
                 self.retype(mark, INC_DEC_STMT);
-                self.wrap_range(start, end, LVALUE);
+                self.wrap_lvalue(start);
                 self.bump();
                 self.expect(SEMI);
             }
@@ -3437,6 +3493,18 @@ impl<'s> Parser<'s> {
         } else {
             self.path_from(false, self.is_sv());
         }
+    }
+
+    fn check_write_target(&mut self, start: Mark, at: TextRange) {
+        if self.is_sv() && writes_call_result(&self.events[start..]) {
+            self.error_at(at, "a call result is not a variable");
+        }
+    }
+
+    /// An expression already read becomes the target of a write.
+    fn wrap_lvalue(&mut self, start: Mark) {
+        self.check_write_target(start, self.range());
+        self.wrap_range(start, self.events.len(), LVALUE);
     }
 
     /// Wraps the events from `start` to `end` in a node of `kind`.
@@ -3635,9 +3703,14 @@ impl<'s> Parser<'s> {
                 return;
             }
             let mark = self.start(UNARY_EXPR);
+            let increment = self.at_any(&[PLUS2, DASH2]).then(|| self.range());
             self.bump();
             self.attributes();
+            let operand = self.events.len();
             self.operand();
+            if let Some(operator) = increment {
+                self.check_write_target(operand, operator);
+            }
             self.complete(mark);
             self.leave();
         } else {
@@ -3649,6 +3722,7 @@ impl<'s> Parser<'s> {
                 self.cast_from(start);
             }
             if self.is_sv() && self.at_any(&[PLUS2, DASH2]) {
+                self.check_write_target(start, self.range());
                 self.open_before(start, POSTFIX_EXPR);
                 self.bump();
                 self.complete(start);
@@ -3704,8 +3778,8 @@ impl<'s> Parser<'s> {
                 } else if self.is_sv() && (self.at(EQ) || is_compound_assignment(self.kind())) {
                     // `(lvalue = expression)`: an assignment within an
                     // expression, in parentheses (§11.3.6).
+                    self.wrap_lvalue(inner);
                     self.open_before(inner, BLOCKING_ASSIGN);
-                    self.wrap_range(inner + 1, self.events.len(), LVALUE);
                     self.bump();
                     self.expr();
                     self.complete(inner);
@@ -3850,15 +3924,7 @@ impl<'s> Parser<'s> {
     /// is one, closed on its `)`.
     fn member_suffix(&mut self) -> bool {
         self.bump(); // the `.`
-        let part = self.start(PATH_NAME);
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.kind().is_keyword() {
-            // A member or a method may be named by a keyword, `f().unique`
-            // (§7.12).
-            self.bump();
-        } else {
-            self.error("expected a name");
-        }
-        self.complete(part);
+        self.path_name(is_array_method_keyword(self.kind()));
         self.attributes_before_args();
         let mut closed = true;
         if self.at_paren_expr() {
@@ -3878,20 +3944,26 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// One path segment. Its context admits a few special names in
+    /// addition to ordinary and escaped identifiers.
+    fn path_name(&mut self, special: bool) {
+        let part = self.start(PATH_NAME);
+        if special || self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.bump();
+        } else {
+            self.error("expected a name");
+        }
+        self.complete(part);
+    }
+
     /// The segments and selects of a path, up to its optional call arguments.
     fn path_segments(&mut self, system: bool) {
+        let mut special = system
+            || self.at_any(&[KW_this, KW_super])
+            || (self.is_sv() && self.at(KW_local) && self.nth(1) == COLON2);
         loop {
-            let part = self.start(PATH_NAME);
-            if system
-                || self.at_any(&[IDENT, ESCAPED_IDENT, KW_this, KW_super])
-                || (self.is_sv() && self.at(KW_local) && self.nth(1) == COLON2)
-            {
-                // `local::x` names the local scope of a constraint (§18.7).
-                self.bump();
-            } else {
-                self.error("expected a name");
-            }
-            self.complete(part);
+            let segment = self.kind();
+            self.path_name(special);
             while self.at_select() {
                 self.select();
             }
@@ -3904,18 +3976,21 @@ impl<'s> Parser<'s> {
                 // values (§8.25.2).
                 self.param_value_assignment();
             }
-            if !self.eat(DOT) && !(self.is_sv() && self.eat(COLON2)) {
+            let dot = self.eat(DOT);
+            if !dot && !(self.is_sv() && self.eat(COLON2)) {
                 break;
             }
-            if self.is_sv() && self.kind().is_keyword() && !self.at_any(&[KW_this, KW_super]) {
-                // A member or a method named by a keyword, `arr.unique` and
-                // `arr.sum`: the built-in method names are reserved words
-                // (§7.12).
-                let part = self.start(PATH_NAME);
-                self.bump();
-                self.complete(part);
+            // A built-in array method follows a dot (§7.12). The
+            // constructor also has a keyword name in super.new and C::new.
+            if self.is_sv()
+                && ((dot && is_array_method_keyword(self.kind()))
+                    || (self.at(KW_new) && (!dot || segment == KW_super)))
+            {
+                self.path_name(true);
                 break;
             }
+            special = (dot && segment == KW_this && self.at(KW_super))
+                || (!dot && segment == KW_local && self.at_any(&[KW_this, KW_super]));
         }
     }
 

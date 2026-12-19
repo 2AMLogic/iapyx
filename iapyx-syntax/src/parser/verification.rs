@@ -1528,7 +1528,7 @@ impl<'s> Parser<'s> {
             let increment = self.at_any(&[PLUS2, DASH2]);
             self.operand();
             if self.at(EQ) || is_compound_assignment(self.kind()) {
-                self.wrap_range(start, self.events.len(), LVALUE);
+                self.wrap_lvalue(start);
                 self.open_before(start, BLOCKING_ASSIGN);
                 self.bump();
                 self.expr();

@@ -368,9 +368,10 @@ the file still parses.
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
   tokens, so an element never scans the rest of the file.
-- A member or a method may be named by a keyword, `arr.unique`,
-  `arr.sum`: the names of the built-in array methods are reserved words
-  (§7.12), and after a `.` any keyword is read as a name.
+- The built-in array methods `unique`, `and`, `or` and `xor` take keyword
+  spellings after a dot (§7.12, A.8.2). Other method names such as `sum`
+  are identifiers. A user-defined member whose name is a reserved word
+  uses an escaped identifier, as in `obj.\if ()`.
 - A `;` alone is an item of a body, as tools read a `;` after `end`
   (`initial begin ... end;`).
 - `typedef name;` and `typedef struct name;` are forward declarations
@@ -397,11 +398,13 @@ the file still parses.
   of `u.f(1)`, so the result of the call is the object of `g()`, and
   `f(1)[3:0].x` is a member of a select of a call. `MemberExpr::receiver`,
   `MemberExpr::name`, `MemberExpr::args`, `SelectExpr::receiver` and
-  `SelectExpr::select` read them. A member may be named by a keyword, an
-  attribute instance may stand before the argument list of the method, as
-  before that of any call (A.8.2), and the chain goes on after a `with`
-  clause. A repetition of a sequence, `f(1)[*2]`, is not a select. In a
-  sequence, a method called on the result of a call is a match item,
+  `SelectExpr::select` read them. A call result and a select of that
+  result are values. A write through a returned handle can target a
+  property, as in `make().x[0] = 1`. An attribute instance may stand
+  before the argument list of a method (A.8.2), and the chain goes on
+  after a `with` clause. A repetition of a sequence, `f(1)[*2]`, is not
+  a select. In a sequence, a method called on the result of a call is a
+  match item,
   `SequenceMatchItem::Member`, and a select of the result is not one. A
   suffix is read after an argument list that closed: the `[` an argument
   left open is not a select of the result. IEEE 1364-2005 has none of the
