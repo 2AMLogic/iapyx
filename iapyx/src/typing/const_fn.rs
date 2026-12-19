@@ -215,7 +215,8 @@ impl Evaluator<'_> {
     /// operands even when the index has a conditional that leaves a branch unread.
     /// Only a select whose value is needed evaluates a variable-position index.
     pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
-        let mut selected = self.value_of_node(path, SELF, want_value);
+        let mut selected = self
+            .with_elaboration_constant(|evaluator| evaluator.value_of_node(path, SELF, want_value));
         if selected.ty == DataType::Error {
             return selected;
         }

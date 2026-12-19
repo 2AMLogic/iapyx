@@ -2428,6 +2428,65 @@ fn an_untaken_select_checks_the_index_without_executing_it() {
     }
 }
 
+#[test]
+fn a_type_query_in_a_constant_select_checks_its_functions_without_running_them() {
+    // $bits needs only the fixed return type (IEEE 1800-2017 §20.6.2).
+    // Each design uses idx only in the select. Running spin would exhaust the step budget.
+    for (declaration, high) in [
+        ("localparam P = V[$bits(idx())]; wire [P:0] w;", 1),
+        ("localparam P = V[{$bits(idx()){1'b1}}]; wire [P:0] w;", 1),
+        ("localparam P = V[$bits(idx()):0]; wire [P:0] w;", 2),
+        ("localparam P = V[$bits(idx())+:2]; wire [P:0] w;", 3),
+        ("localparam P = V[2+:$bits(idx())]; wire [P:0] w;", 1),
+        ("localparam P = A[$bits(idx())]; wire [P:0] w;", 5),
+        ("wire [V[$bits(idx())]:0] w;", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               localparam [3:0] V = 4'b0110;
+               localparam int A[2] = '{{2, 5}};
+               function automatic bit spin(); while (1) ; return 0; endfunction
+               function automatic bit idx(); return spin(); endfunction
+               {declaration}
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, "top.w"));
+        assert_eq!(
+            found.design.r#type(w.ty).packed,
+            [Dim::new(high, 0)],
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn a_type_query_in_a_constant_select_reports_an_error_in_a_referenced_function() {
+    let found = systemverilog(
+        "module top;
+           localparam [3:0] V = 4'b0110;
+           function automatic bit bad(); bit [MISSING:0] v; return 0; endfunction
+           function automatic bit idx(); return bad(); endfunction
+           localparam P = V[$bits(idx())];
+         endmodule",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(
+        diagnostic.message,
+        "`MISSING` is not a name this scope knows"
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("MISSING")
+    );
+}
+
 /// Select bounds are integral expressions (IEEE 1800-2017 §11.5.1).
 /// A type parameter can supply the argument of `$bits` inside a bound.
 #[test]

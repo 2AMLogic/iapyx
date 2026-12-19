@@ -367,14 +367,25 @@ impl<'a> Evaluator<'a> {
     /// Check types, constant operands and referenced function bodies in
     /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
+        self.with_elaboration_constant(|evaluator| {
+            if want {
+                evaluator
+                    .assignment_pattern(expr, None, true)
+                    .or_else(|| evaluator.new_array(expr, None, true))
+                    .unwrap_or_else(|| evaluator.eval(expr, SELF, true))
+            } else {
+                Evaluated::new(evaluator.type_of_untaken(expr), None)
+            }
+        })
+    }
+
+    /// Keep elaboration's constant-read and function checks active while reading an operand.
+    pub(super) fn with_elaboration_constant(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Evaluated,
+    ) -> Evaluated {
         let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
-        let evaluated = if want {
-            self.assignment_pattern(expr, None, true)
-                .or_else(|| self.new_array(expr, None, true))
-                .unwrap_or_else(|| self.eval(expr, SELF, true))
-        } else {
-            Evaluated::new(self.type_of_untaken(expr), None)
-        };
+        let evaluated = read(self);
         self.in_elaboration_constant = saved;
         evaluated
     }
@@ -481,10 +492,12 @@ impl<'a> Evaluator<'a> {
 
     /// Read a declaration-time constant in the current type-reference context.
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
+        let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
         let has_value_name = self.has_value_name;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.in_elaboration_constant = in_elaboration_constant;
         inner.has_value_name = has_value_name;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
