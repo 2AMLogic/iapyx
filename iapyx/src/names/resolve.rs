@@ -5965,8 +5965,145 @@ impl Builder {
             ),
             kind if opens_scope(kind) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+            DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
+                self.walk(scope, file, &child);
+                self.check_new(scope, file, &child);
+            }
             _ => self.walk(scope, file, &child),
         }
+    }
+
+    /// A constructor declared `local` is called in its class alone, and one
+    /// declared `protected` there and in a class derived from it (IEEE 1800
+    /// §8.18). `new` and `new(...)` without a class name construct an object
+    /// of the class its context names (§8.7): the variable whose declaration
+    /// it initializes, or the value it is assigned to, through a handle's
+    /// member and an element of an array. A `new[...]` that allocates an
+    /// array and a shallow copy `new handle` (§8.12) call no constructor.
+    /// The check reads a `new` directly in the initializer or the assigned
+    /// expression. A context that names no class, the return type of a
+    /// function and an argument of a call, is not read.
+    fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let Some(expression) = context.child_node(EXPR) else {
+            return;
+        };
+        let Some(allocated) = expression.child_node(NEW_EXPR) else {
+            return;
+        };
+        let Some(new) = allocated
+            .first_token()
+            .filter(|token| token.kind() == KW_new)
+        else {
+            return;
+        };
+        if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
+            return;
+        }
+        // What the handle's type gives the parameters the member's type is
+        // declared against.
+        let mut arguments = ClassBindings::new();
+        let declared = match context.kind() {
+            DECL_ITEM => context
+                .child_node(NAME)
+                .and_then(|name| path::identifier(&name))
+                .and_then(|name| self.scopes[scope].symbols.get(&name).copied()),
+            _ => {
+                // The walk has read the left side before this check.
+                let path = context
+                    .child_node(LVALUE)
+                    .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
+                let target = path.as_ref().and_then(|path| {
+                    self.references
+                        .iter()
+                        .rev()
+                        .find(|reference| reference.node == *path)?
+                        .target
+                });
+                arguments = path
+                    .as_ref()
+                    .and_then(|path| {
+                        path::parse(path)
+                            .segments
+                            .last()
+                            .map(|s| Use::at(file, &s.node))
+                    })
+                    .and_then(|at| self.member_bindings.get(&at).cloned())
+                    .unwrap_or_default();
+                match target {
+                    Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
+                    _ => None,
+                }
+            }
+        };
+        let Some(reference) = declared.and_then(|symbol| self.named_types.get(&symbol)) else {
+            return;
+        };
+        let Some((members, given)) = self.denoted(reference, &arguments) else {
+            return;
+        };
+        if self.scopes[members].kind != ScopeKind::Class {
+            return;
+        }
+        let Some(class) = self.scopes[members].element else {
+            return;
+        };
+        let Some(&constructor) = self.scopes[self.elements[class].scope].symbols.get("new") else {
+            return;
+        };
+        let Some(qualifier) = self
+            .member_qualifiers
+            .get(&constructor)
+            .and_then(|qualifiers| qualifiers.visibility)
+        else {
+            return;
+        };
+        let read_in = self.enclosing_classes(scope, file, &allocated);
+        if let Some(receiver) = read_in.iter().copied().find(|&written| {
+            written == class || (qualifier == "protected" && self.derives_from(written, class))
+        }) {
+            // The class that reads the constructor may hold it for one
+            // specialization of a parameterized class and not another
+            // (§8.18, §8.25): the specialization built is compared with the
+            // reader's once the receivers are known.
+            if self.in_generic_class(self.elements[class].scope) {
+                self.scoped_members.insert(
+                    Use::at(file, &allocated),
+                    ScopedMember {
+                        range: new.text_range(),
+                        receiver,
+                        qualifier: MemberPrefix::Class(class, given),
+                        visibility: Some(qualifier),
+                        symbol: constructor,
+                        path: "new".to_owned(),
+                    },
+                );
+            }
+            return;
+        }
+        let owner = &self.elements[class].name;
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        let written = self.where_written(scope);
+        let text: String = context
+            .text()
+            .trim()
+            .trim_end_matches(';')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.error(
+            file,
+            new.text_range(),
+            format!(
+                "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
+            ),
+        );
     }
 
     /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
@@ -8130,6 +8267,17 @@ impl Builder {
                 Vec::new()
             };
             cursor = stepped;
+        }
+        // A member read through a handle is declared against what the
+        // handle's type gives the class's parameters (§8.25): a `new` that
+        // assigns it constructs the class that specialization names.
+        if let (Some(Cursor::Member(_)), Some(last)) = (&cursor, parsed.segments.last()) {
+            if bindings.is_empty() {
+                self.member_bindings.remove(&Use::at(file, &last.node));
+            } else {
+                self.member_bindings
+                    .insert(Use::at(file, &last.node), bindings.clone());
+            }
         }
         // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
