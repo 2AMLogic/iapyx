@@ -288,7 +288,8 @@ fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 impl Builder {
-    pub(crate) fn run(sources: Vec<SourceFile>) -> Design {
+    /// Collect the declarations and index their scopes before name resolution.
+    fn collect(sources: Vec<SourceFile>) -> Self {
         let files: Vec<File> = sources
             .into_iter()
             .map(|source| File {
@@ -367,6 +368,11 @@ impl Builder {
         }
         builder.resolve_out_of_block();
         builder.index_scopes();
+        builder
+    }
+
+    pub(crate) fn run(sources: Vec<SourceFile>) -> Design {
+        let mut builder = Self::collect(sources);
         builder.resolve();
         builder.diagnostics.sort_by(|a, b| {
             (a.file, a.range.start, a.range.end).cmp(&(b.file, b.range.start, b.range.end))
@@ -2325,5 +2331,34 @@ impl Instance {
             scope,
             array,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_member_access_terminates_on_a_cyclic_base_chain() {
+        let source = concat!(
+            "class Owner; int x; endclass\n",
+            "class Reader; function int read(); return Owner::x; endfunction endclass",
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
+        // Exercise member lookup even if base binding rejects cycles at declaration time.
+        let reader = resolve::element_named(&builder, "Reader").unwrap();
+        builder.elements[reader].base = Some(reader);
+        builder.resolve();
+
+        let [diagnostic] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        assert_eq!(builder.elements[reader].base, Some(reader));
+        let member = source.rfind("x;").unwrap();
+        assert_eq!(diagnostic.range.as_usize(), (member, member + 1));
+        assert_eq!(
+            diagnostic.message,
+            "`x` is a property of the class `Owner` that is not static, so it is read through an object, not after `::` outside the class (Owner::x)"
+        );
     }
 }

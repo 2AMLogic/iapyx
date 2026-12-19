@@ -1,5 +1,7 @@
 //! A hierarchical name as the tree lays it out, read into its parts.
 
+use std::fmt;
+
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::SyntaxKind::*;
 
@@ -115,13 +117,6 @@ impl Path {
         self.rendered(false)
     }
 
-    /// The name as written, without white space and with the parameter
-    /// assignment of each class name, `C#(3)::p`, for a diagnostic that
-    /// quotes the name.
-    pub(crate) fn verbatim(&self) -> String {
-        self.rendered(true)
-    }
-
     fn rendered(&self, assignments: bool) -> String {
         let mut text = String::new();
         for (index, segment) in self.segments.iter().enumerate() {
@@ -151,5 +146,13 @@ impl Path {
             }
         }
         text
+    }
+}
+
+/// Diagnostics quote the path with the parameter assignment of each class
+/// name, such as `C#(3)::p`.
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.rendered(true))
     }
 }

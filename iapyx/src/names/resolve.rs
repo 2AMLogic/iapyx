@@ -11,6 +11,7 @@
 //! a miss names it when nothing else is found.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
@@ -7647,9 +7648,6 @@ impl Builder {
         read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
-        // The path as written, with the parameter assignment of each class
-        // name, for what the scope operator reaches (§8.25.1).
-        let written = parsed.verbatim();
         // What the type parameters of the type of the value a member is
         // read through denote (§8.25); nothing for the first name, whose
         // declared type is read as written.
@@ -7736,7 +7734,7 @@ impl Builder {
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             let stepped = match link {
                 Link::Scope => {
-                    self.check_scope_prefix(&current, previous, file, &written, read_in.scope);
+                    self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
                     let qualifier = self.scope_qualifier(
                         current.clone(),
                         previous,
@@ -7744,7 +7742,7 @@ impl Builder {
                         read_in.scope,
                         &mut scope_arguments,
                     );
-                    self.step_scope(qualifier, segment, file, &written, read_in.scope)
+                    self.step_scope(qualifier, segment, file, parsed, read_in.scope)
                 }
                 Link::Member => {
                     scope_arguments.clear();
@@ -9859,7 +9857,8 @@ impl Builder {
     fn derives_from(&self, class: ElementId, owner: ElementId) -> bool {
         let mut seen = BTreeSet::new();
         std::iter::successors(Some(class), |&current| self.elements[current].base)
-            .any(|current| seen.insert(current) && current == owner)
+            .take_while(|&current| seen.insert(current))
+            .any(|current| current == owner)
     }
 
     /// The name before `::` names a parameterized class by its unadorned
@@ -9873,7 +9872,7 @@ impl Builder {
         cursor: &Cursor,
         qualifier: &Segment,
         file: FileId,
-        text: &str,
+        path: &Path,
         written_in: ScopeId,
     ) {
         let Cursor::Scope(scope, _) = cursor else {
@@ -9896,7 +9895,7 @@ impl Builder {
             file,
             qualifier.node.text_range(),
             format!(
-                "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)` ({text})"
+                "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)` ({path})"
             ),
         );
     }
@@ -9912,7 +9911,7 @@ impl Builder {
         symbol: SymbolId,
         segment: &Segment,
         file: FileId,
-        text: &str,
+        path: &Path,
         written_in: ScopeId,
     ) {
         let declared = &self.symbols[symbol];
@@ -9944,7 +9943,7 @@ impl Builder {
             file,
             segment.node.text_range(),
             format!(
-                "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({text})"
+                "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({path})"
             ),
         );
     }
@@ -9970,7 +9969,7 @@ impl Builder {
         scope: ScopeId,
         segment: &Segment,
         file: FileId,
-        text: &str,
+        text: impl fmt::Display,
     ) -> Option<SymbolId> {
         let found = self.scopes[scope]
             .symbols
@@ -10047,7 +10046,7 @@ impl Builder {
         cursor: Cursor,
         segment: &Segment,
         file: FileId,
-        text: &str,
+        path: &Path,
         written_in: ScopeId,
     ) -> Option<Cursor> {
         match cursor {
@@ -10059,7 +10058,7 @@ impl Builder {
                         file,
                         segment.node.text_range(),
                         format!(
-                            "`{}` is not exported by package `{name}` ({text})",
+                            "`{}` is not exported by package `{name}` ({path})",
                             segment.text
                         ),
                     );
@@ -10076,14 +10075,14 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
-                let symbol = self.scope_member(scope, segment, file, text)?;
+                let symbol = self.scope_member(scope, segment, file, path)?;
                 if self.scopes[scope].kind == ScopeKind::Class {
-                    self.check_scope_member(symbol, segment, file, text, written_in);
+                    self.check_scope_member(symbol, segment, file, path, written_in);
                 }
                 if self.scopes[scope].kind == ScopeKind::Enum {
                     Some(Cursor::Member(symbol))
                 } else {
-                    self.member_cursor(symbol, instance, segment, file, text)
+                    self.member_cursor(symbol, instance, segment, file, path)
                 }
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => {
@@ -10117,7 +10116,7 @@ impl Builder {
                                     file,
                                     segment.node.text_range(),
                                     format!(
-                                        "`{owner}` has no coverage item `{}` ({text})",
+                                        "`{owner}` has no coverage item `{}` ({path})",
                                         segment.text
                                     ),
                                 );
@@ -10132,7 +10131,7 @@ impl Builder {
                             self.error(
                                 file,
                                 segment.node.text_range(),
-                                format!("`{owner}` has no name `{}` ({text})", segment.text),
+                                format!("`{owner}` has no name `{}` ({path})", segment.text),
                             );
                             None
                         }
@@ -10143,7 +10142,7 @@ impl Builder {
                         self.error(
                         file,
                         segment.node.text_range(),
-                        format!("`{owner}` is {what}; `::` needs a package, a type or a class ({text})"),
+                        format!("`{owner}` is {what}; `::` needs a package, a type or a class ({path})"),
                     );
                         None
                     }
@@ -10172,7 +10171,7 @@ impl Builder {
                 self.error(
                     file,
                     segment.node.text_range(),
-                    format!("`{owner}` is not a scope; `::` needs a package, a type or a class ({text})"),
+                    format!("`{owner}` is not a scope; `::` needs a package, a type or a class ({path})"),
                 );
                 None
             }
@@ -10180,7 +10179,7 @@ impl Builder {
                 self.error(
                     file,
                     segment.node.text_range(),
-                    format!("`::` needs a package, a type or a class ({text})"),
+                    format!("`::` needs a package, a type or a class ({path})"),
                 );
                 None
             }
@@ -10870,7 +10869,7 @@ impl Builder {
         instance: Option<InstanceId>,
         segment: &Segment,
         file: FileId,
-        text: &str,
+        text: impl fmt::Display,
     ) -> Option<Cursor> {
         let cursor = self.cursor_of(symbol, instance);
         if let Some(id) = instance.filter(|_| cursor.is_none() && self.bound.contains_key(&symbol))
