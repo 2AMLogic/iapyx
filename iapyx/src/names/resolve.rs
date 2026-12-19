@@ -66,7 +66,11 @@ impl Use {
 /// Operations whose lexical bindings depend on earlier source locations.
 pub(super) enum OrderedUse {
     Name(ScopeId, String),
-    Base(ElementId, ast::PathExpr),
+    Base {
+        derived: ElementId,
+        base: ast::ClassType,
+        first: bool,
+    },
     Export {
         element: ElementId,
         package: ElementId,
@@ -74,6 +78,9 @@ pub(super) enum OrderedUse {
         item: SyntaxNode,
     },
 }
+
+/// Each distinct base in an `extends` list and the first name that binds it.
+type BaseList = BTreeMap<ElementId, TextRange>;
 
 /// The methods every value of a built-in type has, the array methods of
 /// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
@@ -1444,6 +1451,7 @@ impl Builder {
                 None => other.push(scope),
             }
         }
+        let mut bases = vec![BaseList::new(); self.elements.len()];
         for (element, scopes) in package_scopes.into_iter().enumerate() {
             if scopes.is_empty() {
                 continue;
@@ -1452,7 +1460,7 @@ impl Builder {
                 self.resolve_imports(scope);
             }
             let exports = self.collect_exports(element);
-            self.resolve_bases_and_wildcards(&scopes, exports);
+            self.resolve_bases_and_wildcards(&scopes, exports, &mut bases);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -1465,8 +1473,8 @@ impl Builder {
         for &scope in &other {
             self.resolve_imports(scope);
         }
-        self.resolve_bases_and_wildcards(&other, Vec::new());
-        self.check_base_cycles();
+        self.resolve_bases_and_wildcards(&other, Vec::new(), &mut bases);
+        self.check_base_cycles(&bases);
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -1835,7 +1843,12 @@ impl Builder {
     /// (§26.3). Collect lexical uses in source order because type and name
     /// resolution visit different kinds of references in separate passes,
     /// and a nested scope can use a name before a later use in its parent.
-    fn resolve_bases_and_wildcards(&mut self, scopes: &[ScopeId], exports: Vec<(Use, OrderedUse)>) {
+    fn resolve_bases_and_wildcards(
+        &mut self,
+        scopes: &[ScopeId],
+        exports: Vec<(Use, OrderedUse)>,
+        bases: &mut [BaseList],
+    ) {
         let has_wildcards = !self.scopes[self.unit].wildcard_imports.is_empty()
             || scopes
                 .iter()
@@ -1843,12 +1856,20 @@ impl Builder {
         let mut simple_types = BTreeMap::new();
         self.wildcard_uses = Some(exports);
         for &scope in scopes {
-            if let Some((element, path)) = self.base_path(scope) {
-                let used = Use::at(self.elements[element].file, path.syntax());
-                self.wildcard_uses
-                    .as_mut()
-                    .unwrap()
-                    .push((used, OrderedUse::Base(element, path)));
+            if let Some(derived) = self.scopes[scope].element {
+                if let Some(class) = ClassDecl::cast(self.elements[derived].node.clone()) {
+                    for (index, base) in class.extends().enumerate() {
+                        let used = Use::at(self.elements[derived].file, base.syntax());
+                        self.wildcard_uses.as_mut().unwrap().push((
+                            used,
+                            OrderedUse::Base {
+                                derived,
+                                base,
+                                first: index == 0,
+                            },
+                        ));
+                    }
+                }
             }
             if !has_wildcards {
                 continue;
@@ -1903,7 +1924,15 @@ impl Builder {
                         self.record_wildcard(&name, Some((used, used)), symbol, binding);
                     }
                 }
-                OrderedUse::Base(element, path) => self.resolve_base(element, &path),
+                OrderedUse::Base {
+                    derived,
+                    base,
+                    first,
+                } => {
+                    if let Some((target, site)) = self.resolve_base(derived, &base, first) {
+                        bases[derived].entry(target).or_insert(site);
+                    }
+                }
                 OrderedUse::Export {
                     element,
                     package,
@@ -5279,103 +5308,131 @@ impl Builder {
         done.insert(element);
     }
 
-    /// A class whose `extends` clause names itself, or a class that derives
-    /// from it, has no base class to inherit from (IEEE 1800 §8.13). Each
-    /// cycle is reported once, at the name in the `extends` clause of the
-    /// class of the cycle that is declared first. The bases are followed
-    /// from each class once, and they stay bound: a walk of them stops at a
-    /// repeat by its own guard.
-    fn check_base_cycles(&mut self) {
-        let mut walked = BTreeSet::new();
-        for class in 0..self.elements.len() {
-            let mut path: Vec<ElementId> = Vec::new();
-            let mut at = BTreeMap::new();
-            let mut current = Some(class);
-            while let Some(element) = current {
-                if let Some(&start) = at.get(&element) {
-                    let first = *path[start..]
-                        .iter()
-                        .min_by_key(|&&member| {
-                            let class = &self.elements[member];
-                            (class.file, class.node.text_range().start)
-                        })
-                        .expect("a cycle has a class");
-                    self.report_base_cycle(first);
-                    break;
-                }
-                if walked.contains(&element) {
-                    break;
-                }
-                at.insert(element, path.len());
-                path.push(element);
-                current = self.elements[element].base;
+    /// Report each simple cycle of resolved `extends` edges once (§8.13,
+    /// §8.26). Removing classes with no derived classes peels an acyclic
+    /// hierarchy in one pass, including diamonds with many paths to a base.
+    fn check_base_cycles(&mut self, bases: &[BaseList]) {
+        let mut derived = vec![Vec::new(); bases.len()];
+        for (class, edges) in bases.iter().enumerate() {
+            for &base in edges.keys() {
+                derived[base].push(class);
             }
-            walked.extend(path);
+        }
+        let mut incoming: Vec<_> = derived.iter().map(Vec::len).collect();
+        let mut leaves: Vec<_> = (0..bases.len()).filter(|&id| incoming[id] == 0).collect();
+        let mut classes: Vec<_> = (0..bases.len())
+            .filter(|&id| !bases[id].is_empty())
+            .collect();
+        classes.sort_by_key(|&id| {
+            let class = &self.elements[id];
+            (class.file, class.node.text_range().start)
+        });
+        let mut removed = vec![false; bases.len()];
+        for first in classes {
+            while let Some(leaf) = leaves.pop() {
+                removed[leaf] = true;
+                for &base in bases[leaf].keys() {
+                    incoming[base] -= 1;
+                    if incoming[base] == 0 && !removed[base] {
+                        leaves.push(base);
+                    }
+                }
+            }
+            if removed[first] {
+                continue;
+            }
+            // Follow only bases with a path back to first. Once its cycles
+            // have been reported, remove first so no rotation is reported.
+            let mut returns = BTreeSet::new();
+            let mut pending = vec![first];
+            while let Some(class) = pending.pop() {
+                if !removed[class] && returns.insert(class) {
+                    pending.extend(&derived[class]);
+                }
+            }
+            self.report_cycles_from(first, bases, &returns);
+            leaves.push(first);
         }
     }
 
-    /// The cycle of base classes `first` is in, named from `first` along
-    /// its bases and back to it.
-    fn report_base_cycle(&mut self, first: ElementId) {
-        let mut members = vec![first];
-        while let Some(base) = self.elements[*members.last().unwrap()].base {
-            if base == first || members.contains(&base) {
-                break;
+    fn report_cycles_from(
+        &mut self,
+        first: ElementId,
+        bases: &[BaseList],
+        returns: &BTreeSet<ElementId>,
+    ) {
+        let mut path = vec![first];
+        let mut active = BTreeSet::from([first]);
+        let mut edges = vec![bases[first].keys()];
+        while let Some(branch) = edges.last_mut() {
+            let Some(&base) = branch.next() else {
+                edges.pop();
+                active.remove(&path.pop().unwrap());
+                continue;
+            };
+            if base == first {
+                let first_base = path.get(1).unwrap_or(&first);
+                self.report_base_cycle(&path, bases[first][first_base]);
+            } else if returns.contains(&base) && active.insert(base) {
+                path.push(base);
+                edges.push(bases[base].keys());
             }
-            members.push(base);
         }
-        let name = |member: ElementId| format!("`{}`", self.elements[member].name);
-        let mut message = String::new();
-        if members.len() == 1 {
-            message.push_str(&format!(
-                "{} extends itself: a class cannot be its own base class",
-                name(first)
-            ));
+    }
+
+    fn report_base_cycle(&mut self, members: &[ElementId], site: TextRange) {
+        let first = &self.elements[members[0]];
+        let message = if members.len() == 1 {
+            format!(
+                "`{}` extends itself: a class cannot be its own base class",
+                first.name
+            )
         } else {
-            for (index, &member) in members.iter().chain(Some(&first)).enumerate() {
-                message.push_str(match index {
-                    0 => "",
-                    1 => " extends ",
-                    _ => ", which extends ",
-                });
-                message.push_str(&name(member));
+            let mut counts = BTreeMap::new();
+            for &id in members {
+                *counts.entry(&self.elements[id].name).or_insert(0) += 1;
             }
-            message.push_str(": a class cannot extend a class derived from it");
-        }
-        let class = &self.elements[first];
-        let (file, declared) = (class.file, class.node.text_range());
-        let written = ClassDecl::cast(class.node.clone())
-            .and_then(|class| class.extends().next())
-            .and_then(|extends| extends.path())
-            .and_then(|path| path.syntax().child_nodes(PATH_NAME).last())
-            .map_or(declared, |name| name.text_range());
-        self.error(file, written, message);
+            let name = |id: ElementId| {
+                let class = &self.elements[id];
+                if counts[&class.name] == 1 {
+                    return format!("`{}`", class.name);
+                }
+                let mut scopes: Vec<_> =
+                    std::iter::successors(Some(class.scope), |&s| self.scopes[s].parent)
+                        .filter_map(|s| self.scopes[s].name.as_deref())
+                        .collect();
+                scopes.reverse();
+                format!("`{}`", scopes.join("::"))
+            };
+            let chain = members[1..]
+                .iter()
+                .chain(&members[..1])
+                .map(|&id| name(id))
+                .collect::<Vec<_>>()
+                .join(", which extends ");
+            format!(
+                "{} extends {chain}: a class cannot extend a class derived from it",
+                name(members[0])
+            )
+        };
+        self.error(first.file, site, message);
     }
 
-    fn base_path(&self, scope: ScopeId) -> Option<(ElementId, ast::PathExpr)> {
-        let element = self.scopes[scope].element?;
-        let class = ClassDecl::cast(self.elements[element].node.clone())?;
-        Some((element, class.extends().next()?.path()?))
-    }
-
-    fn resolve_base(&mut self, element: ElementId, path: &ast::PathExpr) {
+    fn resolve_base(
+        &mut self,
+        element: ElementId,
+        class_type: &ast::ClassType,
+        first: bool,
+    ) -> Option<(ElementId, TextRange)> {
+        let path = class_type.path()?;
         let scope = self.scopes[self.elements[element].scope]
             .parent
             .unwrap_or(self.unit);
         let file = self.elements[element].file;
         let parsed = path::parse(path.syntax());
-        // The values are a child of the class type the path is written in,
-        // as for any other class type.
-        let assignment = ClassDecl::cast(self.elements[element].node.clone())
-            .and_then(|class| class.extends().next())
-            .and_then(|class| class.syntax().child_node(PARAM_VALUE_ASSIGNMENT))
-            .or_else(|| {
-                parsed
-                    .segments
-                    .last()
-                    .and_then(|last| last.assignment.clone())
-            });
-        if parsed.segments.len() > 1 {
+        let last = parsed.segments.last()?;
+        let assignment = class_type.parameters().or_else(|| last.assignment.clone());
+        let (named, scope_arguments) = if parsed.segments.len() > 1 {
             // A qualified base such as `p::A` resolves like any other path.
             // The reference walk of the class reports a path that does not
             // resolve; only the base binding is wanted here.
@@ -5390,47 +5447,44 @@ impl Builder {
             self.diagnostics.truncate(reported);
             self.typed.truncate(typed);
             self.references.truncate(references);
-            let named = match target {
-                Some(Target::Symbol(symbol)) => self.base_named(symbol, &scope_arguments),
-                Some(Target::Scope(found)) => self.scopes[found]
+            let named = match target? {
+                Target::Builtin => return None,
+                Target::Symbol(symbol) => self.base_named(symbol, &scope_arguments),
+                Target::Scope(found) => self.scopes[found]
                     .element
                     .filter(|&base| self.elements[base].kind == ElementKind::Class)
                     .and_then(|base| Some(Base::Class(self.class_symbol(found)?, base))),
                 _ => None,
             };
-            match (target, named) {
-                (_, Some(named)) => {
-                    self.bind_base(element, path, assignment.as_ref(), named, scope_arguments)
+            (named, scope_arguments)
+        } else {
+            let name = &last.text;
+            let symbol = match self.lookup(scope, name, self.used(file, path.syntax())) {
+                Ok(symbol) => symbol,
+                Err(miss) => {
+                    self.miss(file, path.syntax(), name, miss);
+                    return None;
                 }
-                (Some(Target::Builtin) | None, _) => {}
-                _ => self.error(
-                    file,
-                    path.syntax().text_range(),
-                    format!("`{}` is not a class and cannot be extended", parsed.text()),
-                ),
-            }
-            return;
-        }
-        let Some(name) = path
-            .syntax()
-            .child_node(PATH_NAME)
-            .and_then(|name| path::identifier(&name))
-        else {
-            return;
+            };
+            (self.base_named(symbol, &[]), Vec::new())
         };
-        match self.lookup(scope, &name, self.used(file, path.syntax())) {
-            Ok(symbol) => match self.base_named(symbol, &[]) {
-                Some(named) => {
-                    self.bind_base(element, path, assignment.as_ref(), named, Vec::new())
-                }
-                None => self.error(
-                    file,
-                    path.syntax().text_range(),
-                    format!("`{name}` is not a class and cannot be extended"),
-                ),
-            },
-            Err(miss) => self.miss(file, path.syntax(), &name, miss),
+        let Some(named) = named else {
+            self.error(
+                file,
+                path.syntax().text_range(),
+                format!("`{}` is not a class and cannot be extended", parsed.text()),
+            );
+            return None;
+        };
+        let (target, arguments) =
+            self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
+        // Existing member and parameter lookup follows the first base. The
+        // cycle check uses every resolved base, even if the first is unbound.
+        if first {
+            self.elements[element].base = Some(target);
+            self.elements[element].base_arguments = arguments;
         }
+        Some((target, last.node.text_range()))
     }
 
     /// The class the `extends` clause names through `symbol` (IEEE 1800
@@ -5520,19 +5574,19 @@ impl Builder {
         }
     }
 
-    /// Binds the base class of `element`, validating the specialization the
+    /// Reads the base class of `element`, validating the specialization the
     /// `extends` clause writes as any class type is (§8.25.1, §8.26) and
     /// keeping what it gives the type parameters of the base. The walk of
     /// the class records the references of the clause; only its diagnostics
     /// are wanted here.
-    fn bind_base(
+    fn base_specialization(
         &mut self,
         element: ElementId,
         path: &ast::PathExpr,
         assignment: Option<&SyntaxNode>,
         base: Base,
         scope_arguments: Vec<(SymbolId, TypeRef)>,
-    ) {
+    ) -> (ElementId, Vec<(SymbolId, TypeRef)>) {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
@@ -5557,13 +5611,13 @@ impl Builder {
             self.base_reported
                 .insert((seen.file, seen.range, seen.message.clone()), index);
         }
-        self.elements[element].base = Some(base);
         // `extends C#(D)::Inner` names `Inner` read in the specialization
         // `C#(D)` (§8.25.1), as the declaration spelling of the type does.
-        self.elements[element].base_arguments = arguments.map_or_else(Vec::new, |mut own| {
+        let arguments = arguments.map_or_else(Vec::new, |mut own| {
             own.extend(scope_arguments);
             own
         });
+        (base, arguments)
     }
 
     fn resolve_names(&mut self, scope: ScopeId) {

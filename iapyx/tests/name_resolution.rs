@@ -13541,6 +13541,91 @@ fn a_cycle_of_extends_clauses_is_reported_once_naming_its_classes() {
 }
 
 #[test]
+fn an_interface_class_checks_every_extends_target_for_cycles() {
+    // Each base in the list can close a cycle (§8.13, §8.26). Point at the
+    // name on the cycle, including when its base is qualified or specialized.
+    error_at(
+        "interface class B; endclass\ninterface class A extends B, A; endclass\nmodule top; endmodule\n",
+        2,
+        "A;",
+        &["`A` extends itself: a class cannot be its own base class"],
+    );
+    error_at(
+        concat!(
+            "package p; interface class B; endclass\n",
+            "  interface class A #(type T = int) extends B, p::A#(int); endclass endpackage\n",
+            "module top; endmodule\n",
+        ),
+        2,
+        "A#(int)",
+        &["`A` extends itself: a class cannot be its own base class"],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  interface class Root; endclass\n",
+            "  interface class A extends Root, B; endclass\n",
+            "  interface class B extends A; endclass\n",
+            "endmodule\n",
+        ),
+        3,
+        "B;",
+        &["`A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+    );
+}
+
+#[test]
+fn a_diamond_of_specialized_interface_bases_is_legal() {
+    // A shared ancestor is legal (§8.26). Each base has its own assignment.
+    let design = resolve(concat!(
+        "interface class Root; endclass\n",
+        "interface class Left #(type L) extends Root; endclass\n",
+        "interface class Right #(type R) extends Root; endclass\n",
+        "interface class Leaf extends Left#(.L(int)), Right#(.R(int)); endclass\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        design.element_by_id(named_element(&design, "Leaf")).base,
+        Some(named_element(&design, "Left"))
+    );
+}
+
+#[test]
+fn overlapping_interface_extends_cycles_are_each_reported_once() {
+    // The two paths from A to D close different cycles (§8.13, §8.26).
+    let design = resolve(concat!(
+        "module top;\n",
+        "  interface class A extends B, C; endclass\n",
+        "  interface class B extends D; endclass\n",
+        "  interface class C extends D; endclass\n",
+        "  interface class D extends A; endclass\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
+            "t.sv:2:32: error: `A` extends `C`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
+        ]
+    );
+}
+
+#[test]
+fn an_extends_cycle_qualifies_classes_with_the_same_name() {
+    error_at(
+        concat!(
+            "package p; class A extends q::A; endclass endpackage\n",
+            "package q; class A extends p::A; endclass endpackage\n",
+            "module top; endmodule\n",
+        ),
+        1,
+        "A;",
+        &["`p::A` extends `q::A`, which extends `p::A`"],
+    );
+}
+
+#[test]
 fn a_chain_of_base_classes_that_is_no_cycle_is_not_reported() {
     // Each class of a chain extends the class declared before it (§8.13).
     let mut program = String::from("class C0; int m; endclass\n");
