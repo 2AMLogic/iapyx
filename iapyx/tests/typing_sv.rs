@@ -13016,6 +13016,30 @@ fn inside_reads_the_selector_as_a_string_at_its_own_width() {
 }
 
 #[test]
+fn inside_compares_computed_selectors_with_strings_at_their_own_width() {
+    let scope = scope_of_sv(r#"localparam string A = "a", E = "";"#);
+    for (selector, string, integral, expected) in [
+        ("((8'h61 << 4) >> 4)", "A", "64'h0", false),
+        ("(8'hff + 8'h01)", "E", "8'h55", true),
+    ] {
+        let equality = format!("{selector} == {string}");
+        assert_eq!(
+            eval_sv(&scope, &equality),
+            Value::bit(expected),
+            "{equality}"
+        );
+        for set in [
+            string.to_owned(),
+            format!("{string}, {integral}"),
+            format!("{integral}, {string}"),
+        ] {
+            let expr = format!("{selector} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::bit(expected), "{expr}");
+        }
+    }
+}
+
+#[test]
 fn inside_evaluates_its_selector_once_beside_a_string() {
     let scope = scope_of_sv(
         r#"localparam string S = "z", mark = "!";

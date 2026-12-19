@@ -3993,6 +3993,8 @@ fn bits_of_strings_in_constant_functions_match_verilator() {
 /// Verilator 5.054 alone is the reference. A range of bare integral bounds
 /// beside a string, which Verilator 5.054 reads as no match and this crate
 /// reports as the error Table 6-9 gives the ordering, is not a case.
+/// The rule tests also cover selectors whose membership changes when
+/// Verilator widens their arithmetic to 64 bits before string conversion.
 const STRING_SETS: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations:
