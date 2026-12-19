@@ -726,7 +726,15 @@ compares the rest with Verilator alone. Where the references do not follow:
   which both references reject too.
 - A dynamic array or a queue: the loop runs over the elements the array
   holds, as the row of §7.5, §7.8, §7.10 reads them, and Verilator 5.054
-  reads the same loop at run time (`dynamic_arrays_and_queues_match_verilator_at_runtime`).
+  reads the same loop at run time for the examples
+  `dynamic_arrays_and_queues_match_verilator_at_runtime` compares, whose
+  loop bodies change no array's size. For a body that appends to the queue
+  a loop iterates, Verilator 5.054 visits the appended element; IEEE
+  1800-2017 §12.7.5 has the loop iterate over the elements of the array
+  and gives no iteration bound for a loop whose own body resizes it. This
+  crate keeps the bound it takes when the loop starts, as the row of §13.4
+  reads; [Dynamic arrays and queues](#dynamic-arrays-and-queues) records
+  the measured results.
   Icarus Verilog 13.0 reports `sorry: I don't know how to initialize +d`
   where the function is a constant, and aborts on an assertion where it
   runs at run time. An associative array: Icarus Verilog 13.0 reports the
@@ -1906,6 +1914,8 @@ a constant of either type:
 |---|---|---|---|
 | `localparam int E[] = '{4, 5, 6};` | `sorry: unpacked array parameters are not supported yet` | `Expecting expression to be constant, but can't convert a CONSDYNARRAY to constant` | 3 elements, read by index and by `size` |
 | A pattern, an element write, `size`, a `foreach` in a function | compiles, and aborts in `vthread.cc` where the function runs | reads them at run time, as `dynamic_arrays_and_queues_match_verilator_at_runtime` compares | reads them in a constant function and in an initializer |
+| A `foreach` in a function whose body appends to the queue it iterates: `int q[$] = '{1, 2}; int n = 0; foreach (q[i]) begin n++; if (i == 0) q[q.size()] = 3; end return 100 * n + q.size();` | compiles, and aborts in `vthread.cc` where the function runs, so it gives no value | `303`: 3 passes and 3 elements at the end; it visits the appended element | `203`: 2 passes and 3 elements at the end; the bound taken when the loop starts |
+| The same over `int q[$] = '{1, 2, 3}` with `q.delete(2)` for `q[q.size()] = 3` | the same abort, so no value | `302`: 3 passes and 2 elements at the end; it retains the pass count of the start | no value: `delete` is unsupported at the method |
 | `size` of a fixed-size array | not measured | `Unknown built-in array method 'size'` | an error at the name |
 | `q.push_back(1)`, `d.delete()` | not measured | reads them at run time | unsupported at the method |
 
@@ -1914,6 +1924,22 @@ compares 28 calls with Verilator alone (pinned to 5.054 in CI), at run
 time there and as constants here. The values of module-scope constants
 of either type, larger bounds and diagnostics are checked against the
 standard by the rule tests in `tests/typing_sv.rs`.
+
+The two resizing loops in the table were measured on 2026-12-19 with the
+pinned builds, `verilator --binary -Wno-fatal -Wno-lint -Wno-style` and
+`iverilog -g2012`, each function run from an `initial` block in a
+reference and evaluated as a constant here; in a parameter initializer
+Verilator 5.054 rejects each call (`Expecting expression to be constant,
+but can't determine constant for FUNCREF`). Each result is
+`100 * n + q.size()`, `n` counting the passes. IEEE 1800-2017 §12.7.5 has
+the loop iterate over the elements of the array and gives no iteration
+bound for a loop whose own body changes their number, so the standard
+fixes neither pass count. This crate keeps the bound it takes when the
+loop starts, as the row of §13.4 reads. Verilator 5.054 visits the element
+the body appends, and after the body deletes one it retains the pass count
+of the start, its last pass indexing past the end of the queue, so a loop
+that followed it through a growth would not follow it through a shrink.
+Neither loop is in a test.
 
 ## How the table is kept true
 
