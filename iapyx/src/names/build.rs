@@ -2154,6 +2154,25 @@ impl Builder {
         }
     }
 
+    /// An unnamed block without declarations still tracks lexical lookup
+    /// within its range. The labels inside it belong to the surrounding
+    /// hierarchy, as they do in elaboration.
+    fn block_label_scope(&self, mut scope: ScopeId) -> ScopeId {
+        while let Some(parent) = self.scopes[scope].parent {
+            let block = &self.scopes[scope];
+            if block.name.is_some()
+                || !block.node.as_ref().is_some_and(|node| {
+                    matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK)
+                        && node.child_node(BLOCK_ITEM).is_none()
+                })
+            {
+                break;
+            }
+            scope = parent;
+        }
+        scope
+    }
+
     fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
         match node.kind() {
             FOR_STMT
@@ -2187,10 +2206,6 @@ impl Builder {
             STMT => {
                 let statement = ast::Stmt::from_syntax(node.clone());
                 if let Some((block, label_node)) = statement.block_scope() {
-                    if label_node.is_none() && block.child_node(BLOCK_ITEM).is_none() {
-                        self.walk_statements(scope, file, block);
-                        return;
-                    }
                     let label = label_node.as_ref().and_then(path::identifier);
                     let inner = self.new_scope(
                         ScopeKind::Block,
@@ -2200,9 +2215,14 @@ impl Builder {
                         file,
                     );
                     if let Some((label, label_node)) = label.as_ref().zip(label_node) {
-                        if let Some(symbol) =
-                            self.declare(scope, label, SymbolKind::Scope, label_node, file)
-                        {
+                        let declaration_scope = self.block_label_scope(scope);
+                        if let Some(symbol) = self.declare(
+                            declaration_scope,
+                            label,
+                            SymbolKind::Scope,
+                            label_node,
+                            file,
+                        ) {
                             self.symbols[symbol].members = Some(inner);
                         }
                     }

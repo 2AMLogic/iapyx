@@ -290,7 +290,12 @@ fn a_labeled_for_declares_the_enclosing_scope() {
         assert_eq!(design.symbols()[label].kind, SymbolKind::Scope);
     }
 
-    for (open, close) in [("", ""), ("begin", "end"), ("fork", "join")] {
+    for (open, close) in [
+        ("", ""),
+        ("begin", "end"),
+        ("fork", "join"),
+        ("begin fork", "join end"),
+    ] {
         let design = resolve(&format!(
             "module top; int i;
              initial {open} loop_label: for (i = 0; i < 1; i++) begin : body int v; end {close}
