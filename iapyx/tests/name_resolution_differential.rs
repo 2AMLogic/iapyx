@@ -151,7 +151,8 @@
 //! constructed is the one the context names, the variable whose declaration
 //! the `new` initializes or the value it is assigned to. Verilator refuses
 //! the call outside the classes that may call the constructor and accepts
-//! it inside them; the resolver refuses and accepts the same programs,
+//! it inside them. Both tools accept a shallow copy, `new handle`, which
+//! calls no constructor (§8.12). The resolver agrees on all seventeen programs,
 //! which `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
@@ -4594,8 +4595,9 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// element of an array of handles; and it accepts one written in the class,
 /// in a class derived from a class whose constructor is `protected`, a
 /// derived class whose own constructor is implicit, a class that declares
-/// no constructor and one whose constructor anyone calls. The resolver
-/// refuses and accepts the same programs.
+/// no constructor and one whose constructor anyone calls. Both tools accept
+/// a shallow copy in a declaration or an assignment, which calls no
+/// constructor (§8.12). The resolver agrees on all seventeen programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -4746,6 +4748,24 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             "constructor_anyone_calls",
             "class D; function new(); endfunction endclass\nmodule top; D d = new; endmodule\n"
                 .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "local_shallow_copy",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top; D a; D b = new a; initial b = new a; endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "protected_shallow_copy",
+            concat!(
+                "class D; protected function new(int a); endfunction endclass\n",
+                "module top; D a; D b = new a; initial b = new a; endmodule\n",
+            )
+            .to_owned(),
             accepted.clone(),
         ),
     ];

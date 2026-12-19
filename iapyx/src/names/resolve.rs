@@ -5979,8 +5979,10 @@ impl Builder {
     /// of the class its context names (§8.7): the variable whose declaration
     /// it initializes, or the value it is assigned to, through a handle's
     /// member and an element of an array. A `new[...]` that allocates an
-    /// array calls no constructor, and a context that names no class, the
-    /// return type of a function and an argument of a call, is not read.
+    /// array and a shallow copy `new handle` (§8.12) call no constructor.
+    /// The check reads a `new` directly in the initializer or the assigned
+    /// expression. A context that names no class, the return type of a
+    /// function and an argument of a call, is not read.
     fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -5997,7 +5999,7 @@ impl Builder {
         else {
             return;
         };
-        if allocated.child_node(SELECT).is_some() {
+        if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
             return;
         }
         let declared = match context.kind() {

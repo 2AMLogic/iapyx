@@ -13315,6 +13315,15 @@ fn a_constructor_declared_local_or_protected_is_called_only_where_its_class_read
     clean(&resolve(
         "module top; initial begin int a[] = new[3]; int b[] = new[3](7); end endmodule\n",
     ));
+    // A shallow copy calls no constructor (§8.12), in either context.
+    for class in [local, protected] {
+        clean(&resolve(&format!(
+            "{class}module top; C a; C b = new a; endmodule\n"
+        )));
+        clean(&resolve(&format!(
+            "{class}module top; C a, b; initial b = new a; endmodule\n"
+        )));
+    }
     // A context the resolver does not read is not checked: the return type
     // of a function, an argument of a call and a member through an instance.
     clean(&resolve(concat!(
