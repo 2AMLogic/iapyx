@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
-use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
@@ -1416,7 +1416,8 @@ pub(in crate::elab) struct LiteralResult {
 /// in the builder.
 pub(super) fn evaluate_literal(
     cx: &mut Context<'_>,
-    element: SyntaxElement,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
     target: Option<&DataType>,
 ) -> Value {
     let builder = RefCell::new(&mut *cx.builder);
@@ -1430,7 +1431,8 @@ pub(super) fn evaluate_literal(
             read_at: None,
         },
         cx.scope,
-        element,
+        node,
+        string,
         target,
     );
     builder.into_inner().diagnostics.extend(result.diagnostics);
@@ -1441,7 +1443,8 @@ pub(super) fn evaluate_literal(
 pub(in crate::elab) fn evaluate_literal_resolved(
     plan: &Plan,
     scope: ScopeId,
-    element: SyntaxElement,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
     target: Option<&DataType>,
 ) -> LiteralResult {
     read_literal(
@@ -1454,9 +1457,29 @@ pub(in crate::elab) fn evaluate_literal_resolved(
             read_at: None,
         },
         scope,
-        element,
+        node,
+        string,
         target,
     )
+}
+
+/// Read a literal with the typing evaluator configured for its scope.
+pub(in crate::elab::plan) fn literal_value(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
+    target: Option<&DataType>,
+) -> Option<Value> {
+    let value = match string {
+        Some(token) => evaluator.evaluate_token(token, target),
+        None => evaluator.evaluate(node, target),
+    }?;
+    match value {
+        Typed::Int(bits, sign) => Some(Value::Int(bits, sign)),
+        Typed::Real(real) => Some(Value::Real(real)),
+        Typed::Str(bytes) => Some(Value::Str(bytes)),
+        Typed::Array(_) | Typed::Struct(_) => unreachable!("a literal is no aggregate"),
+    }
 }
 
 /// A literal of the number, string and unbased family, read by the typing
@@ -1471,40 +1494,27 @@ pub(in crate::elab) fn evaluate_literal_resolved(
 fn read_literal(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
-    element: SyntaxElement,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
     target: Option<&DataType>,
 ) -> LiteralResult {
     let file = scopes.with_scope(id, |scope| scope.file);
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
-    let read = scopes.with_evaluator(
-        id,
-        &evaluation,
-        &mut diagnostics,
-        |evaluator| match &element {
-            SyntaxElement::Node(node) => evaluator.evaluate(node, target),
-            SyntaxElement::Token(token) => evaluator.evaluate_token(token, target),
-        },
-    );
+    let read = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        literal_value(evaluator, node, string, target)
+    });
     let mut reported = reports(file, &evaluation, &diagnostics);
-    let value = match read {
-        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
-        Some(Typed::Real(real)) => Value::Real(real),
-        Some(Typed::Str(bytes)) => Value::Str(bytes),
-        Some(Typed::Array(_) | Typed::Struct(_)) => unreachable!("a literal is no aggregate"),
-        None => {
-            if reported.is_empty() {
-                reported.push(Diagnostic::error(
-                    Code::Parameter,
-                    loc(file, element.text_range()),
-                    "the literal cannot be read in a constant expression".to_owned(),
-                ));
-            }
-            Value::Error
-        }
-    };
+    if read.is_none() && reported.is_empty() {
+        let range = string.map_or_else(|| node.text_range(), SyntaxToken::text_range);
+        reported.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, range),
+            "the literal cannot be read in a constant expression".to_owned(),
+        ));
+    }
     LiteralResult {
-        value,
+        value: read.unwrap_or(Value::Error),
         diagnostics: reported,
     }
 }

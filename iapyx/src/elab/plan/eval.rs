@@ -311,12 +311,31 @@ pub trait Constants {
     /// typing layer's `Evaluator` in this scope, as `Evaluator::evaluate`
     /// reads an expression: in its own type, or converted to `target` as an
     /// assignment converts a value. `None` when the literal cannot be read;
-    /// the scope reports it where it stands.
+    /// the scope reports it where it stands. A standalone scope uses the
+    /// default time scale. For a string, `node` contains the literal token.
     fn evaluate_literal(
         &mut self,
-        element: SyntaxElement,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
         target: Option<&DataType>,
-    ) -> Option<Value>;
+    ) -> Option<Value> {
+        let resolver = crate::typing::MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        let scope = RefCell::new(&mut *self);
+        let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
+            let backslash = TextRange::new(range.start + escape.offset.into(), range.end);
+            scope
+                .borrow_mut()
+                .undefined_escape(node, backslash, escape.message());
+        };
+        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.on_undefined_escape = Some(&report);
+        let value = super::hierarchy::const_fn::literal_value(&mut evaluator, node, string, target);
+        for diagnostic in diagnostics.all() {
+            self.report_range(diagnostic.range, diagnostic.message.clone());
+        }
+        value
+    }
 
     /// The width of the type of the operand of `$bits`, read without its
     /// value, when the operand names a specparam, a net or a variable (IEEE
@@ -577,14 +596,10 @@ pub(super) fn eval_with_state(cx: &mut impl Constants, node: &SyntaxNode) -> (Va
     eval_typed(cx, prepared)
 }
 
-/// A literal as the scope reads it through the typing layer; `Value::Error`
-/// once the scope reports that it cannot be read.
-fn read_literal(
-    cx: &mut impl Constants,
-    element: SyntaxElement,
-    target: Option<&DataType>,
-) -> Value {
-    cx.evaluate_literal(element, target).unwrap_or(Value::Error)
+/// The value of a literal, or an error once its scope reports the diagnostic.
+fn read_literal(cx: &mut impl Constants, node: &SyntaxNode, string: Option<&SyntaxToken>) -> Value {
+    cx.evaluate_literal(node, string, None)
+        .unwrap_or(Value::Error)
 }
 
 /// The token of the string literal `node` is, alone or in its
@@ -617,8 +632,8 @@ fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
 
 /// A string literal read through the typing layer as the string it writes,
 /// for a context whose type is `string` (IEEE 1800-2017 §6.16, §6.24.2).
-fn string_value(cx: &mut impl Constants, token: &SyntaxToken) -> Value {
-    match cx.evaluate_literal(SyntaxElement::Token(token.clone()), Some(&DataType::String)) {
+fn string_value(cx: &mut impl Constants, node: &SyntaxNode, token: &SyntaxToken) -> Value {
+    match cx.evaluate_literal(node, Some(token), Some(&DataType::String)) {
         Some(value @ Value::Str(_)) => value,
         _ => Value::Error,
     }
@@ -794,7 +809,8 @@ impl Integral {
             IntegralKind::Bits(bits) => bits.resized(width, sign),
             IntegralKind::Unbased(node) => {
                 match cx.evaluate_literal(
-                    SyntaxElement::Node(node),
+                    &node,
+                    None,
                     Some(&DataType::vector(width, Sign::Unsigned)),
                 ) {
                     Some(Value::Int(bits, _)) => bits,
@@ -892,7 +908,7 @@ fn prepare_expr(
             // character, a four-state operand (§2.6.1; §5.9).
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
                 return (
-                    Prepared::Value(read_literal(cx.scope, SyntaxElement::Token(token), None)),
+                    Prepared::Value(read_literal(cx.scope, node, Some(&token))),
                     State::FOUR_STATE,
                 );
             }
@@ -916,7 +932,7 @@ fn prepare_expr(
             // One bit by itself, and as wide as its context when it has
             // one (IEEE 1800-2017 §5.7.1): read here for the state of its
             // value, and at the width of its context where it is evaluated.
-            let read = read_literal(cx.scope, SyntaxElement::Node(node.clone()), None);
+            let read = read_literal(cx.scope, node, None);
             if matches!(read, Value::Error) {
                 return (Prepared::Value(Value::Error), State::FOUR_STATE);
             }
@@ -930,7 +946,7 @@ fn prepare_expr(
             );
         }
         NUMBER => {
-            let value = read_literal(cx.scope, SyntaxElement::Node(node.clone()), None);
+            let value = read_literal(cx.scope, node, None);
             let known = known(&value);
             (value, State::literal(known, concat_operand))
         }
@@ -1902,7 +1918,7 @@ fn string_arm(
     value: Prepared,
 ) -> Prepared {
     match literal_token(arm) {
-        Some(token) => Prepared::Value(string_value(cx, &token)),
+        Some(token) => Prepared::Value(string_value(cx, arm, &token)),
         None => match value.evaluate(None, cx) {
             value @ Value::Int(..) => Prepared::Value(param::to_string(
                 cx,
@@ -1997,7 +2013,7 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     let signing = matches!(type_name, "signed" | "unsigned");
     let mut signed_state = operand_state;
     let operand = match literal_token(&inner) {
-        Some(token) => Prepared::Value(string_value(cx.scope, &token)),
+        Some(token) => Prepared::Value(string_value(cx.scope, &inner, &token)),
         None => operand,
     };
     let value = operand.evaluate_with_state(width, &mut signed_state.known, cx.scope);
@@ -2231,7 +2247,7 @@ fn sign_value(
         None => match string_literal(&expression) {
             Some(token) => (
                 call.syntax().clone(),
-                read_literal(cx.scope, SyntaxElement::Token(token), None),
+                read_literal(cx.scope, call.syntax(), Some(&token)),
             ),
             None => {
                 return unsupported(
@@ -2515,10 +2531,7 @@ fn system_call(
             (argument, cx.operand(argument))
         }
         None => match string_literal(&argument) {
-            Some(token) => (
-                node,
-                read_literal(cx.scope, SyntaxElement::Token(token), None),
-            ),
+            Some(token) => (node, read_literal(cx.scope, node, Some(&token))),
             None => return unsupported(cx.scope, node, "a lone token in a constant expression"),
         },
     };
@@ -2631,7 +2644,7 @@ fn argument_value(
         None => match expression.string() {
             Some(token) => Some((
                 argument.syntax().clone(),
-                read_literal(cx.scope, SyntaxElement::Token(token.clone()), None),
+                read_literal(cx.scope, argument.syntax(), Some(token)),
             )),
             None => Some((
                 argument.syntax().clone(),
@@ -2914,7 +2927,7 @@ fn queried_dimensions(
     }
     // A string literal is a packed constant: its bits are a dimension.
     if let Some(literal) = argument.expr().as_ref().and_then(string_literal) {
-        let read = read_literal(cx.scope, SyntaxElement::Token(literal), None);
+        let read = read_literal(cx.scope, argument.syntax(), Some(&literal));
         return matches!(read, Value::Int(..)).then(|| Dimensions::of_value(&read));
     }
     let (node, mut value) = argument_value(&mut cx.arm(false), argument)?;

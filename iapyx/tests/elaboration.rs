@@ -633,6 +633,7 @@ fn number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_ex
         "'sd4294967296",
         "32'd4294967296",
         "12'hA5C",
+        "1_6'hABCD",
         "8'sd255",
         "4'bx1",
         "4'b?01?",
@@ -992,9 +993,10 @@ fn a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression(
     let found = systemverilog(concat!(
         "module top;\n",
         "  localparam Z = 0'd1;\n",
-        "  localparam W = 1048577'd1;\n",
+        "  localparam W = 1_048_577'd1;\n",
         "  localparam S = \"\\q\\q\";\n",
-        "  localparam D = 1 ? 0 : 0'd2;\n",
+        "  localparam D = 1 ? 0 : 0_0'd2;\n",
+        "  localparam O = 4_294_967_296'd1;\n",
         "endmodule\n",
     ));
     assert_eq!(
@@ -1005,6 +1007,7 @@ fn a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression(
             "top.sv:4:19: unknown escape sequence `\\q`",
             "top.sv:4:21: unknown escape sequence `\\q`",
             "top.sv:5:26: a number may not be zero bits wide",
+            "top.sv:6:18: `4_294_967_296` is not a number size",
         ]
     );
     assert!(
@@ -1012,7 +1015,7 @@ fn a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression(
         "a malformed literal is an error of the design: {}",
         found.render()
     );
-    for name in ["Z", "W", "D"] {
+    for name in ["Z", "W", "D", "O"] {
         assert_eq!(top_parameter(&found, name), None, "top.{name}");
     }
     // An escape neither standard defines holds the character after the
@@ -13879,8 +13882,7 @@ fn bit_query_rejects_an_atom_type_with_a_packed_range() {
 fn bit_query_preserves_the_public_elaboration_evaluator() {
     use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
     use iapyx::elab::value::Value;
-    use iapyx::typing::DataType;
-    use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
+    use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
     use iapyx_value::Sign;
 
     #[derive(Default)]
@@ -13900,14 +13902,15 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         fn has_value_name(&self, name: &str) -> bool {
             name == "P"
         }
-        fn evaluate_literal(&mut self, _: SyntaxElement, _: Option<&DataType>) -> Option<Value> {
-            unreachable!("the typing evaluator reads literals inside bit-vector queries")
-        }
         fn report_range(&mut self, _: TextRange, message: String) {
             self.0.push(message);
         }
     }
     for (expression, expected, width) in [
+        ("7", 7, 32),
+        ("1_6'hABCD", 0xABCD, 16),
+        ("8'h0 | '1", 255, 8),
+        (r#""AB""#, 0x4142, 16),
         ("$countones(7)", 3, 32),
         ("$countbits(7,1)", 3, 32),
         ("$onehot(2)", 1, 1),
@@ -13916,11 +13919,8 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         ("$countones(P)", 3, 32),
         ("$countones(P[2:1])", 2, 32),
     ] {
-        let source = format!("module top; localparam Q = {expression}; endmodule");
-        let tree = Language::SystemVerilog.parse(&source).syntax();
-        let call = tree.descendant(SyntaxKind::CALL).unwrap();
         let mut scope = Scope::default();
-        let value = eval(&mut scope, &call);
+        let value = eval(&mut scope, &typing::expr_sv(expression));
         assert_eq!(
             value,
             Value::Int(
@@ -13935,6 +13935,12 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         );
         assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
     }
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv(r#""\q""#)),
+        Value::Int(Vec4::from_u128(8, b'q'.into()), Sign::Unsigned)
+    );
+    assert_eq!(scope.0, ["unknown escape sequence `\\q`"]);
     let tree = Language::SystemVerilog
         .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
         .syntax();

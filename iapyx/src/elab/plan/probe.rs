@@ -19,7 +19,7 @@ use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
     PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
-use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -117,7 +117,7 @@ impl Plan {
                     if !format.contains("%m") {
                         continue;
                     }
-                    let line = expand(&mut cx, &format, arguments);
+                    let line = expand(&mut cx, call.syntax(), &format, arguments);
                     if let Some(error) = cx.errors.into_iter().next() {
                         return Err(error);
                     }
@@ -134,6 +134,7 @@ impl Plan {
 /// Reads a format of `%m`, `%0d`, `%%` and text.
 fn expand(
     cx: &mut Probe<'_>,
+    call: &SyntaxNode,
     format: &str,
     mut arguments: impl Iterator<Item = iapyx_syntax::ast::Expr>,
 ) -> Option<String> {
@@ -147,7 +148,7 @@ fn expand(
         match characters.next() {
             Some('m') => out.push_str(&cx.display_path()),
             Some('0') if characters.next() == Some('d') => match arguments.next() {
-                Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
+                Some(argument) => out.push_str(&cx.value(call, argument)?.format_decimal()),
                 None => {
                     cx.errors
                         .push("a probe format with more `%0d` than arguments".to_owned());
@@ -458,10 +459,9 @@ impl Probe<'_> {
     /// The value of an argument: a string literal is the string it writes,
     /// read by the typing layer's evaluator; any other expression is a
     /// constant expression.
-    fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
+    fn value(&mut self, call: &SyntaxNode, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return self
-                .evaluate_literal(SyntaxElement::Token(token.clone()), Some(&DataType::String));
+            return self.evaluate_literal(call, Some(token), Some(&DataType::String));
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);
@@ -536,10 +536,11 @@ impl Constants for ScopeConstants<'_> {
 
     fn evaluate_literal(
         &mut self,
-        element: SyntaxElement,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
         target: Option<&DataType>,
     ) -> Option<Value> {
-        let read = evaluate_literal_resolved(self.design, self.scope, element, target);
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
         (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
@@ -672,10 +673,11 @@ impl Constants for Probe<'_> {
 
     fn evaluate_literal(
         &mut self,
-        element: SyntaxElement,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
         target: Option<&DataType>,
     ) -> Option<Value> {
-        let read = evaluate_literal_resolved(self.design, self.scope, element, target);
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }

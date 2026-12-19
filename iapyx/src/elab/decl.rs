@@ -1294,13 +1294,15 @@ impl eval::Constants for RangeConstants<'_, '_> {
 
     fn evaluate_literal(
         &mut self,
-        element: iapyx_syntax::SyntaxElement,
+        node: &SyntaxNode,
+        string: Option<&iapyx_syntax::SyntaxToken>,
         target: Option<&DataType>,
     ) -> Option<Value> {
         let read = super::plan::evaluate_literal_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
-            element,
+            node,
+            string,
             target,
         );
         for diagnostic in &read.diagnostics {
