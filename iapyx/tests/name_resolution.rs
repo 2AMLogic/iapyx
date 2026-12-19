@@ -5544,10 +5544,15 @@ fn a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_pro
 
 #[test]
 fn an_instance_clause_starts_at_a_cell_of_the_design_statement() {
-    clean(&resolve(&configuration(concat!(
-        "  instance top.a liblist work;\n",
-        "  instance top use leaf2;\n",
-    ))));
+    clean(&resolve(&configuration("  instance top.a liblist work;\n")));
+    clean(&resolve(&configuration("  instance top use leaf2;\n")));
+    // Rebinding the top also changes where its children are looked up.
+    error_at(
+        &configuration("  instance top.a liblist work;\n  instance top use leaf2;\n"),
+        3,
+        "a liblist",
+        &["`a` is not declared in module `leaf2` (top.a)"],
+    );
     error_at(
         &configuration("  instance tb.a liblist work;\n"),
         3,
@@ -6201,6 +6206,694 @@ fn an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_
         "NOSUCH",
         &["`NOSUCH` is not declared"],
     );
+}
+
+#[test]
+fn a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_instance() {
+    // A cell clause overrides each instance of its cell, and a parameter
+    // identifier in the value is resolved starting in the parent scope of
+    // each instance (§33.4.3): instantiated in two elements, the cell has
+    // two parents, and the name shall resolve from both.
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+        "module top; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    // Declared by one parent only: the other is named, at the value.
+    error_at(
+        program,
+        3,
+        "SIZE",
+        &[
+            "`SIZE` is not declared in module `top`: a cell clause overrides each instance of `leaf`, in module `top` and module `mid`, and the value of its override is resolved starting in the parent scope of each instance (§33.4.3)",
+        ],
+    );
+    // Where the parent declares it, the name resolves; an instance clause
+    // selects the one instance.
+    let design = resolve(program);
+    assert_eq!(
+        target(&design, "SIZE"),
+        Target::Symbol(symbol_of(&design, "mid", "SIZE"))
+    );
+    let instance = program.replace("cell leaf use", "instance top.m.b use");
+    clean(&resolve(&instance));
+    // Declared by the first parent only, or by neither.
+    let in_top = program
+        .replace("module top; leaf", "module top; parameter SIZE = 2; leaf")
+        .replace("parameter SIZE = 3; ", "");
+    an_error_at(
+        &in_top,
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `mid`: "],
+    );
+    let neither = program.replace("parameter SIZE = 3; ", "");
+    an_error_at(
+        &neither,
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `top` or module `mid`: "],
+    );
+    assert_eq!(reference(&resolve(&neither), "SIZE").target, None);
+    // Declared by each parent, by the compilation unit above them, or by the
+    // configuration itself, which is found first: one name, one reference.
+    let references = |design: &Design| {
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "SIZE")
+            .count()
+    };
+    let in_both = program.replace("module top; leaf", "module top; parameter SIZE = 2; leaf");
+    let above = format!("parameter SIZE = 5;\n{program}");
+    for with in [&in_both, &above] {
+        let design = resolve(with);
+        clean(&design);
+        assert_eq!(references(&design), 1);
+    }
+    let both = resolve(&in_both);
+    assert_eq!(
+        target(&both, "SIZE"),
+        Target::Symbol(symbol_of(&both, "top", "SIZE"))
+    );
+    let own = resolve(&program.replace("config cfg;\n", "config cfg;\n  localparam SIZE = 4;\n"));
+    clean(&own);
+    assert_eq!(
+        target(&own, "SIZE"),
+        Target::Symbol(symbol_of(&own, "cfg", "SIZE"))
+    );
+    // A name inside an expression and a hierarchical identifier are read
+    // starting in each parent scope too.
+    let sum = |with: &str| with.replace("leaf.W(SIZE)", "leaf.W(SIZE + 1)");
+    clean(&resolve(&sum(&in_both)));
+    an_error_at(
+        &sum(program),
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `top`: "],
+    );
+    clean(&resolve(
+        &program.replace("leaf.W(SIZE)", "leaf.W(top.m.SIZE)"),
+    ));
+    an_error_at(
+        &program.replace("leaf.W(SIZE)", "leaf.W(top.NOSUCH.SIZE)"),
+        3,
+        "top.NOSUCH.SIZE",
+        &["`top.NOSUCH.SIZE` is not declared in module `top` or module `mid`: "],
+    );
+    // The type a type parameter is given is read the same way.
+    let typed = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.T(TT);\n",
+        "endconfig\n",
+        "module top; parameter type TT = bit; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter type TT = int; leaf b(); endmodule\n",
+        "module leaf #(parameter type T = int) (); endmodule\n",
+    );
+    clean(&resolve(typed));
+    an_error_at(
+        &typed.replace("parameter type TT = int; ", ""),
+        3,
+        "TT",
+        &["`TT` is not declared in module `mid`: "],
+    );
+    // Declared by neither parent: reported once. A parameter of one parent
+    // is not a type there, and is not declared in the other.
+    error_at(
+        &typed
+            .replace("parameter type TT = bit; ", "")
+            .replace("parameter type TT = int; ", ""),
+        3,
+        "TT",
+        &["`TT` is not declared in module `top` or module `mid`: "],
+    );
+    let rendered = rendered(&resolve(
+        &typed
+            .replace("parameter type TT = bit;", "parameter TT = 1;")
+            .replace("parameter type TT = int; ", ""),
+    ));
+    assert_eq!(rendered.len(), 2, "{rendered:#?}");
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("is a parameter, not a type")),
+        "{rendered:#?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("`TT` is not declared in module `mid`: ")),
+        "{rendered:#?}"
+    );
+}
+
+#[test]
+fn a_cell_override_reads_the_declaring_scope_of_each_selected_instance() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+        "module top; if (1) begin : g localparam SIZE = 2; leaf a(); end mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    clean(&resolve(program));
+    // A second generate scope in the same element has its own declarations.
+    let missing = program.replace("mid m();", "if (1) begin : h leaf c(); end mid m();");
+    an_error_at(
+        &missing,
+        3,
+        "SIZE",
+        &["not declared in generate block `h`", "module `top`"],
+    );
+    // An instance rule takes precedence regardless of its order. The same
+    // declaration reached by another instance path still needs the cell rule.
+    let selected = program.replace(
+        "if (1) begin : g localparam SIZE = 2; leaf a(); end",
+        "leaf a();",
+    ) + "module other #(parameter W = 2) (); endmodule\n";
+    let rule = "  instance top.a use other.W(1);\n";
+    for ordered in [
+        selected.replace("endconfig", &format!("{rule}endconfig")),
+        selected.replace("  cell leaf", &format!("{rule}  cell leaf")),
+    ] {
+        clean(&resolve(&ordered));
+    }
+    let repeated = selected
+        .replace("leaf a(); mid m();", "mid m(); mid n();")
+        .replace("parameter SIZE = 3;", "")
+        .replace("endconfig", "  instance top.m.b use other.W(1);\nendconfig");
+    an_error_at(&repeated, 3, "SIZE", &["is not declared"]);
+    // Both paths now have instance rules. SIZE has no declaration in cfg.
+    error_at(
+        &repeated.replace("endconfig", "  instance top.n.b use other.W(1);\nendconfig"),
+        3,
+        "SIZE",
+        &["`SIZE` is not declared: no declaration in this scope"],
+    );
+}
+
+#[test]
+fn a_fully_superseded_cell_clause_reads_its_override_in_the_configuration_scope() {
+    let program = concat!(
+        "module leaf #(parameter W=1, parameter type T=int) (); endmodule\n",
+        "module top; parameter P=3; leaf a(); endmodule\n",
+        "config cfg; localparam K=2;\n",
+        "  design top;\n",
+        "  instance top.a use leaf.W(1);\n",
+        "  cell leaf use leaf.W(K);\n",
+        "endconfig\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "K"),
+        Target::Symbol(symbol_of(&design, "cfg", "K"))
+    );
+    for name in ["UNDECLARED", "P"] {
+        error_at(
+            &program.replace(".W(K)", &format!(".W({name})")),
+            6,
+            name,
+            &["is not declared"],
+        );
+    }
+    error_at(
+        &program.replace(".W(K)", ".T(K)"),
+        6,
+        "K",
+        &["is a local parameter", "not a type"],
+    );
+    clean(&resolve(&program.replace(".W(K)", ".T(int)")));
+}
+
+#[test]
+fn a_cell_override_checks_the_kind_and_lookup_failure_in_each_parent() {
+    let program = concat!(
+        "module top; parameter SIZE = 2; leaf a(); mid m(); endmodule\n",
+        "module mid; logic SIZE; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+    );
+    error_at(
+        program,
+        6,
+        "SIZE",
+        &["is a variable", "not a parameter", "module `mid`"],
+    );
+    let ambiguous = concat!(
+        "package p; parameter SIZE = 1; endpackage\n",
+        "package q; parameter SIZE = 2; endpackage\n",
+        "module top; import p::*; import q::*; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+    );
+    error_at(
+        ambiguous,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    // Type lookup and hierarchical lookup share the same aggregation. A
+    // parent-specific ambiguity must retain its cause and source location.
+    let typed = ambiguous
+        .replace("parameter SIZE = 1", "parameter type SIZE = int")
+        .replace("parameter SIZE = 2", "parameter type SIZE = bit")
+        .replace("parameter SIZE = 3", "parameter type SIZE = logic")
+        .replace("parameter W = 1", "parameter type T = int")
+        .replace("leaf.W(SIZE)", "leaf.T(SIZE)");
+    error_at(
+        &typed,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    let hierarchical = ambiguous
+        .replace("parameter SIZE = 3; leaf b();", "sized SIZE(); leaf b();")
+        .replace("leaf.W(SIZE)", "leaf.W(SIZE.X)")
+        + "module sized #(parameter X = 1) (); endmodule\n";
+    error_at(
+        &hierarchical,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    let mixed = ambiguous.replace("parameter SIZE = 3; ", "");
+    let messages = rendered(&resolve(&mixed));
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("is ambiguous") && line.contains("module `top`")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("is not declared in module `mid`")),
+        "{messages:#?}"
+    );
+    let later = program
+        .replace("logic SIZE; leaf b();", "leaf b();")
+        .replace(
+            "module top; parameter SIZE = 2; leaf a(); mid m(); endmodule\n",
+            "",
+        )
+        + "module top; logic SIZE; leaf a(); mid m(); endmodule\n";
+    let messages = rendered(&resolve(&later));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("used before its declaration")
+                && line.contains("module `top`")),
+        "{messages:#?}"
+    );
+}
+
+#[test]
+fn a_cell_override_follows_the_binding_of_each_ancestor() {
+    let program = concat!(
+        "module top; parameter SIZE=1; leaf a(); mid m(); endmodule\n",
+        "module mid; leaf b(); endmodule\n",
+        "module other; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "  RULE\n",
+        "endconfig\n",
+    );
+    for rule in ["instance top.m use other;", "cell mid use other;"] {
+        let removed = program.replace("RULE", rule);
+        clean(&resolve(&removed));
+        // Removing the last selected instance leaves only the configuration scope.
+        error_at(
+            &removed.replace("leaf a(); ", ""),
+            6,
+            "SIZE",
+            &["`SIZE` is not declared: no declaration in this scope"],
+        );
+        let added = program
+            .replace("mid; leaf b();", "mid;")
+            .replace("other; endmodule", "other; leaf c(); endmodule")
+            .replace("RULE", rule);
+        error_at(&added, 6, "SIZE", &["is not declared in module `other`"]);
+        // A more specific rule can name a child introduced by the binding.
+        clean(&resolve(&added.replace(
+            "config cfg; design top;",
+            "config cfg; design top; instance top.m.c liblist work;",
+        )));
+    }
+    // A specific instance rule retaining the declared cell wins over a cell binding.
+    clean(&resolve(
+        &program
+            .replace("RULE", "cell mid use other; instance top.m liblist work;")
+            .replace("mid; leaf b();", "mid; parameter SIZE=2; leaf b();")
+            .replace("other; endmodule", "other; leaf c(); endmodule"),
+    ));
+}
+
+#[test]
+fn a_cell_override_checks_parameter_names_inside_selects() {
+    let program = concat!(
+        "module top; parameter [3:0] MASK=15; parameter IDX=1; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter [3:0] MASK=15; logic IDX; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(VALUE); endconfig\n",
+    );
+    for value in [
+        "MASK[IDX]",
+        "MASK[IDX +: 1]",
+        "MASK[IDX:0]",
+        "MASK[MASK[IDX]]",
+    ] {
+        let selected = program.replace("VALUE", value);
+        error_at(
+            &selected,
+            4,
+            "IDX",
+            &["is a variable", "not a parameter", "module `mid`"],
+        );
+        clean(&resolve(&selected.replace("logic IDX", "parameter IDX=1")));
+        clean(&resolve(
+            &selected.replace("config cfg;", "config cfg; localparam IDX=1;"),
+        ));
+    }
+    error_at(
+        &program.replace("VALUE", "MASK[top.IDX]"),
+        4,
+        "top.IDX",
+        &["hierarchical identifier", "stands alone"],
+    );
+}
+
+#[test]
+fn a_cell_override_recognizes_only_the_enclosing_generate_loop_index_as_a_parameter() {
+    let program = concat!(
+        "module top; for (genvar k=0; k<2; k++) begin : g if (1) begin : h leaf a(); end end mid m(); endmodule\n",
+        "module mid; parameter k=1; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(k); endconfig\n",
+    );
+    clean(&resolve(program));
+    let separate = program.replace("for (genvar k", "genvar k; for (k");
+    clean(&resolve(&separate));
+    let outside = separate.replace("mid m();", "leaf outside(); mid m();");
+    error_at(&outside, 4, "k)", &["is a genvar", "module `top`"]);
+    let unrelated = separate
+        .replace("genvar k;", "genvar j, k;")
+        .replace("W(k)", "W(j)")
+        .replace("parameter k", "parameter j");
+    error_at(
+        &unrelated,
+        4,
+        "j)",
+        &["is a genvar", "loop generate block `g`"],
+    );
+}
+
+#[test]
+fn a_cell_override_reads_only_the_parents_of_instances_that_are_elaborated() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); mid m(); if (0) begin : g logic SIZE; leaf c(); end endmodule\n",
+        "module mid; parameter SIZE=3; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+    let unselected_case = program.replace(
+        "if (0) begin : g logic SIZE; leaf c(); end",
+        "case (1) 0: begin : g logic SIZE; leaf c(); end default: ; endcase",
+    );
+    clean(&resolve(&unselected_case));
+    let no_iterations = program.replace("if (0) begin", "for (genvar i=0; i<0; i++) begin");
+    clean(&resolve(&no_iterations));
+    // The same declarations are read once the block is elaborated.
+    for enabled in [
+        program.replace("if (0)", "if (1)"),
+        unselected_case.replace("case (1) 0:", "case (0) 0:"),
+        no_iterations.replace("i<0", "i<1"),
+    ] {
+        error_at(
+            &enabled,
+            4,
+            "SIZE)",
+            &["is a variable", "generate block `g`"],
+        );
+    }
+}
+
+#[test]
+fn an_override_value_does_not_pass_through_an_instance_the_configuration_binds() {
+    let program = concat!(
+        "module top; empty s(); leaf a(); mid m(); endmodule\n",
+        "module mid; sized s(); leaf b(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+    );
+    // Neither the declared hierarchy nor the bound one is read for the value.
+    an_error_at(
+        program,
+        6,
+        "s.SIZE",
+        &[
+            "passes through the instance `s`",
+            "binds to another definition",
+        ],
+    );
+    // A binding that removes the parameter is reported alike.
+    let removed = program
+        .replace("empty s(); leaf a", "sized s(); leaf a")
+        .replace("use sized;", "use empty;");
+    an_error_at(
+        &removed,
+        6,
+        "s.SIZE",
+        &[
+            "passes through the instance `s`",
+            "through a bound instance",
+        ],
+    );
+    // So is a binding by a cell clause, and one written after the override.
+    let by_cell = program.replace("instance top.s use sized;", "cell empty use sized;");
+    an_error_at(&by_cell, 6, "s.SIZE", &["passes through the instance `s`"]);
+    // An instance clause's own value is read after every rule is known.
+    let instance_value = concat!(
+        "module top; empty s(); leaf a(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.a use .W(s.SIZE); instance top.s use sized; endconfig\n",
+    );
+    an_error_at(
+        instance_value,
+        5,
+        "s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    // Without a binding, the declared hierarchy is read.
+    let unbound = program
+        .replace(" instance top.s use sized;", "")
+        .replace("empty s(); leaf a", "sized s(); leaf a");
+    clean(&resolve(&unbound));
+}
+
+#[test]
+fn a_top_qualified_override_value_does_not_pass_through_a_bound_instance() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); mid m(); endmodule\n",
+        "module mid; leaf b(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use empty; cell leaf use leaf.W(top.s.SIZE); endconfig\n",
+    );
+    for value in ["top.s.SIZE", "$root.top.s.SIZE"] {
+        an_error_at(
+            &program.replace("top.s.SIZE", value),
+            6,
+            value,
+            &["passes through the instance `s`"],
+        );
+    }
+    // A cell clause binds the instance alike, and an instance clause can
+    // carry the value.
+    let by_cell = program.replace("instance top.s use empty;", "cell sized use empty;");
+    an_error_at(
+        &by_cell,
+        6,
+        "top.s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    let by_instance = program.replace(
+        "cell leaf use leaf.W(top.s.SIZE)",
+        "instance top.a use .W(top.s.SIZE)",
+    );
+    an_error_at(
+        &by_instance,
+        6,
+        "top.s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    // Without the binding, the declared hierarchy is read.
+    clean(&resolve(&program.replace(" instance top.s use empty;", "")));
+}
+
+#[test]
+fn a_cell_override_reads_generate_blocks_only_of_instances_below_the_design() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); mid #(.EN(0)) m(); endmodule\n",
+        "module mid #(parameter EN=0) (); if (EN) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module unrelated; mid #(.EN(1)) u(); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    // The block is enabled only in an instance outside the design.
+    clean(&resolve(program));
+    // Enabled below the design, the same declaration is read.
+    error_at(
+        &program.replace("#(.EN(0)) m", "#(.EN(1)) m"),
+        5,
+        "SIZE)",
+        &["is a variable", "generate block `g`"],
+    );
+    // Two differently parameterized instances of one module: the enabled one counts.
+    let both = program.replace(
+        "mid #(.EN(0)) m();",
+        "mid #(.EN(0)) m(); mid #(.EN(1)) n();",
+    );
+    error_at(&both, 5, "SIZE)", &["is a variable", "generate block `g`"]);
+}
+
+#[test]
+fn a_cell_override_reports_unknown_generate_activity_after_rebinding() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); empty m(); endmodule\n",
+        "module empty; endmodule\n",
+        "module mid; if (1) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; RULE cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    for rule in ["instance top.m use mid;", "cell empty use mid;"] {
+        let selected = program.replace("RULE", rule);
+        an_error_at(
+            &selected,
+            5,
+            "SIZE",
+            &[
+                "cannot determine generate activity",
+                "generate block `g`",
+                "`leaf`",
+            ],
+        );
+        clean(&resolve(
+            &selected.replace("logic SIZE; leaf b();", "logic SIZE;"),
+        ));
+    }
+
+    // An override can change which branches are active without rebinding.
+    let parameterized = program
+        .replace("empty m();", "mid m();")
+        .replace(
+            "module mid; if (1)",
+            "module mid #(parameter EN=0) (); if (EN)",
+        )
+        .replace("RULE", "instance top.m use .EN(1);");
+    an_error_at(
+        &parameterized,
+        5,
+        "SIZE",
+        &[
+            "cannot determine generate activity",
+            "generate block `g`",
+            "`leaf`",
+        ],
+    );
+    clean(&resolve(
+        &parameterized.replace("instance top.m use .EN(1);", ""),
+    ));
+}
+
+#[test]
+fn a_configured_top_uses_its_default_parameters_for_generate_activity() {
+    let program = concat!(
+        "module top #(parameter EN=0) (); parameter SIZE=1; leaf a(); if (EN) begin : g logic SIZE; leaf b(); end endmodule\n",
+        "module unrelated; top #(.EN(1)) t(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+    // The configured top's own default wins in both directions.
+    an_error_at(
+        &program.replace("EN=0", "EN=1").replace(".EN(1)", ".EN(0)"),
+        4,
+        "SIZE",
+        &["is a variable", "generate block `g`"],
+    );
+}
+
+#[test]
+fn a_hierarchical_override_uses_the_effective_instance_binding() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module empty; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell sized use empty; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+    );
+    for value in ["s.SIZE", "top.s.SIZE", "$root.top.s.SIZE"] {
+        let selected = program.replace("W(s.SIZE)", &format!("W({value})"));
+        clean(&resolve(&selected));
+        clean(&resolve(&selected.replace(
+            "instance top.s use sized;",
+            "instance top.s liblist work;",
+        )));
+        an_error_at(
+            &selected.replace("instance top.s use sized;", ""),
+            5,
+            value,
+            &["passes through the instance `s`"],
+        );
+    }
+
+    // A rule for one occurrence of a parent does not affect the other.
+    let repeated = program
+        .replace("sized s(); leaf a();", "mid m(); mid n();")
+        .replace(
+            "module sized;",
+            "module mid; sized s(); leaf a(); endmodule\nmodule sized;",
+        )
+        .replace("instance top.s use sized;", "instance top.m.s use sized;");
+    an_error_at(&repeated, 6, "s.SIZE", &["passes through the instance `s`"]);
+    clean(&resolve(&repeated.replace(
+        "cell leaf use",
+        "instance top.n.s use sized; cell leaf use",
+    )));
+}
+
+#[test]
+fn an_instance_clause_that_keeps_the_declared_definition_binds_nothing() {
+    let program = concat!(
+        "module top; sized s(); leaf a(); endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use sized; instance top.a use .W(s.SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
 }
 
 #[test]
@@ -11670,4 +12363,77 @@ fn a_hierarchical_interface_array_is_sized_in_its_declaring_instance() {
     one_error_at(&program("3"), 4, "a);", &[
         "`h.a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (h.a)".into()
     ]);
+}
+
+#[test]
+fn an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings() {
+    // IEEE 1800-2017 §33.4.3: a name is read starting in the parent scope of
+    // each instance, and §23.8 finds `s` in the instance that encloses it.
+    // A binding that gives `s` another definition removes its `SIZE`.
+    let program = concat!(
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module empty; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module left_m; leaf a(); endmodule\n",
+        "module right_m; leaf b(); endmodule\n",
+        "module top; sized s(); left_m l(); right_m r(); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(s.SIZE);\n",
+        "endconfig\n",
+    );
+    clean(&resolve(program));
+    for binding in ["  instance top.s use empty;\n", "  cell sized use empty;\n"] {
+        let bound = program.replace("endconfig", &format!("{binding}endconfig"));
+        let rendered = rendered(&resolve(&bound));
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("`s.SIZE` passes through the instance `s`")),
+            "{rendered:#?}"
+        );
+    }
+}
+
+#[test]
+fn an_upward_name_in_a_cell_override_is_read_only_in_the_configured_design() {
+    // `design top;` excludes `spare`, so its instance of `left_m` is not read.
+    let program = concat!(
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module left_m; leaf a(); endmodule\n",
+        "module right_m; leaf b(); endmodule\n",
+        "module top; sized s(); left_m l(); right_m r(); endmodule\n",
+        "module spare; left_m l(); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(s.SIZE);\n",
+        "endconfig\n",
+    );
+    clean(&resolve(program));
+}
+
+#[test]
+fn a_value_that_reads_alike_in_every_parent_is_checked_when_generate_activity_is_unknown() {
+    // The activity of `g` cannot be established, but a literal, a local
+    // parameter of the configuration and a type keyword read the same in
+    // every parent (§33.4.3).
+    let program = |decl: &str, value: &str| {
+        format!(
+            "module leaf #(parameter W=1, parameter type T=logic) (); endmodule\n\
+             module mid #(parameter EN=0) (); if (EN) begin : g leaf b(); end endmodule\n\
+             module top; leaf a(); mid m(); endmodule\n\
+             config cfg; {decl}\n  design top;\n  instance top.m use .EN(1);\n  cell leaf use {value};\n\
+             endconfig\n"
+        )
+    };
+    clean(&resolve(&program("", "leaf.W(2)")));
+    clean(&resolve(&program("localparam K=2;", "leaf.W(K)")));
+    clean(&resolve(&program("", "leaf.T(int)")));
+    // A name read in the parent depends on which parent is selected.
+    let rendered = rendered(&resolve(&program("", "leaf.W(SIZE)")));
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("cannot determine generate activity")),
+        "{rendered:#?}"
+    );
 }

@@ -10618,3 +10618,59 @@ fn instance_array_size_shorthand_is_specific_to_systemverilog() {
         }
     }
 }
+
+/// `$bits` of a string value, `inside` with a string and a `case` with a
+/// string selector are forms the references read (Icarus Verilog 13.0 reads
+/// no `inside` and aborts on the `case`). The elaborator's own evaluator has
+/// yet to read them: a parameter initializer that writes one is reported as
+/// not elaborated yet, and not as an error of the design. In a constant
+/// function, which the typing evaluator runs, each is read.
+#[test]
+fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_constant_function() {
+    for (source, text, message) in [
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam N = $bits(S);\nendmodule",
+            "S",
+            "`$bits` of an expression whose type is not known yet (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam B = S inside {\"ab\", \"c\"};\nendmodule",
+            "S inside {\"ab\", \"c\"}",
+            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam B = 8'h61 inside {\"a\", 8'h62};\nendmodule",
+            "8'h61 inside {\"a\", 8'h62}",
+            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(text),
+            "{}",
+            found.render()
+        );
+    }
+
+    // In a constant function each is read: 8 for each character, by `==`
+    // and by the first arm that matches.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f(input string s);\n    return $bits(s);\n  endfunction\n  function automatic int g(input string s);\n    return s inside {\"c\", \"ab\"};\n  endfunction\n  function automatic int h(input string s);\n    case (s)\n      \"zz\": return 9;\n      \"ab\": return 1;\n      default: return 0;\n    endcase\n  endfunction\n  localparam N = f(S);\n  localparam B = g(S);\n  localparam C = h(S);\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
+    assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
+}

@@ -12,7 +12,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, OperandState, Unwrapped, SELF,
+    checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{dotted_method_name, string_byte, EnumMethod, Method};
@@ -253,7 +253,13 @@ impl Evaluator<'_> {
         }
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
-            Unwrapped::Node(inner) => self.eval_node(&inner, ctx, want),
+            Unwrapped::Node(inner) => {
+                if self.selector_reads.is_some() {
+                    self.read_selector_node(&inner, ctx, want)
+                } else {
+                    self.eval_node(&inner, ctx, want)
+                }
+            }
             Unwrapped::Token(token) => self.token(&token, ctx),
             Unwrapped::Empty(range) => self.error(range, "the expression is empty"),
         };
@@ -273,6 +279,50 @@ impl Evaluator<'_> {
                 self.options.max_depth
             ),
         )
+    }
+
+    /// Reuse reads of self-determined operands of a mixed `inside` selector
+    /// while context-determined arithmetic is evaluated at each required
+    /// width and sign. In particular a function call has its declared
+    /// return type in both contexts, so its body only runs once.
+    fn read_selector_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        let context = match node.kind() {
+            SyntaxKind::CALL
+            | SyntaxKind::CAST_EXPR
+            | SyntaxKind::INSIDE_EXPR
+            | SyntaxKind::STREAM_CONCAT => SELF,
+            _ => ctx,
+        };
+        let key = SelectorRead {
+            range: node.text_range(),
+            context,
+            want,
+            declaration_scope: std::ptr::eq(self.scope, self.constant_scope),
+            probing_constant: self.probing_constant,
+            in_type_reference: self.in_type_reference,
+        };
+        let reads = self.selector_reads.as_ref().unwrap().clone();
+        if let Some(value) = reads.borrow().get(&key).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(syntax, _)| syntax == node)
+                .map(|(_, value)| value.clone())
+        }) {
+            return value;
+        }
+        let errors = self.diags.error_count();
+        let value = self.eval_node(node, context, want);
+        if value.ty != DataType::Error
+            && (!want || value.value.is_some())
+            && self.diags.error_count() == errors
+        {
+            reads
+                .borrow_mut()
+                .entry(key)
+                .or_default()
+                .push((node.clone(), value.clone()));
+        }
+        value
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
