@@ -190,36 +190,39 @@ impl Evaluator<'_> {
     /// branches of a conditional this evaluator reads are.
     pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
         let ty = self.type_of(operand);
-        if !self.check_untaken_calls(&SyntaxElement::Node(operand.clone())) {
-            return DataType::Error;
-        }
-        ty
-    }
-
-    /// [`Self::type_of_untaken`] for a constant system call that stands in
-    /// an arm a known condition leaves (§11.4.11). Its arguments are checked
-    /// as a call tree that is not run is: one that needs a value must be
-    /// constant, a type query such as `$bits(v)` stays legal, and each
-    /// function it reaches is checked without running.
-    pub(crate) fn type_of_untaken_call(&mut self, call: &ast::Call) -> DataType {
-        let errors = self.diags.error_count();
-        let ty = self.type_of(call.syntax());
-        // An invalid argument already has its diagnostic at the use site.
-        if self.diags.error_count() != errors
-            || !self.check_call_bodies(validate::call_tree(call, self.scope))
+        if ty == DataType::Error
+            || !self.check_untaken_expression(&SyntaxElement::Node(operand.clone()))
         {
             return DataType::Error;
         }
         ty
     }
 
-    /// The conditional has already typed both operands. Check the function
-    /// bodies referenced by the skipped operand without requesting its value.
-    pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
+    /// The conditional has already typed both operands. Check the skipped
+    /// operand's calls and any required constant reads without evaluating it.
+    pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        let bodies = if self.in_elaboration_constant {
+            validate::constant_expression_calls(node, self.scope)
+        } else {
+            validate::typed_call_tree(node, self.scope)
+        };
+        self.check_call_bodies(bodies)
+    }
+
+    /// Read a query operand for its type. Elaboration also needs to know
+    /// which function declarations this use checks, including nested callees.
+    pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        let operand = self.eval(node, SELF, false);
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        {
+            return Self::poison();
+        }
+        operand
     }
 
     /// Check each referenced body once, including calls reached through
@@ -1014,7 +1017,7 @@ impl Frame {
                         .collect();
                     for call in calls {
                         let element = SyntaxElement::Node(call.syntax().clone());
-                        if !evaluator.check_untaken_calls(&element) {
+                        if !evaluator.check_untaken_expression(&element) {
                             return Err(());
                         }
                     }
