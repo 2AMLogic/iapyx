@@ -57,8 +57,6 @@ and the new row names the revision read and the specification it produced.
 | [Verilator](https://github.com/verilator/verilator) | An open-source SystemVerilog simulator and lint system; a reference oracle | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-14 | — | — |
 | [Icarus Verilog](https://github.com/steveicarus/iverilog) | Read for the scheduling specification: the four-state, event-driven oracle | GPL-2.0-or-later | spec route only | 2026-12-15 | `v13_0`, commit `dfeee909ed9f20b4870dd93423156c0170c0e1ff` | [scheduling.md](specs/scheduling.md) |
 | [Verilator](https://github.com/verilator/verilator) | Read for the scheduling specification: the compiled, two-state oracle, observed at the revision read, which is earlier than the pinned Verilator 5.054 | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-15 | `v5.050`, commit `848d926ebd4addacacd294dc84e35d9d4ae8078c` | [scheduling.md](specs/scheduling.md) |
-| [Cranelift](https://github.com/bytecodealliance/wasmtime/tree/main/cranelift) | A code generator, used as the `cranelift-*` crates by the `jit` feature of `tools/kernel-exec`; a dependency, not read for design | Apache-2.0 WITH LLVM-exception | open to all | 2026-12-19 | `0.138.1` | — |
-| [libloading](https://github.com/nagisa/rust_libloading) | A Rust wrapper over `dlopen`, used by the `aot` feature of `tools/kernel-exec`; a dependency, not read for design | ISC | open to all | 2026-12-19 | `0.9.1` | — |
 
 The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`. They include standards and manuals with no licence

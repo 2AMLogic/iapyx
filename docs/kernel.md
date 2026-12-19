@@ -800,6 +800,8 @@ layout that note builds on.
   crates.io `cranelift-*` 0.138.1.
 - `libloading` (nagisa/rust_libloading), ISC, crates.io 0.9.1.
 
-Each external source is recorded in [`sources.md`](sources.md): the IEEE
-standards and the two timing-queue papers under their general rows,
-Cranelift and `libloading` in rows of their own.
+The IEEE standards and the two timing-queue papers are recorded in
+[`sources.md`](sources.md) under its general rows. Cranelift and
+`libloading` are crates.io dependencies, so they are not in that register;
+their licences are checked where they are declared, under the dependency
+rule in `CONTRIBUTING.md`.
