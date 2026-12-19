@@ -873,7 +873,7 @@ impl Evaluator<'_> {
         let truth = condition.value.as_ref().and_then(truth_of);
         if let Some(take_true) = truth {
             let skipped = if take_true { if_false } else { if_true };
-            if !self.check_untaken_calls(skipped) {
+            if !self.check_untaken_expression(skipped) {
                 return Self::poison();
             }
         }
