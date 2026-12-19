@@ -178,10 +178,23 @@ impl Evaluator<'_> {
         call: &ast::Call,
         function: &ast::FunctionDecl,
     ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+        if !self.check_call_bodies(validate::call_tree(call, self.scope, true)) {
             return Self::poison();
         }
         self.call_function(call, function, false)
+    }
+
+    /// A system function in a constant expression. Even where a known
+    /// condition leaves a value unused, its operands must be legal constant
+    /// expressions. A type query such as `$bits(v)` only needs `v`'s type.
+    pub(crate) fn constant_system_call(&mut self, call: &ast::Call, want: bool) -> Evaluated {
+        let evaluated = self.call(call, want);
+        if evaluated.ty != DataType::Error
+            && !self.check_call_bodies(validate::call_tree(call, self.scope, !want))
+        {
+            return Self::poison();
+        }
+        evaluated
     }
 
     /// The conditional has already typed both operands. Check the function

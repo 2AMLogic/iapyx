@@ -1260,6 +1260,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             call,
             want_value,
             self.reference_position(),
+            false,
             // The evaluator uses the already lowered types of visible
             // objects, as a constant function's does.
             &|name| self.site_declaration(name),

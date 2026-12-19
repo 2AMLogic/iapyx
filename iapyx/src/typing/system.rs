@@ -1036,6 +1036,13 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return false;
         }
+        if evaluated.is_type {
+            self.error(
+                operand.syntax().text_range(),
+                format!("`${name}` requires a bit-stream expression"),
+            );
+            return false;
+        }
         if evaluated.ty.is_integral() {
             return true;
         }
@@ -1191,7 +1198,7 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return None;
         }
-        if !evaluated.ty.is_integral() {
+        if evaluated.is_type || !evaluated.ty.is_integral() {
             self.error(control.syntax().text_range(), CONTROL_BIT);
             return None;
         }

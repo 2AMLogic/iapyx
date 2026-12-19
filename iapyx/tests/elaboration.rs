@@ -13256,6 +13256,102 @@ fn a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it() {
     assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
 }
 
+/// A process can read a specparam after its declaration (IEEE 1364-2005
+/// §3.12), including as the value or a control bit of a §20.9 query.
+#[test]
+fn bit_query_probe_reads_visible_specparams() {
+    let display = r#"initial $display("%m %0d %0d", $countones(S), $countbits(3, S));"#;
+    let declaration = "specparam [3:0] S = 7;";
+    let source = format!("module top; {declaration} {display} endmodule");
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 2"]);
+
+    let source = format!("module top; {display} {declaration} endmodule");
+    assert_eq!(
+        block_probe(&source).unwrap_err(),
+        "`S` is used before its specparam declaration"
+    );
+}
+
+/// A nested `$bits` reads the declared type of the nearest variable,
+/// including a variable that shadows a module parameter (§20.6.2).
+#[test]
+fn bit_query_probe_reads_a_block_variables_width() {
+    let source = r#"module top;
+        parameter int v = 0;
+        initial begin : b
+            logic [6:0] x;
+            logic [$bits(x)-1:0] v;
+            begin : inner_b
+                logic [1:0] x;
+                $display("%m %0d", $countones($bits(v)));
+            end
+        end
+    endmodule"#;
+    assert_eq!(block_probe(source).unwrap(), ["top.b.inner_b 3"]);
+    // A hierarchy probe also visits blocks inside statements that the full
+    // design does not lower. The bounds still belong to the declaring block.
+    let partial = source.replace("initial begin", "int a[1]; initial foreach (a[i]) begin");
+    assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
+}
+
+/// Both arms of a constant conditional must be legal constant expressions
+/// (§11.2.1, §11.4.11), even when a §20.9 query only needs their types.
+#[test]
+fn bit_query_checks_variable_reads_in_untaken_arms() {
+    for expression in [
+        "1 ? 7 : $countones(v)",
+        "$onehot(1 ? 1 : v)",
+        "1 ? 7 : $countbits(3, v)",
+        "$countbits(3, 1 ? 1 : v)",
+        "1 ? 7 : $isunknown(P[v])",
+    ] {
+        let source = format!(
+            "module top; logic v; localparam P = 3; localparam X = {expression}; endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains("`v` is a variable")),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top; logic [6:0] v; localparam X = 1 ? 7 : $onehot0($bits(v)); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A type parameter is not a value or a control bit (§20.9). Report its
+/// use at the argument whether or not the call is evaluated.
+#[test]
+fn bit_query_rejects_a_type_parameter_at_the_argument() {
+    for (call, reason) in [
+        ("$countones(T)", "requires a bit-stream expression"),
+        ("$countbits(T, 1)", "requires a bit-stream expression"),
+        ("$countbits(3, T)", "requires a control bit"),
+    ] {
+        for expression in [call.to_owned(), format!("1 ? 7 : {call}")] {
+            let source = format!(
+                "module top; localparam type T = int; localparam X = {expression}; endmodule"
+            );
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{source}: {}", found.render())
+            };
+            assert_eq!(error.severity, Severity::Error);
+            assert!(error.message.contains(reason), "{}", found.render());
+            assert_eq!(
+                found.design.sources().text(error.loc.unwrap()),
+                Some("T"),
+                "{}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// The probe reads `$bits` of the bare name of a block variable alone: a
 /// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
 /// is refused, not reported with the width of the declaration.

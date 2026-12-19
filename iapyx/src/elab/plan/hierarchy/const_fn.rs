@@ -308,9 +308,8 @@ struct Scopes<'a, 'b> {
     site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Source order is enforced at procedural call and range sites only.
     reference: Option<Loc>,
-    /// Whether the call stands in the expression of a specparam, whose
-    /// arguments may read the other specparams of the scope.
-    in_specparam: bool,
+    /// Specparam initializers and process probes may read specparam values.
+    read_specparams: bool,
 }
 
 impl Scopes<'_, '_> {
@@ -353,7 +352,7 @@ impl Scopes<'_, '_> {
         });
         let declared = ScopeView {
             scopes: Self {
-                in_specparam: false,
+                read_specparams: false,
                 site_declaration: &|_| None,
                 reference: None,
                 ..self
@@ -399,7 +398,7 @@ impl Scopes<'_, '_> {
     /// needed for an inferred type or for another specparam's expression.
     fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
         let binding_of = |value: &Value, ty: &ResolvedType| {
-            if self.in_specparam {
+            if self.read_specparams {
                 binding(value, ty)
             } else {
                 parameter_type(value, ty).map(Binding::variable)
@@ -408,7 +407,7 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
             let ty = builder.resolve_specparam_type(self.plan, id, index);
-            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred { .. }) {
+            if !self.read_specparams && !matches!(ty, ResolvedType::Inferred { .. }) {
                 return binding_of(&Value::Error, &ty);
             }
             builder.resolve_specparam(self.plan, id, index, None);
@@ -498,6 +497,35 @@ impl ScopeView<'_, '_> {
     }
 }
 
+/// A probe can visit a block that statement lowering skipped. Resolve the
+/// variable's type at its declaration in that block.
+pub(in crate::elab::plan) fn probe_variable_type(
+    plan: &Plan,
+    scope: ScopeId,
+    decl: &SyntaxNode,
+    item: &ast::DeclItem,
+    site_declaration: &dyn Fn(&str, usize) -> Option<Declaration>,
+) -> DataType {
+    let at = std::cell::Cell::new(decl.text_range().start.as_usize());
+    let scopes = Scopes {
+        plan,
+        building: None,
+        site_declaration: &|name| site_declaration(name, at.get()),
+        reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
+        read_specparams: false,
+    };
+    scopes.with_evaluator(
+        scope,
+        &Evaluation::default(),
+        &mut Diagnostics::new(),
+        |evaluator| {
+            let ty = evaluator.type_in(decl).unwrap_or_else(DataType::logic);
+            at.set(item.syntax().text_range().start.as_usize());
+            evaluator.with_dimensions(&ty, item)
+        },
+    )
+}
+
 impl Resolver for ScopeView<'_, '_> {
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         let name = simple_name(name);
@@ -519,7 +547,7 @@ impl Resolver for ScopeView<'_, '_> {
                 | Declaration::Index(_)
                 | Declaration::LoweredConstant { .. },
             )) => ConstantName::ConstantOrType,
-            Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
+            Some((_, Declaration::Specparam { .. })) if self.scopes.read_specparams => {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
@@ -533,7 +561,7 @@ impl Resolver for ScopeView<'_, '_> {
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         Self {
             scopes: Scopes {
-                in_specparam: false,
+                read_specparams: false,
                 ..self.scopes
             },
             ..*self
@@ -840,7 +868,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        read_specparams: cx.in_specparam,
     };
     scopes.with_evaluator(
         cx.scope,
@@ -874,7 +902,7 @@ pub(super) fn operand_bits(
             building: Some(&builder),
             site_declaration: &|_| None,
             reference: None,
-            in_specparam: cx.in_specparam,
+            read_specparams: cx.in_specparam,
         },
         cx.scope,
         node,
@@ -897,7 +925,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            read_specparams: false,
         },
         scope,
         node,
@@ -985,7 +1013,7 @@ pub(super) fn call(
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        read_specparams: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
     let builder = builder.into_inner();
@@ -1013,7 +1041,7 @@ pub(in crate::elab) fn call_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            read_specparams: false,
         },
         scope,
         call.syntax(),
@@ -1160,7 +1188,7 @@ pub(super) fn system_function(cx: &mut Context<'_>, call: &ast::Call, want_value
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
-        in_specparam: cx.in_specparam,
+        read_specparams: cx.in_specparam,
     };
     let result = read_system_function(scopes, cx.scope, call, want_value);
     let builder = builder.into_inner();
@@ -1176,6 +1204,7 @@ pub(in crate::elab) fn system_function_resolved(
     call: &ast::Call,
     want_value: bool,
     reference: Option<Loc>,
+    read_specparams: bool,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
 ) -> CallResult {
     read_system_function(
@@ -1184,7 +1213,7 @@ pub(in crate::elab) fn system_function_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            read_specparams,
         },
         scope,
         call,
@@ -1205,7 +1234,7 @@ fn read_system_function(
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        evaluator.call(call, want_value)
+        evaluator.constant_system_call(call, want_value)
     });
     call_result(
         file,
