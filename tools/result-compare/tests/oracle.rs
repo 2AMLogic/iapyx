@@ -1,30 +1,26 @@
 //! The two references on one design written here, with the dumps and logs
 //! they produce. The test runs when `iverilog`, `vvp` and `verilator` are
-//! on the PATH (the pinned ones through `tools/oracle`), and is skipped
-//! otherwise.
+//! executable on the PATH (the pinned ones through `tools/oracle`), found
+//! by the lookup the differential tests share, and is skipped otherwise.
+
+#[path = "../../../tools/oracle/pin.rs"]
+mod oracle_pin;
 
 mod common;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::scratch;
+use common::Scratch;
 use result_compare::{vcd, waveform, Inputs};
 
 const DESIGN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/designs/counter");
 
-fn on_path(tool: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(tool))
-            .find(|path| path.is_file())
-    })
-}
-
-fn available() -> bool {
+fn available(path: Option<&OsStr>) -> bool {
     ["iverilog", "vvp", "verilator"]
         .iter()
-        .all(|tool| on_path(tool).is_some())
+        .all(|tool| oracle_pin::find_tool(OsStr::new(tool), path).is_some())
 }
 
 fn sources() -> Vec<PathBuf> {
@@ -111,7 +107,9 @@ fn verilator(build: &Path) -> Run {
 fn runs() -> &'static (Run, Run) {
     static RUNS: std::sync::OnceLock<(Run, Run)> = std::sync::OnceLock::new();
     RUNS.get_or_init(|| {
-        let build = scratch("oracle");
+        let build =
+            std::env::temp_dir().join(format!("result-compare-oracle-{}", std::process::id()));
+        std::fs::create_dir_all(&build).expect("a scratch directory");
         (icarus(&build), verilator(&build))
     })
 }
@@ -131,7 +129,7 @@ fn inputs(reference: &Run, actual: &Run, options: waveform::Options) -> Inputs {
 
 #[test]
 fn the_references_compare_equal_on_the_counter() {
-    if !available() {
+    if !available(std::env::var_os("PATH").as_deref()) {
         eprintln!("SKIP: iverilog, vvp or verilator is not on the PATH");
         return;
     }
@@ -156,7 +154,7 @@ fn the_references_compare_equal_on_the_counter() {
 
 #[test]
 fn the_two_state_start_is_the_first_strict_divergence() {
-    if !available() {
+    if !available(std::env::var_os("PATH").as_deref()) {
         eprintln!("SKIP: iverilog, vvp or verilator is not on the PATH");
         return;
     }
@@ -177,7 +175,7 @@ fn the_two_state_start_is_the_first_strict_divergence() {
 
 #[test]
 fn a_perturbed_dump_fails_naming_the_signal_and_the_time() {
-    if !available() {
+    if !available(std::env::var_os("PATH").as_deref()) {
         eprintln!("SKIP: iverilog, vvp or verilator is not on the PATH");
         return;
     }
@@ -197,4 +195,31 @@ fn a_perturbed_dump_fails_naming_the_signal_and_the_time() {
         }
         other => panic!("expected a value divergence, got {other:?}"),
     }
+}
+
+/// A tool that cannot be executed is not found, so the test is skipped
+/// instead of being run against it.
+#[cfg(unix)]
+#[test]
+fn a_file_without_the_execute_bit_is_not_a_tool() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("result-compare", "nonexec");
+    for tool in ["iverilog", "vvp", "verilator"] {
+        let file = dir.path().join(tool);
+        std::fs::write(&file, "").expect("the file is written");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .expect("the mode is set");
+    }
+    assert!(
+        !available(Some(dir.path().as_os_str())),
+        "a file nobody can execute was found on PATH"
+    );
+    for tool in ["iverilog", "vvp", "verilator"] {
+        std::fs::set_permissions(
+            dir.path().join(tool),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("the mode is set");
+    }
+    assert!(available(Some(dir.path().as_os_str())));
 }

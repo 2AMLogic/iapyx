@@ -1,0 +1,1152 @@
+//! The system functions a constant expression may call, and what each gives:
+//! `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2), the mathematical
+//! functions and `$clog2` (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8), the
+//! array query functions (IEEE 1800-2017 §20.7), `$bits` (IEEE 1800-2017
+//! §20.6.2), the conversion functions between reals and bits (IEEE
+//! 1364-2005 §17.4; IEEE 1800-2017 §20.4) and the bit query functions
+//! `$countones`, `$onehot`, `$onehot0`, `$isunknown` and `$countbits` (IEEE
+//! 1800-2017 §20.9). Any other system function is not a constant one and is
+//! reported so.
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign, Vec4};
+
+use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
+use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
+use crate::typing::expr::{integral_bits, real_of};
+use crate::typing::value::{convert_bits, Value};
+
+/// The type `$clog2`, `$bits` and the array query functions give: `int`.
+fn int(number: i128) -> Evaluated {
+    Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
+}
+
+/// The type a system function gives its result in a constant expression,
+/// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
+/// the array query functions, `$countones` and `$countbits` (IEEE
+/// 1800-2017 §20.6, §20.7, §20.8, §20.9; IEEE 1364-2005 §17.11), one
+/// `logic` bit for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
+/// `integer` for `$rtoi` and a `time` for `$realtobits` (IEEE 1364-2005
+/// §17.4; IEEE 1800-2017 §20.4). `name` is the function's without its `$`.
+/// `None` for a function the typing layer types another way or not at all.
+pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
+    Some(match name {
+        "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
+        "onehot" | "onehot0" | "isunknown" => DataType::logic(),
+        "size"
+        | "left"
+        | "right"
+        | "high"
+        | "low"
+        | "increment"
+        | "dimensions"
+        | "unpacked_dimensions" => DataType::int(),
+        "rtoi" => DataType::integer(),
+        "realtobits" => DataType::time(),
+        _ => return None,
+    })
+}
+
+/// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017
+/// §20.8), of which [`TWO_ARGUMENTS`] take two arguments.
+const MATHEMATICAL: [&str; 21] = [
+    "ln", "log10", "exp", "sqrt", "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos",
+    "atan", "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+];
+
+/// The mathematical functions of two arguments.
+const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
+
+/// How many arguments a mathematical function takes: 1, or 2 for `$pow`,
+/// `$atan2` and `$hypot`. `None` for any other name. `name` is the
+/// function's without its `$`.
+pub(crate) fn math_arguments(name: &str) -> Option<usize> {
+    MATHEMATICAL
+        .contains(&name)
+        .then_some(if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 })
+}
+
+/// The real a mathematical function gives of its arguments as reals (IEEE
+/// 1364-2005 §17.11; IEEE 1800-2017 §20.8); `second` is unused by a
+/// function of one argument. The result of a call outside the function's
+/// domain, as `$ln(-1)`, is not a number.
+pub(crate) fn math_value(name: &str, first: f64, second: f64) -> f64 {
+    match name {
+        "ln" => first.ln(),
+        "log10" => first.log10(),
+        "exp" => first.exp(),
+        "sqrt" => first.sqrt(),
+        "pow" => first.powf(second),
+        "floor" => first.floor(),
+        "ceil" => first.ceil(),
+        "sin" => first.sin(),
+        "cos" => first.cos(),
+        "tan" => first.tan(),
+        "asin" => first.asin(),
+        "acos" => first.acos(),
+        "atan" => first.atan(),
+        "atan2" => first.atan2(second),
+        "hypot" => first.hypot(second),
+        "sinh" => first.sinh(),
+        "cosh" => first.cosh(),
+        "tanh" => first.tanh(),
+        "asinh" => first.asinh(),
+        "acosh" => first.acosh(),
+        _ => first.atanh(),
+    }
+}
+
+/// The `integer` `$rtoi` gives of a real (IEEE 1364-2005 §17.4; IEEE 1800-2017
+/// §20.4): the real truncated toward zero, in the 32 bits of the type. A
+/// NaN or an infinity is no integer: every bit is `x`.
+pub(crate) fn rtoi(real: f64) -> Vec4 {
+    Vec4::from_real(32, real.trunc(), false)
+}
+
+/// The `integer` `$rtoi` gives of an integral operand: keep the low 32
+/// bits, extending a narrow value by its own signedness. Unknown bits
+/// read as zero, as in the elaboration evaluator.
+pub(crate) fn rtoi_integral(bits: &Vec4, sign: Sign) -> Vec4 {
+    convert_bits(bits, 32, sign, true)
+}
+
+/// The real `$bitstoreal` gives of the bits of one (IEEE 1364-2005 §17.4;
+/// IEEE 1800-2017 §20.4): its low 64 bits as the bits of a real. A value
+/// with an `x` or a `z` bit is not the bits of a real: not a number.
+pub(crate) fn bitstoreal(bits: &Vec4) -> f64 {
+    if !bits.is_two_state() {
+        return f64::NAN;
+    }
+    bits.resized(64, Sign::Unsigned)
+        .to_u128()
+        .map_or(f64::NAN, |raw| f64::from_bits(raw as u64))
+}
+
+/// What `$countbits` is called with (IEEE 1800-2017 §20.9).
+pub(crate) const COUNTBITS_ARGUMENTS: &str =
+    "`$countbits` takes a value and one or more control bits";
+
+/// What a bit-vector query reports of an operand of the string type: an
+/// error of the design at the operand, because the operand shall be a
+/// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
+/// §20.9, §11.4.14). Elaboration, the typing evaluator and the lowering of
+/// a process expression report the same words. `name` is the query's name
+/// without the `$`.
+pub(crate) fn string_operand(name: &str) -> String {
+    format!(
+        "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+    )
+}
+
+/// The functions a constant expression may call.
+const FUNCTIONS: [&str; 44] = [
+    "signed",
+    "unsigned",
+    "bits",
+    "clog2",
+    "size",
+    "left",
+    "right",
+    "high",
+    "low",
+    "increment",
+    "dimensions",
+    "unpacked_dimensions",
+    "ln",
+    "log10",
+    "exp",
+    "sqrt",
+    "pow",
+    "floor",
+    "ceil",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "hypot",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "itor",
+    "rtoi",
+    "bitstoreal",
+    "realtobits",
+    "shortrealtobits",
+    "bitstoshortreal",
+    "countones",
+    "onehot",
+    "onehot0",
+    "isunknown",
+    "countbits",
+];
+
+/// Resolves a constant system function by its exact spelling (IEEE 1800-2017
+/// §5.6.3). A different case or extra leading dollars can suggest a spelling.
+/// Other names fall through to the runtime system functions.
+pub(super) fn constant_function(name: &str) -> Result<Option<&'static str>, String> {
+    let candidate = name.trim_start_matches('$');
+    match FUNCTIONS
+        .iter()
+        .copied()
+        .find(|function| function.eq_ignore_ascii_case(candidate))
+    {
+        Some(meant) if name.strip_prefix('$') != Some(meant) => Err(format!(
+            "`{name}` is not a system function; did you mean `${meant}`?"
+        )),
+        function => Ok(function),
+    }
+}
+
+/// Array inquiries read their first operand's type and an optional
+/// dimension number's value.
+pub(crate) fn is_array_query(name: &str) -> bool {
+    matches!(
+        name,
+        "size"
+            | "left"
+            | "right"
+            | "high"
+            | "low"
+            | "increment"
+            | "dimensions"
+            | "unpacked_dimensions"
+    )
+}
+
+/// The bits a value of `ty` holds: an integral type's width, an array's
+/// elements all together, an unpacked struct's members all together (IEEE
+/// 1800-2017 §20.6.2, `$bits`). `None` when the size is not fixed or the
+/// type has no bits.
+pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
+    if let Some(width) = ty.bit_width() {
+        return Some(width);
+    }
+    match ty {
+        DataType::Array(array) => {
+            let count = array.element_count()?;
+            let element = bits_of(&array.element)?;
+            u32::try_from(count).ok()?.checked_mul(element)
+        }
+        DataType::Struct(record) => record.members.iter().try_fold(0u32, |sum, member| {
+            bits_of(&member.ty).map(|bits| sum + bits)
+        }),
+        DataType::String => None,
+        _ => None,
+    }
+}
+
+/// Whether a type is a fixed-size bit-stream type (IEEE 1800-2017
+/// §6.24.3, §20.9). Test the types of the parts without computing their
+/// widths: an aggregate can qualify even if its total width exceeds a
+/// representable bit count.
+fn is_fixed_bit_stream(ty: &DataType) -> bool {
+    match ty {
+        DataType::Array(array) => {
+            array
+                .dims
+                .iter()
+                .all(|dim| matches!(dim, ArrayDimension::Fixed(_)))
+                && is_fixed_bit_stream(&array.element)
+        }
+        DataType::Struct(record) if !record.union => record
+            .members
+            .iter()
+            .all(|member| is_fixed_bit_stream(&member.ty)),
+        _ => ty.is_integral(),
+    }
+}
+
+/// `$clog2` of an integral value, read as unsigned over its whole width
+/// (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The position of the
+/// highest set bit is the result for a power of two, and any lower set bit
+/// rounds the logarithm up by one: 0 for 0 and for 1. `None` when a bit is
+/// `x` or `z`.
+pub(crate) fn clog2_of(bits: &Vec4) -> Option<i128> {
+    if !bits.is_two_state() {
+        return None;
+    }
+    let lanes = bits.one_plane();
+    let Some(index) = lanes.iter().rposition(|&lane| lane != 0) else {
+        return Some(0);
+    };
+    let lane = lanes[index];
+    let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
+    let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
+    Some(high_bit + i128::from(round_up))
+}
+
+/// `$clog2` of a real: rounded to the nearest integer, away from zero at a
+/// half (IEEE 1364-2005 §4.8.2), then as [`clog2_of`] reads that integer.
+/// The integer is taken from the real's exponent and fraction, so one
+/// above 128 bits is counted as exactly as one below: `1e40` gives 133.
+/// A rounded 0 or 1 gives 0, and so does a negative value, for which the
+/// standard sets no value (§17.11). `None` for a NaN or an infinity, which
+/// name no integer.
+fn clog2_of_real(real: f64) -> Option<i128> {
+    if !real.is_finite() {
+        return None;
+    }
+    let rounded = real.round();
+    if rounded < 2.0 {
+        return Some(0);
+    }
+    let bits = rounded.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let fraction = bits & ((1 << 52) - 1);
+    Some(i128::from(exponent) + i128::from(fraction != 0))
+}
+
+/// Single-argument bit-vector queries (IEEE 1800-2017 §20.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitQuery {
+    CountOnes,
+    OneHot,
+    OneHot0,
+    IsUnknown,
+}
+
+impl BitQuery {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "countones" => Some(Self::CountOnes),
+            "onehot" => Some(Self::OneHot),
+            "onehot0" => Some(Self::OneHot0),
+            "isunknown" => Some(Self::IsUnknown),
+            _ => None,
+        }
+    }
+
+    /// `$countbits` and each of these system functions has a bare identifier
+    /// and no `with` clause (IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_call(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
+        if !node.language().is_systemverilog() {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires SystemVerilog"),
+            ));
+        }
+        Self::validate_bare(callee, call, name)
+    }
+
+    /// A system function with a bare identifier and no `with` clause, in
+    /// any language (IEEE 1364-2005 §17; IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_bare(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
+        if node
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .nth(1)
+            .is_some()
+        {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires a bare system function identifier"),
+            ));
+        }
+        if let Some(clause) =
+            call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE))
+        {
+            return Err(Diagnostic::error(
+                clause.text_range(),
+                format!("`{name}` does not accept a `with` clause"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate(self, bits: &Vec4) -> (Vec4, Sign) {
+        // A known one belongs to the one plane alone. Exclude X
+        // (both planes) and Z (neither plane) from the count.
+        let ones = || -> u32 {
+            bits.one_plane()
+                .iter()
+                .zip(bits.zero_plane())
+                .map(|(one, zero)| (one & !zero).count_ones())
+                .sum()
+        };
+        let flag = match self {
+            Self::CountOnes => return (Vec4::from_u64(32, u64::from(ones())), Sign::Signed),
+            Self::OneHot => ones() == 1,
+            Self::OneHot0 => ones() <= 1,
+            Self::IsUnknown => !bits.is_two_state(),
+        };
+        (Vec4::from_u64(1, u64::from(flag)), Sign::Unsigned)
+    }
+}
+
+/// The control bit a control argument of `$countbits` names: the least
+/// significant bit of its value. The standard writes the controls as the
+/// constants `'0`, `'1`, `'x` and `'z` (IEEE 1800-2017 §20.9), and both
+/// references read a control written wider, `1'b1` or `32'd1`, the same way.
+/// `None` for a value with no bit.
+pub(crate) fn control_bit(bits: &Vec4) -> Option<Bit> {
+    (bits.width() > 0).then(|| bits.bit(0))
+}
+
+/// The number of bits of `bits` whose value is one of `controls`, as
+/// `$countbits` counts them (IEEE 1800-2017 §20.9).
+pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
+    (0..bits.width())
+        .filter(|index| controls.contains(&bits.bit(*index)))
+        .count() as u32
+}
+
+/// A dimension of a type, for the array query functions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Dimension {
+    Fixed(Range),
+    Unbounded,
+}
+
+/// What an array query function answers of the dimensions of a type
+/// (IEEE 1800-2017 §20.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayQuery {
+    /// The value of the function.
+    Value(i128),
+    /// `$size` of a dimension whose size is not constant.
+    NotConstant,
+    /// The dimension asked for is beyond those of the type.
+    Fewer { count: usize },
+}
+
+/// The value an array query function gives of the dimensions of a type
+/// (IEEE 1800-2017 §20.7). `dimensions` holds the unpacked ones first and
+/// the packed ones after, `unpacked` of them unpacked, and `number` the
+/// dimension asked for, 1 the outermost; `None` when no dimension is
+/// written, which reads dimension 1, and a type with no dimension as one
+/// element. `name` is the function's without its `$`.
+pub(crate) fn array_query(
+    name: &str,
+    dimensions: &[Dimension],
+    unpacked: usize,
+    number: Option<usize>,
+) -> ArrayQuery {
+    if name == "dimensions" {
+        return ArrayQuery::Value(dimensions.len() as i128);
+    }
+    if name == "unpacked_dimensions" {
+        return ArrayQuery::Value(unpacked as i128);
+    }
+    let index = match number {
+        Some(number) => number.checked_sub(1),
+        None if dimensions.is_empty() => {
+            // A type with no dimension is one element, asked without a
+            // dimension.
+            return ArrayQuery::Value(if name == "size" { 1 } else { 0 });
+        }
+        None => Some(0),
+    };
+    let Some(dimension) = index.and_then(|index| dimensions.get(index)) else {
+        return ArrayQuery::Fewer {
+            count: dimensions.len(),
+        };
+    };
+    let range = match dimension {
+        Dimension::Unbounded => {
+            return match name {
+                "size" => ArrayQuery::NotConstant,
+                "left" | "low" => ArrayQuery::Value(0),
+                "right" | "high" => ArrayQuery::Value(-1),
+                _ => ArrayQuery::Value(1),
+            }
+        }
+        Dimension::Fixed(range) => *range,
+    };
+    match name {
+        "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
+        "left" => ArrayQuery::Value(range.left),
+        "right" => ArrayQuery::Value(range.right),
+        "high" => ArrayQuery::Value(range.left.max(range.right)),
+        "low" => ArrayQuery::Value(range.left.min(range.right)),
+        // A dimension written `[left:right]` with `left` at or above
+        // `right` counts up, as `[3:0]` does; `[0:3]` counts down (§20.7).
+        _ => ArrayQuery::Value(if range.left < range.right { -1 } else { 1 }),
+    }
+}
+
+/// Unpacked dimensions come first, followed by the packed dimensions of the
+/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
+fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
+    let mut dimensions = Vec::new();
+    while let Some(array) = ty.array() {
+        dimensions.extend(array.dims.iter().map(|dim| match dim {
+            ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
+            _ => Dimension::Unbounded,
+        }));
+        ty = &array.element;
+    }
+    let unpacked = dimensions.len();
+
+    // Walk each packed dimension down to the element's own: an enum's base
+    // type, or the implicit bit range of a packed struct or union.
+    loop {
+        match ty {
+            DataType::Enum(enumeration) => ty = &enumeration.base,
+            DataType::PackedArray(array) => {
+                dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
+                ty = &array.element;
+            }
+            _ => break,
+        }
+    }
+    dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
+    let implicit_width = match ty {
+        DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
+        DataType::Struct(record) if record.packed => Some(record.width()),
+        _ => None,
+    };
+    if let Some(width) = implicit_width {
+        dimensions.push(Dimension::Fixed(Range::new(i128::from(width) - 1, 0)));
+    }
+    (dimensions, unpacked)
+}
+
+/// The fixed dimensions an array query reads of `ty`, as `(left, right)`
+/// bounds with the unpacked ones first, and how many are unpacked; `None`
+/// when a dimension has no fixed bounds.
+pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
+    let (dimensions, unpacked) = query_dimensions(ty);
+    let ranges = dimensions
+        .iter()
+        .map(|dimension| match dimension {
+            Dimension::Fixed(range) => Some((range.left, range.right)),
+            Dimension::Unbounded => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((ranges, unpacked))
+}
+
+impl Evaluator<'_> {
+    pub(crate) fn system_function(
+        &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        want: bool,
+    ) -> Evaluated {
+        let written_name = callee.name().unwrap_or_default();
+        let range = call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        );
+        let args = call.map_or_else(Vec::new, Self::arguments);
+        let name = match constant_function(written_name) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                let name = written_name.strip_prefix('$').unwrap_or(written_name);
+                return self.non_constant_function(&name.to_ascii_lowercase(), &args, range, want);
+            }
+            Err(message) => return self.error(range, message),
+        };
+        let result = if let Some(query) = BitQuery::from_name(name) {
+            if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.bit_query(query, name, &args, range, want)
+        } else if name == "countbits" {
+            if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.countbits(call, &args, range, want)
+        } else {
+            self.dispatch(name, &args, range, want)
+        };
+        if want {
+            result
+        } else {
+            Evaluated {
+                value: None,
+                ..result
+            }
+        }
+    }
+
+    /// A system function outside the constant ones (IEEE 1800-2017 §20.15,
+    /// §21): its type is known and it has no constant value. Where a
+    /// constant is required (`want`) that is an error of the language; where
+    /// only the type is wanted, as in a variable or net initializer, it is
+    /// not. The arguments are still read, so a name they use is checked.
+    fn non_constant_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let ty = match name {
+            "time" => Some(DataType::time()),
+            "realtime" => Some(DataType::realtime()),
+            "stime" | "urandom" | "urandom_range" => Some(DataType::vector(32, Sign::Unsigned)),
+            "random" | "fopen" | "feof" | "fgetc" | "ferror" | "fscanf" | "sscanf"
+            | "test$plusargs" | "value$plusargs" | "dist_uniform" | "dist_normal"
+            | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t"
+            | "dist_erlang" => Some(DataType::int()),
+            _ => None,
+        };
+        if want {
+            let message = format!("`${name}` is not a constant system function");
+            if self.probing_constant && ty.is_some() {
+                self.diags.runtime_value_error(range, message);
+            } else {
+                self.diags.error(range, message);
+            }
+            return Evaluated::error();
+        }
+        let Some(ty) = ty else {
+            return self.unsupported(range, format!("the system function `${name}`"));
+        };
+        for arg in args {
+            if self.type_or_expression(arg).ty == DataType::Error {
+                return Evaluated::error();
+            }
+        }
+        Evaluated::new(ty, None)
+    }
+
+    fn dispatch(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        match name {
+            "signed" | "unsigned" => self.sign_function(name, args, range, want),
+            "bits" => self.bits_function(args, range, want),
+            "clog2" => self.clog2(args, range, want),
+            name if is_array_query(name) => self.array_query(name, args, range),
+            "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
+            | "bitstoshortreal" => self.conversion_function(name, args, range, want),
+            mathematical => self.math_function(mathematical, args, range, want),
+        }
+    }
+
+    /// The arguments of a function of one argument, read each on its own.
+    fn one_argument(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Option<Evaluated> {
+        match args {
+            [arg] => Some(self.argument(arg, SELF, want)),
+            _ => {
+                self.diags
+                    .error(range, format!("`${name}` takes one argument"));
+                None
+            }
+        }
+    }
+
+    /// `$signed(x)` and `$unsigned(x)`: the bits of `x` read with that
+    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2).
+    fn sign_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let Some(evaluated) = self.one_argument(name, args, range, want) else {
+            return Evaluated::error();
+        };
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let sign = if name == "signed" {
+            Sign::Signed
+        } else {
+            Sign::Unsigned
+        };
+        let ty = match &evaluated.ty {
+            DataType::Vector(_)
+            | DataType::PackedArray(_)
+            | DataType::Struct(StructType { packed: true, .. }) => evaluated.ty.with_sign(sign),
+            other => {
+                return self.error(
+                    range,
+                    format!("`${name}` needs an integral argument, and this is a {other}"),
+                );
+            }
+        };
+        let bits = evaluated.value.as_ref().and_then(integral_bits);
+        Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))
+    }
+
+    /// `$bits(x)`: the number of bits of an expression or of a type.
+    /// An argument that is a type or an expression, as `$bits` and the array
+    /// query functions take (IEEE 1800-2017 §20.6.2, §20.7): a built-in type
+    /// keyword is a `DATA_TYPE` node, read as the type it writes; anything
+    /// else is read as an expression, self-determined and without a value.
+    fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
+        match Self::written_type(arg) {
+            Some(node) => Evaluated::new(self.data_type(&node), None),
+            None => match arg.expr() {
+                Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
+                    Evaluated::new(self.type_reference(reference.syntax()), None)
+                }
+                _ => self.argument(arg, SELF, false),
+            },
+        }
+    }
+
+    /// The data type an argument writes, when it is a built-in type keyword:
+    /// a `DATA_TYPE` node.
+    fn written_type(arg: &ast::Arg) -> Option<SyntaxNode> {
+        arg.syntax()
+            .children()
+            .find(|child| child.kind() == SyntaxKind::DATA_TYPE)
+    }
+
+    /// `$bits(x)`: the number of bits of an expression or of a type. A value
+    /// of the string type has no size of its type: it gives 8 for each of
+    /// its characters, so its value is read (IEEE 1800-2017 §20.6, §6.16),
+    /// and the type alone has none.
+    fn bits_function(&mut self, args: &[ast::Arg], range: TextRange, want: bool) -> Evaluated {
+        let [arg] = args else {
+            return self.error(range, "`$bits` takes one argument");
+        };
+        let evaluated = self.type_or_expression(arg);
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let type_reference = matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        if evaluated.ty == DataType::String
+            && !evaluated.is_type
+            && Self::written_type(arg).is_none()
+            && !type_reference
+        {
+            let characters = want
+                .then(|| self.argument(arg, SELF, true).value)
+                .flatten()
+                .and_then(|value| match value {
+                    Value::Str(bytes) => Some(bytes.len()),
+                    _ => None,
+                });
+            return match characters {
+                Some(characters) => int(characters as i128 * 8),
+                None => Evaluated::new(DataType::int(), None),
+            };
+        }
+        match bits_of(&evaluated.ty) {
+            Some(width) => int(width as i128),
+            None => self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`$bits` requires a fixed-size bit-stream type at elaboration, and this is a {}",
+                    evaluated.ty
+                ),
+            ),
+        }
+    }
+
+    /// `$clog2(n)`: the ceiling of the base-two logarithm, and 0 for 0 and
+    /// for 1 (IEEE 1364-2005 §17.11). An integral argument is read by its
+    /// bits, and a real one is rounded to an integer first, as
+    /// [`clog2_of_real`] reads it. An `x` or a `z` bit, a NaN and an
+    /// infinity give an `int` every bit of which is `x`.
+    fn clog2(&mut self, args: &[ast::Arg], range: TextRange, want: bool) -> Evaluated {
+        let Some(evaluated) = self.one_argument("clog2", args, range, want) else {
+            return Evaluated::error();
+        };
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let logarithm = if evaluated.ty.is_real() {
+            evaluated
+                .value
+                .as_ref()
+                .and_then(real_of)
+                .map(clog2_of_real)
+        } else {
+            let Some(bits) = self.integral_argument("clog2", &evaluated, range) else {
+                return Evaluated::error();
+            };
+            bits.map(|bits| clog2_of(&bits))
+        };
+        let Some(logarithm) = logarithm else {
+            return Evaluated::new(DataType::int(), None);
+        };
+        match logarithm {
+            Some(logarithm) => int(logarithm),
+            None => Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed))),
+        }
+    }
+
+    /// The bits of an integral argument: `None` after a diagnostic, and
+    /// `Some(None)` when the argument is typed but has no value.
+    fn integral_argument(
+        &mut self,
+        name: &str,
+        evaluated: &Evaluated,
+        range: TextRange,
+    ) -> Option<Option<Vec4>> {
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if !evaluated.ty.is_integral() {
+            self.diags.error(
+                range,
+                format!(
+                    "`${name}` needs an integral argument, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+            return None;
+        }
+        Some(evaluated.value.as_ref().and_then(integral_bits))
+    }
+
+    /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
+    /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
+    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
+    /// dimension asked for shall be a positive constant within the type's.
+    fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
+        let [arg, rest @ ..] = args else {
+            return self.error(range, format!("`${name}` takes one or two arguments"));
+        };
+        if !rest.is_empty() && matches!(name, "dimensions" | "unpacked_dimensions") {
+            // The two counts take no dimension number (IEEE 1800-2017 §20.7).
+            return self.error(range, format!("`${name}` takes one argument"));
+        }
+        let evaluated = self.type_or_expression(arg);
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let number = match rest {
+            [] => None,
+            [arg] => match self
+                .argument(arg, SELF, true)
+                .value
+                .and_then(|value| value.to_i128())
+            {
+                Some(number) if number >= 1 => match usize::try_from(number) {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        return self.error(
+                            arg.syntax().text_range(),
+                            "the dimension shall be a positive constant",
+                        )
+                    }
+                },
+                _ => {
+                    return self.error(
+                        arg.syntax().text_range(),
+                        "the dimension shall be a positive constant",
+                    )
+                }
+            },
+            _ => return self.error(range, format!("`${name}` takes one or two arguments")),
+        };
+        match array_query(name, &dimensions, unpacked, number) {
+            ArrayQuery::Value(value) => int(value),
+            ArrayQuery::NotConstant => self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "the size of a dimension of `{}` is not constant",
+                    evaluated.ty
+                ),
+            ),
+            ArrayQuery::Fewer { count } => self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`{}` has {count} dimension{}, not {}",
+                    evaluated.ty,
+                    if count == 1 { "" } else { "s" },
+                    number.unwrap_or(1)
+                ),
+            ),
+        }
+    }
+
+    /// The mathematical functions over reals (IEEE 1364-2005 §17.11; IEEE
+    /// 1800-2017 §20.8). An unknown argument gives an unknown result.
+    fn math_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let expected = if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 };
+        if args.len() != expected {
+            return self.error(
+                range,
+                format!(
+                    "`${name}` takes {expected} argument{}",
+                    if expected == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        let mut numbers = Vec::with_capacity(args.len());
+        for arg in args {
+            let evaluated = self.argument(arg, SELF, want);
+            if evaluated.ty == DataType::Error {
+                return Evaluated::error();
+            }
+            if !evaluated.ty.is_integral() && !evaluated.ty.is_real() {
+                return self.error(
+                    arg.syntax().text_range(),
+                    format!(
+                        "`${name}` needs an integral or a real argument, and this is a {}",
+                        evaluated.ty
+                    ),
+                );
+            }
+            numbers.push(
+                evaluated
+                    .value
+                    .as_ref()
+                    .and_then(real_of)
+                    .unwrap_or(f64::NAN),
+            );
+        }
+        let (first, second) = (numbers[0], numbers.get(1).copied().unwrap_or(0.0));
+        Evaluated::new(
+            DataType::real(),
+            Some(Value::Real(math_value(name, first, second))),
+        )
+    }
+
+    /// `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`, `$shortrealtobits`
+    /// and `$bitstoshortreal` (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4).
+    fn conversion_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let Some(evaluated) = self.one_argument(name, args, range, want) else {
+            return Evaluated::error();
+        };
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let numeric = evaluated.ty.is_integral() || evaluated.ty.is_real();
+        match name {
+            "itor" if numeric => Evaluated::new(
+                DataType::real(),
+                Some(Value::Real(
+                    evaluated
+                        .value
+                        .as_ref()
+                        .and_then(real_of)
+                        .unwrap_or(f64::NAN),
+                )),
+            ),
+            "rtoi" if numeric => Evaluated::new(
+                DataType::integer(),
+                Some(Value::Int(
+                    match evaluated.value.as_ref() {
+                        Some(Value::Int(bits, sign)) => rtoi_integral(bits, *sign),
+                        value => rtoi(value.and_then(real_of).unwrap_or(f64::NAN)),
+                    },
+                    Sign::Signed,
+                )),
+            ),
+            "bitstoreal" | "bitstoshortreal" => {
+                let Some(bits) = self.integral_argument(name, &evaluated, range) else {
+                    return Evaluated::error();
+                };
+                let short = name == "bitstoshortreal";
+                let ty = if short {
+                    DataType::shortreal()
+                } else {
+                    DataType::real()
+                };
+                let value = bits.map(|bits| {
+                    if short {
+                        let real = bits
+                            .resized(32, Sign::Unsigned)
+                            .to_u128()
+                            .map(|raw| f64::from(f32::from_bits(raw as u32)));
+                        return Value::Real(real.unwrap_or(f64::NAN));
+                    }
+                    Value::Real(bitstoreal(&bits))
+                });
+                Evaluated::new(ty, value)
+            }
+            "realtobits" if numeric => Evaluated::new(
+                DataType::time(),
+                Some(match evaluated.value.as_ref().and_then(real_of) {
+                    Some(real) => {
+                        Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
+                    }
+                    None => Value::unknown(64, Sign::Unsigned),
+                }),
+            ),
+            "shortrealtobits" if numeric => Evaluated::new(
+                DataType::vector(32, Sign::Unsigned),
+                Some(match evaluated.value.as_ref().and_then(real_of) {
+                    Some(real) => Value::Int(
+                        Vec4::from_u128(32, (real as f32).to_bits() as u128),
+                        Sign::Unsigned,
+                    ),
+                    None => Value::unknown(32, Sign::Unsigned),
+                }),
+            ),
+            _ => self.error(
+                range,
+                format!(
+                    "`${name}` needs {} argument, and this is a {}",
+                    if name.starts_with("bitsto") {
+                        "an integral"
+                    } else {
+                        "an integral or a real"
+                    },
+                    evaluated.ty
+                ),
+            ),
+        }
+    }
+
+    /// How a bit-vector query and `$countbits` read their value operand
+    /// (IEEE 1800-2017 §20.9): at the operand and in the words elaboration
+    /// reports. Only fixed-size bit-stream aggregates are deferred.
+    /// `false` after a diagnostic, and for an operand already reported.
+    fn bit_stream_operand(
+        &mut self,
+        name: &str,
+        operand: &ast::Arg,
+        evaluated: &Evaluated,
+    ) -> bool {
+        if evaluated.ty == DataType::Error {
+            return false;
+        }
+        if evaluated.ty.is_integral() {
+            return true;
+        }
+        let at = operand.syntax().text_range();
+        if is_fixed_bit_stream(&evaluated.ty) {
+            self.unsupported(at, format!("`${name}` of an unpacked value"));
+        } else if evaluated.ty == DataType::String {
+            self.error(at, string_operand(name));
+        } else {
+            self.error(at, format!("`${name}` requires a bit-stream expression"));
+        }
+        false
+    }
+
+    /// A bit-vector query takes a self-determined integral argument.
+    fn bit_query(
+        &mut self,
+        query: BitQuery,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let Some(evaluated) = self.one_argument(name, args, range, want) else {
+            return Evaluated::error();
+        };
+        if !self.bit_stream_operand(name, &args[0], &evaluated) {
+            return Evaluated::error();
+        }
+        let Some(bits) = self.integral_argument(name, &evaluated, range) else {
+            return Evaluated::error();
+        };
+        let result_type = constant_result_type(name).expect("the type of a bit-vector query");
+        Evaluated::new(
+            result_type,
+            bits.map(|bits| {
+                let (bits, sign) = query.evaluate(&bits);
+                Value::Int(bits, sign)
+            }),
+        )
+    }
+
+    /// `$countbits(v, '0, '1, ...)`: the number of bits of `v` whose value is
+    /// one of the control bits, an `int` (IEEE 1800-2017 §20.9). The value
+    /// is read as a bit-vector query reads it, and each control by its
+    /// least significant bit.
+    fn countbits(
+        &mut self,
+        call: Option<&ast::Call>,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let Some((value, controls)) = args.split_first() else {
+            return self.error(range, COUNTBITS_ARGUMENTS);
+        };
+        if controls.is_empty() {
+            return self.error(range, COUNTBITS_ARGUMENTS);
+        }
+        // The comma of `(v, '1,)` is an omitted argument the parser holds as
+        // a token alone.
+        if call
+            .and_then(ast::Call::args)
+            .is_some_and(|list| list.has_trailing_comma())
+            || args.iter().any(ast::Arg::is_empty)
+        {
+            return self.error(range, "`$countbits` takes no empty argument");
+        }
+        for arg in args {
+            if arg.name().is_some() {
+                return self.unsupported(
+                    arg.syntax().text_range(),
+                    "a named argument to `$countbits`",
+                );
+            }
+        }
+        let evaluated = self.argument(value, SELF, want);
+        if !self.bit_stream_operand("countbits", value, &evaluated) {
+            return Evaluated::error();
+        }
+        let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+            return Evaluated::error();
+        };
+        let mut wanted = Vec::with_capacity(controls.len());
+        // A control without a constant value leaves the result unknown, and
+        // the remaining controls are still checked.
+        let mut known = true;
+        for control in controls {
+            let evaluated = self.argument(control, SELF, want);
+            let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+                return Evaluated::error();
+            };
+            match bits {
+                Some(bits) => match control_bit(&bits) {
+                    Some(bit) => wanted.push(bit),
+                    None => {
+                        return self.error(
+                            control.syntax().text_range(),
+                            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+                        );
+                    }
+                },
+                None => known = false,
+            }
+        }
+        Evaluated::new(
+            DataType::int(),
+            bits.filter(|_| known).map(|bits| {
+                Value::int(
+                    i128::from(count_matching_bits(&bits, &wanted)),
+                    32,
+                    Sign::Signed,
+                )
+            }),
+        )
+    }
+}

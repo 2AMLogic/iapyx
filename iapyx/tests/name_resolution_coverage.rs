@@ -1,0 +1,135 @@
+//! `docs/name-resolution-coverage.md` lists every rule of name resolution
+//! by the section of IEEE 1800 that states it, as done, partial or not
+//! started. The table is written by hand, so this test keeps it honest:
+//! every status is one of the three, a named test exists, a `Read by`
+//! cell names a function of the module, a row that is done names a test
+//! and says nothing is left, a row that is not done says what is, and the
+//! totals under the table agree with its rows.
+
+mod common;
+
+use common::{
+    coverage_table, crate_dir, defines_function, read, rust_files_under, tables, ScanDepth,
+};
+
+const DOC: &str = "docs/name-resolution-coverage.md";
+const STATUSES: [&str; 3] = ["done", "partial", "not started"];
+const COLUMNS: [&str; 6] = [
+    "Section",
+    "Rules",
+    "Status",
+    "What is not resolved",
+    "Read by",
+    "Tests",
+];
+const TEST_FILE: &str = "tests/name_resolution.rs";
+
+/// Whether a function of this name is defined in the files of a directory.
+fn function_defined(directory: &str, function: &str) -> bool {
+    rust_files_under(&crate_dir().join(directory), ScanDepth::Direct)
+        .iter()
+        .any(|path| defines_function(path, function))
+}
+
+/// The names a cell lists, split at its commas.
+fn names(cell: &str) -> Vec<&str> {
+    cell.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+#[test]
+fn a_nested_helper_cannot_satisfy_a_name_resolution_row() {
+    assert!(function_defined("tests/typing_common", "scope_of_sv"));
+    assert!(!function_defined("tests", "scope_of_sv"));
+}
+
+#[test]
+#[should_panic(expected = "no matching coverage table under `## The table`")]
+fn a_table_moved_to_the_archive_is_rejected() {
+    let document = "## The table\n\n## Archive\n\n| Section |\n| --- |\n| Names |\n";
+    coverage_table(document, &["Section"], tables);
+}
+
+#[test]
+fn every_row_names_a_status_a_test_and_its_reader() {
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, tables);
+
+    let mut problems = Vec::new();
+    let mut counts = [0usize; 3];
+    for row in &table.rows {
+        if row.len() != COLUMNS.len() {
+            problems.push(format!(
+                "row {row:?}: {} cells, expected {}",
+                row.len(),
+                COLUMNS.len()
+            ));
+            continue;
+        }
+        let (section, status, missing, read_by, tests) =
+            (&row[0], &row[2], &row[3], &row[4], &row[5]);
+        let Some(index) = STATUSES.iter().position(|&candidate| candidate == status) else {
+            problems.push(format!(
+                "section {section}: status {status:?} is not one of {STATUSES:?}"
+            ));
+            continue;
+        };
+        counts[index] += 1;
+        if status == "done" {
+            if !missing.is_empty() {
+                problems.push(format!(
+                    "section {section} is done and still says: {missing}"
+                ));
+            }
+            if tests.is_empty() {
+                problems.push(format!("section {section} is done and names no test"));
+            }
+        } else if missing.is_empty() {
+            problems.push(format!(
+                "section {section} is {status} and does not say what is left"
+            ));
+        }
+        if status == "not started" && !read_by.is_empty() {
+            problems.push(format!(
+                "section {section} is not started and names a reader: {read_by}"
+            ));
+        }
+        for reader in names(read_by) {
+            if !function_defined("src/names", reader) {
+                problems.push(format!("section {section}: `Read by` names `{reader}`, which is not a function of `src/names`"));
+            }
+        }
+        for test in names(tests) {
+            let Some((file, function)) = test.split_once("::") else {
+                problems.push(format!(
+                    "section {section}: a test is written `{test}`, not `file::function`"
+                ));
+                continue;
+            };
+            if file != TEST_FILE {
+                problems.push(format!(
+                    "section {section}: test `{test}` is not in `{TEST_FILE}`"
+                ));
+            }
+            if !function_defined("tests", function) {
+                problems.push(format!("section {section}: test `{test}` does not exist"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(counts, [13, 13, 1], "update the totals under the table");
+
+    let totals = format!(
+        "{} rows: {} done, {} partial, {} not started.",
+        counts[0] + counts[1] + counts[2],
+        counts[0],
+        counts[1],
+        counts[2]
+    );
+    assert!(
+        document.contains(&totals),
+        "the totals under the table do not read `{totals}`"
+    );
+}

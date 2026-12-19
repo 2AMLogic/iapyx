@@ -7,13 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T04:34:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T09:43:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#74**: chore: add release workflow, changelog and version agreement check *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main *(held: champion critical-file hold)*
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -26,6 +27,7 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 
 ## Ready
 
@@ -44,16 +46,22 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
-- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
-- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054
+- **#499**: Use the shared oracle version flags for differential test banner logging
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#466**: feat(elab): declare block and for-header variables in their own scopes
+- **#493**: feat(names): check class member access and static method reads
+- **#498**: docs(typing): record the foreach divergence over a resized queue
 
 ## Approved (Awaiting Merge)
 
@@ -61,16 +69,23 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
+- **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol *(curated)*
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
+- **#481**: Retire the elaborator's second constant-expression evaluator in favour of the typing Evaluator *(hermit)* *(held)*
+- **#499**: Use the shared oracle version flags for differential test banner logging *(hermit)*
 
 ## Epics
 
@@ -85,15 +100,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 0 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 4 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

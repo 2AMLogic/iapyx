@@ -12,15 +12,12 @@ clause. See README.md.
 import argparse
 import concurrent.futures
 import datetime
-import importlib.machinery
-import importlib.util
 import json
 import os
 import platform
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -89,6 +86,12 @@ PROBE = {
     "work": "/probe",
 }
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class ConformanceError(Exception):
     def __init__(self, code, message):
@@ -102,43 +105,43 @@ def note(message):
 
 
 def pinned_module():
-    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
-    extract every fetching tool shares."""
-    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
-    spec = importlib.util.spec_from_loader("pinned", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    """tools/pinned.py, loaded as a module: the pin-file line reader, and the
+    pinned-archive fetch and extract, that the fetching tools share."""
+    return load_module("pinned", HERE.parent / "pinned.py")
 
 
 PINNED = pinned_module()
 
 
+def timed_process_module():
+    """tools/timed_process.py, loaded as a module: the child process with a
+    time limit that the simulator runners share."""
+    return load_module("timed_process", HERE.parent / "timed_process.py")
+
+
+TIMED_PROCESS = timed_process_module()
+
+
 def load_pin(text):
     pin = {}
     section = False
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        header = re.fullmatch(r"\[([A-Za-z0-9_-]+)\]", line)
-        if header:
-            if header.group(1) != SUITE:
+    for lineno, line, header, entry in PINNED.pin_lines(text):
+        if header is not None:
+            if header != SUITE:
                 raise ConformanceError(
                     EXIT_PIN,
-                    f"line {lineno}: unknown suite [{header.group(1)}]; expected [{SUITE}]",
+                    f"line {lineno}: unknown suite [{header}]; expected [{SUITE}]",
                 )
             if section:
                 raise ConformanceError(EXIT_PIN, f"line {lineno}: duplicate [{SUITE}]")
             section = True
             continue
-        entry = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
-        if not entry or not section:
+        if entry is None or not section:
             raise ConformanceError(
                 EXIT_PIN,
                 f'line {lineno}: expected `[{SUITE}]` or `key = "value"`, got {line!r}',
             )
-        key, value = entry.group(1), entry.group(2)
+        key, value = entry
         if key not in PIN_KEYS:
             raise ConformanceError(EXIT_PIN, f"line {lineno}: unknown key {key} in [{SUITE}]")
         if key in pin:
@@ -952,41 +955,20 @@ def classify(expected, build, run, patterns=UNSUPPORTED):
     return ("unsupported" if state == "unsupported" else "fail"), state
 
 
-def kill_group(proc):
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (AttributeError, OSError):
-        proc.kill()
-
-
 def run_phase(command, cwd, timeout):
-    started = time.monotonic()
+    """One command of a test, with its stdin closed: the command as strings,
+    its exit status, whether `timeout` ended it, the seconds it took and what
+    it printed. A command that cannot start is a simulator error."""
     try:
-        proc = subprocess.Popen(
-            command,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
+        done = TIMED_PROCESS.run(command, cwd, timeout, stdin=subprocess.DEVNULL)
     except OSError as err:
         raise ConformanceError(EXIT_SIMULATOR, f"cannot run {command[0]}: {err.strerror}") from err
-    timed_out = False
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_group(proc)
-        output, _ = proc.communicate()
-        timed_out = True
     return {
         "command": [str(token) for token in command],
-        "returncode": proc.returncode,
-        "timed_out": timed_out,
-        "seconds": round(time.monotonic() - started, 3),
-        "output": output or "",
+        "returncode": done.returncode,
+        "timed_out": done.timed_out,
+        "seconds": round(done.seconds, 3),
+        "output": done.output,
     }
 
 
@@ -1420,4 +1402,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    TIMED_PROCESS.install_cancellation_handlers()
     sys.exit(main(sys.argv))

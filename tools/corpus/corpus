@@ -12,8 +12,6 @@ on a design with tools/result-compare. See corpus/README.md.
 
 import argparse
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -22,7 +20,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 from pathlib import Path
 
@@ -63,6 +60,12 @@ EXIT_MANIFEST = 3
 EXIT_FETCH = 4
 EXIT_ENVIRONMENT = 5
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class CorpusError(Exception):
     def __init__(self, code, message):
@@ -78,14 +81,19 @@ def note(message):
 def pinned_module():
     """tools/pinned.py, loaded as a module: the pinned-archive fetch and
     extract every fetching tool shares."""
-    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
-    spec = importlib.util.spec_from_loader("pinned", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("pinned", HERE.parent / "pinned.py")
 
 
 PINNED = pinned_module()
+
+
+def timed_process_module():
+    """tools/timed_process.py, loaded as a module: the child process with a
+    time limit that the simulator runners share."""
+    return load_module("timed_process", HERE.parent / "timed_process.py")
+
+
+TIMED_PROCESS = timed_process_module()
 
 
 def load_manifest(text):
@@ -503,66 +511,69 @@ def build_jobs():
 
 
 def timed_run(cmd, cwd, env, timeout):
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as err:
-        output = err.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return time.monotonic() - start, None, output
-    return time.monotonic() - start, proc.returncode, proc.stdout
+    """`cmd` run in `cwd` under `env` with the runner's stdin, for at most
+    `timeout` seconds: the seconds it took by the monotonic clock, its exit
+    status, or None when the limit ended it, and what it printed."""
+    done = TIMED_PROCESS.run(cmd, cwd, timeout, env=env)
+    return done.seconds, None if done.timed_out else done.returncode, done.output
 
 
-def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
+def verilog_commands(design, path, sim, build, jobs, plusargs=(), wrapper=None):
+    """The command that builds a Verilog design under `sim` and the command
+    that runs what it builds. With `wrapper`, the dump wrapper is compiled
+    last as the root, named after its file, and Verilator traces it. Icarus
+    takes the `plusargs` when it runs; Verilator takes none."""
+    top = design["top"]
     sources = [str(path / s) for s in design["sources"]]
+    trace = []
+    if wrapper:
+        top = wrapper.stem
+        sources.append(str(wrapper))
+        trace = ["--trace", "-Wno-fatal"]
     defines = [f"-D{d}" for d in design.get("defines", [])]
     includes = [f"-I{path / i}" for i in design.get("includes", [])]
-    build.mkdir(parents=True, exist_ok=True)
     if sim == "icarus":
-        program = build / f"{design['top']}.vvp"
-        cmd = [
-            "iverilog",
-            "-g2012",
-            "-o",
-            str(program),
-            "-s",
-            design["top"],
-            *defines,
-            *includes,
-            *design.get("build_args", {}).get("icarus", []),
-            *sources,
-        ]
-        build_seconds, code, output = timed_run(cmd, path, env, timeout)
-        run_cmd = ["vvp", str(program), *design.get("plusargs", [])]
-    else:
-        cmd = [
+        program = build / f"{top}.vvp"
+        return (
+            [
+                "iverilog",
+                "-g2012",
+                "-o",
+                str(program),
+                "-s",
+                top,
+                *defines,
+                *includes,
+                *design.get("build_args", {}).get("icarus", []),
+                *sources,
+            ],
+            ["vvp", str(program), *plusargs],
+        )
+    return (
+        [
             "verilator",
             "--binary",
             "--timing",
+            *trace,
             "-j",
             str(jobs),
             "--Mdir",
             str(build),
             "--top-module",
-            design["top"],
+            top,
             *defines,
             *includes,
             *design.get("build_args", {}).get("verilator", []),
             *sources,
-        ]
-        build_seconds, code, output = timed_run(cmd, path, env, timeout)
-        run_cmd = [str(build / f"V{design['top']}")]
+        ],
+        [str(build / f"V{top}")],
+    )
+
+
+def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
+    build.mkdir(parents=True, exist_ok=True)
+    cmd, run_cmd = verilog_commands(design, path, sim, build, jobs, design.get("plusargs", []))
+    build_seconds, code, output = timed_run(cmd, path, env, timeout)
     if code != 0:
         return {"build": build_seconds, "runs": [], "code": code, "output": output}
     runs = []
@@ -714,43 +725,7 @@ def run_with_dump(design, path, sim, build, env, jobs, timeout):
         ),
         encoding="utf-8",
     )
-    sources = [str(path / s) for s in design["sources"]] + [str(wrapper)]
-    defines = [f"-D{d}" for d in design.get("defines", [])]
-    includes = [f"-I{path / i}" for i in design.get("includes", [])]
-    if sim == "icarus":
-        program = build / "iapyx_top.vvp"
-        cmd = [
-            "iverilog",
-            "-g2012",
-            "-o",
-            str(program),
-            "-s",
-            "iapyx_top",
-            *defines,
-            *includes,
-            *design.get("build_args", {}).get("icarus", []),
-            *sources,
-        ]
-        run_cmd = ["vvp", str(program)]
-    else:
-        cmd = [
-            "verilator",
-            "--binary",
-            "--timing",
-            "--trace",
-            "-Wno-fatal",
-            "-j",
-            str(jobs),
-            "--Mdir",
-            str(build),
-            "--top-module",
-            "iapyx_top",
-            *defines,
-            *includes,
-            *design.get("build_args", {}).get("verilator", []),
-            *sources,
-        ]
-        run_cmd = [str(build / "Viapyx_top")]
+    cmd, run_cmd = verilog_commands(design, path, sim, build, jobs, wrapper=wrapper)
     _, code, output = timed_run(cmd, path, env, timeout)
     if code != 0:
         return {"code": code, "output": output, "reason": "build"}
@@ -1085,4 +1060,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    TIMED_PROCESS.install_cancellation_handlers()
     sys.exit(main())

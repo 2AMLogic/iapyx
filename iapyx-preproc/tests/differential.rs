@@ -15,15 +15,20 @@
 //! missing simulator fail the test there, and the version each simulator
 //! reports must equal the one `tools/oracle/pins.toml` pins.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use iapyx_preproc::{preprocess, Options};
 
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use oracle_pin::references;
+use oracle_scratch::Scratch;
 
 const PROGRAMS: &[&str] = &[
     concat!(
@@ -268,24 +273,6 @@ const DISAGREEMENTS: &[(usize, &str, &str)] = &[
     ),
 ];
 
-fn simulator(name: &str) -> Option<(PathBuf, String)> {
-    let flag = if name == "iverilog" {
-        "-V"
-    } else {
-        "--version"
-    };
-    let output = Command::new(name).arg(flag).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    Some((PathBuf::from(name), version))
-}
-
 /// The tokens of preprocessed text: names, numbers, strings, compiler
 /// directives, and every other character on its own. Comments, and the
 /// `` `line `` markers Verilator writes, are not tokens.
@@ -402,33 +389,9 @@ fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
     (ours.len() != theirs.len()).then(|| format!("{} tokens against {}", ours.len(), theirs.len()))
 }
 
-/// The references on `PATH`, by name, path and version. A missing one is
-/// reported and skipped, unless the pinned-oracles job requires it.
-fn references() -> Vec<(&'static str, PathBuf, String)> {
-    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
-    ["iverilog", "verilator"]
-        .into_iter()
-        .filter_map(|name| match simulator(name) {
-            Some((path, version)) => {
-                oracle_pin::require_pin(name);
-                Some((name, path, version))
-            }
-            None => {
-                assert!(
-                    !required,
-                    "{name} is not installed; the pinned wrappers should be on PATH"
-                );
-                eprintln!("SKIP {name}: not installed");
-                None
-            }
-        })
-        .collect()
-}
-
-fn scratch_directory(name: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-preproc-{name}-{}", std::process::id()));
-    fs::create_dir_all(&work).expect("a scratch directory");
-    fs::write(work.join("inc.vh"), INCLUDED).expect("the included file");
+fn scratch_directory(tag: &str) -> Scratch {
+    let work = Scratch::new("iapyx-preproc", tag);
+    fs::write(work.path().join("inc.vh"), INCLUDED).expect("the included file");
     work
 }
 
@@ -438,7 +401,7 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
     let work = scratch_directory("differential");
     let mut failures = Vec::new();
     for (index, program) in PROGRAMS.iter().enumerate() {
-        let source = work.join(format!("case{index}.v"));
+        let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         let ours = preprocess(std::slice::from_ref(&source), &Options::default());
         assert!(!ours.has_errors(), "case {index}: {:?}", ours.diagnostics);
@@ -452,7 +415,7 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
                 eprintln!("case {index} against {name}: recorded disagreement: {why}");
                 continue;
             }
-            match run(name, path, &source, &work) {
+            match run(name, path, &source, work.path()) {
                 Ok(text) => {
                     if let Some(difference) = first_difference(&ours, &tokens(&text)) {
                         failures.push(format!("case {index} against {name}: {difference}"));
@@ -466,7 +429,6 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
             );
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -476,7 +438,7 @@ fn the_references_reject_a_block_comment_that_never_closes() {
     let work = scratch_directory("rejected");
     let mut failures = Vec::new();
     for (index, program) in REJECTED.iter().enumerate() {
-        let source = work.join(format!("case{index}.v"));
+        let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         let ours = preprocess(std::slice::from_ref(&source), &Options::default());
         assert!(
@@ -490,11 +452,10 @@ fn the_references_reject_a_block_comment_that_never_closes() {
             ours.diagnostics
         );
         for (name, path, _) in &references {
-            if let Err(error) = compile(name, path, &source, &work) {
+            if let Err(error) = compile(name, path, &source, work.path()) {
                 failures.push(format!("rejected case {index} against {name}: {error}"));
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

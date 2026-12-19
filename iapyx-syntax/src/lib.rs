@@ -1,7 +1,7 @@
 //! A hand-written lexer and recursive-descent parser for IEEE 1364-2005
-//! Verilog and for the synthesizable half of IEEE 1800 SystemVerilog,
-//! producing a lossless syntax tree (every token and trivia kept) and a
-//! typed view over it.
+//! Verilog and for IEEE 1800 SystemVerilog, its synthesizable half and
+//! all of its verification half, producing a lossless
+//! syntax tree (every token and trivia kept) and a typed view over it.
 //!
 //! [`parse`] takes the text of one file and returns a [`Parse`]: the tree,
 //! every diagnostic, and the line index that gives an offset its line and
@@ -38,6 +38,7 @@ pub mod diagnostics;
 pub mod green;
 pub mod lexer;
 pub mod parser;
+pub mod string;
 pub mod syntax;
 pub mod syntax_kind;
 pub mod text;
@@ -85,6 +86,7 @@ impl Language {
 pub struct Parse {
     source: Arc<str>,
     green: Arc<GreenNode>,
+    language: Language,
     diagnostics: Vec<Diagnostic>,
     lines: LineIndex,
 }
@@ -92,7 +94,7 @@ pub struct Parse {
 impl Parse {
     /// The root of the tree.
     pub fn syntax(&self) -> SyntaxNode {
-        SyntaxNode::new_root(self.green.clone(), self.source.clone())
+        SyntaxNode::new_root_in(self.green.clone(), self.source.clone(), self.language)
     }
 
     /// The source text, whole.

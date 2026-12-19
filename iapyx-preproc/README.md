@@ -56,7 +56,9 @@ expansion of `` `ONE ``.
 
 `` `elsif `` takes a constant expression here, with text macros expanded in
 it first: integers in every base, reals, strings, the arithmetic, bitwise,
-shift, comparison and logical operators. The standard gives `` `elsif `` a
+shift, comparison and logical operators. A string reads its escape
+sequences as every stage does, through `iapyx_syntax::string`, so
+`"\101"` and `"\x41"` are both `A`. The standard gives `` `elsif `` a
 text macro identifier and nothing more (IEEE 1800-2017 §22.6); the
 expression is an extension of this crate, and a name alone keeps the
 standard's reading: a name that is not a macro stands for whether a macro
@@ -73,6 +75,12 @@ The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
 the directory of the including file, then each `-I` directory. The `<file>`
 form searches the `-I` directories alone.
+
+A file that cannot be read, whether named on the command line or found by
+an `` `include ``, is an error that names it and the reason: at the
+`` `include `` for the latter, and by its path alone for a file of the
+command line, which has no line to point at. The other files are still
+preprocessed.
 
 ## The source map
 

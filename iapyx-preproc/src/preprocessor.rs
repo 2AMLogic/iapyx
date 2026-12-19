@@ -248,8 +248,13 @@ impl<'a> Engine<'a> {
     }
 
     fn root(&mut self, path: &Path) {
-        let Some(file) = self.load(path) else {
-            return;
+        let file = match self.load(path) {
+            Ok(file) => file,
+            Err(message) => {
+                self.diags
+                    .push(Diagnostic::at_path(Severity::Error, path, message));
+                return;
+            }
         };
         self.stack.push(Level {
             text: self.sources.file(file).text().clone(),
@@ -287,40 +292,22 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn load(&mut self, path: &Path) -> Option<FileId> {
+    /// Reads a file and adds it to the sources. A file that cannot be read
+    /// is not added: the error names it and says why, for the caller to
+    /// report where it asked for the file.
+    fn load(&mut self, path: &Path) -> Result<FileId, String> {
         if let Some(&file) = self.loaded.get(path) {
-            return Some(file);
+            return Ok(file);
         }
-        let bytes = match self.loader.load(path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let origin = self.innermost_file().map_or(
-                    Origin {
-                        span: Span::new(0, 0, 0),
-                        expansion: None,
-                    },
-                    |(file, pos)| Origin {
-                        span: Span::new(file, pos, pos),
-                        expansion: None,
-                    },
-                );
-                self.error(origin, format!("cannot read {}: {}", path.display(), error));
-                return None;
-            }
-        };
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => {
-                self.error(
-                    self.tick_origin(self.stack.last().map_or(0, |level| level.pos)),
-                    format!("{} is not UTF-8 text", path.display()),
-                );
-                return None;
-            }
-        };
+        let bytes = self
+            .loader
+            .load(path)
+            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         let file = self.sources.add_file(path.to_path_buf(), text);
         self.loaded.insert(path.to_path_buf(), file);
-        Some(file)
+        Ok(file)
     }
 
     fn skipping(&self) -> bool {
@@ -439,7 +426,10 @@ impl<'a> Engine<'a> {
                     .collect::<String>()
             })
             .filter(|folded| folded != text);
-        let text: &str = folded.as_deref().unwrap_or(text);
+        self.emit_verbatim(folded.as_deref().unwrap_or(text), origin);
+    }
+
+    fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
             if text.bytes().any(|byte| byte == b'\n') || text.bytes().all(scan::is_space_or_newline)
             {
@@ -459,9 +449,15 @@ impl<'a> Engine<'a> {
 
     fn copy(&mut self, start: usize, end: usize) {
         let text = self.top_text();
+        let string_literal = text.as_bytes()[start] == b'"';
         let runs = self.run_origins(start, end);
         for (range, origin) in runs {
-            self.emit(&text[range], origin);
+            if string_literal {
+                // The string decoder consumes its escaped line breaks (IEEE 1800 §5.9).
+                self.emit_verbatim(&text[range], origin);
+            } else {
+                self.emit(&text[range], origin);
+            }
         }
         self.set_pos(&Cursor::new(&text, end));
         if !self.squash {
@@ -1602,7 +1598,13 @@ impl<'a> Engine<'a> {
                 self.error(origin, format!("cannot find the include file `{}`", name.1));
                 None
             }
-            Some(path) => self.load(&path),
+            Some(path) => match self.load(&path) {
+                Ok(file) => Some(file),
+                Err(message) => {
+                    self.error(origin, message);
+                    None
+                }
+            },
         };
         self.finish(cursor, origin);
         if let Some(file) = file {
@@ -1728,50 +1730,8 @@ fn argument_plain_len(text: &str) -> usize {
         .count()
 }
 
-fn number_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-        pos += 1;
-    }
-    if bytes.get(pos) == Some(&b'\'') {
-        pos += 1;
-        if matches!(bytes.get(pos), Some(b's') | Some(b'S')) {
-            pos += 1;
-        }
-        if matches!(
-            bytes.get(pos),
-            Some(b'd')
-                | Some(b'D')
-                | Some(b'b')
-                | Some(b'B')
-                | Some(b'o')
-                | Some(b'O')
-                | Some(b'h')
-                | Some(b'H')
-        ) {
-            pos += 1;
-            while matches!(bytes.get(pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'?')
-            {
-                pos += 1;
-            }
-        }
-        return pos;
-    }
-    if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
-        pos += 1;
-        while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-            pos += 1;
-        }
-    }
-    if matches!(bytes.get(pos), Some(b'e') | Some(b'E')) {
-        pos += 1;
-        if matches!(bytes.get(pos), Some(b'+') | Some(b'-')) {
-            pos += 1;
-        }
-        while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit()) {
-            pos += 1;
-        }
-    }
-    pos
+/// The length of the number literal at the start of `text`: as many bytes
+/// as the evaluation of an `elsif` expression reads as one number.
+pub(crate) fn number_len(text: &str) -> usize {
+    scan::number_span(text).end
 }

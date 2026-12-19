@@ -1,0 +1,6323 @@
+//! Differential test of name resolution against Icarus Verilog and Verilator.
+//!
+//! The references do not say what a name resolves to; what they do say is
+//! whether a program elaborates. Each program here is therefore one whose
+//! every construct is within the rules `iapyx::names` implements, and what is
+//! compared is the verdict: a program both references elaborate must leave
+//! name resolution with no diagnostic, and a program both refuse must make it
+//! report the name they refuse, in the instance they refuse it in.
+//!
+//! The programs about declaration order (IEEE 1800 §6.5, §3.12.1) are the
+//! other way round: both references accept a use before the declaration of a
+//! task or a function, which the standard permits (§13.7), and those are in
+//! `ACCEPTED`; Icarus Verilog refuses a net or a variable used before its
+//! declaration while Verilator accepts it, so that disagreement has a test
+//! of its own, as does the `$unit::` forward reference the standard's own
+//! example marks illegal.
+//!
+//! The programs with an interface port are about what the expression
+//! connected to the port denotes (IEEE 1800 §25.3), about a generic
+//! interface port, which has the interface its connection names in each
+//! instance of the element that declares it (§25.3.3), and about an array
+//! of instances that takes one element or subarray of an interface array
+//! to each instance (§23.3.3.5). Icarus Verilog 13.0
+//! reads no interface port, so Verilator 5.054 is their one reference: it
+//! agrees on the programs of `interface_ports_agree_with_verilator`, those
+//! connected by position (§23.3.2.1) included, and where it differs from
+//! the standard, in
+//! `interface_port_disagreements_with_verilator_follow_the_standard`, the
+//! resolver follows the standard. Among the programs both refuse is an
+//! array of interface ports connected to an actual with another number of
+//! dimensions (§23.3.3.5), or with another size in one of them, an index
+//! of an array of interface ports that selects no element of the dimension
+//! it declares (§23.6), and an array of interface ports with an unsized
+//! dimension, which has no size to compare (A.2.5).
+//!
+//! The programs about an ordered connection past the last port of the
+//! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
+//! read them: each refuses every connection past the ports, a blank one
+//! included, and each accepts a connection at an empty slot of a non-ANSI
+//! header, which holds its position.
+//!
+//! The programs with a checker (IEEE 1800 §17.2, §17.3) have Verilator
+//! 5.054 as their one reference as well: it connects the formals of a
+//! checker's instance as a module's ports are connected, and resolves a
+//! name used in the checker in the checker, then in the scope the checker
+//! is declared in. Where it differs from the standard, in
+//! `checker_disagreements_with_verilator_follow_the_standard`,
+//! the resolver follows the standard.
+//!
+//! The programs with a covergroup (IEEE 1800 §19.3) have Verilator 5.054
+//! as their one reference as well, Icarus Verilog 13.0 reading no
+//! covergroup. It resolves a covergroup's formals, its event, its
+//! coverpoints, their bins and filters, its crosses and its options in the
+//! covergroup, then in the scope it is declared in, and refuses the names
+//! the standard refuses. Where it differs from the standard, in
+//! `covergroup_disagreements_with_verilator_follow_the_standard`, the
+//! resolver follows the standard.
+//!
+//! The programs with a `bind` directive (IEEE 1800 §23.11) have Verilator
+//! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
+//! `bind`. It reads the ports and the parameters of the instantiation from
+//! the viewpoint of the target, checks the connections as those of any
+//! instantiation, and refuses an instance name that clashes with a name of
+//! the target. Where it differs from the standard, in
+//! `bind_disagreements_with_verilator_follow_the_standard`, the resolver
+//! follows the standard. Of a directive that names its target by an
+//! instance it reads nothing: it accepts `bind c1 sub s(a)` and says
+//! nothing of the names, it refuses a list of target instances with
+//! `Unsupported: Bind with instance list` and a hierarchical identifier
+//! with a syntax error, and a directive in a program or a package is a
+//! syntax error to it; those the rule tests of `name_resolution.rs` cover
+//! and these programs hold it to what it says.
+//!
+//! The programs with a configuration (IEEE 1800 §33.4) have no oracle for
+//! what a configuration names. Icarus Verilog 13.0 skips one, `sorry:
+//! config declarations are not supported and will be skipped`, and Verilator
+//! 5.054 reads one and says nothing of the cells, the libraries and the
+//! instance paths it names, but for the first name of an instance path,
+//! which it compares with the design statement. Both parsers refuse a
+//! second design statement, a design statement after a rule and `*` in an
+//! instance path, which the resolver reports as well, and Verilator refuses
+//! a `use` clause with `:config` as unsupported. Where the references
+//! differ from the standard, in
+//! `configuration_disagreements_with_the_references_follow_the_standard`,
+//! the resolver follows the standard. Of the local parameters of a
+//! configuration, the parameter overrides of its use clauses (§33.4.3) and
+//! the label of `endconfig` (A.1.5), Verilator reads the label and a local
+//! parameter before the design statement: it accepts the name of the
+//! configuration after `endconfig` and refuses another, and it refuses the
+//! local parameter as `Unsupported: config localparam declaration`. It
+//! refuses a local parameter after the design statement and every
+//! parameter override at syntax, and Icarus Verilog refuses each of them
+//! at syntax; the rule tests of `name_resolution.rs` cover those, and
+//! `configuration_parameters_follow_ieee_1800` holds the references to
+//! what they say.
+//!
+//! The programs with a parameterized class (IEEE 1800 §8.25) have Verilator
+//! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
+//! class. It reads a member of a value whose declared type is a type
+//! parameter in the specialization that gives the parameter its type, and
+//! refuses the unadorned name of a class with no default specialization, a
+//! parameter the class does not declare, a local parameter overridden and a
+//! value given to a type parameter; the resolver agrees on each, which
+//! `parameterized_classes_agree_with_verilator` holds both to.
+//!
+//! The programs with `::` after the name of a class (IEEE 1800 §8.7,
+//! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
+//! warns of the unadorned name of a parameterized class before `::` and
+//! passes the program, so each program there is linted with
+//! `-Werror-NONSTD`, which makes that warning an error: it then refuses the
+//! name wherever it is written outside the class and accepts a
+//! specialization, a typedef and the name inside the class. It refuses a
+//! function or a task that is not static, called after `::` outside the
+//! class and the classes derived from it, and accepts a static property,
+//! function or task, a class parameter, a typedef and a nested class; the
+//! resolver agrees on each, which `the_scope_operator_after_a_class_name_agrees_with_verilator`
+//! holds both to. It passes a property that is not static, read after `::`
+//! outside the class, which belongs to an object (§8.7); the resolver
+//! reports it, and the same test holds each to its own verdict.
+//!
+//! The programs about where a class member is read (IEEE 1800 §8.10, §8.18)
+//! use Verilator 5.054 because Icarus Verilog 13.0 does not read classes.
+//! Verilator refuses a member
+//! that is `local` outside the class that declares it and one that is
+//! `protected` outside that class and the classes derived from it, wherever
+//! the name is written, and a property or a method that is not static, read
+//! or called by a static method without an object; the resolver refuses and
+//! accepts the same programs, which `class_member_access_agrees_with_verilator`
+//! holds both to. Verilator 5.054 refuses a name written in a class nested
+//! in the declaring class beyond the first level of nesting, and a `new`
+//! that calls a constructor declared `local`; the resolver accepts both, and
+//! the same test holds those programs each to its own verdict.
+//!
+//! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
+//! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
+//! another name of that class, so both references accept a class extending
+//! one and reading a member of the class it names in a method, and both
+//! refuse a member that class lacks and a typedef of a type that is no
+//! class. Icarus Verilog 13.0 faults on a class member `$display` reads,
+//! `v.m`, with a direct base as with a typedef, so the member is read in a
+//! method. A class extending a typedef of a specialization is in
+//! `parameterized_classes_agree_with_verilator`, Icarus Verilog 13.0
+//! reading no parameterized class.
+//!
+//! The programs with a class that extends itself (IEEE 1800 §8.13) have
+//! Verilator 5.054 as their one reference as well. It refuses the class at
+//! the name in its `extends` clause, as the resolver does, and both accept
+//! a chain of base classes that is no cycle. A cycle of two classes has no
+//! probe: Verilator 5.054 refuses it at each of its clauses and the
+//! resolver reports it once, which `docs/name-resolution-coverage.md`
+//! records.
+//!
+//! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
+//! interface port either. Both references refuse an index of an instance
+//! array or of a loop generate block that selects no element, in each
+//! instance and iteration in which it does so, and accept every index that
+//! selects one. An index of a loop generate block names one iteration of it,
+//! and an array the loop repeats with another extent in each iteration is
+//! the one that iteration declares (§27.4): both refuse an index past it,
+//! from outside the loop, from inside another iteration, through another
+//! instance, and for a loop within a loop. Icarus Verilog reports the name
+//! it cannot bind in that
+//! instance, `Unable to bind ... in `top.m2'`; Verilator 5.054 reports the
+//! index, `Can't find definition of 'u[2]'`; the resolver reports the index
+//! too, naming the instance when the others do not fail, and the generate
+//! block of the first iteration that fails.
+//!
+//! The programs are about upward name referencing from an element that is
+//! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
+//! resolves `l.q` through the instances that enclose it, so one name may
+//! denote a different declaration in each instance, and a name that resolves
+//! in one instance is still an error in another. Icarus Verilog reports each
+//! instance by its path, `Unable to bind ... in `top.b.c'`; the diagnostic
+//! here names the same instances. Every program has the one top `top`, so
+//! both references elaborate the whole hierarchy and neither can accept a
+//! program by never reaching the instance that fails.
+//!
+//! Either simulator that is not on `PATH` is reported and skipped. The
+//! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
+//! missing simulator fail the test there, and the version each simulator
+//! reports must equal the one `tools/oracle/pins.toml` pins.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use iapyx::names::Design;
+use iapyx_syntax::Language;
+
+mod differential_common;
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use differential_common::references;
+use oracle_scratch::Scratch;
+
+/// Programs both references elaborate, so name resolution reports nothing.
+const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "two_parents",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module p1; leaf l(); child c(); endmodule\n",
+            "module p2; leaf l(); child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "two_elements",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module leaf2; wire q; endmodule\n",
+            "module p1; leaf l(); child c(); endmodule\n",
+            "module p2; leaf2 l(); child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "two_levels_up",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module mid; child c(); endmodule\n",
+            "module top; leaf l(); mid m1(); mid m2(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "generate_blocks",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module top; leaf l();\n",
+            "  if (1) begin : g1 child c(); end\n",
+            "  if (1) begin : g2 child c(); end\n",
+            "endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "only_instantiation_in_an_inactive_block",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module child; wire z = l.q; endmodule\n",
+            "module top; if (0) begin : gone leaf l(); child c(); end endmodule\n",
+        ),
+    ),
+    (
+        "instance_array",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module top; leaf l(); child c[1:0](); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    // A declaration before the reference hides a wildcard import, and a
+    // call searches the identifiers of the scope to its end, so that no
+    // import is made visible (§26.3).
+    (
+        "declaration_before_the_reference_hides_a_wildcard_import",
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; int v = 2; wire a = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+    ),
+    (
+        "call_before_a_local_task_with_a_wildcard_import",
+        concat!(
+            "package p; task v(); endtask endpackage\n",
+            "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+    ),
+    (
+        "enclosing_by_name",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module top; leaf l(); child c(); endmodule\n",
+            "module child; wire z; assign z = top.l.q; endmodule\n",
+        ),
+    ),
+    (
+        "nested_twice",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module mid; leaf l(); child c(); endmodule\n",
+            "module top; mid m1(); mid m2(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "string_generate_condition",
+        concat!(
+            "module top; wire w;\n",
+            "  if (\"abc\") begin : g wire y; end\n",
+            "  assign w = g.y;\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "declared_before_the_use",
+        "module top; wire a = 1; wire y = a; initial $display(y); endmodule\n",
+    ),
+    (
+        "function_declared_after_its_call",
+        concat!(
+            "module top; int r; initial r = f(1);\n",
+            "  function int f(int y); return y + 1; endfunction\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "task_declared_after_its_call",
+        concat!(
+            "module top; initial t;\n",
+            "  task t; $display(\"t\"); endtask\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "unit_function_declared_after_its_call",
+        concat!(
+            "task t; int x; x = f(1); endtask\n",
+            "function int f(int y); return y + 1; endfunction\n",
+            "module top; initial t; endmodule\n",
+        ),
+    ),
+    (
+        "instance_declared_after_the_hierarchical_name",
+        concat!(
+            "module leaf; wire q = 1; endmodule\n",
+            "module top; wire z; assign z = u.q; leaf u(); endmodule\n",
+        ),
+    ),
+    (
+        "later_declaration_leaves_the_earlier_one_visible",
+        concat!(
+            "int x = 1;\n",
+            "module top; initial $display(x); int x = 2; endmodule\n",
+        ),
+    ),
+    // An empty slot of a non-ANSI header holds its position (§23.2.2.1), so
+    // a connection there is not past the ports (§23.3.2.1), and fewer
+    // connections than ports leave the rest unconnected.
+    (
+        "empty_header_slot_keeps_its_position",
+        concat!(
+            "module leaf(, p); input p; endmodule\n",
+            "module top; logic x, y; leaf u(x, y); endmodule\n",
+        ),
+    ),
+    (
+        "fewer_ordered_connections_than_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x; leaf u(x); endmodule\n",
+        ),
+    ),
+    (
+        "no_connection_to_an_element_without_ports",
+        concat!(
+            "module leaf; endmodule\n",
+            "module top; leaf u(); leaf v( ); endmodule\n",
+        ),
+    ),
+    // "The expression shall evaluate to one of the legal index values of the
+    // array" (§23.6): each instance select here selects an element, by a
+    // literal, by a parameter and by the genvar of a loop the name is in.
+    (
+        "instance_selects_in_range",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module sub; wire y = top.c[2].z; endmodule\n",
+            "module top; parameter I = 1; child u[1:0](), c[0:2](), g[2](); sub s();\n",
+            "wire a = u[1].z; wire b = u[I].z; wire d = c[0].z; wire e = g[0].z; wire h = u[I-1].z; endmodule\n",
+        ),
+    ),
+    // "The index values in this array are the values assumed by the genvar
+    // during elaboration" (§27.4): a loop need not count from zero up by
+    // one.
+    (
+        "loop_generate_block_selects_in_range",
+        concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : b wire x; end\n",
+            "for (genvar i = 1; i < 6; i = i + 2) begin : s wire x; end\n",
+            "for (genvar i = 2; i > 0; i = i - 1) begin : d wire x; end\n",
+            "initial $display(b[0].x, b[1].x, s[1].x, s[5].x, d[1].x, d[2].x); endmodule\n",
+        ),
+    ),
+    (
+        "loop_generate_block_select_in_another_instance",
+        concat!(
+            "module mid; for (genvar i = 0; i < 2; i++) begin : b wire x; end endmodule\n",
+            "module top; parameter I = 1; mid m(); wire y = m.b[I].x; endmodule\n",
+        ),
+    ),
+    (
+        "instance_select_by_the_genvar",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0]();\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; end endmodule\n",
+        ),
+    ),
+    // An index after an index of a loop generate block selects from what
+    // that iteration declares (§23.6, §27.4).
+    (
+        "instance_array_in_a_loop_indexed_from_outside",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "  wire y = g[2].u[1].z;\n",
+            "  wire w = g[1].u[0].z;\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "explicit_generate_index_from_inside_the_loop",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "    wire y = top.g[2].u[1].z;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "instance_array_sized_by_the_iteration_through_an_instance",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module holder #(parameter N = 1); child u[N-1:0](); endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g holder #(.N(i)) m(); end\n",
+            "  wire y = g[2].m.u[1].z;\n",
+            "endmodule\n",
+        ),
+    ),
+    // A typedef of a class type is another name of that class (§6.18,
+    // §8.26), so a class extending it reads the members of the class it
+    // names. Icarus Verilog 13.0 faults on a class member `$display` reads,
+    // `v.m`, with a direct base as with a typedef, so the member is read in
+    // a method.
+    (
+        "base_class_named_through_a_typedef",
+        concat!(
+            "class D; int m; endclass\n",
+            "typedef D B;\n",
+            "class X extends B; function int f(); return m; endfunction endclass\n",
+            "module top; X v; initial $display(v.f()); endmodule\n",
+        ),
+    ),
+];
+
+/// Programs both references refuse, and what name resolution says of each.
+const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "case_equality_selects_the_missing_name",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module child; wire z = l.q; endmodule\n",
+            "module top; case (4'shf)\n",
+            "  4'hf: begin : bad child c(); end\n",
+            "  default: begin : unused leaf l(); child c(); end\n",
+            "endcase endmodule\n",
+        ),
+        &["`l` is not declared", "(l.q)"],
+    ),
+    (
+        "wire_in_one_parent",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module p1; leaf l(); child c(); endmodule\n",
+            "module p2; wire l; child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+        &["`l` is a net and has no member `q` (l.q in the instance `top.b.c`)"],
+    ),
+    (
+        "nowhere",
+        concat!(
+            "module p1; child c(); endmodule\n",
+            "module p2; child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+            "module child; wire z; assign z = nowhere.q; endmodule\n",
+        ),
+        &["`nowhere` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (nowhere.q)"],
+    ),
+    (
+        "member_missing_in_one_parent",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module leaf2; wire r; endmodule\n",
+            "module p1; leaf l(); child c(); endmodule\n",
+            "module p2; leaf2 l(); child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+        &["`q` is not declared in `l` (l.q in the instance `top.b.c`)"],
+    ),
+    (
+        "three_parents",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module p1; leaf l(); child c(); endmodule\n",
+            "module p2; wire l; child c(); endmodule\n",
+            "module p3; child c(); endmodule\n",
+            "module top; p1 a(); p2 b(); p3 d(); endmodule\n",
+            "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+        &[
+            "`l` is a net and has no member `q` (l.q in the instance `top.b.c`)",
+            "`l` is not declared in the instance `top.d.c`: ",
+        ],
+    ),
+    // "The port expressions listed for the module instance shall be in the
+    // same order as the ports listed in the module declaration" (§23.3.2.1):
+    // an ordered connection past the last position of the header, an
+    // expression or a blank, has no port to connect to.
+    (
+        "ordered_connection_past_the_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x, y; leaf u(x, y, x); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (`x`) has no port"],
+    ),
+    (
+        "blank_ordered_connection_past_the_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x, y; leaf u(x, y, ); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (blank) has no port"],
+    ),
+    (
+        "ordered_connection_to_an_element_without_ports",
+        concat!(
+            "module leaf; endmodule\n",
+            "module top; logic x; leaf u(x); endmodule\n",
+        ),
+        &["`leaf` declares no ports; ordered connection 1 (`x`) has no port"],
+    ),
+    (
+        "ordered_connection_past_an_empty_header_slot",
+        concat!(
+            "module leaf(, p); input p; endmodule\n",
+            "module top; logic x, y, z; leaf u(x, y, z); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (`z`) has no port"],
+    ),
+    // "The expression shall evaluate to one of the legal index values of the
+    // array" (§23.6): an instance select that selects nothing names no
+    // element. Each reference refuses it where it binds the name; the
+    // resolver reports the index.
+    (
+        "instance_select_out_of_range",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0](); wire y = u[2].z; endmodule\n",
+        ),
+        &["index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[2].z)"],
+    ),
+    (
+        "instance_select_by_a_parameter_and_below_zero",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; parameter I = 3; child c[0:2](); wire y = c[I].z; wire v = c[-1].z; endmodule\n",
+        ),
+        &[
+            "index 3 of instance array `c` is out of range: its elements are indexed from 0 to 2 (c[I].z)",
+            "index -1 of instance array `c` is out of range: its elements are indexed from 0 to 2 (c[-1].z)",
+        ],
+    ),
+    (
+        "instance_select_out_of_range_in_one_instance",
+        concat!(
+            "module mid #(parameter N = 2); child u[1:0](); wire y = u[N].z; endmodule\n",
+            "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule\n",
+            "module child; wire z; endmodule\n",
+        ),
+        &[
+            "index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[N].z in the instance `top.m2`)",
+        ],
+    ),
+    // The index values of a loop generate block are those its genvar
+    // assumed, none when the loop ran no iteration (§27.4).
+    (
+        "loop_generate_block_select_out_of_range",
+        concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : b wire x; end\n",
+            "for (genvar i = 1; i < 6; i = i + 2) begin : s wire x; end\n",
+            "for (genvar i = 0; i < 0; i++) begin : n wire x; end\n",
+            "initial $display(b[5].x, s[2].x, n[0].x); endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `b` is out of range: its blocks are indexed from 0 to 1 (b[5].x)",
+            "index 2 of loop generate block `s` is out of range: its blocks are indexed 1, 3, 5 (s[2].x)",
+            "index 0 of loop generate block `n` is out of range: the loop ran no iteration (n[0].x)",
+        ],
+    ),
+    (
+        "loop_generate_block_select_out_of_range_in_another_instance",
+        concat!(
+            "module mid; for (genvar i = 0; i < 2; i++) begin : b wire x; end endmodule\n",
+            "module top; parameter I = 5; mid m(); wire y = m.b[I].x; endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `b` is out of range: its blocks are indexed from 0 to 1 (m.b[I].x)",
+        ],
+    ),
+    (
+        "instance_select_out_of_range_in_each_iteration",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0]();\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; wire w = u[i+2].z; end endmodule\n",
+        ),
+        &[
+            "index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[i+2].z in the generate block `top.g[0]`)",
+        ],
+    ),
+    // An index of a loop generate block names one iteration of it, and what
+    // the path reads after it is what that iteration declares (§23.6,
+    // §27.4): an array the loop repeats with another extent in each
+    // iteration.
+    (
+        "instance_array_in_a_loop_out_of_range_from_outside",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "  wire y = g[2].u[1].z;\n",
+            "  wire w = g[1].u[1].z;\n",
+            "endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (g[1].u[1].z)"],
+    ),
+    (
+        "instance_array_in_a_loop_out_of_range_from_inside_the_loop",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "    wire y = top.g[1].u[1].z;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (top.g[1].u[1].z in the generate block `top.g[1]`)"],
+    ),
+    (
+        "loop_block_in_a_loop_out_of_range_from_outside",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i++) begin : g\n",
+            "    for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  end\n",
+            "  wire y = g[0].h[1].x;\n",
+            "  wire w = g[1].h[0].x;\n",
+            "endmodule\n",
+        ),
+        &["index 1 of loop generate block `h` is out of range: its blocks are indexed 0 (g[0].h[1].x)"],
+    ),
+    (
+        "instance_array_in_a_loop_out_of_range_through_another_instance",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module mid #(parameter N = 2);\n",
+            "  for (genvar i = 1; i <= N; i++) begin : g child u[i-1:0](); end\n",
+            "endmodule\n",
+            "module top; mid #(.N(3)) m(); wire y = m.g[3].u[2].z; wire w = m.g[1].u[1].z; endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (m.g[1].u[1].z)"],
+    ),
+    // The class a typedef names gives a class extending it no other member
+    // (§8.26), and a typedef of a type that is no class is no base (§6.18).
+    (
+        "base_class_named_through_a_typedef_lacks_the_member",
+        concat!(
+            "class D; int m; endclass\n",
+            "typedef D B;\n",
+            "class X extends B; function int f(); return nope; endfunction endclass\n",
+            "module top; X v; initial $display(v.f()); endmodule\n",
+        ),
+        &["`nope` is not declared"],
+    ),
+    (
+        "typedef_of_a_type_that_is_no_class_as_a_base",
+        concat!(
+            "typedef int B;\n",
+            "class X extends B; endclass\n",
+            "module top; initial $display(1); endmodule\n",
+        ),
+        &["`B` is not a class and cannot be extended"],
+    ),
+];
+
+/// Compiles the program, which is where Icarus Verilog elaborates it and
+/// binds its names.
+fn iverilog(source: &Path, work: &Path, index: usize) -> Result<(), String> {
+    let compiled = Command::new("iverilog")
+        .args(["-g2012", "-s", "top", "-o"])
+        .arg(work.join(format!("case{index}.vvp")))
+        .arg(source)
+        .output()
+        .map_err(|error| format!("iverilog: {error}"))?;
+    if !compiled.status.success() {
+        return Err(format!(
+            "iverilog refused the program: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn verilator(source: &Path) -> Result<(), String> {
+    let linted = Command::new("verilator")
+        .args([
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "--top-module",
+            "top",
+        ])
+        .arg(source)
+        .output()
+        .map_err(|error| format!("verilator: {error}"))?;
+    if !linted.status.success() {
+        return Err(format!(
+            "verilator refused the program: {}",
+            String::from_utf8_lossy(&linted.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// The diagnostics of name resolution, one per line.
+fn ours(program: &str) -> Result<Vec<String>, String> {
+    let parsed = Language::SystemVerilog.parse(program);
+    if !parsed.is_ok() {
+        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
+    }
+    Ok(Design::resolve_one("top.sv", program)
+        .render()
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether the verdict of a reference on a program is what is expected of
+/// it: a program it accepts has no diagnostic expected, and one it refuses
+/// has every expected fragment in its diagnostics.
+fn verdict_as_expected<S: AsRef<str>>(verdict: &Result<(), String>, expected: &[S]) -> bool {
+    match verdict {
+        Ok(()) => expected.is_empty(),
+        Err(diagnostics) => {
+            !expected.is_empty()
+                && expected
+                    .iter()
+                    .all(|fragment| diagnostics.contains(fragment.as_ref()))
+        }
+    }
+}
+
+/// Whether what name resolution says of a program is what is expected of
+/// it: one diagnostic per expected fragment, each containing its fragment,
+/// and never a parser error.
+fn ours_as_expected<S: AsRef<str>>(ours: &Result<Vec<String>, String>, expected: &[S]) -> bool {
+    match ours {
+        Ok(diagnostics) => {
+            diagnostics.len() == expected.len()
+                && expected.iter().all(|fragment| {
+                    diagnostics
+                        .iter()
+                        .any(|line| line.contains(fragment.as_ref()))
+                })
+        }
+        Err(_) => false,
+    }
+}
+
+/// With neither simulator: a reference's verdict is as expected when an
+/// accepted program has no fragment expected and a refused one has every
+/// fragment expected in its diagnostics, and nothing else is as expected.
+#[test]
+fn a_verdict_is_as_expected_only_when_it_says_what_is_expected_of_it() {
+    let refused = Err("error: 'f' is a method of the class that is not static".to_owned());
+    let none: &[&str] = &[];
+    assert!(verdict_as_expected(&Ok(()), none));
+    assert!(!verdict_as_expected(&Ok(()), &["not static"]));
+    assert!(!verdict_as_expected(&refused, none));
+    assert!(verdict_as_expected(&refused, &["not static"]));
+    assert!(!verdict_as_expected(&refused, &["local"]));
+    assert!(verdict_as_expected(&refused, &["error", "not static"]));
+    assert!(!verdict_as_expected(&refused, &["error", "local"]));
+    let owned = ["error".to_owned(), "not static".to_owned()];
+    assert!(verdict_as_expected(&refused, &owned));
+}
+
+/// With neither simulator: what name resolution says of a program is as
+/// expected when it reports one diagnostic per expected fragment, each
+/// containing its fragment, and nothing else is, a parser error included.
+#[test]
+fn ours_is_as_expected_only_when_each_diagnostic_is_one_expected_fragment() {
+    let x = "top.sv:1:1: error: `x`";
+    let y = "top.sv:2:1: error: `y`";
+    let reported = |lines: &[&str]| {
+        Ok(lines
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect::<Vec<String>>())
+    };
+    let error = Err("the parser reports: top.sv:1:1: error: unexpected token".to_owned());
+    let none: &[&str] = &[];
+    assert!(ours_as_expected(&reported(&[]), none));
+    assert!(!ours_as_expected(&reported(&[y]), none));
+    assert!(!ours_as_expected(&reported(&[]), &["`x`"]));
+    assert!(ours_as_expected(&reported(&[x]), &["`x`"]));
+    assert!(!ours_as_expected(&reported(&[y]), &["`x`"]));
+    assert!(ours_as_expected(&reported(&[x, y]), &["`x`", "`y`"]));
+    assert!(!ours_as_expected(&reported(&[x, y]), &["`y`", "`z`"]));
+    assert!(!ours_as_expected(&reported(&[x, y]), &["`x`"]));
+    assert!(!ours_as_expected(&reported(&[x]), &["`x`", "`y`"]));
+    assert!(!ours_as_expected(&error, none));
+    assert!(!ours_as_expected(&error, &["`x`"]));
+    let owned = ["`x`".to_owned(), "`y`".to_owned()];
+    assert!(ours_as_expected(&reported(&[x, y]), &owned));
+}
+
+#[test]
+fn the_references_and_iapyx_accept_the_same_names() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "accepted");
+    let mut failures = Vec::new();
+    for (index, (name, program)) in ACCEPTED.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({name}): iapyx: {error}"));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            match (&reference, &ours) {
+                (Ok(()), Ok(diagnostics)) if diagnostics.is_empty() => {}
+                (Ok(()), Ok(diagnostics)) => failures.push(format!(
+                    "case {index} ({name}) against {simulator} {version}: iapyx reports {diagnostics:?}"
+                )),
+                (Err(error), _) => failures.push(format!(
+                    "case {index} ({name}): {simulator} {version} refused the program: {error}"
+                )),
+                (Ok(()), Err(_)) => {}
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Only top.live.c exists (§27.4–§27.5). Its upward search finds top.live.l
+/// (§23.8). Icarus accepts this design and Verilator diagnoses the name.
+#[test]
+fn upward_lookup_from_a_live_generate_block_matches_icarus() {
+    let program = concat!(
+        "module leaf; wire q; endmodule\n",
+        "module child; wire z = l.q; endmodule\n",
+        "module top; localparam OFF = 0;\n",
+        "  if (1) begin : live leaf l(); child c(); end\n",
+        "  if (OFF) begin : dead child c(); end\n",
+        "  for (genvar i=0; i<OFF; ++i) begin : empty_loop child c(); end\n",
+        "endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let work = Scratch::new("iapyx-names", "active-generate");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        if name == "iverilog" {
+            iverilog(&source, work.path(), 0).unwrap();
+        } else {
+            let error = verilator(&source).expect_err("Verilator rejects the upward reference");
+            assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
+        }
+    }
+}
+
+/// A net or a variable is declared before it is used, wherever the use is
+/// (§6.5). Icarus Verilog follows the clause and refuses each program.
+/// Verilator 5.054 reads a name as visible in its whole scope and accepts
+/// them, so none of them can be in `REJECTED`.
+#[test]
+fn use_before_declaration_matches_icarus_and_the_standard() {
+    let programs = [
+        "module top;\n  assign z = 1;\n  wire z;\nendmodule\n",
+        "module top;\n  initial v = 1;\n  int v;\nendmodule\n",
+        concat!(
+            "task t;\n  int x;\n  x = 5 + b;\nendtask\n",
+            "bit b;\n",
+            "module top; initial t; endmodule\n",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "declaration-order");
+    for (index, program) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+        assert!(
+            ours[0].contains("is used before its declaration"),
+            "case {index}: {ours:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let error = iverilog(&source, work.path(), index)
+                    .expect_err("Icarus Verilog refuses the use before the declaration");
+                assert!(error.contains("error:"), "{version}: {error}");
+            } else {
+                verilator(&source).unwrap_or_else(|error| {
+                    panic!("Verilator {version} refuses the program, as §6.5 requires; update docs/name-resolution-coverage.md: {error}")
+                });
+            }
+        }
+    }
+}
+
+/// "If a wildcard imported symbol is made locally visible in a scope, any
+/// later locally visible declaration of the same name in that scope shall
+/// be illegal" (§26.3). Icarus Verilog 13.0 and the resolver reject the
+/// later declaration. Verilator 5.054 accepts it.
+#[test]
+fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilator() {
+    let programs = [
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+        concat!(
+            "package a; parameter V=1; endpackage\n",
+            "package p; import a::*; export a::V; parameter V=2; endpackage\n",
+            "module top; localparam R=p::V; endmodule\n",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "wildcard-import-order");
+    let simulators = references();
+    for (index, program) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        assert!(
+            ours[0].contains("is declared after a reference made it locally visible"),
+            "{ours:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in &simulators {
+            if *name == "iverilog" {
+                let error = iverilog(&source, work.path(), index)
+                    .expect_err("Icarus Verilog refuses the declaration after the reference");
+                assert!(
+                    error.contains("has already been imported into this scope"),
+                    "{version}: {error}"
+                );
+            } else {
+                verilator(&source).unwrap_or_else(|error| {
+                    panic!(
+                        "Verilator {version} rejected the declaration after the reference: {error}"
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// `$unit::` does not reach a name the compilation unit defines later
+/// (§3.12.1). Both references accept the program, against the clause: Icarus
+/// Verilog reads `$unit::` over the whole compilation unit, and Verilator
+/// reads every name that way.
+#[test]
+fn unit_qualification_forward_reference_matches_the_standard_not_the_references() {
+    let program = concat!(
+        "task t;\n  int x;\n  x = 5 + $unit::b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule\n",
+    );
+    let ours = ours(program).unwrap();
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(
+        ours[0].contains("is used before its declaration"),
+        "{ours:?}"
+    );
+    let work = Scratch::new("iapyx-names", "unit-order");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        let accepted = match name {
+            "iverilog" => iverilog(&source, work.path(), 0),
+            _ => verilator(&source),
+        };
+        accepted.unwrap_or_else(|error| {
+            panic!("{name} {version} refuses the program, as §3.12.1 requires; update docs/name-resolution-coverage.md: {error}")
+        });
+    }
+}
+
+#[test]
+fn the_references_and_iapyx_refuse_the_same_names() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "refused");
+    let mut failures = Vec::new();
+    for (index, (name, program, expected)) in REJECTED.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("refused case {index} ({name}): {ours:?}");
+        match &ours {
+            Ok(diagnostics) => {
+                for fragment in *expected {
+                    if !diagnostics.iter().any(|line| line.contains(fragment)) {
+                        failures.push(format!(
+                            "refused case {index} ({name}): iapyx does not report {fragment:?}: {diagnostics:?}"
+                        ));
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("refused case {index} ({name}): iapyx: {error}")),
+        }
+        for (simulator, _path, version) in &references {
+            let refused = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            if refused.is_ok() {
+                failures.push(format!(
+                    "refused case {index} ({name}) against {simulator} {version}: the reference accepted the program"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A program with an interface port or a checker, and what Verilator 5.054
+/// says of it against what name resolution says: a fragment of the
+/// diagnostic of each, or nothing when it elaborates the program.
+struct Port<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// Runs each program through name resolution and both references, and holds
+/// each to what the program says of it. Icarus Verilog 13.0 reads no
+/// interface port: `module leaf(bus_a p)` and `module leaf(interface ib)`
+/// are syntax errors to it, nor any checker: `checker c; endchecker` is one
+/// too, so it is no oracle for these programs and only that refusal is
+/// checked.
+fn check_ports(scratch: &str, programs: &[Port<'_>]) {
+    let references = references();
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, port) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, port.program).expect("the source");
+        let ours = ours(port.program);
+        eprintln!("case {index} ({}): {ours:?}", port.name);
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({}): iapyx: {error}", port.name));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            let as_expected = match (*simulator, &reference) {
+                ("iverilog", Err(error)) => error.contains("syntax error"),
+                (_, Ok(())) => port.verilator.is_empty(),
+                (_, Err(error)) => error.contains(port.verilator) && !port.verilator.is_empty(),
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    port.name
+                ));
+            }
+        }
+        let Ok(diagnostics) = &ours else {
+            continue;
+        };
+        let as_expected = diagnostics.len() == port.ours.len()
+            && port
+                .ours
+                .iter()
+                .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({}): iapyx {diagnostics:?}",
+                port.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Verilator 5.054 reads a generic interface port and resolves it through
+/// its connection in each instance of the element that declares it (IEEE
+/// 1800 §25.3.3), as the resolver does, by name as by position (§23.3.2.1).
+/// It also refuses a hierarchical reference that resolves through an
+/// arrayed instance or a generate block, as §25.3 requires, and an ordered
+/// connection past the last port of the header, which has no port to
+/// connect to (§23.3.2.1). It compares the dimensions of an array of
+/// interface ports with those of its actual as the resolver does (§25.3),
+/// and the size of each of them, which is the value of a dimension
+/// expression in the instance (§23.3.3.5). An array of instances takes one
+/// element or subarray of an interface array to each instance, or the whole
+/// actual to each where it has the dimensions of the port, and Verilator
+/// 5.054 refuses a dimension count or size that fits neither, as the
+/// resolver does (§23.3.3.5).
+/// It refuses an index of an array
+/// of interface ports that selects no element of the dimension the port
+/// declares, in each instance and iteration in which it does so, as §23.6
+/// requires, and after an index of a loop generate block, from the extent
+/// that iteration gives the port (§27.4). These are the programs it
+/// elaborates and the resolver reports nothing about, and the programs both
+/// refuse.
+#[test]
+fn interface_ports_agree_with_verilator() {
+    check_ports(
+        "interface-ports-agree",
+        &[
+        Port {
+            name: "two_instances_wired_to_distinct_interfaces",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; logic y; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "passed_through_a_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module mid(interface ib); leaf u(.ib(ib)); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); mid m(.ib(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_named_by_the_connection",
+            program: concat!(
+                "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); leaf u(.ib(a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "element_of_an_instance_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr[1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // An instance select of an interface array at a port is one anywhere
+        // else: it selects an element or names nothing (§23.6).
+        Port {
+            name: "element_of_an_interface_array_at_a_typed_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus ib); wire w = ib.x; endmodule\n",
+                "module top; bus a[1:0](); leaf u(.ib(a[1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_select_out_of_range_at_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr[2])); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of instance array `arr` is out of range: its elements are indexed from 0 to 1 (arr[2])"],
+        },
+        Port {
+            name: "instance_select_out_of_range_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr[2]); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of instance array `arr` is out of range: its elements are indexed from 0 to 1 (arr[2])"],
+        },
+        Port {
+            name: "array_of_interface_ports_takes_an_instance_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[2]); wire w = ib[1].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // An interface port declares unpacked dimensions, each a constant
+        // range or a constant expression (A.2.5), so that each dimension has
+        // a size to compare with the actual (§23.3.3.5). Verilator 5.054
+        // refuses the unsized dimension `[]` as well.
+        Port {
+            name: "unsized_dimension_of_an_interface_port_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[]); wire w = ib[0].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule\n",
+            ),
+            verilator: "is not an interface VAR",
+            ours: &["the interface port `ib` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"],
+        },
+        Port {
+            name: "class_index_of_an_interface_port_array",
+            program: concat!(
+                "class key_t; endclass\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[key_t]`"],
+        },
+        Port {
+            name: "qualified_class_index_of_an_interface_port_array",
+            program: concat!(
+                "package pk; class key_t; endclass endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[pk::key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[pk::key_t]`"],
+        },
+        // An index of an array of interface ports selects an element or names
+        // nothing, as an index of an instance array does (§23.6). Verilator
+        // 5.054 compares it with the dimension the declaration writes, for a
+        // generic port array as for one that declares its interface.
+        Port {
+            name: "each_index_of_a_port_array_that_selects_an_element",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x + p[1].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_of_a_generic_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_with_a_range_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[0:2]); wire w = p[3].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 3 outside 2:0",
+            ours: &["index 3 of interface port array `p` is out of range: its elements are indexed from 0 to 2 (p[3].x)"],
+        },
+        Port {
+            name: "each_index_of_a_multidimensional_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][3]); wire w = p[2][0].x; wire v = p[1][3].x; endmodule\n",
+                "module top; bus a[2][3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &[
+                "index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2][0].x)",
+                "index 3 of interface port array `p` is out of range: its elements are indexed from 0 to 2 (p[1][3].x)",
+            ],
+        },
+        Port {
+            name: "index_of_a_typed_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'p[2]'",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_through_an_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); wire y = u.p[2].x; endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (u.p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_as_an_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus b); wire z = b.x; endmodule\n",
+                "module mid(interface q[2]); leaf u(.b(q[2])); endmodule\n",
+                "module top; bus a[2](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2])"],
+        },
+        Port {
+            name: "index_of_a_port_array_in_each_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); bus b[3](); leaf #(.N(2)) m1(.p(a)); leaf #(.N(3)) m2(.p(b)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x in the instance `top.m1`)"],
+        },
+        // Verilator 5.054 reports each iteration that selects nothing; the
+        // resolver the first.
+        Port {
+            name: "index_of_a_port_array_inside_a_generate_loop",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]);\n",
+                "  for (genvar i = 0; i < 2; i++) begin : g wire w = p[i+2].x; end\n",
+                "endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[i+2].x in the generate block `top.u.g[0]`)"],
+        },
+        Port {
+            name: "forwarding_a_port_subarray",
+            program: concat!(
+                "interface bus; wire x; modport mp(input x); endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf plain(.p(q[1])); leaf view(.p(q[1].mp)); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_of_a_forwarded_port_subarray_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf u(.p(q[2])); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2])"],
+        },
+        Port {
+            name: "index_of_a_forwarded_port_subarray_modport_out_of_range",
+            program: concat!(
+                "interface bus; wire x; modport mp(input x); endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf u(.p(q[2].mp)); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2].mp)"],
+        },
+        Port {
+            name: "index_of_a_known_dimension_next_to_a_package_bound",
+            program: concat!(
+                "package pk; parameter N=3; endpackage\n",
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][pk::N]); wire z = p[2][0].x; endmodule\n",
+                "module top; bus a[2][3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2][0].x)"],
+        },
+        Port {
+            name: "modport_of_an_array_element",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u(a[0].m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_of_a_whole_array_by_position",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_of_a_whole_array_by_name",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "row_modport_by_position",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(a[0].m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "row_modport_by_name",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0].m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // An array of instances takes one element or subarray of an
+        // interface array to each of its instances, or the whole actual to
+        // each where it has the dimensions of the port (§23.3.3.5, §25.3).
+        Port {
+            name: "instance_array_takes_an_interface_array_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_an_interface_array_by_name",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_dimensional_instance_array_takes_a_two_dimensional_interface_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2][2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_one_interface_each",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a(); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_an_element_each",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_slice",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_subarray",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](.p(a[0])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_dimensional_instance_array_takes_a_two_dimensional_slice",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2][2](.p(a[0:1][0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // An array of interface ports takes one subarray to each instance,
+        // or the whole array where the port alone has its dimensions.
+        Port {
+            name: "instance_array_takes_subarrays_to_an_array_port_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_subarrays_to_an_array_port_by_name",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_modport_of_an_interface_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus.m p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_of_a_port_forwarded_through_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module mid(bus q[2]); leaf u[2](q); endmodule\n",
+                "module top; bus a[2](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_with_an_implicit_name_connection",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p, input logic c); wire w = p.x & c; endmodule\n",
+                "module top; bus p[2](); logic c; leaf u[2](.p, .c(c)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // The dimensions the instance array takes match it in count and in
+        // size (§23.3.3.5). Verilator 5.054 reports each at the actual, as
+        // the resolver does.
+        Port {
+            name: "instance_array_takes_dimensions_neither_it_nor_the_port_takes",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 2 dimensions; the instance array `u` of `leaf` takes 1 dimension and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_with_more_dimensions_than_the_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2][2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 1 dimension; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_leaves_a_dimension_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 3 dimensions; the instance array `u` of `leaf` takes 1 dimension and the port `p` of `leaf` takes 1 dimension (a)"],
+        },
+        Port {
+            name: "two_dimensional_instance_array_at_a_two_dimensional_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2][2]); wire w = p[0][0].x; endmodule\n",
+                "module top; bus a[2][2][2](); leaf u[2][2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 3 dimensions; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes 2 dimensions (a)"],
+        },
+        Port {
+            name: "two_dimensional_instance_array_at_a_one_dimensional_interface_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[2][2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 1 dimension; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_with_fewer_instances_than_interfaces",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[3](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        Port {
+            name: "instance_array_with_more_instances_than_interfaces",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[4](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 2 elements; the instance array `u` of `leaf` has 4 instances (a)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_than_a_modport_of_an_interface_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[3](a.m); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a.m` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a.m)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4][2](); leaf u[2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 2 instances (a)"],
+        },
+        Port {
+            name: "instance_array_sized_by_a_parameter",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; parameter N = 3; bus a[4](); leaf u[N](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        Port {
+            name: "interface_array_sized_by_a_parameter_at_an_instance_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; parameter M = 4; bus a[M](); leaf u[3](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        // An index needs a dimension of the actual, at an array of
+        // instances as elsewhere.
+        Port {
+            name: "excess_index_on_an_interface_array_at_an_instance_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0][1])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["instance array `a` requires 1 index, found 2 (a[0][1])"],
+        },
+        // An array of interface ports takes an actual with as many
+        // dimensions as it declares (§25.3): a whole array, a subarray its
+        // leading indices select, or a range that keeps its dimension.
+        // Verilator 5.054 compares the dimensions as the resolver does.
+        Port {
+            name: "range_at_a_port_with_as_many_dimensions",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][2]); wire w = p[0][1].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "implicit_connection_of_an_array_with_as_many_dimensions",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus p[2](); leaf u(.p); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "width_select_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[0+:2])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // A single index consumes a dimension; a range keeps it.
+        Port {
+            name: "range_then_index_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0:1][0])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_then_range_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[1][0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "typed_array_port_forwarded_from_a_typed_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire y = p[0].x; endmodule\n",
+                "module mid(bus q[2]); leaf u(.p(q)); endmodule\n",
+                "module top; bus a[2](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // Each dimension of the port has the size of the dimension of the
+        // actual it corresponds to (§23.3.3.5): the value of a dimension
+        // expression, a parameter's included, read in each instance.
+        Port {
+            name: "parameterized_port_with_the_size_of_its_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf #(.N(3)) u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "indexed_range_with_the_size_of_the_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[1+:3])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "a_dimension_written_as_a_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[1:0]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_dimensional_array_at_a_one_dimensional_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)"],
+        },
+        Port {
+            name: "two_dimensional_array_at_a_one_dimensional_port_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(a); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)"],
+        },
+        Port {
+            name: "one_dimensional_array_at_a_two_dimensional_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][2]); wire w = p[0][1].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2x2, and expression which is an interface array of size 2",
+            ours: &["`a` is an array of 1 dimension; the port `p` of `leaf` is an array of 2 dimensions of interface ports (a)"],
+        },
+        Port {
+            name: "subarray_with_more_dimensions_than_the_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2][2](); leaf u(.p(a[0])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a[0]` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a[0])"],
+        },
+        Port {
+            name: "element_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a[0])); endmodule\n",
+            ),
+            verilator: "mismatch between port which is an array, and expression which is not an array",
+            ours: &["`a[0]` is not an array; the port `p` of `leaf` is an array of 1 dimension of interface ports (a[0])"],
+        },
+        Port {
+            name: "modport_of_a_two_dimensional_array_at_a_one_dimensional_port",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a.m)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a.m` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a.m)"],
+        },
+        Port {
+            name: "range_with_more_dimensions_than_the_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a[0:1]` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a[0:1])"],
+        },
+        Port {
+            name: "implicit_connection_of_an_array_with_more_dimensions",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus p[2][2](); leaf u(.p); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`p` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (p)"],
+        },
+        Port {
+            name: "two_dimensional_array_at_a_typed_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)"],
+        },
+        Port {
+            name: "typed_array_port_forwarded_from_a_port_with_another_rank",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire y = p[0].x; endmodule\n",
+                "module mid(bus q[2][2]); leaf u(.p(q)); endmodule\n",
+                "module top; bus a[2][2](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 2x2",
+            ours: &["`q` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (q)"],
+        },
+        Port {
+            name: "index_on_a_scalar_interface_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a(); leaf u(a[0]); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["`a` is not an array and cannot be indexed (a[0])"],
+        },
+        Port {
+            name: "excess_index_on_an_interface_array_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a[0][0])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["instance array `a` requires 1 index, found 2 (a[0][0])"],
+        },
+        // A dimension of the actual with another size than the dimension of
+        // the port it corresponds to (§23.3.3.5), by position, through a
+        // modport, as an implicit connection, a range, a subarray and in one
+        // dimension of two; Verilator 5.054 names the two sizes.
+        Port {
+            name: "instance_array_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(a); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "modport_of_an_array_with_another_size",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a.m)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a.m` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a.m)"],
+        },
+        Port {
+            name: "implicit_connection_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus p[3](); leaf u(.p); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`p` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (p)"],
+        },
+        Port {
+            name: "range_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 4, and expression which is an interface array of size 2",
+            ours: &["`a[0:1]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 4 elements (a[0:1])"],
+        },
+        Port {
+            name: "indexed_range_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[1+:2])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 3, and expression which is an interface array of size 2",
+            ours: &["`a[1+:2]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 3 elements (a[1+:2])"],
+        },
+        Port {
+            name: "subarray_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 3, and expression which is an interface array of size 2",
+            ours: &["`a[0]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 3 elements (a[0])"],
+        },
+        Port {
+            name: "one_dimension_of_two_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][3]); wire w = p[0][0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2x3, and expression which is an interface array of size 2x2",
+            ours: &["`a` is an array of 2x2 elements; the port `p` of `leaf` is an array of interface ports with 2x3 elements (a)"],
+        },
+        // The size is the value of the dimension expression in the instance.
+        Port {
+            name: "a_parameterized_port_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "an_actual_whose_size_is_a_localparam",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; localparam N = 3; bus a[N](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "another_size_in_one_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module mid; parameter N = 2; bus a[N](); leaf u(.p(a)); endmodule\n",
+                "module top; mid m1(); mid #(.N(3)) m2(); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.m2.u`)"],
+        },
+        // An array forwarded through a port, a port of an interface and a
+        // hierarchical actual are compared where they are connected.
+        Port {
+            name: "forwarded_through_a_port_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire y = p[0].x; endmodule\n",
+                "module mid(bus q[3]); leaf u(.p(q)); endmodule\n",
+                "module top; bus a[3](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`q` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (q)"],
+        },
+        Port {
+            name: "a_port_of_an_interface_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "interface outer(bus p[2]); wire w = p[0].x; endinterface\n",
+                "module top; bus a[3](); outer o(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `outer` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "a_hierarchical_actual_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module holder; bus a[3](); endmodule\n",
+                "module top; holder h(); leaf u(.p(h.a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`h.a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (h.a)"],
+        },
+        Port {
+            name: "index_on_a_modport",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a(); leaf u(a.m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a.m[0])"],
+        },
+        Port {
+            name: "range_on_a_modport",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus p); wire y = p.x; endmodule\n",
+                "module top; bus a(); leaf u(.p(a.m[3:0])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["`m` is not an array and cannot be indexed (a.m[3:0])"],
+        },
+        Port {
+            name: "index_on_the_modport_of_an_array_element",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u(a[0].m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a[0].m[0])"],
+        },
+        Port {
+            name: "index_on_the_modport_of_a_whole_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(a.m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a.m[0])"],
+        },
+        Port {
+            name: "instance_in_a_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); leaf u(.ib(a)); end endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "wildcard_for_the_other_ports",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a b(); leaf u(.*, .ib(b)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "typed_port_takes_an_instance_a_modport_and_a_port",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "module leaf(bus_a p, bus_a q); wire w = p.x & q.x; endmodule\n",
+                "module mid(bus_a r); leaf u(.p(r), .q(r.m)); endmodule\n",
+                "module top; bus_a a(); mid m(.r(a)); leaf v(.p(a), .q(a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "mismatched_modport_forwarded_from_a_typed_port",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); endmodule\n",
+                "module mid(bus.n q); leaf u(.p(q)); endmodule\n",
+                "module top; bus a(); mid m(a); endmodule\n",
+            ),
+            verilator: "expected 'm' interface modport on pin connection but got 'n' modport",
+            ours: &["`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
+        Port {
+            name: "typed_port_through_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module mid(interface ib); leaf u(.q(ib)); endmodule\n",
+                "module leaf(bus_a q); wire w = q.x; endmodule\n",
+                "module top; bus_a a(); mid m(.ib(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "member_of_one_interface_only",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; logic y; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; assign ib.y = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'y'",
+            ours: &["`y` is not declared in interface `bus_a` (ib.y in the instance `top.u`)"],
+        },
+        Port {
+            name: "a_net_connected_to_a_generic_port",
+            program: concat!(
+                "module leaf(interface ib); endmodule\n",
+                "module top; wire w; leaf u(.ib(w)); endmodule\n",
+            ),
+            verilator: "Generic interfaces can only connect to an interface",
+            ours: &["`w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+        },
+        Port {
+            name: "a_net_connected_to_a_typed_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(bus_a p); endmodule\n",
+                "module top; wire w; leaf u(.p(w)); endmodule\n",
+            ),
+            verilator: "Interface 'bus_a' not connected",
+            ours: &["`w` is a net; the port `p` of `leaf` is an interface port (w)"],
+        },
+        Port {
+            name: "modport_the_connected_interface_lacks",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(interface.m ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule\n",
+            ),
+            verilator: "Modport not found under interface 'bus_b'",
+            ours: &["interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+        },
+        Port {
+            name: "member_outside_the_modport_a_generic_port_names",
+            program: concat!(
+                "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+                "module leaf(interface.m ib); wire w = ib.y; endmodule\n",
+                "module top; bus_a a(); leaf u(.ib(a)); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'y'",
+            ours: &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+        },
+        Port {
+            name: "member_missing_through_a_passed_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic y; endinterface\n",
+                "module mid(interface ib); leaf u(.ib(ib)); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'x'",
+            ours: &["`x` is not declared in interface `bus_b` (ib.x in the instance `top.m2.u`)"],
+        },
+        Port {
+            name: "top_level_port_nothing_connects",
+            program: "module top(interface ib); assign ib.x = 1; endmodule\n",
+            verilator: "Parameter type without default value is never given value",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+        },
+        Port {
+            name: "open_port_a_member_is_read_through",
+            program: concat!(
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; leaf u(.ib()); endmodule\n",
+            ),
+            verilator: "Interface port 'ib' is not connected",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+        },
+        Port {
+            name: "typed_port_wired_to_another_interface",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(bus_a p); endmodule\n",
+                "module top; bus_b b(); leaf u(.p(b)); endmodule\n",
+            ),
+            verilator: "Interface 'bus_a' not connected",
+            ours: &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+        },
+        Port {
+            name: "typed_port_through_a_generic_port_of_another_interface",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic y; endinterface\n",
+                "module mid(interface ib); leaf u(.q(ib)); endmodule\n",
+                "module leaf(bus_a q); wire w = q.x; endmodule\n",
+                "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule\n",
+            ),
+            verilator: "Port 'q' expects 'bus_a' interface but pin connects 'bus_b'",
+            ours: &[
+                "`ib` is an interface port of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (ib in the instance `top.m2.u`)",
+            ],
+        },
+        Port {
+            name: "instance_array_connected_without_an_index",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'ib'",
+            ours: &["instance array `arr` requires an index (arr)"],
+        },
+        // A connection by position gives the port at that position in the
+        // header what a connection by name gives it (§23.3.2.1).
+        Port {
+            name: "instance_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); leaf u(a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u(a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "parenthesized_interface_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u((a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "parenthesized_modport_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u((a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "parenthesized_interface_connected_by_name",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u(.ib((a))); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "position_after_a_data_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "position_before_a_data_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(input logic c, interface ib); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(c, a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "passed_through_a_port_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module mid(interface ib); leaf u(ib); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); mid m(a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "element_of_an_instance_array_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr[1]); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "array_of_interface_ports_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[2]); wire w = ib[1].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_instances_connected_by_position_to_distinct_interfaces",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(a); leaf v(b); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "non_ansi_interface_port_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(p, c);\n",
+                "  bus_a p;\n",
+                "  input c;\n",
+                "  wire w = p.x & c;\n",
+                "endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_in_a_generate_block_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); leaf u(a); end endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // The example of §25.5.3.
+        Port {
+            name: "modports_of_the_2553_example_connected_by_position",
+            program: concat!(
+                "interface simple_bus (input logic clk);\n",
+                "logic req, gnt;\n",
+                "modport slave (input req, clk, output gnt);\n",
+                "modport master (input gnt, clk, output req);\n",
+                "endinterface: simple_bus\n",
+                "module memMod(interface a);\n",
+                "always @(posedge a.clk) a.gnt <= a.req;\n",
+                "endmodule\n",
+                "module cpuMod(interface b);\n",
+                "wire w = b.req & b.clk;\n",
+                "endmodule\n",
+                "module top;\n",
+                "logic clk = 0;\n",
+                "simple_bus sb_intf(clk);\n",
+                "memMod mem(sb_intf.slave);\n",
+                "cpuMod cpu(sb_intf.master);\n",
+                "endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // What reaches an interface port by position is what reaches it by
+        // name (§25.3), and an interface port cannot be left unconnected
+        // (§23.3.3.4).
+        Port {
+            name: "blank_connection_to_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(, c); endmodule\n",
+            ),
+            verilator: "Interface port 'ib' is not connected to interface/modport pin expression",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+        },
+        Port {
+            name: "typed_port_wired_by_position_to_another_interface",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(bus_a p); wire w = p.x; endmodule\n",
+                "module top; bus_b b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Interface 'bus_a' not connected",
+            ours: &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+        },
+        Port {
+            name: "a_net_connected_by_position_to_a_generic_port",
+            program: concat!(
+                "module leaf(interface ib); endmodule\n",
+                "module top; wire w; leaf u(w); endmodule\n",
+            ),
+            verilator: "Generic interfaces can only connect to an interface",
+            ours: &["`w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+        },
+        Port {
+            name: "a_module_instance_connected_by_position",
+            program: concat!(
+                "module other; endmodule\n",
+                "module leaf(interface ib); endmodule\n",
+                "module top; other o(); leaf u(o); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'o' is not an interface",
+            ours: &["`o` is an instance of module `other`; the port `ib` of `leaf` is an interface port (o)"],
+        },
+        Port {
+            name: "a_concatenation_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); endmodule\n",
+                "module top; bus_a a(); leaf u({a}); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`{a}` is not an interface instance, a modport or an interface port; the port `ib` of `leaf` is an interface port ({a})"],
+        },
+        Port {
+            name: "a_modport_the_interface_lacks_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(interface.m ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_b b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Modport not found under interface 'bus_b'",
+            ours: &["interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+        },
+        Port {
+            name: "one_of_two_instances_left_unconnected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); leaf u(a); leaf v(); endmodule\n",
+            ),
+            verilator: "Interface port 'ib' is not connected to interface/modport pin expression",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it in the instance `top.v` (ib.x)"],
+        },
+        // A hierarchical reference connected to an interface port "shall
+        // refer to an interface instance and shall not resolve through an
+        // arrayed instance or a generate block" (§25.3). Verilator 5.054
+        // refuses every hierarchical reference to an interface; these are
+        // refused as the resolver refuses them.
+        Port {
+            name: "hierarchical_actual_through_an_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.ib(h[0].a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_an_arrayed_instance_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(h[0].a); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_an_unindexed_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.ib(h.a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`h.a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "gate_connected_to_an_unused_interface_port",
+            program: concat!(
+                "module holder; wire y, x; buf b(y,x); endmodule\n",
+                "module leaf(interface p); endmodule\n",
+                "module top; holder h[2](); leaf u(h.b); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'b'",
+            ours: &["`h.b` is a gate instance; the port `p` of `leaf` is an interface port"],
+        },
+        Port {
+            name: "nested_generate_in_an_array_of_interfaces",
+            program: concat!(
+                "interface bus; endinterface\n",
+                "interface wrapper; if (1) begin : inner bus a(); end endinterface\n",
+                "module leaf(interface q); endmodule\n",
+                "module top; if (1) begin : outer wrapper h[2](); end\n",
+                "leaf u(outer.h.inner.a); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`outer.h.inner.a` resolves through the generate block `outer`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_a_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); end\n",
+                "leaf u(.ib(g.a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`g.a` resolves through the generate block `g`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_a_loop_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end\n",
+                "leaf u(.ib(blk[0].a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`blk[0].a` resolves through the loop generate block `blk`"],
+        },
+        Port {
+            name: "member_missing_in_one_of_two_instances_wired_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; logic y; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; assign ib.y = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(a); leaf v(b); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'y'",
+            ours: &["`y` is not declared in interface `bus_a` (ib.y in the instance `top.u`)"],
+        },
+        // "Positional and named module port connections shall not be mixed
+        // in the same module instantiation" (§23.3.2).
+        Port {
+            name: "circular_interface_actual",
+            program: concat!(
+                "module leaf(interface p); wire w=p.x; endmodule\n",
+                "module top; leaf u(u.p); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'p' is not an interface",
+            ours: &["circular interface connection for port `p` of `leaf` (u.p)"],
+        },
+        Port {
+            name: "positional_and_named_connections_mixed",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(c, .ib(a)); endmodule\n",
+            ),
+            verilator: "Mixing positional and .*/named instantiation connection",
+            ours: &["positional and named port connections shall not be mixed in one instantiation of `leaf`"],
+        },
+        // "The port expressions listed for the module instance shall be in
+        // the same order as the ports listed in the module declaration"
+        // (§23.3.2.1): past the last port of the header, a connection has
+        // no port to connect to.
+        Port {
+            name: "ordered_connection_past_the_ports",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c, c); endmodule\n",
+            ),
+            verilator: "Pin not found",
+            ours: &["`leaf` declares 2 ports; ordered connection 3 (`c`) has no port"],
+        },
+        // An index after an index of a loop generate block selects from
+        // what that iteration declares (§23.6, §27.4): here an array of
+        // interface ports whose extent is a parameter the iteration's
+        // instantiation overrides.
+        Port {
+            name: "port_array_index_in_the_iteration_the_path_selects",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top;\n",
+                "  bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = g[2].m.p[1].x;\n",
+                "  wire w = g[1].m.p[0].x;\n",
+                "endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "port_array_index_out_of_range_in_the_iteration_the_path_selects",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top;\n",
+                "  bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = g[1].m.p[1].x;\n",
+                "endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 1 outside 0:0 (IEEE 1800-2023 23.6)",
+            ours: &["index 1 of interface port array `p` is out of range: its elements are indexed 0 (g[1].m.p[1].x)"],
+        },
+    ]);
+}
+
+/// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24),
+/// so Verilator 5.054 is their one reference. It and the resolver accept the
+/// external definition of an extern prototype and reject a definition with
+/// no matching prototype or a second body for a method defined in the class.
+/// They agree on a method of a nested class, `D::m` in the scope of the
+/// class that declares `D` (§8.23, §8.24): each accepts a body there, and each
+/// refuses a name through a class the outer class does not declare, a method
+/// the class does not declare, a method with its body in the class, a body in
+/// another scope than the class and one before the class. They agree on a
+/// static property of the outer class read by name and on an instance
+/// property read through a handle (§8.23), and on a type written in the scope
+/// of the class in the header of the definition, `function C::T C::f()`: each
+/// accepts it, and each refuses `C::T` when the class declares no `T`. Where
+/// they differ is the next test.
+#[test]
+fn out_of_block_methods_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &[&str])] = &[
+        (
+            "extern_prototype_with_its_body_outside_the_class",
+            concat!(
+                "class C; extern function int m(int i); endclass\n",
+                "function int C::m(int i); return i * 2; endfunction\n",
+                "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "body_outside_the_class_with_no_prototype",
+            concat!(
+                "class C; extern function int m(); endclass\n",
+                "function int C::none(); return 1; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            &[
+                "extern not found that declares 'none'",
+                "Definition not found for extern prototype 'm'",
+            ],
+        ),
+        (
+            "second_body_outside_the_class",
+            concat!(
+                "class C; function int m(); return 1; endfunction endclass\n",
+                "function int C::m(); return 2; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            &["Duplicate declaration of function: 'm'"],
+        ),
+        (
+            "body_of_a_nested_class_method_in_the_scope_of_the_outer_class",
+            concat!(
+                "class C; static int q = 1; class D; int r = 2; extern function int m(); endclass\n",
+                "  function int D::m(); return q + r; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "body_of_a_nested_class_method_inside_the_module_in_the_scope_of_the_outer_class",
+            concat!(
+                "module top; class C; class D; extern function int m(); endclass\n",
+                "  function int D::m(); return 5; endfunction endclass\n",
+                "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "static_property_of_the_outer_class_read_by_name",
+            concat!(
+                "class C; static int q = 1; class D; function int f(); return q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "property_of_the_outer_class_read_through_a_handle",
+            concat!(
+                "class C; int q = 1; class D; C outer; function int f(); return outer.q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; d.outer = new; $display(d.f()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "return_type_written_in_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function T f(int i); endclass\n",
+                "function C::T C::f(int i); return i + 1; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "argument_type_written_in_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function int f(T x); endclass\n",
+                "function int C::f(C::T x); return x + 1; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "nested_class_method_through_a_class_the_outer_class_does_not_declare",
+            concat!(
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "function int C::E::m(); return 5; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'E'",
+            ],
+        ),
+        (
+            "nested_class_body_with_no_prototype",
+            concat!(
+                "class C; class D; endclass\n",
+                "  function int D::m(); return 5; endfunction endclass\n",
+                "module top; initial begin $display(1); end endmodule\n",
+            ),
+            &["extern not found that declares 'm'"],
+        ),
+        (
+            "second_body_for_a_nested_class_method",
+            concat!(
+                "class C; class D; function int m(); return 1; endfunction endclass\n",
+                "  function int D::m(); return 2; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &["Duplicate declaration of function: 'm'"],
+        ),
+        (
+            "nested_class_body_in_another_scope_than_the_class",
+            concat!(
+                "module m; class C; class D; extern function int m(); endclass endclass endmodule\n",
+                "module n; function int C::D::m(); return 5; endfunction endmodule\n",
+                "module top; m u(); n v(); endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'C'",
+                "Definition not found for extern prototype 'm'",
+            ],
+        ),
+        (
+            "nested_class_body_before_the_class",
+            concat!(
+                "function int C::D::m(); return 5; endfunction\n",
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'C'",
+            ],
+        ),
+        (
+            "return_type_the_class_does_not_declare",
+            concat!(
+                "class C; extern function int f(); endclass\n",
+                "function C::T C::f(); return 1; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f()); end endmodule\n",
+            ),
+            &["Can't find typedef/interface: 'T'"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "out-of-block");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match (&ours, errors.is_empty()) {
+            (Ok(diagnostics), true) => diagnostics.is_empty(),
+            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("::"),
+            (Err(_), _) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
+/// reference for a parameterized class (IEEE 1800 §8.25). It and the
+/// resolver accept a member of a value whose declared type is a type
+/// parameter, read in the specialization that gives the parameter its type:
+/// by name, by position, through a specialization of another parameterized
+/// class, through a typedef of a specialization and through the default
+/// type of the parameter. They refuse a member the specialization does not
+/// declare, the unadorned name of a class with no default specialization
+/// (§8.25), a parameter the class does not declare, a local parameter of
+/// the class and a value given to a type parameter. A class extends a
+/// typedef of a specialization as it extends that specialization (§6.18,
+/// §8.26). Outside the class, the
+/// unadorned name before `::` is illegal (§8.25.1): Verilator 5.054 warns,
+/// `%Warning-NONSTD`, and passes the program, so `name_resolution.rs` covers
+/// that rule alone.
+#[test]
+fn parameterized_classes_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class E; int n; endclass\n",
+        "class B #(int K = 1); int q; endclass\n",
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "class F #(type V = D); V z; endclass\n",
+        "class N #(int p, int r = 1); int s; endclass\n",
+        "class K #(localparam int q = 1, parameter type T = int); T x; endclass\n",
+        "package pk; class D; int m; endclass class Q #(int P); endclass endpackage\n",
+        "class G #(type T = pk::D); T x; endclass\n",
+        "class H #(type T = D, type U = T); U x; endclass\n",
+        "class QE; int n; endclass\n",
+        "class QU #(type T = QE, type U = T); endclass\n",
+        "class QB #(type T = QE); static T s; typedef T elem_t; endclass\n",
+        "class QC #(type U = QE) extends QB#(U); endclass\n",
+        "class QN #(type T = QE); class Inner; T x; static T s; endclass Inner i; endclass\n",
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "member_through_a_named_type_parameter",
+            "module top; C #(.T(D)) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_positional_type_parameter",
+            "module top; C #(D, 2) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_specialization_of_a_parameterized_class",
+            "module top; C #(B #(3)) a; initial $display(a.x.q); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_typedef_of_a_specialization",
+            "module top; typedef C #(D) CD_t; CD_t a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "base_class_named_through_a_typedef_of_a_specialization",
+            "typedef C#(D) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "base_class_named_through_a_typedef_of_a_specialization_rejects_a_member_of_the_default",
+            "typedef C#(D) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["`x` is a variable and has no member `n` (v.x.n)"],
+        ),
+        (
+            "member_through_the_default_type_of_a_type_parameter",
+            "module top; F a; initial $display(a.z.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_type_actual_and_default",
+            "module top; C #(.T(pk::D)) a; G b; G #(.T()) c; initial $display(a.x.m, b.x.m, c.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "explicit_builtin_overrides_class_default",
+            "module top; F #(int) a; initial $display(a.z.m); endmodule\n",
+            &["Member"],
+            &["`z` is a variable and has no member `m`"],
+        ),
+        (
+            "dependent_default_in_specialization",
+            "module top; H #(E) a; H b; initial $display(a.x.n, b.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "derived_parameter_forwarded_to_base",
+            "class Mid #(type U = D) extends C#(.T(U)); endclass\n\
+             module top; Mid a; Mid#(E) b; initial $display(a.x.m, b.x.n); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "overridden_derived_parameter_changes_inherited_member",
+            "class Mid #(type U = D) extends C#(U); endclass\n\
+             module top; Mid#(E) b; initial $display(b.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
+            "dependent_default_does_not_use_overridden_type",
+            "module top; H #(E) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
+            "positional_override_skips_local_parameter",
+            "module top; K #(D) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "positional_override_past_overridable_parameters",
+            "module top; K #(D, 2) a; endmodule\n",
+            &["Parameter not found"],
+            &["its assignment gives more"],
+        ),
+        (
+            "required_parameter_in_nested_type",
+            "module top; C #(N) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "empty_required_parameter_override",
+            "module top; N #(.p()) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_scope_prefix",
+            "module top; int x = N#()::p; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_qualified_scope_prefix",
+            "module top; int x = pk::Q#()::P; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`Q` has no default specialization: parameter `P` has no default value"],
+        ),
+        (
+            "unknown_parameter_in_scope_prefix",
+            "module top; int x = B#(.BAD(2))::K; endmodule\n",
+            &["Parameter not found: 'BAD'"],
+            &["parameter `BAD` is not declared by `B`"],
+        ),
+        (
+            "required_parameters_supplied",
+            "module top; C #(N#(2)) a; N #(.p(2)) b; int x = N#(2)::p; int y = B#(.K())::K; int z = pk::Q#(2)::P; initial $display(a.x.s, b.s); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_the_specialization_does_not_declare",
+            "module top; C #(.T(E)) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m` (a.x.m)"],
+        ),
+        (
+            "class_with_no_default_specialization_used_by_its_name",
+            "module top; N a; initial $display(a.s); endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "parameter_the_class_does_not_declare",
+            "module top; C #(.X(1)) a; initial $display(1); endmodule\n",
+            &["Parameter not found: 'X'"],
+            &["parameter `X` is not declared by `C`"],
+        ),
+        (
+            "local_parameter_of_the_class_overridden",
+            "module top; K #(.q(2)) a; initial $display(1); endmodule\n",
+            &["it is a local parameter"],
+            &["local parameter `q` of `K` cannot be overridden"],
+        ),
+        (
+            "qualified_dependent_default",
+            "module top; QU#(D)::U v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_dependent_default_rejects_a_member_of_the_default",
+            "module top; QU#(D)::U v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_type",
+            "module top; QC#(D)::elem_t v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_type_rejects_a_member_of_the_default",
+            "module top; QC#(D)::elem_t v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_static_property",
+            "module top;  initial $display(QC#(D)::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_static_property_rejects_a_member_of_the_default",
+            "module top;  initial $display(QC#(D)::s.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_class",
+            "module top; QN#(D)::Inner v; initial $display(v.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_class_rejects_a_member_of_the_default",
+            "module top; QN#(D)::Inner v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "nested_instance_property",
+            "module top; QN#(D) v; initial $display(v.i.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "nested_instance_property_rejects_a_member_of_the_default",
+            "module top; QN#(D) v; initial $display(v.i.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_static_property",
+            "module top; initial $display(QN#(D)::Inner::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_static_property_rejects_a_member_of_the_default",
+            "module top; initial $display(QN#(D)::Inner::s.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "value_given_to_a_type_parameter",
+            "module top; C #(.T(1)) a; initial $display(1); endmodule\n",
+            &["Parameter type pin value isn't a type"],
+            &["a type parameter override requires a type"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "parameterized-classes");
+    let mut failures = Vec::new();
+    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
+        let program = format!("{classes}{body}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The out-of-block declaration of a parameterized class method may name
+/// a type of the class without a specialization before `::` (§8.24, §8.25.1).
+/// Treat Verilator's NONSTD warning as an error to verify the exemption.
+#[test]
+fn parameterized_external_method_return_types_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let program = concat!(
+        "class C #(int p = 1); typedef int T; class D; endclass\n",
+        "  extern function T f(); extern function D g(); endclass\n",
+        "function C::T C::f(); return 1; endfunction\n",
+        "function C::D C::g(); C::D d; return d; endfunction\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let work = Scratch::new("iapyx-names", "parameterized-method-return-types");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    let linted = Command::new("verilator")
+        .args([
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "-Werror-NONSTD",
+            "--top-module",
+            "top",
+        ])
+        .arg(&source)
+        .output()
+        .expect("run Verilator");
+    assert!(
+        linted.status.success(),
+        "Verilator {version}: {}",
+        String::from_utf8_lossy(&linted.stderr)
+    );
+    assert_eq!(ours(program), Ok(Vec::new()));
+}
+
+/// What `::` reaches after the name of a class (IEEE 1800 §8.7, §8.10,
+/// §8.25.1). Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the
+/// one reference. It reports the unadorned name of a parameterized class
+/// before `::` as a `NONSTD` warning and passes the program, so each
+/// program is linted with `-Werror-NONSTD`, which makes that warning an
+/// error: it then refuses the name wherever it is written outside the
+/// class, by a first name, after a package, after `$unit` and after the
+/// class that declares a nested one, and it accepts a specialization, a
+/// typedef and the name inside the class. It refuses a function or a task
+/// that is not static, called after `::` outside the class and the classes
+/// derived from it, and it accepts a static property, function or task, a
+/// class parameter, a typedef and a nested class. It passes a property
+/// that is not static, read after `::` outside the class, which belongs to
+/// an object (§8.7): the resolver reports it, so that program holds each
+/// to its own verdict.
+#[test]
+fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class C #(int p = 1); int a = C::p; extern function int h(); endclass\n",
+        "function int C::h(); return C::p; endfunction\n",
+        "package pk; class C #(int p = 1); endclass typedef C C_t; endpackage\n",
+        "class Outer; class Inner #(int q = 2); int b = Inner::q; endclass\n",
+        "  class M; function int f(); return 6; endfunction endclass\n",
+        "  class N; static int s = 5; endclass\n",
+        "endclass\n",
+        "class D; static int s = 1; int x = 2; static function int g(); return 3; endfunction\n",
+        "  function int f(); return 4; endfunction task t(); $display(\"t\"); endtask\n",
+        "  typedef int T; class N; endclass\n",
+        "  function int own(); return D::f(); endfunction endclass\n",
+        "class SC #(int p = 1); static int s = p; static function int g(); return 3; endfunction\n",
+        "  function int f(); return 4; endfunction endclass\n",
+        "class E extends D; endclass\n",
+    );
+    let top = |body: &str| format!("{classes}module top;\n  {body}\nendmodule\n");
+    let bare = ["Reference to parameterized class without #()"];
+    let reported = ["is a parameterized class; outside the class, `::` needs a specialization"];
+    let nested_call = |qualifier: &str| {
+        format!(
+            "class O; {qualifier}function int f(); return 1; endfunction
+           class I; function int g(); return O::f(); endfunction endclass
+         endclass
+         module top; O::I i = new; initial $display(i.g()); endmodule"
+        )
+    };
+    let specialized_call = |qualifier: &str, n: i32| {
+        format!(
+            "class G #(int N = 1); function int f(); return N; endfunction
+           function int g(); return {qualifier}::f(); endfunction
+         endclass
+         module top; G#({n}) g = new; initial $display(g.g()); endmodule"
+        )
+    };
+    let programs: Vec<(&str, String, &[&str], &[&str])> = vec![
+        (
+            "bare_name_outside_the_class",
+            top("int v = C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_name_after_a_package",
+            top("int v = pk::C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_name_after_the_unit",
+            top("int v = $unit::C::p;"),
+            &bare,
+            &reported,
+        ),
+        (
+            "bare_nested_class",
+            top("int v = Outer::Inner::q;"),
+            &bare,
+            &["`Inner` is a parameterized class"],
+        ),
+        (
+            "bare_nested_class_named_by_the_class_that_declares_it",
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &bare,
+            &["`Inner` is a parameterized class"],
+        ),
+        (
+            "specialization",
+            top("int v = C#(3)::p + pk::C#()::p + Outer#()::Inner#()::q;"),
+            &[],
+            &[],
+        ),
+        (
+            "typedef",
+            top("typedef C C_t; int v = C_t::p + pk::C_t::p;"),
+            &[],
+            &[],
+        ),
+        (
+            "bare_nested_class_named_inside_itself",
+            concat!(
+                "class Outer; class Inner #(int q = 2);\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &[],
+            &[],
+        ),
+        (
+            "static_members",
+            top("int v = D::s + E::s + Outer::N::s + D::g() + E::g();"),
+            &[],
+            &[],
+        ),
+        (
+            "static_members_through_a_typedef",
+            top("typedef D D_t; int v = D_t::s + D_t::g();"),
+            &[],
+            &[],
+        ),
+        (
+            "static_members_of_a_specialization",
+            top("int v = SC#()::s + SC#()::g() + SC#()::p;"),
+            &[],
+            &[],
+        ),
+        (
+            "typedef_and_nested_class",
+            top("D::T v; D::N n; Outer::M m;"),
+            &[],
+            &[],
+        ),
+        (
+            "explicitly_scoped_constructor",
+            "class B; function new(int n); endfunction endclass
+             module top; B b = B::new(5); endmodule"
+                .to_owned(),
+            &[],
+            &[],
+        ),
+        ("static_outer_method", nested_call("static "), &[], &[]),
+        (
+            "outer_method_without_outer_object",
+            nested_call(""),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `O` that is not static"],
+        ),
+        (
+            "current_specialization",
+            specialized_call("G#(N)", 2),
+            &[],
+            &[],
+        ),
+        (
+            "matching_concrete_specialization",
+            specialized_call("G#(3)", 3),
+            &[],
+            &[],
+        ),
+        (
+            "different_specialization",
+            specialized_call("G#(3)", 2),
+            &["Cannot call non-static member function 'f' without object"],
+            &["different specialization of class `G`"],
+        ),
+        (
+            "function_outside_the_class",
+            top("int v = D::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "task_outside_the_class",
+            top("initial D::t();"),
+            &["Cannot call non-static member function 't' without object"],
+            &["`t` is a method of the class `D` that is not static"],
+        ),
+        (
+            "function_of_a_specialization",
+            top("int v = SC#()::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `SC` that is not static"],
+        ),
+        (
+            "function_through_a_typedef",
+            top("typedef D D_t; int v = D_t::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "inherited_function",
+            top("int v = E::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `D` that is not static"],
+        ),
+        (
+            "function_of_a_nested_class",
+            top("int v = Outer::M::f();"),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `M` that is not static"],
+        ),
+        (
+            "function_of_a_nested_class_called_by_the_class_that_declares_it",
+            concat!(
+                "class Outer; class Inner; function int f(); return 2; endfunction endclass\n",
+                "  function int g(); return Inner::f(); endfunction\n",
+                "endclass\n",
+                "module top; initial $display(1); endmodule\n",
+            )
+            .to_owned(),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `Inner` that is not static"],
+        ),
+        (
+            "property_outside_the_class",
+            top("int v = D::x;"),
+            &[],
+            &["`x` is a property of the class `D` that is not static"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "scope-operator");
+    let mut failures = Vec::new();
+    for (index, (name, program, verilator_expected, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "-Werror-NONSTD",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        if !verdict_as_expected(&verdict, verilator_expected) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where a class member is read (IEEE 1800 §8.10, §8.18). Verilator 5.054
+/// refuses a member that is `local` outside the class that declares it and
+/// one that is `protected` outside that class and the classes derived from
+/// it, after `::`, through a handle, after `super` and by name, a
+/// constructor included. It refuses a property or a method that is not
+/// static, read or called by a static method by name, after `::` and after
+/// `this` or `super`. The resolver refuses and accepts the same programs.
+/// They differ where a name is written in a class nested in the class that
+/// declares the member: the resolver reads it there at any depth of
+/// nesting, and lets a class nested in a derived class read what the
+/// derived class reads, where Verilator 5.054 refuses beyond the first
+/// level. Verilator 5.054 also refuses a `new` that calls a constructor
+/// declared `local` or `protected`; the resolver reads no member there.
+/// Those programs this test holds each to its own verdict.
+#[test]
+fn class_member_access_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let hidden = |member: &str, qualifier: &str| {
+        format!("'{member}' is hidden as '{qualifier}' within this context")
+    };
+    let reads = |member: &str, method: &str| {
+        format!("Cannot access non-static member variable '{member}' from a static method '{method}' without object")
+    };
+    let calls =
+        |member: &str| format!("Cannot call non-static member function '{member}' without object");
+    let ours_hidden = |member: &str, qualifier: &str, owner: &str| {
+        format!("`{member}` is `{qualifier}` in the class `{owner}`")
+    };
+    let ours_reads = |member: &str, owner: &str, method: &str| {
+        format!(
+            "`{member}` is a property of the class `{owner}` that is not static, so the static method `{method}` does not read it without an object"
+        )
+    };
+    let ours_calls = |member: &str, owner: &str, method: &str| {
+        format!(
+            "`{member}` is a method of the class `{owner}` that is not static, so the static method `{method}` does not call it without an object"
+        )
+    };
+    /// What Verilator says of a program and what the resolver says: the
+    /// fragments of each diagnostic, none for a program that is accepted.
+    type Verdicts = (Vec<String>, Vec<String>);
+    let refused = |verilator: String, ours: String| (vec![verilator], vec![ours]);
+    let accepted: Verdicts = (Vec::new(), Vec::new());
+    let statics = concat!(
+        "class C #(int p = 1); local static int s = 1; endclass\n",
+        "class D; local static int s = 1; protected static int t = 2;\n",
+        "  local static function int f(); return 5; endfunction\n",
+        "  protected static function int g(); return 6; endfunction\n",
+        "endclass\n",
+        "class E extends D; endclass\n",
+        "class F extends E;\n",
+        "  function int read(); return D::t + E::t + F::t + D::g() + E::g(); endfunction\n",
+        "endclass\n",
+        "typedef D D_t;\n",
+        "package pk; class P; local static int s = 1; endclass endpackage\n",
+    );
+    let in_top = |body: &str| format!("{statics}module top;\n  {body}\nendmodule\n");
+    let declared = |class: &str| format!("{class}module top; endmodule\n");
+    let in_static = |members: &str, method: &str, tail: &str| {
+        format!(
+            "class C;\n{members}\n  static function int {method}(); {tail} endfunction\nendclass\nmodule top;\n  initial $display(C::{method}());\nendmodule\n"
+        )
+    };
+    let in_derived_static = |members: &str, tail: &str| {
+        format!(
+            "class B; {members} endclass\nclass C extends B;\n  static function int g(); {tail} endfunction\nendclass\nmodule top;\n  initial $display(C::g());\nendmodule\n"
+        )
+    };
+    let mut programs: Vec<(&str, String, Verdicts)> = vec![
+        (
+            "local_static_property_outside",
+            in_top("int v = D::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_property_inside",
+            declared(concat!(
+                "class D; local static int s = 1;\n",
+                "  function int f(); return D::s; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_derived",
+            declared(concat!(
+                "class D; local static int s = 1; endclass\n",
+                "class E extends D;\n  function int f(); return D::s; endfunction\nendclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "protected_static_property_outside",
+            in_top("int v = D::t;"),
+            refused(hidden("t", "protected"), ours_hidden("t", "protected", "D")),
+        ),
+        (
+            "protected_static_property_inside",
+            declared(concat!(
+                "class D; protected static int t = 2;\n",
+                "  function int f(); return D::t; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_property_in_derived",
+            declared(concat!(
+                "class D; protected static int t = 2; endclass\n",
+                "class E extends D;\n  function int f(); return D::t; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_members_in_a_grandchild",
+            format!("{statics}module top; endmodule\n"),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_of_derived_in_derived",
+            declared(concat!(
+                "class D; local static int s = 1; endclass\n",
+                "class E extends D;\n  function int f(); return E::s; endfunction\nendclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_function_outside",
+            in_top("int v = D::f();"),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "local_static_function_inside",
+            declared(concat!(
+                "class D;\n  local static function int f(); return 5; endfunction\n",
+                "  function int g(); return D::f(); endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_function_in_derived",
+            declared(concat!(
+                "class D; local static function int f(); return 5; endfunction endclass\n",
+                "class E extends D;\n  function int g(); return D::f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "protected_static_function_outside",
+            in_top("int v = D::g();"),
+            refused(hidden("g", "protected"), ours_hidden("g", "protected", "D")),
+        ),
+        (
+            "local_property_after_scope_outside",
+            concat!(
+                "class D; local int x = 3; endclass\n",
+                "module top;\n  int v = D::x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(
+                hidden("x", "local"),
+                "`x` is a property of the class `D` that is not static".to_owned(),
+            ),
+        ),
+        (
+            "protected_property_after_scope_outside",
+            concat!(
+                "class D; protected int x = 3; endclass\n",
+                "module top;\n  int v = D::x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(
+                hidden("x", "protected"),
+                "`x` is a property of the class `D` that is not static".to_owned(),
+            ),
+        ),
+        (
+            "local_property_through_handle_outside",
+            concat!(
+                "class D; local int x = 3; endclass\n",
+                "module top;\n  D d = new;\n  int v = d.x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "D")),
+        ),
+        (
+            "protected_property_through_handle_outside",
+            concat!(
+                "class D; protected int x = 3; endclass\n",
+                "module top;\n  D d = new;\n  int v = d.x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("x", "protected"), ours_hidden("x", "protected", "D")),
+        ),
+        (
+            "local_method_through_handle_outside",
+            concat!(
+                "class D; local function int f(); return 5; endfunction endclass\n",
+                "module top;\n  D d = new;\n  int v = d.f();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "local_static_property_through_typedef_outside",
+            in_top("int v = D_t::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_property_through_package_outside",
+            in_top("int v = pk::P::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "P")),
+        ),
+        (
+            "local_static_property_of_specialization_outside",
+            in_top("int v = C#(2)::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C")),
+        ),
+        (
+            "local_constructor_outside",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top;\n  D d = D::new();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("new", "local"), ours_hidden("new", "local", "D")),
+        ),
+        (
+            "protected_constructor_outside",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "module top;\n  D d = D::new();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("new", "protected"), ours_hidden("new", "protected", "D")),
+        ),
+        (
+            "protected_constructor_in_derived",
+            declared(concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "class E extends D;\n",
+                "  function new();\n    D d = D::new();\n  endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_constructor_inside",
+            declared(concat!(
+                "class D; local function new(); endfunction\n",
+                "  function D make(); D d = D::new(); return d; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "new_calls_a_local_constructor_outside",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top;\n  D d = new;\nendmodule\n",
+            )
+            .to_owned(),
+            (vec![hidden("new", "local")], Vec::new()),
+        ),
+        (
+            "new_parenthesized_calls_a_protected_constructor_outside",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "module top;\n  initial begin D d; d = new(); end\nendmodule\n",
+            )
+            .to_owned(),
+            (vec![hidden("new", "protected")], Vec::new()),
+        ),
+        (
+            "local_static_property_read_by_nested_class",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N; function int f(); return O::s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_property_read_by_nested_class",
+            declared(concat!(
+                "class O; protected static int s = 1;\n",
+                "  class N; function int f(); return O::s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_of_nested_read_by_outer",
+            declared(concat!(
+                "class O;\n",
+                "  class N; local static int s = 1; endclass\n",
+                "  function int f(); return N::s; endfunction\n",
+                "endclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "N")),
+        ),
+        (
+            "local_static_property_in_property_initializer",
+            declared("class D; local static int s = 1; int y = D::s; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_static_method",
+            declared(concat!(
+                "class D; local static int s = 1;\n",
+                "  static function int g(); return D::s; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_external_method",
+            declared(concat!(
+                "class D; local static int s = 1; extern function int f(); endclass\n",
+                "function int D::f(); return D::s; endfunction\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_property_by_name_in_derived",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "base_protected_property_by_name_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_method_by_name_in_derived",
+            declared(concat!(
+                "class I; local function int f(); return 4; endfunction endclass\n",
+                "class J extends I;\n  function int g(); return f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "I")),
+        ),
+        (
+            "base_local_property_through_super_in_derived",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return super.x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "base_protected_property_through_super_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return super.x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "own_local_through_this",
+            declared(concat!(
+                "class I; local int x = 2;\n",
+                "  function int f(); return this.x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "nested_reads_outer_local_static_by_name",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N; function int f(); return s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_through_base_handle_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(I c); return c.x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_method_on_handle_in_derived",
+            declared(concat!(
+                "class I; local function int f(); return 4; endfunction endclass\n",
+                "class J extends I;\n  function int g(I c); return c.f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "I")),
+        ),
+        (
+            "extern_local_called_by_name_in_class",
+            declared(concat!(
+                "class I; extern local function int f();\n",
+                "  function int g(); return f(); endfunction\n",
+                "endclass\n",
+                "function int I::f(); return 4; endfunction\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "own_local_property_in_property_initializer",
+            declared("class I; local int x = 2; int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "grandchild_reads_base_local_by_name",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I; endclass\n",
+                "class K extends J;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "derived_declares_same_name_local",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I; local int x = 3;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "handle_member_of_unrelated_class_local",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class U;\n  function int f(I c); return c.x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "nested_of_nested_reads_outermost_local",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N;\n    class M;\n      function int f(); return O::s; endfunction\n    endclass\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "local")], Vec::new()),
+        ),
+        (
+            "nested_of_nested_reads_outermost_local_by_name",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N;\n    class M;\n      function int f(); return s; endfunction\n    endclass\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "local")], Vec::new()),
+        ),
+        (
+            "nested_class_of_derived_reads_protected_base",
+            declared(concat!(
+                "class C; protected static int s = 1; endclass\n",
+                "class D extends C;\n",
+                "  class N;\n    function int f(); return C::s; endfunction\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "protected")], Vec::new()),
+        ),
+        (
+            "nested_class_of_derived_reads_protected_base_by_name",
+            declared(concat!(
+                "class C; protected static int s = 1; endclass\n",
+                "class D extends C;\n",
+                "  class N;\n    function int f(); return s; endfunction\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "protected")], Vec::new()),
+        ),
+        (
+            "static_method_reads_nonstatic_property",
+            in_static("  int x = 2;", "g", "return x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_reads_static_property",
+            in_static("  static int s = 2;", "g", "return s;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_calls_nonstatic_method",
+            in_static("  function int f(); return 1; endfunction", "g", "return f();"),
+            refused(calls("f"), ours_calls("f", "C", "g")),
+        ),
+        (
+            "static_method_calls_static_method",
+            in_static("  static function int f(); return 1; endfunction", "g", "return f();"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_derived_reads_nonstatic_base_property",
+            in_derived_static("int x = 2;", "return x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_method_of_derived_reads_static_base_property",
+            in_derived_static("static int s = 2;", "return s;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_through_handle",
+            concat!(
+                "class C; int x = 2;\n",
+                "  static function int g(C c); return c.x; endfunction\n",
+                "endclass\n",
+                "module top;\n  C c = new;\n  initial $display(C::g(c));\nendmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "this_in_static_method",
+            in_static("  int x = 2;", "g", "return this.x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "this_calls_a_nonstatic_method_in_static_method",
+            in_static(
+                "  function int f(); return 1; endfunction",
+                "g",
+                "return this.f();",
+            ),
+            refused(calls("f"), ours_calls("f", "C", "g")),
+        ),
+        (
+            "super_in_static_method_of_derived",
+            in_derived_static("int x = 2;", "return super.x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_task_reads_nonstatic_property",
+            concat!(
+                "class C; int x = 2;\n",
+                "  static task t(); $display(x); endtask\n",
+                "endclass\n",
+                "module top;\n  initial C::t();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(reads("x", "t"), ours_reads("x", "C", "t")),
+        ),
+        (
+            "external_static_method_reads_nonstatic_property",
+            declared(concat!(
+                "class C; int x = 1; extern static function int g();\nendclass\n",
+                "function int C::g(); return x; endfunction\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_scopes_a_nonstatic_property",
+            in_static("  int x = 2;", "g", "return C::x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_of_derived_scopes_a_nonstatic_base_property",
+            in_derived_static("int x = 2;", "return C::x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_method_of_nested_reads_outer_static_property",
+            declared(concat!(
+                "class O; static int s = 2;\n",
+                "  class N; static function int g(); return s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_nested_reads_outer_nonstatic_property",
+            declared(concat!(
+                "class O; int x = 2;\n",
+                "  class N; static function int g(); return x; endfunction endclass\n",
+                "endclass\n",
+            )),
+            refused(
+                reads("x", "g"),
+                "which a nested class reads through an object".to_owned(),
+            ),
+        ),
+        (
+            "static_method_reads_nonstatic_property_in_a_block",
+            declared(concat!(
+                "class C; int x = 1; static function int g();\n",
+                "  int m = 0;\n",
+                "  begin : b m = x; end\n",
+                "  return m;\n",
+                "endfunction\nendclass\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "method_reads_nonstatic_property",
+            declared(concat!(
+                "class C; int x = 2;\n",
+                "  function int g(); return x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_a_local",
+            in_static("", "g", "int x = 5; return x;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_an_argument_named_as_a_property",
+            declared(concat!(
+                "class C; int x;\n",
+                "  static function int g(int x); return x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_assigns_nonstatic_property",
+            declared(concat!(
+                "class C; int x;\n",
+                "  static function void g(); x = 1; endfunction\n",
+                "endclass\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_calls_nonstatic_task",
+            in_static(
+                "  task t(); $display(\"t\"); endtask",
+                "g",
+                "t(); return 1;",
+            ),
+            refused(calls("t"), ours_calls("t", "C", "g")),
+        ),
+        (
+            "property_initializer_reads_nonstatic_property",
+            declared("class C; int x = 2; int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "static_property_initializer_reads_nonstatic_property",
+            declared("class C; int x = 2; static int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_protected_base_static_property",
+            declared(concat!(
+                "class B; protected static int s = 2; endclass\n",
+                "class C extends B;\n  static function int g(); return s; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_calls_its_method_after_the_class",
+            in_static(
+                "  static function int f(); return 1; endfunction",
+                "g",
+                "return C::f();",
+            ),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_derived_calls_nonstatic_base_method",
+            in_derived_static(
+                "function int f(); return 1; endfunction",
+                "return f();",
+            ),
+            refused(calls("f"), ours_calls("f", "B", "g")),
+        ),
+        (
+            "static_method_reads_a_local_named_as_a_property",
+            declared(concat!(
+                "class C; int x = 2; static function int g();\n",
+                "  int x = 7;\n",
+                "  return x;\n",
+                "endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+    ];
+    for (label, access, visibility, arg, allowed) in [
+        ("same_scope", "C#(P)::s", "local", "P", true),
+        ("other_scope", "C#(2)::s", "local", "P", false),
+        ("same_handle", "other.s", "protected", "P", true),
+        ("other_handle", "other.s", "protected", "2", false),
+    ] {
+        let program = format!(
+            "class C #(int P); {visibility} static int s = P;\n  static function int f(); C#({arg}) other; return {access}; endfunction\nendclass\nmodule top; initial $display(C#(1)::f()); endmodule"
+        );
+        let verdict = if allowed {
+            accepted.clone()
+        } else {
+            refused(hidden("s", visibility), ours_hidden("s", visibility, "C"))
+        };
+        programs.push((label, program, verdict));
+    }
+    for (label, arg, verdict) in [
+        ("protected_in_own_base", 1, accepted.clone()),
+        (
+            "protected_in_other_base",
+            2,
+            refused(hidden("x", "protected"), ours_hidden("x", "protected", "B")),
+        ),
+    ] {
+        let program = format!(
+            "class B #(int P); protected static int x = P; endclass\nclass D extends B#(1); static function int f(); return B#({arg})::x; endfunction endclass\nmodule top; initial $display(D::f()); endmodule"
+        );
+        programs.push((label, program, verdict));
+    }
+    for (label, qualifier, arg, verdict) in [
+        ("same_chained_handle", "", "P", accepted.clone()),
+        (
+            "other_chained_static",
+            "static",
+            "int",
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C")),
+        ),
+        // Verilator accepts the cross-specialization read of an instance
+        // property through this chain. §8.18 also covers instance properties.
+        (
+            "other_chained_instance",
+            "",
+            "int",
+            (Vec::new(), vec![ours_hidden("s", "local", "C")]),
+        ),
+    ] {
+        let program = format!(
+            "class Box #(type Item = int); Item item; endclass
+class C #(type P = int); local {qualifier} int s;
+  function int f(); Box#(C#({arg})) box; return box.item.s; endfunction
+endclass
+module top; C#(bit) c = new; initial $display(c.f()); endmodule"
+        );
+        programs.push((label, program, verdict));
+    }
+    let forward =
+        "class Forward #(int Q); static function int go(); return C#(Q)::f(); endfunction endclass";
+    let leaf = "module leaf #(int Q=2); initial $display(C#(Q)::f()); endmodule";
+    for (label, caller, top, allowed) in [
+        (
+            "class_forwards_same",
+            forward,
+            "initial $display(Forward#(2)::go());",
+            true,
+        ),
+        (
+            "class_forwards_other",
+            forward,
+            "initial $display(Forward#(1)::go());",
+            false,
+        ),
+        ("module_forwards_same", leaf, "leaf #(2) u();", true),
+        ("module_forwards_other", leaf, "leaf #(1) u();", false),
+    ] {
+        let program = format!(
+            "class C #(int P); local static int s; static function int f(); return C#(2)::s; endfunction endclass\n{caller}\nmodule top; {top} endmodule"
+        );
+        let verdict = if allowed {
+            accepted.clone()
+        } else {
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C"))
+        };
+        programs.push((label, program, verdict));
+    }
+    let work = Scratch::new("iapyx-names", "member-access");
+    let mut failures = Vec::new();
+    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        if !verdict_as_expected(&verdict, verilator_expected) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
+/// class, the resolver follows the standard. §8.24: the definition of `D::m`
+/// is in the scope that declares `D`, so `function int C::D::m()` after both
+/// classes, or inside the module that declares them, is outside that scope;
+/// Verilator lints both. §8.23: a nested class has no handle to an instance
+/// of its outer class, so a bare name of a non-static property of the outer
+/// class does not name it; Verilator's lint passes it, and building it fails
+/// on the access to a non-static member. §8.24: the type before the name of
+/// the method is read in the scope of the declaration, so a type the class
+/// declares is written `C::T`; Verilator accepts `T`.
+#[test]
+fn nested_class_disagreements_with_verilator_follow_the_standard() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &str)] = &[
+        (
+            "body_of_a_nested_class_method_after_both_classes",
+            concat!(
+                "class C; static int q = 1; class D; int r = 2; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return q + r; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`C::D::m` is declared in another scope than the class `D`",
+        ),
+        (
+            "body_of_a_nested_class_method_inside_the_module_of_the_class",
+            concat!(
+                "module top; class C; class D; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return 5; endfunction\n",
+                "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`C::D::m` is declared in another scope than the class `D`",
+        ),
+        (
+            "instance_property_of_the_outer_class_read_by_name",
+            concat!(
+                "class C; int q = 1; class D; function int f(); return q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            "`q` is a property of the class `C`, which a nested class reads through an object",
+        ),
+        (
+            "return_type_written_without_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function T g(int i); endclass\n",
+                "function T C::g(int i); return i + 2; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.g(1)); end endmodule\n",
+            ),
+            "`T`",
+        ),
+        (
+            "return_type_of_a_nested_class_written_without_the_scope_of_the_class",
+            concat!(
+                "class C; class D; typedef int T; extern function T m(); endclass\n",
+                "  function T D::m(); return 5; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`T`",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "nested-class-differs");
+    let mut failures = Vec::new();
+    for (index, &(name, program, message)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        match &ours {
+            Ok(diagnostics) if diagnostics.len() == 1 && diagnostics[0].contains(message) => {}
+            _ => failures.push(format!("case {index} ({name}): iapyx {ours:?}")),
+        }
+        if let Err(error) = verilator(&source) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version}: {error}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A program with a class method or a class property, and the verdict of
+/// each reference against name resolution's: a fragment of the diagnostic of
+/// each, or nothing when it elaborates the program.
+struct StaticMember<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a str,
+    iverilog: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// A constant class property can carry the `static` qualifier after `const`
+/// (A.1.9, §8.9). After `var`, `function` or `task`, `static` gives the
+/// lifetime (§6.21, A.2.1.1, A.1.4).
+/// Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a
+/// class with that lifetime, `function static` or `task static`, and each
+/// accepts a static method, a static task and an `automatic` lifetime. A
+/// nested class reading a member of its outer class by name (§8.23) has
+/// Verilator for its one reference, since Icarus Verilog 13.0 reads no
+/// nested class: Verilator refuses a non-static method called by name, as
+/// the resolver does, and it accepts a property declared `var static` read
+/// by name, where the resolver follows A.2.1.1 and reports the name.
+#[test]
+fn static_members_match_the_references_or_the_standard() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "static-members");
+    let mut failures = Vec::new();
+    let nested = |member: &str, body: &str| {
+        format!(
+            concat!(
+                "class C; {member} class D; function int f(); {body} endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            member = member,
+            body = body,
+        )
+    };
+    let lifetime = "`g` is a method of the class `C`, which cannot have a static lifetime";
+    let method = "`g` is a method of the class `C`, which a nested class reads through an object";
+    let property =
+        "`q` is a property of the class `C`, which a nested class reads through an object";
+    let programs = [
+        StaticMember {
+            name: "static_method",
+            program: concat!(
+                "class C; static function int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "static_task",
+            program: concat!(
+                "class C; static task g(); $display(\"g\"); endtask endclass\n",
+                "module top; initial begin C c = new; c.g(); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "automatic_method",
+            program: concat!(
+                "class C; function automatic int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        StaticMember {
+            name: "method_with_a_static_lifetime",
+            program: concat!(
+                "class C; function static int g(); return 1; endfunction endclass\n",
+                "module top; initial begin C c = new; $display(c.g()); end endmodule\n",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('function static')",
+            iverilog: "Lifetime of method",
+            ours: &[lifetime],
+        },
+        StaticMember {
+            name: "task_with_a_static_lifetime",
+            program: concat!(
+                "class C; task static g(); $display(\"g\"); endtask endclass\n",
+                "module top; initial begin C c = new; c.g(); end endmodule\n",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('task static')",
+            iverilog: "Lifetime of method",
+            ours: &[lifetime],
+        },
+        StaticMember {
+            name: "static_method_of_the_outer_class_called_by_name",
+            program: &nested(
+                "static function int g(); return 1; endfunction",
+                "return g();",
+            ),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        StaticMember {
+            name: "method_of_the_outer_class_called_by_name",
+            program: &nested("function int g(); return 1; endfunction", "return g();"),
+            verilator: "Cannot call non-static member function 'g' without object",
+            iverilog: "Invalid class item",
+            ours: &[method],
+        },
+        StaticMember {
+            name: "static_constant_of_the_outer_class_read_by_name",
+            program: &nested("const static int q = 1;", "return q;"),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        StaticMember {
+            name: "property_declared_var_static_of_the_outer_class_read_by_name",
+            program: &nested("var static int q = 1;", "return q;"),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[property],
+        },
+        StaticMember {
+            name: "method_with_a_static_lifetime_of_the_outer_class_called_by_name",
+            program: &nested(
+                "function static int g(); return 1; endfunction",
+                "return g();",
+            ),
+            verilator: "Class function/task cannot be static lifetime ('function static')",
+            iverilog: "Invalid class item",
+            ours: &[lifetime, method],
+        },
+    ];
+    for (index, probe) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, probe.program).expect("the source");
+        let ours = ours(probe.program);
+        eprintln!("case {index} ({}): {ours:?}", probe.name);
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({}): iapyx: {error}", probe.name));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            let expected = match *simulator {
+                "iverilog" => probe.iverilog,
+                _ => probe.verilator,
+            };
+            let as_expected = match (&reference, expected.is_empty()) {
+                (Ok(()), true) => true,
+                (Err(error), false) => error.contains(expected),
+                _ => false,
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    probe.name
+                ));
+            }
+        }
+        let Ok(diagnostics) = &ours else {
+            continue;
+        };
+        let as_expected = diagnostics.len() == probe.ours.len()
+            && probe
+                .ours
+                .iter()
+                .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({}): iapyx {diagnostics:?}",
+                probe.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a generic interface
+/// port, the resolver follows the standard. §25.3.3: "An implicit port
+/// cannot be used to reference a generic interface. A named port shall be
+/// used"; Verilator accepts `.ib` and `.*`. §23.8 and §25.3.3: an upward name
+/// reaches a generic interface port of an enclosing instance, and §25.3
+/// lets the actual of an interface port be a hierarchical reference to an
+/// interface instance; Verilator refuses both. §25.3: a hierarchical
+/// reference connected to an interface port "shall not resolve through an
+/// arrayed instance or a generate block"; Verilator accepts it for a port
+/// that declares its interface. §25.5.3 connects a modport to a generic
+/// interface port, by name as by position, to restrict the members the port
+/// reaches; Verilator accepts a member outside the modport. §25.3 lets the
+/// actual of an interface port be an interface port of the instantiating
+/// element; Verilator reads no array of generic interface ports forwarded
+/// through a port.
+#[test]
+fn interface_port_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "interface-ports-differ",
+        &[
+        // A connection and its formal must name the same modport (§25.5).
+        // Verilator accepts a different modport named directly on the instance.
+        Port {
+            name: "mismatched_modport_named_on_the_interface_instance",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); wire w = p.x; endmodule\n",
+                "module top; bus a(); leaf u(.p(a.n)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
+        Port {
+            name: "implicit_dot_name_connection",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a ib(); leaf u(.ib); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["an implicit connection cannot give the generic interface port `ib` of `leaf` an interface; connect it by name, `.ib(expr)` (.ib)"],
+        },
+        Port {
+            name: "wildcard_connection",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a ib(); leaf u(.*); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["an implicit connection cannot give the generic interface port `ib` of `leaf` an interface; connect it by name, `.ib(expr)` (.*)"],
+        },
+        Port {
+            name: "upward_reference_to_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module mid(interface ib); child c(); endmodule\n",
+                "module child; wire z; assign z = ib.x; endmodule\n",
+                "module top; bus_a a(); mid m(.ib(a)); endmodule\n",
+            ),
+            verilator: "Can't find definition of scope/variable: 'ib'",
+            ours: &[],
+        },
+        Port {
+            name: "hierarchical_reference_to_an_interface_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u(.ib(top.a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &[],
+        },
+        // §25.3: a hierarchical reference connected to an interface port
+        // "shall not resolve through an arrayed instance or a generate
+        // block". Verilator 5.054 accepts the reference for a port that
+        // declares its interface; the resolver refuses it as for a generic
+        // port.
+        Port {
+            name: "typed_port_through_an_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.p(h[0].a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        Port {
+            name: "typed_port_through_an_arrayed_instance_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(h[0].a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        // The same at an array of instances: taking one element of an
+        // interface array to each instance does not let the actual resolve
+        // through an arrayed instance (§25.3, §23.3.3.5).
+        Port {
+            name: "typed_port_through_an_arrayed_instance_at_an_instance_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u[4](.p(h[0].a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        Port {
+            name: "typed_port_through_a_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); end\n",
+                "leaf u(.p(g.a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`g.a` resolves through the generate block `g`; the actual of the interface port `p` of `leaf`"],
+        },
+        Port {
+            name: "member_outside_the_modport_a_positional_connection_names",
+            program: concat!(
+                "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.y; endmodule\n",
+                "module top; bus_a a(); leaf u(a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+        },
+        Port {
+            name: "modport_forwarded_from_a_generic_interface_port",
+            program: concat!(
+                "interface bus_a; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface q); wire w = q.x; endmodule\n",
+                "module mid(interface p); leaf u(p.m); endmodule\n",
+                "module top; bus_a a(); mid first(a); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &[],
+        },
+        Port {
+            name: "modport_forwarded_from_a_local_holders_port",
+            program: concat!(
+                "interface good; wire x; modport m(input x); endinterface\n",
+                "module holder(interface p); endmodule\n",
+                "module leaf(interface q); wire w=q.x; endmodule\n",
+                "module mid(interface p); holder h(p); leaf u(h.p.m); endmodule\n",
+                "module top; good a(); mid first(a); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &[],
+        },
+        Port {
+            name: "interface_actual_forwarded_through_an_interfaces_own_port",
+            program: concat!(
+                "interface inner; wire x; endinterface\n",
+                "interface outer(interface pp); endinterface\n",
+                "module leaf(interface q); wire w=q.x; endmodule\n",
+                "module mid(interface p); leaf u(p.pp); endmodule\n",
+                "module top; inner a(); outer b(a); mid m(b); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &[],
+        },
+        Port {
+            name: "renamed_non_ansi_interface_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(.external(p)); bus p; wire y=p.x; endmodule\n",
+                "module top; bus b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Unsupported: complex ports",
+            ours: &[],
+        },
+        Port {
+            name: "modport_alias_forwarded_through_a_typed_port",
+            program: concat!(
+                "interface bus; wire x; modport m(input .sense(x)); endinterface\n",
+                "module leaf(interface q); wire w=q.sense; endmodule\n",
+                "module mid(bus p); leaf u(p); endmodule\n",
+                "module top; bus a(); mid child(a.m); endmodule\n",
+            ),
+            verilator: "internal fault",
+            ours: &[],
+        },
+        // §25.3: the actual of an interface port can be an interface port
+        // of the instantiating element, an array of them included, which
+        // has the dimensions its declaration gives it. Verilator 5.054
+        // reads no array of generic interface ports forwarded through a
+        // port, with the dimensions matched or not; the resolver reads it.
+        Port {
+            name: "generic_array_port_forwarded_from_a_generic_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module mid(interface q[2]); leaf u(.p(q)); endmodule\n",
+                "module top; bus a[2](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "Generic interfaces can only connect to an interface and 'q' is of type 'BRACKETARRAYDTYPE'",
+            ours: &[],
+        },
+        Port {
+            name: "element_of_a_generic_array_port_forwarded_to_a_generic_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module mid(interface q[2]); leaf u(q[0]); endmodule\n",
+                "module top; bus a[2](); mid v(a); endmodule\n",
+            ),
+            verilator: "Generic interfaces can only connect to an interface and 'q' is of type 'BRACKETARRAYDTYPE'",
+            ours: &[],
+        },
+    ]);
+}
+
+/// Verilator 5.054 reads a checker declared in the compilation unit: the
+/// formals of its instances are connected as a module's ports are, by
+/// position, by name, by an implicit `.name` and by `.*` (§17.3, §23.3.2),
+/// and a name used in the checker is resolved in the checker, then in the
+/// scope the checker is declared in (§17.2). It refuses a connection to a
+/// formal the checker does not declare, an ordered connection past the last
+/// formal, positional and named connections in one instantiation, a formal
+/// connected twice, a name the checker and its scope do not declare, a
+/// `.*` with no name in scope and an instantiation that names no checker.
+/// Icarus Verilog 13.0 reads no checker: `checker` is a syntax error to it,
+/// so it is no oracle for these programs and only that refusal is checked.
+/// Verilator refuses a checker declared below the compilation unit,
+/// `Unsupported: 'checker' below unit-level`, a module instantiated in a
+/// checker and a checker instantiated in procedural code, each as a syntax
+/// error, and a default on a formal, `Unsupported: checker port variable
+/// default value`; those the rule tests of `name_resolution.rs` cover.
+#[test]
+fn checkers_agree_with_verilator() {
+    check_ports(
+        "checkers-agree",
+        &[
+            Port {
+                name: "connected_by_position",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "connected_by_name",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.b(y), .a(x)); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "connected_by_implicit_name_and_wildcard",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic a, b); c ck(.a, .b), ck2(.*); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "fewer_connections_than_formals_and_a_blank_one",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x), ck2(x, ); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_output_formal_left_unconnected",
+                program: concat!(
+                    "checker c(input logic a, output bit f); assign f = a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_formals_with_explicit_struct_types",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, pair_t q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_formals_with_explicit_output_directions",
+                program: concat!(
+                    "checker c(input logic a, output bit f, output bit g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_clocking_event_a_function_and_a_property_declared_in_the_checker",
+                program: concat!(
+                    "checker c(logic a, event clock);\n",
+                    "  default clocking @clock; endclocking\n",
+                    "  function automatic logic f(logic x); return ~x; endfunction\n",
+                    "  property p(logic sig); sig |-> f(sig); endproperty\n",
+                    "  a1: assert property (@clock a |-> f(a));\n",
+                    "endchecker\n",
+                    "module top(input logic x, clk); c ck(x, clk); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_variable_of_the_compilation_unit_read_in_the_checker",
+                program: concat!(
+                    "int u = 1;\n",
+                    "checker c(logic a); initial $display(u, a); endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_name_declared_in_no_scope",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || q == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'q'",
+                ours: &["`q` is not declared"],
+            },
+            Port {
+                name: "a_formal_the_checker_does_not_declare",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), .nosuch(y)); endmodule\n",
+                ),
+                verilator: "Pin not found: 'nosuch'",
+                ours: &["port `nosuch` is not declared by `c`"],
+            },
+            Port {
+                name: "an_ordered_connection_past_the_last_formal",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y, x); endmodule\n",
+                ),
+                verilator: "Pin not found: '__pinNumber3'",
+                ours: &["`c` declares 2 ports; ordered connection 3 (`x`) has no port"],
+            },
+            Port {
+                name: "positional_and_named_connections_in_one_instantiation",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), y); endmodule\n",
+                ),
+                verilator: "Mixing positional and .*/named instantiation connection",
+                ours: &[
+                    "positional and named port connections shall not be mixed in one instantiation of `c`",
+                ],
+            },
+            Port {
+                name: "a_formal_connected_twice",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), .a(y)); endmodule\n",
+                ),
+                verilator: "Duplicate pin connection: 'a'",
+                ours: &["port `a` is connected more than once"],
+            },
+            Port {
+                name: "a_wildcard_connection_with_no_name_in_scope",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x); c ck(.*); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'a'",
+                ours: &[
+                    "`.*` finds no `a` in scope for the port of `c`",
+                    "`.*` finds no `b` in scope for the port of `c`",
+                ],
+            },
+            Port {
+                name: "an_instantiation_naming_no_checker",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); nosuch ck(x, y); endmodule\n",
+                ),
+                verilator: "Cannot find file containing module: 'nosuch'",
+                ours: &["unknown module type `nosuch`"],
+            },
+        ],
+    );
+}
+
+/// "Hierarchical references into checkers ... shall not be permitted"
+/// (IEEE 1800 §23.6). Verilator 5.054 elaborates a reference into an
+/// instance of a checker; the resolver reports the name. §17.2: "Variables
+/// used in a checker that are neither formal arguments to the checker nor
+/// internal variables of the checker are resolved according to the scoping
+/// rules from the scope in which the checker is declared." A checker of the
+/// compilation unit has no enclosing instance, so an upward name written in
+/// it finds none (§23.8); Verilator 5.054 resolves the name in the module
+/// that instantiates the checker and accepts the program. §17.2 also
+/// specifies inheritance of an omitted formal direction and of the type
+/// when both direction and type are omitted. Verilator 5.054 treats `q`
+/// as `logic` and `g` as an input in the corresponding probes.
+#[test]
+fn checker_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "checkers-differ",
+        &[
+            Port {
+                name: "a_member_of_a_checker_instance",
+                program: concat!(
+                    "checker c(logic a, b); int v; a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); initial $display(ck.v); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[
+                    "`ck` is an instance of checker `c`; a hierarchical name does not reach into a checker (ck.v)",
+                ],
+            },
+            Port {
+                name: "an_upward_name_in_a_checker_of_the_compilation_unit",
+                program: concat!(
+                    "checker c(logic a); initial $display(u.q); endchecker\n",
+                    "module leaf; int q; endmodule\n",
+                    "module top; leaf u(); c ck(1); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`u` is not declared"],
+            },
+            Port {
+                name: "a_formal_inheriting_a_struct_type",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "Member call on object 'VARREF 'q'' which is a 'BASICDTYPE 'logic''",
+                ours: &[],
+            },
+            Port {
+                name: "a_formal_inheriting_the_output_direction",
+                program: concat!(
+                    "checker c(input logic a, output bit f, g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'g'",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// Icarus Verilog 13.0 reads no `bind`: it is a syntax error to the
+/// compiler. Verilator 5.054 reads `bind scope instantiation ;` (IEEE 1800
+/// §23.11): the ports and the parameters of the instantiation refer to
+/// objects from the viewpoint of the target, so a name of the scope the
+/// directive is written in is not seen and a hierarchical name is read
+/// from the target; the connections are checked as those of any
+/// instantiation; and an instance name that clashes with a name of the
+/// target is refused.
+#[test]
+fn bind_directives_agree_with_verilator() {
+    check_ports(
+        "bind-agree",
+        &[
+            Port {
+                name: "a_program_bound_into_a_module",
+                program: concat!(
+                    "program fpu_props(input a, b, c); initial $display(\"hi\"); endprogram\n",
+                    "module cpu; logic a, b, c; endmodule\n",
+                    "module top; cpu cpu1(); endmodule\n",
+                    "bind cpu fpu_props fpu_rules_1(a, b, c);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_actual_read_in_the_target",
+                program: concat!(
+                    "module sub(input int x); endmodule\n",
+                    "module cpu; struct {int m;} a; endmodule\n",
+                    "module top; int a; cpu c(); endmodule\n",
+                    "bind cpu sub s(a.m);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_actual_of_the_scope_of_the_directive",
+                program: concat!(
+                    "module sub(input int x); endmodule\n",
+                    "module cpu; int a; endmodule\n",
+                    "module top; struct {int m;} a; cpu c(); endmodule\n",
+                    "bind cpu sub s(a.m);\n",
+                ),
+                verilator: "Member call on object 'VARREF 'a'' which is a 'BASICDTYPE 'int''",
+                ours: &["`a` is a variable and has no member `m` (a.m)"],
+            },
+            Port {
+                name: "a_hierarchical_actual_from_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; logic z; cpu c(); endmodule\n",
+                    "bind cpu sub s(top.z);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_hierarchical_actual_the_target_does_not_reach",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(top.z);\n",
+                ),
+                verilator: "Can't find definition of 'z' in dotted variable/method: 'top.z'",
+                ours: &["`z` is not declared in `top` (top.z)"],
+            },
+            Port {
+                name: "the_parameter_of_the_target_and_its_wildcard_import",
+                program: concat!(
+                    "module sub #(parameter W = 1)(input x); endmodule\n",
+                    "package p; logic V; endpackage\n",
+                    "module cpu; parameter P = 4; import p::*; endmodule\n",
+                    "module top; parameter P = 8; cpu c(); endmodule\n",
+                    "bind cpu sub #(.W(P)) s(V);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_checker_bound_into_every_instance",
+                program: concat!(
+                    "checker c(logic a); a1: assert #0 (a == 0); endchecker\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c0(); endmodule\n",
+                    "bind cpu c ck(a);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_interface_bound_into_an_interface",
+                program: concat!(
+                    "interface sub(input x); logic y; endinterface\n",
+                    "interface bus; logic a; endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                    "bind bus sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_program_bound_into_one_instance",
+                program: concat!(
+                    "program fpu_props(input a, b, c); initial $display(\"hi\"); endprogram\n",
+                    "module cpu; logic a, b, c; endmodule\n",
+                    "module top; cpu cpu1(), cpu2();\n",
+                    "  bind cpu1 fpu_props fpu_rules_1(a, b, c);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_checker_bound_into_one_instance",
+                program: concat!(
+                    "checker c(logic a); a1: assert #0 (a == 0); endchecker\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c0(), c1(); bind c0 c ck(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_instances_and_a_directive_before_its_target",
+                program: concat!(
+                    "bind cpu sub s1(a), s2(a);\n",
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_directive_in_a_module",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); bind cpu sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_port_the_bound_element_does_not_declare",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(.y(a));\n",
+                ),
+                verilator: "Pin not found: 'y'",
+                ours: &["port `y` is not declared by `sub`"],
+            },
+            Port {
+                name: "an_ordered_connection_past_the_last_port",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a, a);\n",
+                ),
+                verilator: "Pin not found: '__pinNumber2'",
+                ours: &["ordered connection 2 (`a`) has no port"],
+            },
+            Port {
+                name: "positional_and_named_connections_in_one_bind",
+                program: concat!(
+                    "module sub(input x, input y); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a, .y(a));\n",
+                ),
+                verilator: "Mixing positional and .*/named instantiation connection",
+                ours: &["positional and named port connections shall not be mixed in one instantiation of `sub`"],
+            },
+            Port {
+                name: "a_parameter_the_bound_element_does_not_declare",
+                program: concat!(
+                    "module sub #(parameter W = 1)(); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub #(.Z(1)) s();\n",
+                ),
+                verilator: "Parameter not found: 'Z'",
+                ours: &["parameter `Z` is not declared by `sub`"],
+            },
+            Port {
+                name: "an_element_that_is_not_declared",
+                program: concat!(
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu nosuch s(a);\n",
+                ),
+                verilator: "Cannot find file containing module: 'nosuch'",
+                ours: &["unknown module type `nosuch`"],
+            },
+            Port {
+                name: "an_instance_name_that_clashes_with_a_variable_of_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; logic s; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a);\n",
+                ),
+                verilator: "Instance has the same name as variable: 's'",
+                ours: &["`s` clashes with a variable in the module name space of `cpu`"],
+            },
+            Port {
+                name: "an_instance_name_two_directives_introduce",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a);\n",
+                    "bind cpu sub s(a);\n",
+                ),
+                verilator: "Duplicate declaration of instance: 's'",
+                ours: &["`s` clashes with an instance in the module name space of `cpu`"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800 §23.11: "Declarations present or imported into $unit are not
+/// visible in the bind statement"; "A bind target scope shall be a module
+/// or an interface"; and a bind into an interface instantiates an interface
+/// or a checker (Syntax 23-9). Verilator 5.054 reads a declaration of
+/// `$unit` in a bind, a program and a package as a target scope, a module
+/// bound into an interface, and says nothing of a target scope that is not
+/// declared or that names a variable; the resolver reports each. A
+/// directive that names target instances, "the bind_instantiation is only
+/// inserted into the specified instances of the target scope" and "all
+/// actual ports and parameters in the bind_instantiation refer to objects
+/// from the viewpoint of the bind_target_instance"; Verilator 5.054 refuses
+/// the list with `Unsupported: Bind with instance list` and a hierarchical
+/// identifier with a syntax error, and of the second form, `bind c1 sub
+/// s(a)`, it reads nothing at all: it accepts a target instance that is
+/// not declared or that names a variable, a name of the instantiation the
+/// instance does not declare, and an instance name that clashes there. The
+/// resolver follows the standard.
+#[test]
+fn bind_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "bind-differ",
+        &[
+            Port {
+                name: "a_declaration_of_the_compilation_unit",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "logic q;\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_program_as_the_target_scope",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "program prog; logic a; endprogram\n",
+                    "module top; prog p(); endmodule\n",
+                    "bind prog sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`prog` is a program: a bind target scope shall be a module or an interface"],
+            },
+            Port {
+                name: "a_package_as_the_target_scope",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "package pk; endpackage\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind pk sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`pk` is a package, not a module or an interface"],
+            },
+            Port {
+                name: "a_target_scope_that_is_not_declared",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind nosuch sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &[
+                    "`nosuch` is not declared: a bind shall name a target scope, a module or an interface, or a target instance",
+                ],
+            },
+            Port {
+                name: "a_variable_of_the_compilation_unit_named_as_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "logic v;\n",
+                    "module top; endmodule\n",
+                    "bind v sub s(1);\n",
+                ),
+                verilator: "",
+                ours: &["`v` is a variable, not an instance of a module or an interface"],
+            },
+            Port {
+                name: "a_module_bound_into_an_interface",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "interface bus; logic a; endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                    "bind bus sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`sub` is a module: a bind into an interface shall instantiate an interface or a checker"],
+            },
+            Port {
+                name: "a_list_of_target_instances",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind cpu: c1, c2 sub s(a); endmodule\n",
+                ),
+                verilator: "Unsupported: Bind with instance list",
+                ours: &[],
+            },
+            Port {
+                name: "a_target_instance_named_by_a_hierarchical_identifier",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); endmodule\n",
+                    "bind $root.top.c1 sub s(a);\n",
+                ),
+                verilator: "syntax error",
+                ours: &[],
+            },
+            Port {
+                name: "a_target_instance_that_is_not_declared",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c9 sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`c9` is not declared: a bind shall name a target scope, a module or an interface, or a target instance"],
+            },
+            Port {
+                name: "a_target_instance_that_names_a_variable",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); logic q; bind q sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`q` is a variable, not an instance of a module or an interface"],
+            },
+            Port {
+                name: "a_name_of_the_scope_of_the_directive_in_a_bind_into_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c1(), c2(); logic q; bind c1 sub s(q); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+            },
+            Port {
+                name: "an_instance_name_that_clashes_in_the_target_of_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; logic s; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c1 sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`s` clashes with a variable in the module name space of `cpu`"],
+            },
+            Port {
+                name: "a_port_the_bound_element_does_not_declare_into_one_instance",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c1(), c2(); bind c1 sub s(.y(a)); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["port `y` is not declared by `sub`"],
+            },
+        ],
+    );
+}
+
+/// Icarus Verilog 13.0 reads no covergroup: `covergroup cg; endgroup` is a
+/// syntax error to it, so Verilator 5.054 is the one reference for them. It
+/// reads a covergroup (IEEE 1800 §19.3) as a scope: its formal arguments,
+/// the clocking event, the expressions of its coverpoints and of their
+/// bins, its options and its crosses are resolved in the covergroup, then
+/// in the scope the covergroup is declared in, a class included for an
+/// embedded covergroup (§19.4). It refuses an `output` formal, a formal
+/// named in both argument lists, a coverpoint label declared twice, a name
+/// no scope declares, a `binsof` of a coverpoint the cross does not list
+/// and of a bin a coverpoint does not declare, a bin filter naming another
+/// coverpoint, an option that is none and a member a covergroup instance
+/// does not have.
+#[test]
+fn covergroups_agree_with_verilator() {
+    check_ports(
+        "covergroups-agree",
+        &[
+            Port {
+                name: "formals_an_event_coverpoints_and_options",
+                program: concat!(
+                    "module top;\n",
+                    "  logic [3:0] a; logic clk; localparam L = 3;\n",
+                    "  covergroup cg (ref logic [3:0] v, input int lim) @(posedge clk);\n",
+                    "    option.goal = lim;\n",
+                    "    type_option.strobe = 1;\n",
+                    "    cp: coverpoint v iff (lim > 0) { bins low = {[0:L]}; bins high[] = {[4:15]}; ignore_bins ig = {9}; }\n",
+                    "  endgroup\n",
+                    "  cg c = new(a, L);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "crosses_bins_and_filters",
+                program: concat!(
+                    "module top;\n",
+                    "  logic [7:0] a, b; parameter [7:0] mask = 8'h0f;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a { bins low[] = {[0:127]}; bins high = {[128:255]}; }\n",
+                    "    coverpoint b { bins two[] = b with (item % 2 == 0); bins three[] = b with (item % 3 == 0); }\n",
+                    "    X: cross a, b\n",
+                    "    {\n",
+                    "      bins apple = X with (a + b < 257) matches 127;\n",
+                    "      bins plum = binsof(b.two) with (b > 12) || binsof(a.low) with (a & b & mask);\n",
+                    "      ignore_bins ign = binsof(a.high);\n",
+                    "    }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "binsof_with_a_comment_inside_its_parentheses",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    pa: coverpoint a { bins lo = {1}; } pb: coverpoint b;\n",
+                    "    X: cross pa, pb {\n",
+                    "      bins q = binsof(pa /* here */);\n",
+                    "      bins r = binsof(/* c */ pa) || binsof(pa // c\n",
+                    "      );\n",
+                    "      ignore_bins i = binsof(pa /* c */ . lo);\n",
+                    "    }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_cross_of_variables_and_a_coverpoint_declared_after_it",
+                program: concat!(
+                    "module top;\n",
+                    "  int x, y, z;\n",
+                    "  covergroup cg;\n",
+                    "    xr: cross x, py;\n",
+                    "    py: coverpoint y;\n",
+                    "  endgroup\n",
+                  "  cg c = new();\n",
+                  "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_label_that_is_the_name_of_a_formal",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg(int a);\n",
+                    "    a: coverpoint a;\n",
+                    "    b: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new(1);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_embedded_covergroup",
+                program: concat!(
+                    "class xyz;\n",
+                    "  bit [3:0] m_x;\n",
+                    "  int m_y;\n",
+                    "  bit m_z;\n",
+                    "  covergroup cov1 @m_z;\n",
+                    "    coverpoint m_x;\n",
+                    "    cp_y: coverpoint this.m_y;\n",
+                    "    option.comment = \"c\";\n",
+                    "  endgroup\n",
+                    "  function new(); cov1 = new; endfunction\n",
+                    "endclass\n",
+                    "module top; xyz o = new(); initial o.cov1.sample(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "covergroups_of_a_package_and_of_a_checker",
+                program: concat!(
+                    "package p; parameter W = 2; covergroup pg; option.weight = W; coverpoint W; endgroup endpackage\n",
+                    "checker ck(logic clk, int v);\n",
+                    "  covergroup cg @(posedge clk);\n",
+                    "    option.weight = 1;\n",
+                    "    cp: coverpoint v;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "endchecker\n",
+                    "module top; logic clk; int v; import p::*; ck ck1(clk, v); pg g = new(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "the_methods_and_options_of_an_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, w;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial begin\n",
+                    "    c.sample();\n",
+                    "    c.set_inst_name(\"n\");\n",
+                    "    c.start();\n",
+                    "    c.stop();\n",
+                    "    w = c.get_coverage();\n",
+                    "    w = c.cp.get_inst_coverage();\n",
+                    "    c.option.comment = \"x\";\n",
+                    "    cg::type_option.comment = \"y\";\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_coverpoint_of_a_name_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint b;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'b'",
+                ours: &["`b` is not declared"],
+            },
+            Port {
+                name: "a_bin_range_of_a_name_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { bins lo = {x}; }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'x'",
+                ours: &["`x` is not declared"],
+            },
+            Port {
+                name: "binsof_of_a_coverpoint_the_cross_does_not_list",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b, c;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a;\n",
+                    "    coverpoint b;\n",
+                    "    coverpoint c;\n",
+                    "    X: cross a, b { bins one = binsof(c); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "is not an item of cross",
+                ours: &["`c` is not a coverpoint cross `X` lists"],
+            },
+            Port {
+                name: "binsof_of_a_bin_the_coverpoint_does_not_declare",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a { bins low[] = {[0:1]}; }\n",
+                    "    coverpoint b;\n",
+                    "    X: cross a, b { bins one = binsof(a.nosuch); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Cannot find bin 'nosuch' in coverpoint",
+                ours: &["`nosuch` is not a bin of coverpoint `a` of covergroup `cg`"],
+            },
+            Port {
+                name: "a_coverpoint_label_declared_twice",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    a: coverpoint a;\n",
+                    "    a: coverpoint b;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Duplicate declaration of member name",
+                ours: &["`a` is already a coverpoint of this covergroup"],
+            },
+            Port {
+                name: "a_bin_filter_naming_another_coverpoint",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "    cp2: coverpoint a { bins f[] = cp with (item % 2 == 0); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "A bin 'with' filter may name only its own coverpoint",
+                ours: &["`cp` is not the coverpoint this bin is declared in"],
+            },
+            Port {
+                name: "an_output_formal",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg(output int a);\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Covergroup formal arguments cannot be output or inout",
+                ours: &["`output` is written before a formal argument of a covergroup"],
+            },
+            Port {
+                name: "a_formal_named_in_both_argument_lists",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup C1 (int v) with function sample (int v, bit b);\n",
+                    "    coverpoint v;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Duplicate declaration of signal: 'v'",
+                ours: &["`v` is already declared in this scope as a variable"],
+            },
+            Port {
+                name: "an_option_that_is_none",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg;\n",
+                    "    option.foo = 1;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unknown coverage option name 'option.foo'",
+                ours: &["`option.foo` names no coverage option"],
+            },
+            Port {
+                name: "item_misspelt_in_a_bin_filter",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { bins m[] = {[0:255]} with (itm % 3 == 0); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'itm'",
+                ours: &["`itm` is not declared"],
+            },
+            Port {
+                name: "a_member_a_covergroup_instance_does_not_have",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial c.zz.option.weight = 2;\n",
+                    "endmodule\n",
+                ),
+                verilator: "Member 'zz' not found in covergroup",
+                ours: &["`c` is a variable and has no member `zz`"],
+            },
+        ],
+    );
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a covergroup, the
+/// resolver follows the standard. §19.3: "The formal arguments of a
+/// covergroup cannot be accessed using a hierarchical name." §19.6: a
+/// cross lists coverpoints of its own covergroup and variables, and
+/// "Attempts to cross items from different coverage groups shall result in
+/// a compiler error." §19.5, §19.6: a coverpoint and a cross are named
+/// "following `::`, where the left operand of the scope resolution
+/// operator refers to a covergroup", `covtype :: cp :: type_option.weight`
+/// among others. §19.7: "Specifying a value for the same option more than
+/// once within the same covergroup definition shall be an error", and
+/// Tables 19-2 and 19-4 list the level each option may be written at.
+/// §19.7.1: `g1.a.option.weight = 3;` sets the weight of a coverpoint of
+/// an instance. Verilator reads none of `cg::cp::...`, refuses the option
+/// of a coverpoint, and accepts the rest, the cross of a coverpoint of
+/// another covergroup with `COVERIGN`.
+#[test]
+fn covergroup_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "covergroups-differ",
+        &[
+            Port {
+                name: "an_option_specified_twice",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    option.weight = 1;\n",
+                    "    option.weight = 2;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`option.weight` is specified twice for this covergroup"],
+            },
+            Port {
+                name: "a_formal_reached_through_the_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg(ref int r);\n",
+                    "    cp: coverpoint r;\n",
+                    "  endgroup\n",
+                    "  cg c = new(a);\n",
+                    "  initial $display(c.r);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`c` is a variable and has no member `r` (c.r)"],
+            },
+            Port {
+                name: "a_coverpoint_of_another_covergroup_crossed",
+                program: concat!(
+                    "module top;\n",
+                    "  int x, y;\n",
+                    "  covergroup cg1; p1: coverpoint x; endgroup\n",
+                    "  covergroup cg2; p2: coverpoint y; xr: cross p1, p2; endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`p1` is neither a coverpoint of covergroup `cg2`"],
+            },
+            Port {
+                name: "a_cross_item_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "    xr: cross cp, nowhere;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`nowhere` is neither a coverpoint of covergroup `cg`"],
+            },
+            Port {
+                name: "an_option_at_a_level_it_is_not_written_at",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { option.name = \"b\"; }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`option.name` is an option of a covergroup, not of a coverpoint"],
+            },
+            Port {
+                name: "a_coverpoint_read_after_the_scope_resolution_of_its_type",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, w;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  initial begin\n",
+                    "    w = cg::cp::get_coverage();\n",
+                    "    cg::cp::type_option.weight = 3;\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "Package/class for ':: reference' not found: 'cp'",
+                ours: &[],
+            },
+            Port {
+                name: "the_option_of_a_coverpoint_of_an_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial c.cp.option.weight = 2;\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unsupported: 'option' of coverpoint or cross",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// Expected diagnostics for a configuration (IEEE 1800 §33.4). An empty
+/// simulator diagnostic means the pinned simulator accepts the program.
+struct Config<'a> {
+    name: &'a str,
+    program: &'a str,
+    iverilog: &'a str,
+    verilator: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// Runs each program, followed by the design `cells`, through name
+/// resolution and both references, and holds each to what the program says
+/// of it. Icarus Verilog 13.0 reads no configuration: it skips one and
+/// accepts the program, so it is held to accepting it or to refusing it at
+/// syntax, and is no oracle for the names.
+fn check_configs(scratch: &str, cells: &str, programs: &[Config<'_>]) {
+    let references = references();
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, config) in programs.iter().enumerate() {
+        let program = format!("{}{cells}", config.program);
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({}): {ours:?}", config.name);
+        match &ours {
+            Err(error) => {
+                failures.push(format!("case {index} ({}): iapyx: {error}", config.name));
+            }
+            Ok(diagnostics) => {
+                let as_expected = diagnostics.len() == config.ours.len()
+                    && config
+                        .ours
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+                if !as_expected {
+                    failures.push(format!(
+                        "case {index} ({}): iapyx {diagnostics:?}",
+                        config.name
+                    ));
+                }
+            }
+        }
+        for (simulator, _path, version) in &references {
+            let (reference, expected) = match *simulator {
+                "iverilog" => (iverilog(&source, work.path(), index), config.iverilog),
+                _ => (verilator(&source), config.verilator),
+            };
+            let as_expected = match &reference {
+                Ok(()) => expected.is_empty(),
+                Err(error) => !expected.is_empty() && error.contains(expected),
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    config.name
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 reads no configuration and Verilator 5.054 reads one
+/// without checking what it names, but for the first name of an instance
+/// path (IEEE 1800 §33.4.1.3), `Can't find top-level module for instance
+/// path`. Both parsers refuse a second design statement, a design statement
+/// after a config rule (§33.4.1.1) and `*` in an instance path (A.1.5), and
+/// Verilator refuses a `use` clause with `:config` as unsupported. These
+/// are the programs all three elaborate and the programs all three refuse.
+#[test]
+fn configurations_agree_with_the_references() {
+    check_configs(
+        "config-agree",
+        "module top; child a(); endmodule\nmodule child; endmodule\n",
+        &[
+            Config {
+                name: "a_configuration_naming_cells_libraries_and_instances",
+                program: concat!(
+                    "config cfg;\n",
+                    "  design work.top;\n",
+                    "  default liblist work;\n",
+                    "  instance top.a liblist work;\n",
+                    "  instance top.a use work.child;\n",
+                    "  cell child use work.child;\n",
+                    "endconfig\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_configuration_named_as_a_module",
+                program: "config top;\n  design top;\n  default liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_second_design_statement",
+                program: "config cfg;\n  design top;\n  design top;\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected design",
+                ours: &["configuration `cfg` has a second design statement"],
+            },
+            Config {
+                name: "a_design_statement_after_a_config_rule",
+                program: "config cfg;\n  default liblist work;\n  design top;\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected default, expecting design",
+                ours: &["the design statement shall appear before any config rule statement"],
+            },
+            Config {
+                name: "an_instance_path_through_every_instance",
+                program:
+                    "config cfg;\n  design top;\n  instance top.*.a liblist work;\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected .*",
+                ours: &["`*` names no instance"],
+            },
+            Config {
+                name: "an_instance_clause_starting_at_a_cell_the_design_statement_does_not_name",
+                program:
+                    "config cfg;\n  design top;\n  instance nosuchtop.a liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "Can't find top-level module for instance path: 'nosuchtop.a'",
+                ours: &[
+                    "`nosuchtop` is not a cell the design statement of configuration `cfg` names",
+                ],
+            },
+            Config {
+                name: "config_after_a_module",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use top:config;\nendconfig\n",
+                iverilog: "",
+                verilator: "Unsupported: hierarchical config rule",
+                ours: &["`top` is a module: `:config` names a configuration"],
+            },
+            // `endconfig [ : config_identifier ]` (A.1.5): the label is the
+            // name of the configuration it closes.
+            Config {
+                name: "a_configuration_named_after_endconfig",
+                program: "config cfg;\n  design top;\nendconfig : cfg\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_label_after_endconfig_that_is_not_the_name_of_the_configuration",
+                program: "config cfg;\n  design top;\nendconfig : other\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cfg'",
+                ours: &["`other` does not name the configuration `cfg` it closes"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800-2017 §33.4.3 and A.1.5: a configuration declares local
+/// parameters before its design statement, and each named parameter
+/// assignment of its use clauses names a parameter of the cell the clause
+/// binds to, its value being read in the configuration. Neither reference
+/// reads a parameter override, and Verilator 5.054 reads a local parameter
+/// only to refuse it as unsupported; Icarus Verilog 13.0 refuses each of
+/// these programs at syntax. The resolver follows the standard.
+#[test]
+fn configuration_parameters_follow_ieee_1800() {
+    check_configs(
+        "config-params",
+        concat!(
+            "module top; child a(); endmodule\n",
+            "module child #(parameter W = 1); localparam L = 2; endmodule\n",
+        ),
+        &[
+            Config {
+                name: "a_local_parameter_read_in_an_override",
+                program: concat!(
+                    "config cfg;\n",
+                    "  localparam P = 4;\n",
+                    "  design top;\n",
+                    "  instance top.a use child.W(P);\n",
+                    "endconfig\n",
+                ),
+                iverilog: "syntax error",
+                verilator: "Unsupported: config localparam declaration",
+                ours: &[],
+            },
+            Config {
+                name: "a_use_clause_overriding_a_parameter",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.W(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &[],
+            },
+            Config {
+                name: "an_override_naming_no_parameter_of_the_cell",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.NOSUCH(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["parameter `NOSUCH` is not declared by `child`"],
+            },
+            Config {
+                name: "an_override_naming_a_local_parameter_of_the_cell",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.L(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["local parameter `L` of `child` cannot be overridden"],
+            },
+            Config {
+                name: "an_override_whose_value_names_nothing",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.W(NOSUCH);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["`NOSUCH` is not declared"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800-2017 §33.4.3: a cell clause overrides each instance of its
+/// cell, and a parameter identifier in the value is resolved starting in the
+/// parent scope of each instance. With the cell instantiated in two modules,
+/// a name one of them declares is reported at the value, naming the module
+/// where it is not declared. Neither reference reads a parameter override of
+/// a cell clause either: both refuse the program at syntax, as they refuse
+/// an instance clause's.
+#[test]
+fn a_cell_clause_override_for_a_cell_in_two_parents_is_read_by_neither_reference() {
+    check_configs(
+        "config-cell-parents",
+        concat!(
+            "module top; child a(); mid m(); endmodule\n",
+            "module mid; parameter SIZE = 3; child b(); endmodule\n",
+            "module child #(parameter W = 1); endmodule\n",
+        ),
+        &[Config {
+            name: "a_cell_clause_override_naming_a_parameter_of_one_parent",
+            program: concat!(
+                "config cfg;\n",
+                "  design top;\n",
+                "  cell child use child.W(SIZE);\n",
+                "endconfig\n",
+            ),
+            iverilog: "syntax error",
+            verilator: "syntax error, unexpected '('",
+            ours: &["`SIZE` is not declared in module `top`"],
+        }],
+    );
+}
+
+/// IEEE 1800-2017 A.1.5: the local parameters of a configuration come
+/// before its design statement. All three refuse one after it.
+#[test]
+fn a_local_parameter_after_the_design_statement_is_refused_by_all_three() {
+    let program =
+        "config cfg;\n  design top;\n  localparam P = 4;\nendconfig\nmodule top; endmodule\n";
+    assert!(ours(program)
+        .unwrap_err()
+        .contains("expected a configuration clause, found `localparam`"));
+    let work = Scratch::new("iapyx-names", "config-after-design");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in references() {
+        let reference = match simulator {
+            "iverilog" => iverilog(&source, work.path(), 0),
+            _ => verilator(&source),
+        };
+        let error = reference.expect_err("the configuration is refused");
+        let expected = if simulator == "iverilog" {
+            "syntax error"
+        } else {
+            "unexpected localparam"
+        };
+        assert!(error.contains(expected), "{simulator} {version}: {error}");
+    }
+}
+
+/// IEEE 1800 §33.4: a design statement names "the library and cell of the
+/// top-level module or modules", which "cannot be configurations
+/// themselves" (§33.4.1.1); "there cannot be more than one default clause
+/// that specifies the expansion clause" (§33.4.1.2); "It is an error if a
+/// library name is included in a cell selection clause and the
+/// corresponding expansion clause is a library list expansion clause"
+/// (§33.4.1.4). Icarus Verilog 13.0 and Verilator 5.054 accept each of
+/// these programs; both parsers also refuse several top-level cells in a
+/// design statement, which §33.4.1.1 allows, "multiple top-level modules
+/// can be listed in the design statement", and Verilator refuses an
+/// instance bound to a configuration (§33.4.2) as unsupported. The
+/// resolver follows the standard.
+#[test]
+fn configuration_disagreements_with_the_references_follow_the_standard() {
+    check_configs(
+        "config-differ",
+        concat!(
+            "module top; child a(); wire w; endmodule\nmodule child; endmodule\n",
+            "package pk; endpackage\n",
+        ),
+        &[
+            Config {
+                name: "a_design_statement_naming_no_cell",
+                program: "config cfg;\n  design nosuchtop;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["`nosuchtop` is not a cell of the compilation"],
+            },
+            Config {
+                name: "a_design_statement_naming_a_configuration",
+                program: concat!(
+                    "config other; design top; endconfig\n",
+                    "config cfg;\n  design other;\nendconfig\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[
+                    "`other` is a configuration: the cells a design statement names cannot be configurations",
+                ],
+            },
+            Config {
+                name: "a_design_statement_naming_a_package",
+                program: "config cfg;\n  design pk;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["`pk` is a package: the design statement names a top-level module"],
+            },
+            Config {
+                name: "a_cell_clause_naming_no_cell",
+                program: "config cfg;\n  design top;\n  cell nosuch liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["`nosuch` is not a cell of the compilation"],
+            },
+            Config {
+                name: "a_cell_clause_naming_a_configuration",
+                program: concat!(
+                    "config other; design top; endconfig\n",
+                    "config cfg;\n  design top;\n  cell other liblist work;\nendconfig\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[
+                    "`other` is a configuration: a cell clause selects instances of a module, a primitive, an interface or a program",
+                ],
+            },
+            Config {
+                name: "a_cell_clause_with_a_library_name_and_a_liblist",
+                program: "config cfg;\n  design top;\n  cell lib1.top liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[
+                    "a cell clause that names a library shall not have a liblist clause",
+                    "library `lib1` is not `work`",
+                ],
+            },
+            Config {
+                name: "a_second_default_clause_for_a_liblist",
+                program: concat!(
+                    "config cfg;\n  design top;\n",
+                    "  default liblist work;\n  default liblist work;\nendconfig\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &["a second default clause for a liblist in configuration `cfg`"],
+            },
+            Config {
+                name: "an_instance_path_naming_a_net",
+                program: "config cfg;\n  design top;\n  instance top.w liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["`w` is a net, not an instance"],
+            },
+            Config {
+                name: "an_instance_path_naming_what_the_element_does_not_declare",
+                program: "config cfg;\n  design top;\n  instance top.nosuch liblist work;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["`nosuch` is not declared in module `top`"],
+            },
+            Config {
+                name: "a_use_clause_naming_a_library_other_than_work",
+                program: "config cfg;\n  design top;\n  instance top.a use rtlLib.child;\nendconfig\n",
+                iverilog: "",
+                verilator: "",
+                ours: &["library `rtlLib` is not `work`"],
+            },
+            Config {
+                name: "several_top_level_cells_in_the_design_statement",
+                program: "config cfg;\n  design top, child;\n  instance child liblist work;\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected ','",
+                ours: &[],
+            },
+            Config {
+                name: "an_instance_bound_to_a_configuration",
+                program: concat!(
+                    "config other; design child; endconfig\n",
+                    "config cfg;\n  design top;\n  instance top.a use work.other:config;\nendconfig\n",
+                ),
+                iverilog: "",
+                verilator: "Unsupported: hierarchical config rule",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
+/// reference for a class that extends itself (IEEE 1800 §8.13). It refuses
+/// the class at the name in its `extends` clause, as the resolver does. A
+/// chain of base classes that is no cycle, both accept.
+#[test]
+fn a_class_that_extends_itself_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let itself = "Attempting to extend class 'A' from itself";
+    let reported = "`A` extends itself: a class cannot be its own base class";
+    let at_class = format!("top.sv:1:17: error: {reported}");
+    let at_interface = format!("top.sv:1:27: error: {reported}");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "class_extends_itself",
+            "class A extends A;\nendclass\nmodule top; endmodule\n",
+            &[itself],
+            &[at_class.as_str()],
+        ),
+        (
+            "interface_class_extends_itself",
+            "interface class A extends A; endclass\nmodule top; endmodule\n",
+            &[itself],
+            &[at_interface.as_str()],
+        ),
+        (
+            "a_chain_of_base_classes",
+            concat!(
+                "class C0; int m; endclass\n",
+                "class C1 extends C0; endclass\nclass C2 extends C1; endclass\n",
+                "module top; C2 v; initial $display(v.m); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "self-extending-class");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

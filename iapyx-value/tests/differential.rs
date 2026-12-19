@@ -16,16 +16,25 @@
 //! recorded run names them.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use iapyx_value::strength::{resolve, Drive, Driver, Strength};
 use iapyx_value::{width, Bit, Sign, Vec4};
 
+#[path = "../../tools/oracle/iverilog.rs"]
+mod oracle_iverilog;
+
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+#[path = "../../tools/oracle/verilator.rs"]
+mod oracle_verilator;
+
+use oracle_pin::{have_reference, version_banner};
+use oracle_scratch::Scratch;
 
 /// Operand widths the generated module declares.
 const WIDTHS: [u32; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 31, 32, 40, 65];
@@ -472,132 +481,19 @@ fn parse_output(text: &str) -> BTreeMap<usize, String> {
         .collect()
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
-/// `true` when the reference simulator `name` is on `PATH`; otherwise the
-/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, since that is where the simulators are guaranteed,
-/// and the one found must report the pinned version.
-fn have_reference(name: &str, needs: &str) -> bool {
-    match find_tool(name) {
-        Some(_) => {
-            oracle_pin::require_pin(name);
-            true
-        }
-        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
-            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
-        }
-        None => {
-            eprintln!("SKIP: {name} is not on PATH; {needs}");
-            false
-        }
-    }
-}
-
-fn version(binary: &PathBuf, arg: &str) -> String {
-    Command::new(binary).arg(arg).output().ok().map_or_else(
-        || "unknown".to_string(),
-        |out| {
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .unwrap_or("unknown")
-                .trim()
-                .to_string()
-        },
-    )
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = env::temp_dir().join(format!(
-            "iapyx-value-differential-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch directory");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
-        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
 fn run_iverilog(dir: &Scratch, source: &str) -> String {
-    let sv = dir.0.join("top.v");
-    fs::write(&sv, source).unwrap();
-    let out = Command::new("iverilog")
-        .args(["-g2012", "-o"])
-        .arg(dir.0.join("top.vvp"))
-        .arg(&sv)
-        .output()
-        .expect("run iverilog");
-    assert!(
-        out.status.success(),
-        "iverilog failed:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        source.lines().take(60).collect::<Vec<_>>().join("\n")
-    );
-    let out = Command::new("vvp")
-        .arg("-n")
-        .arg(dir.0.join("top.vvp"))
-        .output()
-        .expect("run vvp");
-    assert!(
-        out.status.success(),
-        "vvp failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_iverilog::run(dir.path(), "top", source, 60)
 }
 
 fn run_verilator(dir: &Scratch, source: &str) -> String {
-    let sv = dir.0.join("top.v");
-    fs::write(&sv, source).unwrap();
-    let exe = dir.0.join("top");
-    let out = Command::new("verilator")
-        .args([
-            "--binary",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--Mdir",
-        ])
-        .arg(dir.0.join("obj_dir"))
-        .arg("-o")
-        .arg(&exe)
-        .arg(&sv)
-        .current_dir(&dir.0)
-        .output()
-        .expect("run verilator");
-    assert!(
-        out.status.success(),
-        "verilator failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = Command::new(&exe).output().expect("run verilator model");
-    assert!(
-        out.status.success(),
-        "verilator model failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_verilator::run(
+        dir.path(),
+        "top",
+        "v",
+        source,
+        &dir.path().join("obj_dir"),
+        &dir.path().join("top"),
+    )
 }
 
 /// Compare a simulator's output with this crate, returning the mismatches.
@@ -623,7 +519,7 @@ fn expressions_match_icarus_verilog() {
         return;
     }
     let cases = generate(1500, false, 0x5eed_0001);
-    let dir = Scratch::new("iverilog");
+    let dir = Scratch::new("iapyx-value-differential", "iverilog");
     let output = run_iverilog(&dir, &module(&cases));
     let mismatches = compare("iverilog", &cases, &output);
     let vvp_version = Command::new("vvp")
@@ -637,7 +533,7 @@ fn expressions_match_icarus_verilog() {
                 .to_string()
         })
         .unwrap_or_default();
-    eprintln!("iverilog: {}", version(&PathBuf::from("iverilog"), "-V"));
+    eprintln!("iverilog: {}", version_banner("iverilog"));
     eprintln!("vvp: {vvp_version}");
     eprintln!(
         "{} cases checked against Icarus Verilog, {} mismatches",
@@ -671,21 +567,18 @@ fn two_state_expressions_match_both_references() {
         .collect();
     let source = module(&cases);
     let mut mismatches = Vec::new();
-    let dir = Scratch::new("two-state");
+    let dir = Scratch::new("iapyx-value-differential", "two-state");
     let mut icarus: Option<BTreeMap<usize, String>> = None;
     if have_iverilog {
         let output = run_iverilog(&dir, &source);
         mismatches.extend(compare("iverilog", &cases, &output));
         icarus = Some(parse_output(&output));
-        eprintln!("iverilog: {}", version(&PathBuf::from("iverilog"), "-V"));
+        eprintln!("iverilog: {}", version_banner("iverilog"));
     }
     if have_verilator {
         let output = run_verilator(&dir, &source);
         mismatches.extend(compare("verilator", &cases, &output));
-        eprintln!(
-            "verilator: {}",
-            version(&PathBuf::from("verilator"), "--version")
-        );
+        eprintln!("verilator: {}", version_banner("verilator"));
         if let Some(icarus) = &icarus {
             let seen = parse_output(&output);
             let disagreements: Vec<String> = cases
@@ -871,10 +764,10 @@ fn strength_resolution_matches_icarus_verilog() {
                 usize::from(drives_nothing(*a, case.drive_a) || drives_nothing(*b, case.drive_b));
         }
     }
-    let dir = Scratch::new("strength");
+    let dir = Scratch::new("iapyx-value-differential", "strength");
     let output = run_iverilog(&dir, &strength_module(&cases));
     let mismatches = strength_mismatches("iverilog", &cases, &output);
-    eprintln!("iverilog: {}", version(&PathBuf::from("iverilog"), "-V"));
+    eprintln!("iverilog: {}", version_banner("iverilog"));
     eprintln!(
         "{bits} strength bits on {} wires checked against Icarus Verilog, {ambiguous} with an ambiguous-strength driver, {undriven} with a driver that drives nothing: {} mismatches",
         cases.len(),
@@ -935,13 +828,10 @@ fn strength_resolution_matches_verilator() {
             }
         }
     }
-    let dir = Scratch::new("strength-verilator");
+    let dir = Scratch::new("iapyx-value-differential", "strength-verilator");
     let output = run_verilator(&dir, &strength_module(&cases));
     let mismatches = strength_mismatches("verilator", &cases, &output);
-    eprintln!(
-        "verilator: {}",
-        version(&PathBuf::from("verilator"), "--version")
-    );
+    eprintln!("verilator: {}", version_banner("verilator"));
     eprintln!(
         "{} decided strength cases checked against Verilator, {} mismatches",
         cases.len(),
@@ -1059,7 +949,7 @@ fn directed_corners_match_both_references() {
         return;
     }
     let cases = directed_cases();
-    let dir = Scratch::new("directed");
+    let dir = Scratch::new("iapyx-value-differential", "directed");
     let mut mismatches = Vec::new();
     if have_iverilog {
         let output = run_iverilog(&dir, &module(&cases));

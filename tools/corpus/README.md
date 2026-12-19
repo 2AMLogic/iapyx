@@ -8,7 +8,10 @@ simulators.
 |---|---|
 | [`corpus`](corpus) | The one script: `fetch`, `verify`, `list`, `sizes`, `run`, `ci`, `measure`, `compare` |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path; every tool that needs another one takes it from here, and [`tools/tests`](../tests) tests it |
+| [`../timed_process.py`](../timed_process.py) | The simulator command run under its time limit, in a session of its own and killed with the processes it started when the limit passes; [`tools/conformance`](../conformance/README.md) runs through it too, and [`tools/tests`](../tests) tests it |
 | [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged; writes a dump when the recipe asks |
+| [`../cocotb_build.py`](../cocotb_build.py) | What `cocotb_run.py` and [`tools/cocotb-profile`](../cocotb-profile/README.md) share: the cocotb build call, with the recipe's sources, includes, defines, parameters and top, Verilator's `--timing`, and the build directory, rebuild policy and wave setting the caller names; and the reading of the `tests`, `failures` and `errors` a run leaves in `results.xml`; [`tests/`](tests) checks the call both runner entry points make through it, and that one reading |
 | [`requirements.txt`](requirements.txt) | What the cocotb benches need, at the versions the manifest was measured with |
 | [`../corpus_fixture.py`](../corpus_fixture.py) | The corpus fixtures that the tools' tests share: a design's archive, a manifest entry, a manifest and the fake-simulator install; [`tools/bench`](../bench/README.md)'s tests load it too |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -72,11 +75,21 @@ recipe does it, with the pinned binaries: `iverilog -g2012 -s <top>` then
 `vvp`, and `verilator --binary --timing -j <jobs>` then the model, with the
 entry's `defines`, `includes` and `build_args`. A cocotb bench is built and
 run by `cocotb_tools.runner` with the entry's `parameters`, from a recipe
-the script writes; the bench is never edited, only the environment around
-it is set. Every `run` starts from an empty build directory, so a build
-time is always a cold build. Every run's log is kept at
-`$IAPYX_CORPUS_HOME/build/<name>/<sim>.log` and every build at
+the script writes; the build call is the one of
+[`../cocotb_build.py`](../cocotb_build.py), which
+[`tools/cocotb-profile`](../cocotb-profile/README.md) makes too, so a
+profiled bench is built as the corpus builds it. The bench is never edited,
+only the environment around it is set. Every `run` starts from an empty
+build directory, so a build time is always a cold build. Every run's log is
+kept at `$IAPYX_CORPUS_HOME/build/<name>/<sim>.log` and every build at
 `$IAPYX_CORPUS_HOME/build/<name>/<sim>/`.
+
+Every command runs under a time limit taken from `--timeout`. One that
+outlives it is killed together with the processes it started, and the design
+does not complete. Cancelling the runner with SIGTERM, SIGHUP or SIGINT
+also kills its active simulator process groups before the runner exits.
+SIGINT then unwinds the runner, so its staging and scratch directories are
+removed and it exits with SIGINT's status.
 
 ## Environment
 

@@ -22,8 +22,8 @@
 //! simulator is found. The `pinned-oracles` CI job sets
 //! `IAPYX_REQUIRE_ORACLES`, which requires the selected simulator to
 //! report the version in `tools/oracle/pins.toml`. The test includes
-//! the version check from `tools/oracle/pin.rs` with `#[path]`, as the
-//! two differential suites do.
+//! the version check and the `PATH` lookup from `tools/oracle/pin.rs` with
+//! `#[path]`, as the differential suites do.
 //! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
@@ -32,8 +32,13 @@
 //! suite whose subject `parse_systemverilog` reads, every test that a
 //! reference parses it must parse, against Icarus Verilog in its
 //! `-g2012` mode and Verilator's lint. `IAPYX_CONFORMANCE_VERILATOR` names
-//! that binary, and the files of [`SV_DEFERRED`] are the exception: the
-//! verification half of the language, which is not read yet.
+//! that binary, and the files of [`SV_DEFERRED`] are the exception: a
+//! construct of the verification half of the language that is not read
+//! yet, of which the suite holds none at the pinned revision.
+//!
+//! The suite holds no chapter for checkers (§17), so the third test probes
+//! their forms by hand ([`CHECKER_PROBES`]): every probe parses here, and a
+//! probe a reference parses must.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -46,6 +51,15 @@ use std::thread;
 
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+#[path = "../../tools/oracle/strip_comments.rs"]
+mod oracle_strip_comments;
+
+use oracle_scratch::Scratch;
+use oracle_strip_comments::strip_comments;
 
 /// Files Icarus Verilog reads as Verilog-2005 although they are
 /// SystemVerilog. It reads the constructs of the later language in this
@@ -146,48 +160,37 @@ fn suite_dir() -> Option<PathBuf> {
 }
 
 fn iverilog() -> Option<PathBuf> {
-    select_iverilog(
+    select_oracle(
+        "iverilog",
         env::var_os("IAPYX_CONFORMANCE_IVERILOG"),
         env::var_os("PATH"),
         env::var_os("IAPYX_REQUIRE_ORACLES").is_some(),
     )
 }
 
-/// Resolve the override or find the first executable `iverilog` on `PATH`.
+/// Resolve the override or find the first executable for the oracle on `PATH`.
 /// Look up bare command names on `PATH` and resolve explicit relative paths
 /// from the caller's directory. Make the result absolute so the suite can
 /// run it from its own directory, preserving the filename the pinned
 /// launchers read to identify the simulator. In required mode, check the
 /// selected simulator against the version pin.
-fn select_iverilog(
+fn select_oracle(
+    tool: &str,
     named: Option<OsString>,
     path: Option<OsString>,
     required: bool,
 ) -> Option<PathBuf> {
-    let on_path = |command: &OsStr| {
-        path.as_ref().and_then(|paths| {
-            env::split_paths(paths)
-                .map(|dir| dir.join(command))
-                .find(|binary| {
-                    #[cfg(unix)]
-                    if rustix::fs::access(binary, rustix::fs::Access::EXEC_OK).is_err() {
-                        return false;
-                    }
-                    binary.is_file()
-                })
-        })
-    };
     let found = match named {
         // A bare name is a command, looked up on `PATH` as a spawn would.
         Some(name) if Path::new(&name).components().count() == 1 && !name.is_empty() => {
-            on_path(&name)?
+            oracle_pin::find_tool(&name, path.as_deref())?
         }
         Some(name) => PathBuf::from(name),
-        None => on_path(OsStr::new("iverilog"))?,
+        None => oracle_pin::find_tool(OsStr::new(tool), path.as_deref())?,
     };
     let found = std::path::absolute(&found).unwrap_or(found);
     if required {
-        oracle_pin::check_pin("iverilog", found.as_os_str());
+        oracle_pin::check_pin(tool, found.as_os_str());
     }
     Some(found)
 }
@@ -346,9 +349,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
     // file that uses a text macro and does not parse as written is parsed
     // again after the oracle's preprocessor (`iverilog -E`), and that
     // must be clean. Every file must still round-trip as written.
-    let scratch =
-        std::env::temp_dir().join(format!("iapyx-syntax-conformance-{}", std::process::id()));
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = Scratch::new("iapyx-syntax-conformance", "verilog-2005");
     let mut failures = Vec::new();
     let mut preprocessed = 0;
     let required: Vec<&PathBuf> = parsed
@@ -362,7 +363,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
             failures.push(format!("{}: the tree does not round-trip", file.display()));
         }
         if !parse.is_ok() {
-            let out = scratch.join(file.file_name().unwrap());
+            let out = scratch.path().join(file.file_name().unwrap());
             let status = Command::new(&iverilog)
                 .args(["-g2005", "-E", "-o"])
                 .arg(&out)
@@ -435,21 +436,29 @@ fn every_verilog_2005_test_of_the_suite_parses() {
 // set is the union over the two: a file either reference parses is one the
 // standard's grammar covers as far as the references can tell.
 
-/// The directories of the suite whose subject is the synthesizable half of
-/// IEEE 1800 that `parse_systemverilog` reads, each with what it covers.
-/// The suite numbers its chapters by the clauses its tests cite.
-const SV_SCOPE: [(&str, &str); 20] = [
+/// The directories of the suite whose subject `parse_systemverilog` reads,
+/// the synthesizable half of IEEE 1800 and its verification half, each
+/// with what it covers. The suite numbers its chapters by the clauses its
+/// tests cite; it holds no chapter for checkers (§17), functional coverage
+/// (§19) or the direct programming interface (§35).
+const SV_SCOPE: [(&str, &str); 29] = [
     ("chapter-5", "lexical conventions: time literals, structure and array literals, attributes"),
     ("chapter-6", "data types"),
     ("chapter-7", "aggregate data types: structures, unions, packed, unpacked, dynamic, associative and queue arrays"),
+    ("chapter-8", "classes: properties, methods, constructors, inheritance, interface classes and parameterized classes"),
     ("chapter-9", "processes"),
     ("chapter-10", "assignment statements"),
     ("chapter-11", "operators and expressions"),
     ("chapter-12", "procedural programming statements"),
     ("chapter-13", "tasks and functions"),
+    ("chapter-14", "clocking blocks"),
+    ("chapter-15", "mailboxes, semaphores and named events"),
+    ("chapter-16", "assertions: immediate and concurrent, properties and sequences"),
+    ("chapter-18", "constraints and randomization: constraint blocks, dist, solve before, randcase and randsequence"),
     ("chapter-20", "utility system tasks and functions"),
     ("chapter-21", "input and output system tasks and functions"),
     ("chapter-23", "module definitions"),
+    ("chapter-24", "program blocks"),
     ("chapter-25", "interfaces"),
     ("chapter-26", "packages"),
     ("generic/desc", "descriptions under compiler directives"),
@@ -459,29 +468,25 @@ const SV_SCOPE: [(&str, &str); 20] = [
     ("generic/struct", "structures"),
     ("generic/typedef", "type definitions"),
     ("generic/union", "unions"),
+    ("generic/class", "classes and parameterized classes"),
+    ("generic/iface", "interface classes"),
+    ("generic/member", "the members of a class: properties, methods and constructors"),
 ];
 
 /// Files of those directories that a reference parses and this parser
-/// rejects as written, because they use a construct of the verification
-/// half of IEEE 1800, which is not read yet. Each entry is a file of the
-/// suite and the keyword the file uses; an entry whose file no longer
-/// needs it is reported, so the list only shrinks.
-const SV_DEFERRED: [(&str, &str); 4] = [
-    ("chapter-6/6.20.6--const.sv", "class"),
-    ("chapter-7/arrays/associative/class.sv", "class"),
-    ("chapter-9/9.4.2.4--event_sequence.sv", "sequence"),
-    ("chapter-11/11.10.3--empty_string.sv", "assert"),
-];
+/// rejects as written, because they use a construct this parser does not
+/// read yet. Each entry is a file of the suite and the keyword the file
+/// uses; an entry whose file no longer needs it is reported, so the list
+/// only shrinks. Empty at the pinned revision.
+const SV_DEFERRED: [(&str, &str); 0] = [];
 
 fn verilator() -> Option<PathBuf> {
-    let named = env::var_os("IAPYX_CONFORMANCE_VERILATOR").map(PathBuf::from);
-    named.or_else(|| {
-        env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths)
-                .map(|dir| dir.join("verilator"))
-                .find(|binary| binary.is_file())
-        })
-    })
+    select_oracle(
+        "verilator",
+        env::var_os("IAPYX_CONFORMANCE_VERILATOR"),
+        env::var_os("PATH"),
+        env::var_os("IAPYX_REQUIRE_ORACLES").is_some(),
+    )
 }
 
 /// Whether a file of the suite is in a directory of [`SV_SCOPE`].
@@ -539,38 +544,6 @@ fn sv_top_module(source: &str) -> Option<String> {
         .cloned()
 }
 
-fn strip_comments(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.peek() == Some(&'/') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        clean.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    if next == '\n' {
-                        clean.push('\n');
-                    }
-                    previous = next;
-                }
-            }
-            _ => clean.push(character),
-        }
-    }
-    clean
-}
-
 /// The group of a test, relative to the suite's `tests`: its chapter, or
 /// one of the `generic` directories.
 fn sv_directory(file: &Path, tests: &Path) -> String {
@@ -600,14 +573,11 @@ fn sv_icarus(binary: &Path, tests: &Path, file: &Path) -> Outcome {
     }
 }
 
-/// What Verilator does with a file: its lint reads the whole grammar and
-/// reports a syntax error as such, and everything it refuses after parsing,
-/// an unsupported construct or a type it cannot elaborate, as another
-/// error.
-fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
-    let Ok(source) = fs::read_to_string(file) else {
-        return Outcome::SyntaxError;
-    };
+/// What Verilator does with a file, and whether what it reports after
+/// parsing is a construct it does not support, its `%Error-UNSUPPORTED`.
+fn sv_verilator_detailed(binary: &Path, tests: &Path, file: &Path) -> (Outcome, bool) {
+    let source =
+        fs::read_to_string(file).unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
     let mut command = Command::new(binary);
     command.args(["--lint-only", "--timing", "-Wno-fatal"]);
     command.arg(format!("-I{}", file.parent().unwrap_or(tests).display()));
@@ -618,21 +588,39 @@ fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
         .arg(file.strip_prefix(tests).unwrap_or(file))
         .current_dir(tests)
         .stderr(Stdio::piped());
-    match command.output() {
-        Ok(output) if output.status.success() => Outcome::Parses,
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let syntax = stderr
-                .lines()
-                .any(|line| line.contains("%Error") && line.contains("syntax error"));
-            if syntax {
-                Outcome::SyntaxError
-            } else {
-                Outcome::ElaborationFailure
-            }
-        }
-        Err(_) => Outcome::SyntaxError,
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("run {} on {}: {error}", binary.display(), file.display()));
+    if output.status.success() {
+        return (Outcome::Parses, false);
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(1) && stderr.contains("%Error"),
+        "{} failed to lint {} ({}): {stderr}",
+        binary.display(),
+        file.display(),
+        output.status
+    );
+    let syntax = stderr
+        .lines()
+        .any(|line| line.contains("%Error") && line.contains("syntax error"));
+    let unsupported = stderr
+        .lines()
+        .any(|line| line.contains("%Error-UNSUPPORTED"));
+    if syntax {
+        (Outcome::SyntaxError, unsupported)
+    } else {
+        (Outcome::ElaborationFailure, unsupported)
+    }
+}
+
+/// What Verilator does with a file: its lint reads the whole grammar and
+/// reports a syntax error as such, and everything it refuses after parsing,
+/// an unsupported construct or a type it cannot elaborate, as another
+/// error.
+fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
+    sv_verilator_detailed(binary, tests, file).0
 }
 
 /// Whether a test declares itself illegal (`:should_fail_because:`), which
@@ -676,7 +664,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
                 let text = [output.stdout, output.stderr].concat();
                 String::from_utf8_lossy(&text).into_owned()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|error| panic!("read the version of {}: {error}", binary.display()));
         let first = version
             .lines()
             .map(str::trim)
@@ -741,11 +729,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
     // Every entry of SV_DEFERRED still holds: a reference parses the file,
     // the file uses the keyword, and this parser still rejects it. An
     // entry whose file parses is reported, so the list only shrinks.
-    let scratch = std::env::temp_dir().join(format!(
-        "iapyx-syntax-conformance-sv-{}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&scratch).unwrap();
+    let scratch = Scratch::new("iapyx-syntax-conformance", "sv");
     let mut stale = Vec::new();
     let mut deferred = Vec::new();
     for (name, keyword) in SV_DEFERRED {
@@ -762,7 +746,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
             stale.push(format!("{name}: no reference parses it any more"));
         } else if !sv_uses(&source, keyword) {
             stale.push(format!("{name}: no longer uses `{keyword}`"));
-        } else if sv_clean(&source, &iverilog, &tests, &file, &scratch).is_some() {
+        } else if sv_clean(&source, &iverilog, &tests, &file, scratch.path()).is_some() {
             stale.push(format!("{name}: parsed by this parser"));
         } else {
             deferred.push(file);
@@ -802,7 +786,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
         let directory = sv_directory(file, &tests);
         let counts = by_directory.entry(directory).or_insert((0, 0));
         counts.0 += 1;
-        let clean = sv_clean(&source, &iverilog, &tests, file, &scratch);
+        let clean = sv_clean(&source, &iverilog, &tests, file, scratch.path());
         match clean {
             Some(true) => counts.1 += 1,
             Some(false) => {
@@ -849,7 +833,429 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
         not_round_tripping, 0,
         "files of the suite that do not round-trip"
     );
-    let _ = fs::remove_dir_all(&scratch);
+}
+
+// ---- checkers (§17) ---------------------------------------------------------
+//
+// The suite holds no chapter for checkers, so their forms are probed by
+// hand. Each probe of `CHECKER_PROBES` is a checker with what it exercises,
+// and the references read it in their SystemVerilog modes, as above: a
+// probe a reference parses must parse here. What a reference reports is
+// kept apart, because it says different things about a form. A syntax error
+// refuses the form. Verilator's unsupported construct, its
+// `%Error-UNSUPPORTED`, and its other errors come after a parse that
+// succeeded, so the probe counts as parsed; the two are recorded apart
+// here, and in `docs/syntax.md`.
+
+/// Probes of the checker of §17 (§A.1.8), each with what it exercises.
+const CHECKER_PROBES: &[(&str, &str)] = &[
+    (
+        "a checker at the compilation-unit scope, its ports, an assertion and its end label",
+        "checker check_valid(input bit clk, input bit valid);\n\
+         assert property (@(posedge clk) valid);\n\
+         endchecker : check_valid\n\
+         module top(input bit clk, valid);\n\
+         check_valid u(clk, valid);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker in a module, with no end label",
+        "module top(input logic a);\n\
+         checker c;\n\
+         int x;\n\
+         endchecker\n\
+         int y;\n\
+         endmodule\n",
+    ),
+    (
+        "ports of each direction and formal type, with an attribute and a packed dimension",
+        "checker c ((* keep *) input logic [3:0] a, output bit b, untyped u, sequence s, \
+         property p, logic q);\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic [3:0] a, output bit b);\n\
+         c u1(a, b, a, a, a, a);\n\
+         endmodule\n",
+    ),
+    (
+        "port defaults: a constant, a port's name, a sequence and a property",
+        "checker c (input logic a, input logic b = 0, input logic c = a, \
+         input logic d = a ##1 b, input logic e = a |-> b);\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "an event-expression port default",
+        "checker c(input bit clk, input event ev = posedge clk);\n\
+         endchecker\n\
+         module top(input bit clk); c u(clk); endmodule\n",
+    ),
+    (
+        "initial, always_ff, final and continuous assignment in a checker",
+        "checker c(input bit clk, input bit a);\n\
+         bit x, y;\n\
+         initial x = 0;\n\
+         always_ff @(posedge clk) x <= a;\n\
+         final $display(\"done\");\n\
+         assign y = x;\n\
+         endchecker\n\
+         module top(input bit clk, a); c u(clk, a); endmodule\n",
+    ),
+    (
+        "a named checker instance in a checker",
+        "checker child(input bit a); endchecker\n\
+         checker c(input bit a); child u(a); endchecker\n\
+         module top(input bit a); c u(a); endmodule\n",
+    ),
+    (
+        "an empty checker item",
+        "checker c; ; endchecker\n\
+         module top; c u(); endmodule\n",
+    ),
+    (
+        "an elaboration system task and a rand declaration in checker generate blocks",
+        "checker c;\n\
+         if (1) begin : g1 $info(\"checking\"); end\n\
+         if (1) begin : g2 rand bit x; end\n\
+         endchecker\n\
+         module top; c u(); endmodule\n",
+    ),
+    (
+        "a random variable",
+        "checker c (input logic a);\n\
+         rand int r;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "data declarations: const, static, var, a typedef, a named type, an unpacked \
+         dimension and a queue",
+        "checker c (input logic a);\n\
+         int x;\n\
+         const int k = 1;\n\
+         static int s;\n\
+         var logic v;\n\
+         typedef logic [7:0] byte_t;\n\
+         byte_t b;\n\
+         byte_t arr [4];\n\
+         int q[$];\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a `nettype` declaration",
+        "checker c (input logic a);\n\
+         nettype logic nt;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "an `event` variable",
+        "checker c (input logic a);\n\
+         event e;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a package import and the type it brings",
+        "package p;\n\
+         typedef int word_t;\n\
+         endpackage : p\n\
+         checker c (input logic a);\n\
+         import p::*;\n\
+         word_t w;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a function with its lifetime and its end label",
+        "checker c (input logic a);\n\
+         function automatic int f(int y);\n\
+         return y + 1;\n\
+         endfunction : f\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker in a checker",
+        "checker outer (input logic a);\n\
+         checker inner (input logic b);\n\
+         int x;\n\
+         endchecker : inner\n\
+         int y;\n\
+         endchecker : outer\n\
+         module top(input logic a);\n\
+         outer u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a property and a sequence declared in the body, with ports",
+        "checker c (input logic clk, input logic a);\n\
+         sequence s1 (logic x);\n\
+         x ##1 !x;\n\
+         endsequence : s1\n\
+         property p1 (logic x);\n\
+         @(posedge clk) x |=> !x;\n\
+         endproperty : p1\n\
+         int y;\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "`let` declarations in the body and a use of each",
+        "checker c (input logic clk, input logic a);\n\
+         let is_hi(x) = x == 1;\n\
+         let big = a > 2;\n\
+         a2: assert property (@(posedge clk) is_hi(a));\n\
+         a3: assert property (@(posedge clk) big);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a covergroup with a coverage option, bins and a cross",
+        "checker c (input logic clk, input logic [1:0] a);\n\
+         covergroup cg @(posedge clk);\n\
+         option.per_instance = 1;\n\
+         cp: coverpoint a { bins lo = {[0:1]}; bins hi = {[2:3]}; }\n\
+         x: cross cp, cp { ignore_bins i = binsof(cp) intersect {0}; }\n\
+         endgroup : cg\n\
+         int y;\n\
+         endchecker : c\n\
+         module top(input logic clk, input logic [1:0] a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a genvar, and the generate constructs: a loop, a conditional, a case and a region",
+        "checker c (input logic clk, input logic a);\n\
+         genvar i;\n\
+         for (i = 0; i < 2; i++) begin : g\n\
+         int x;\n\
+         end\n\
+         if (1) begin : h\n\
+         int y;\n\
+         end else begin : k\n\
+         int z;\n\
+         end\n\
+         case (1) 1: begin : c1 int w; end default: begin : c2 int v; end endcase\n\
+         generate\n\
+         int q;\n\
+         endgenerate\n\
+         for (genvar j = 0; j < 2; j++) begin : g2\n\
+         assert property (@(posedge clk) a);\n\
+         end\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a default disable condition, a clocking block, a default clocking block and a \
+         global one",
+        "checker c (input logic clk, input logic rst);\n\
+         int x;\n\
+         default disable iff rst;\n\
+         clocking cb @(posedge clk); input x; endclocking\n\
+         default clocking db @(posedge clk); input x; endclocking\n\
+         global clocking gb @(posedge clk); endclocking\n\
+         a1: assert property (@(posedge clk) x);\n\
+         endchecker : c\n\
+         module top(input logic clk, rst);\n\
+         c u1(clk, rst);\n\
+         endmodule\n",
+    ),
+    (
+        "assertions in the body: a labelled concurrent assertion, deferred immediate \
+         assertions, and the cover, assume and restrict forms",
+        "checker c (input logic clk, input logic a);\n\
+         int x;\n\
+         a1: assert property (@(posedge clk) a) else $error(\"no\");\n\
+         assert #0 (x == 0);\n\
+         c1: cover final (a);\n\
+         restrict property (@(posedge clk) a);\n\
+         cover property (@(posedge clk) !a);\n\
+         assume property (@(posedge clk) a);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "the elaboration system tasks",
+        "checker c (input logic a);\n\
+         $error(\"in checker\");\n\
+         $warning(\"w\");\n\
+         $fatal(1, \"bye\");\n\
+         $info(\"hi\");\n\
+         $fatal;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "an empty checker, with and without empty parentheses",
+        "checker c;\n\
+         endchecker\n\
+         checker d ();\n\
+         endchecker : d\n\
+         module top;\n\
+         c u1();\n\
+         endmodule\n",
+    ),
+    (
+        "attributes on the declaration, on a port and on an item",
+        "(* kind = \"chk\" *)\n\
+         checker c ((* keep *) input logic clk, input logic a);\n\
+         (* note *) int x;\n\
+         (* keep *) a1: assert property (@(posedge clk) a);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker declared in a generate block of a module",
+        "module top(input logic a);\n\
+         if (1) begin : g\n\
+         checker d (input logic b);\n\
+         int y;\n\
+         endchecker : d\n\
+         d u2(a);\n\
+         end\n\
+         int x;\n\
+         endmodule\n",
+    ),
+];
+
+/// What a reference does with a checker probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// Parsed, and nothing reported.
+    Clean,
+    /// Parsed, and then reported as a construct the reference does not support.
+    Unsupported,
+    /// Parsed, and then refused by a stage after parsing.
+    Later,
+    /// Refused for its syntax.
+    SyntaxError,
+}
+
+impl Verdict {
+    /// Whether the reference's parser read the probe.
+    fn parsed(self) -> bool {
+        !matches!(self, Verdict::SyntaxError)
+    }
+}
+
+/// What Icarus Verilog does with a checker probe.
+fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+    match sv_icarus(binary, scratch, file) {
+        Outcome::Parses => Verdict::Clean,
+        Outcome::SyntaxError => Verdict::SyntaxError,
+        Outcome::ElaborationFailure => Verdict::Later,
+    }
+}
+
+/// What Verilator does with a checker probe.
+fn checker_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+    match sv_verilator_detailed(binary, scratch, file) {
+        (Outcome::Parses, _) => Verdict::Clean,
+        (Outcome::SyntaxError, _) => Verdict::SyntaxError,
+        (Outcome::ElaborationFailure, true) => Verdict::Unsupported,
+        (Outcome::ElaborationFailure, false) => Verdict::Later,
+    }
+}
+
+#[test]
+fn every_checker_probe_a_reference_parses_is_parsed() {
+    // The forms the checker row of the coverage table claims are read,
+    // references or not.
+    let mut unread = Vec::new();
+    for &(name, source) in CHECKER_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "checker probes this parser does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    for (name, binary) in [("Icarus Verilog", &iverilog), ("Verilator", &verilator)] {
+        let version = Command::new(binary)
+            .arg(if name == "Verilator" {
+                "--version"
+            } else {
+                "-V"
+            })
+            .output()
+            .map(|output| {
+                let text = [output.stdout, output.stderr].concat();
+                String::from_utf8_lossy(&text).into_owned()
+            })
+            .unwrap_or_default();
+        let first = version
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        eprintln!("oracle: {first}");
+    }
+    let scratch = Scratch::new("iapyx-syntax-conformance", "checkers");
+    let mut failures = Vec::new();
+    for (index, (name, source)) in CHECKER_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = checker_icarus(&iverilog, scratch.path(), &file);
+        let verilator = checker_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if icarus.parsed() || verilator.parsed() {
+            let parsed = iapyx_syntax::parse_systemverilog(source);
+            if !parsed.is_ok() {
+                failures.push(format!(
+                    "{name}: {}",
+                    parsed.render("probe.sv").lines().next().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} checker probes a reference parses did not parse:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// `Some(true)` when `source` parses as IEEE 1800 without a diagnostic;
@@ -895,12 +1301,12 @@ fn first_diagnostic(source: &str) -> String {
 }
 
 /// The selection and the pin check of the test, through
-/// [`select_iverilog`] with the override and `PATH` given as arguments (the
+/// [`select_oracle`] with the override and `PATH` given as arguments (the
 /// process environment is shared by the parallel tests): both directions of
 /// `IAPYX_CONFORMANCE_IVERILOG`, and a relative override.
 #[cfg(unix)]
 mod selected_binary {
-    use super::{oracle_pin, select_iverilog};
+    use super::{oracle_pin, select_oracle};
     use std::env;
     use std::ffi::OsString;
     use std::fs;
@@ -956,7 +1362,7 @@ mod selected_binary {
     ) -> std::thread::Result<Option<PathBuf>> {
         let named = named.map(|path| OsString::from(path.as_os_str()));
         let path = path_dir.map(|dir| OsString::from(dir.as_os_str()));
-        catch_unwind(|| select_iverilog(named, path, required))
+        catch_unwind(|| select_oracle("iverilog", named, path, required))
     }
 
     fn assert_pin_diagnostic<T: std::fmt::Debug>(result: std::thread::Result<T>, expected: &str) {
@@ -976,6 +1382,29 @@ mod selected_binary {
                 other(),
                 pinned()
             ),
+        );
+    }
+
+    #[test]
+    fn required_verilator_must_launch_and_report_the_pin() {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let missing = dir.path().join("verilator");
+        let reported = catch_unwind(|| {
+            select_oracle(
+                "verilator",
+                Some(missing.clone().into_os_string()),
+                None,
+                true,
+            )
+        });
+        assert_pin_diagnostic(reported, &format!("run {} --version:", missing.display()));
+
+        let source = dir.path().join("probe.sv");
+        fs::write(&source, "checker c; endchecker").unwrap();
+        let lint = catch_unwind(|| super::checker_verilator(&missing, dir.path(), &source));
+        assert_pin_diagnostic(
+            lint,
+            &format!("run {} on {}", missing.display(), source.display()),
         );
     }
 
@@ -1080,7 +1509,7 @@ mod selected_binary {
     ) -> std::thread::Result<Option<PathBuf>> {
         let named = named.map(OsString::from);
         let path = path.cloned();
-        catch_unwind(|| select_iverilog(named, path, required))
+        catch_unwind(|| select_oracle("iverilog", named, path, required))
     }
 
     #[test]

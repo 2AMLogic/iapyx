@@ -10,7 +10,9 @@ use std::fmt;
 pub enum Value {
     Int(i128),
     Real(f64),
-    Str(String),
+    /// A string's bytes, its escape sequences read by
+    /// [`iapyx_syntax::string::unescape`].
+    Str(Vec<u8>),
 }
 
 impl Value {
@@ -40,7 +42,7 @@ impl fmt::Display for Value {
         match self {
             Value::Int(value) => write!(f, "{value}"),
             Value::Real(value) => write!(f, "{value}"),
-            Value::Str(value) => write!(f, "{value:?}"),
+            Value::Str(value) => write!(f, "{:?}", String::from_utf8_lossy(value)),
         }
     }
 }
@@ -58,24 +60,6 @@ const OPERATORS: &[&str] = &[
     ">>>", "<<<", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "~&", "~|", "~^", "^~", "!", "~",
     "+", "-", "*", "/", "%", "&", "|", "^", "<", ">",
 ];
-
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
-}
 
 fn digits(text: &str, base: u32) -> i128 {
     text.chars().filter(|&c| c != '_').fold(0i128, |value, c| {
@@ -100,75 +84,46 @@ fn based(width: Option<u32>, signed: bool, base: u32, text: &str) -> Result<Valu
     Ok(Value::Int(value))
 }
 
-fn number(text: &str, bytes: &[u8], pos: &mut usize) -> Result<Value, String> {
+fn number(text: &str, pos: &mut usize) -> Result<Value, String> {
     let start = *pos;
-    while matches!(bytes.get(*pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-        *pos += 1;
+    let span = crate::scan::number_span(&text[start..]);
+    *pos = start + span.end;
+    let literal = &text[start..*pos];
+    match span.kind {
+        crate::scan::NumberKind::Plain { real } => {
+            let digits = literal.replace('_', "");
+            if real {
+                digits
+                    .parse::<f64>()
+                    .map(Value::Real)
+                    .map_err(|_| format!("bad real literal `{digits}`"))
+            } else {
+                digits
+                    .parse::<i128>()
+                    .map(Value::Int)
+                    .map_err(|_| format!("integer literal `{digits}` is too large"))
+            }
+        }
+        crate::scan::NumberKind::Based {
+            signed,
+            base,
+            digits,
+        } => {
+            let width = if span.width_end > 0 {
+                Some(
+                    text[start..start + span.width_end]
+                        .replace('_', "")
+                        .parse::<u32>()
+                        .map_err(|_| "a literal is too wide".to_string())?,
+                )
+            } else {
+                None
+            };
+            based(width, signed, base, &literal[digits])
+                .map_err(|_| format!("bad based literal `{literal}`"))
+        }
+        crate::scan::NumberKind::BadRadix => Err(format!("bad based literal `{literal}`")),
     }
-    let width = if *pos > start {
-        Some(
-            text[start..*pos]
-                .replace('_', "")
-                .parse::<u32>()
-                .map_err(|_| "a literal is too wide".to_string())?,
-        )
-    } else {
-        None
-    };
-    let literal = |end: usize| format!("`{}`", &text[start..end]);
-    if bytes.get(*pos) == Some(&b'\'') {
-        *pos += 1;
-        let signed = matches!(bytes.get(*pos), Some(b's') | Some(b'S'));
-        if signed {
-            *pos += 1;
-        }
-        let radix = match bytes.get(*pos) {
-            Some(b'd') | Some(b'D') => 10,
-            Some(b'b') | Some(b'B') => 2,
-            Some(b'o') | Some(b'O') => 8,
-            Some(b'h') | Some(b'H') => 16,
-            _ => return Err(format!("bad based literal {}", literal(*pos))),
-        };
-        *pos += 1;
-        let digits_start = *pos;
-        while matches!(bytes.get(*pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'?')
-        {
-            *pos += 1;
-        }
-        return based(width, signed, radix, &text[digits_start..*pos])
-            .map_err(|_| format!("bad based literal {}", literal(*pos)));
-    }
-    let mut real = false;
-    if bytes.get(*pos) == Some(&b'.') && bytes.get(*pos + 1).is_some_and(u8::is_ascii_digit) {
-        real = true;
-        *pos += 1;
-        while matches!(bytes.get(*pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-            *pos += 1;
-        }
-    }
-    if matches!(bytes.get(*pos), Some(b'e') | Some(b'E')) {
-        real = true;
-        *pos += 1;
-        if matches!(bytes.get(*pos), Some(b'+') | Some(b'-')) {
-            *pos += 1;
-        }
-        while matches!(bytes.get(*pos), Some(b) if b.is_ascii_digit()) {
-            *pos += 1;
-        }
-    }
-    let text_value = text[start..*pos].replace('_', "");
-    let value = if real {
-        text_value
-            .parse::<f64>()
-            .map(Value::Real)
-            .map_err(|_| format!("bad real literal `{text_value}`"))?
-    } else {
-        text_value
-            .parse::<i128>()
-            .map(Value::Int)
-            .map_err(|_| format!("integer literal `{text_value}` is too large"))?
-    };
-    Ok(value)
 }
 
 fn tokenize(text: &str) -> Result<Vec<Token>, String> {
@@ -185,10 +140,12 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             if !terminated {
                 return Err("unterminated string".into());
             }
-            tokens.push(Token::Value(Value::Str(unescape(&rest[1..length - 1]))));
+            tokens.push(Token::Value(Value::Str(
+                iapyx_syntax::string::unescape(&rest[..length]).bytes,
+            )));
             pos += length;
         } else if byte.is_ascii_digit() || byte == b'\'' {
-            tokens.push(Token::Value(number(text, bytes, &mut pos)?));
+            tokens.push(Token::Value(number(text, &mut pos)?));
         } else if crate::scan::is_ident_start(byte) {
             let length = crate::scan::identifier_len(rest);
             tokens.push(Token::Ident(rest[..length].to_owned()));
@@ -508,5 +465,34 @@ mod tests {
             eval("128'hFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF == -1"),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn a_number_ends_at_the_same_offset_when_skipped_and_when_evaluated() {
+        let cases = [
+            ("42 + 1", 2, Ok(Value::Int(42))),
+            ("1_000)", 5, Ok(Value::Int(1000))),
+            ("1.5e+3)", 6, Ok(Value::Real(1500.0))),
+            ("2E-3 + 1", 4, Ok(Value::Real(0.002))),
+            ("8'hFF == 255", 5, Ok(Value::Int(255))),
+            ("4'shF)", 5, Ok(Value::Int(-1))),
+            ("8'Sd9 & 1", 5, Ok(Value::Int(9))),
+            ("8'b1x0z?1_0 & 1", 11, Ok(Value::Int(66))),
+            ("'h1F == 31", 4, Ok(Value::Int(31))),
+            ("1e)", 2, Err("bad real literal `1e`".to_string())),
+            ("4'q1", 2, Err("bad based literal `4'`".to_string())),
+            ("4'Sq1", 3, Err("bad based literal `4'S`".to_string())),
+            ("' + 1", 1, Err("bad based literal `'`".to_string())),
+        ];
+        for (text, end, value) in cases {
+            let mut pos = 0;
+            assert_eq!(number(text, &mut pos), value, "evaluating `{text}`");
+            assert_eq!(pos, end, "evaluating `{text}`");
+            assert_eq!(
+                crate::preprocessor::number_len(text),
+                end,
+                "skipping `{text}`"
+            );
+        }
     }
 }

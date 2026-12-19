@@ -3,8 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    crate_dir()
         .parent()
         .expect("the crate directory sits inside the repository")
         .to_path_buf()
@@ -13,6 +17,45 @@ pub fn repo_root() -> PathBuf {
 pub fn read(relative: &str) -> String {
     let path = repo_root().join(relative);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
+}
+
+/// Whether a file defines a function of a name, with generic parameters or
+/// without.
+pub fn defines_function(path: &Path, name: &str) -> bool {
+    let needles = [format!("fn {name}("), format!("fn {name}<")];
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .any(|line| needles.iter().any(|needle| line.contains(needle)))
+        })
+        .unwrap_or(false)
+}
+
+pub enum ScanDepth {
+    Direct,
+    Recursive,
+}
+
+/// The `.rs` files directly in a directory or in its whole tree.
+pub fn rust_files_under(dir: &Path, depth: ScanDepth) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if matches!(depth, ScanDepth::Recursive) {
+                    pending.push(path);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    found
 }
 
 pub struct Table {
@@ -101,6 +144,21 @@ pub fn tables(md: &str) -> Vec<Table> {
 
 pub fn code_tables(md: &str) -> Vec<Table> {
     tables_in(&unfenced(md).join("\n"))
+}
+
+/// Find the coverage table under the document's `## The table` heading.
+pub fn coverage_table(md: &str, columns: &[&str], parse: fn(&str) -> Vec<Table>) -> Table {
+    let mut lines = unfenced(md).into_iter();
+    lines
+        .find(|line| line.trim() == "## The table")
+        .expect("missing `## The table` heading");
+    let section: Vec<_> = lines
+        .take_while(|line| !matches!(line.split_whitespace().next(), Some("#" | "##")))
+        .collect();
+    parse(&section.join("\n"))
+        .into_iter()
+        .find(|table| table.has_header(columns))
+        .expect("no matching coverage table under `## The table`")
 }
 
 fn tables_in(text: &str) -> Vec<Table> {

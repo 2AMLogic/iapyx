@@ -63,8 +63,9 @@ project's working practice, not as legal advice.
 - Rust stable, pinned by `rust-toolchain.toml`; the CI commands below are
   green before you open a pull request.
 - A new dependency must be permissively licensed (MIT, Apache-2.0,
-  BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unlicense; the list
-  `deny.toml` enforces) and come from crates.io.
+  Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+  Unicode-3.0, Unlicense; the list `deny.toml` enforces) and come from
+  crates.io.
 - A performance claim in the README or docs names the design, the
   hardware, the thread count, the reference version and the command that
   reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
@@ -106,11 +107,16 @@ Three checks run on every pull request
 repository root. Their tests are in `scripts/tests/`, and
 `scripts/tests/run.sh` runs them all.
 
-- `cargo deny check licenses sources` reads `deny.toml`: every package in
-  `Cargo.lock` carries one of the licences listed there and comes from
-  crates.io. CI runs cargo-deny 0.22.2; locally, `cargo install cargo-deny`.
-  Admitting a licence is a pull request of its own that names the dependency
-  which needs it.
+- `cargo deny --all-features check licenses sources` reads `deny.toml`:
+  every package in `Cargo.lock` carries one of the licences listed there
+  and comes from crates.io. `--all-features` is part of the command, as it
+  is in CI: without it, a package that sits behind an optional feature is
+  not in the graph checked. CI runs cargo-deny 0.22.2, installed from its
+  GitHub release by `taiki-e/install-action`, which the workflow pins by
+  commit and which verifies the archive's checksum; the checksum is recorded
+  beside the step. A bump changes the version here and in the workflow
+  together. Locally, `cargo install cargo-deny`. Admitting a licence is a
+  pull request of its own that names the dependency which needs it.
 - `scripts/check-copyleft-notice.sh` fails when a tracked file outside the
   vendored trees carries GPL, AGPL or LGPL notice text. The vendored trees
   (`.loom`, `.claude`, `.codex`, `.agents`) and the exempt files are lists in

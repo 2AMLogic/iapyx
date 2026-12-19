@@ -1,0 +1,1487 @@
+//! The elaborated design: the instance tree, the objects every scope
+//! declares, and the processes that run, with every expression and
+//! statement resolved to a tree of indices.
+//!
+//! The kernel reads a [`Design`] and nothing else. A design holds no
+//! syntax: its expressions and statements are trees of [`ExprId`] and
+//! [`StmtId`] into the design's own tables, a name is an [`ObjectId`], a
+//! literal is its value. What a part of the design came from is a [`Loc`],
+//! which [`Design::place`] resolves to a file, a line and a column through
+//! `` `include `` directives and macro expansions. The design note is
+//! `docs/elaborated-design.md`.
+//!
+//! ```
+//! use iapyx::elab::{elaborate, SourceFile};
+//! use iapyx::design::SourceUnit;
+//! use std::sync::Arc;
+//!
+//! let text = "module m(input wire a, output wire y); assign y = ~a; endmodule\n";
+//! let parse = iapyx_syntax::parse(text);
+//! let unit = SourceUnit::file("m.v", Arc::from(text));
+//! let elaborated = elaborate(vec![SourceFile::with_source(parse, unit)], None);
+//! assert!(!elaborated.has_errors(), "{}", elaborated.render());
+//! let design = &elaborated.design;
+//! let top = design.roots()[0];
+//! assert_eq!(design.instance_path(top), "m");
+//! assert_eq!(design.processes_of(top).count(), 1);
+//! ```
+
+pub mod diagnostic;
+pub mod expr;
+pub mod source;
+pub mod stmt;
+pub mod types;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::typing::scope::identifier_key;
+
+pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
+pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
+pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
+pub use stmt::{
+    CaseArm, CaseKind, Delay, Edge, EventControl, Join, ProcdAssignKind, Qualifier, Sensitivity,
+    Stmt, StmtKind, TimingControl,
+};
+pub use types::{
+    Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
+};
+
+macro_rules! index_type {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(u32);
+
+        impl $name {
+            /// The index into the design's table.
+            pub fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+
+        impl From<u32> for $name {
+            fn from(index: u32) -> Self {
+                $name(index)
+            }
+        }
+    };
+}
+
+index_type!(
+    /// A definition of the design: a module, a built-in gate or a
+    /// user-defined primitive.
+    DefId
+);
+index_type!(
+    /// An instance of a definition, in the instance tree.
+    InstanceId
+);
+index_type!(
+    /// A scope: an instance's, or a named block's.
+    ScopeId
+);
+index_type!(
+    /// A net, a variable, a parameter or an event an instance declares.
+    ObjectId
+);
+index_type!(
+    /// A data type.
+    TypeId
+);
+index_type!(
+    /// An expression of the design.
+    ExprId
+);
+index_type!(
+    /// A statement of the design.
+    StmtId
+);
+index_type!(
+    /// A process: what the kernel schedules.
+    ProcessId
+);
+
+/// What a definition is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefKind {
+    Module,
+    Macromodule,
+    Interface,
+    Program,
+    /// A gate or switch type of the language.
+    Gate(GateKind),
+    Udp,
+}
+
+/// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GateKind {
+    And,
+    Nand,
+    Or,
+    Nor,
+    Xor,
+    Xnor,
+    Buf,
+    Not,
+    Bufif0,
+    Bufif1,
+    Notif0,
+    Notif1,
+    Nmos,
+    Pmos,
+    Cmos,
+    Rnmos,
+    Rpmos,
+    Rcmos,
+    Tran,
+    Tranif0,
+    Tranif1,
+    Rtran,
+    Rtranif0,
+    Rtranif1,
+    Pullup,
+    Pulldown,
+}
+
+impl GateKind {
+    /// Every gate type, by its keyword.
+    pub fn from_name(name: &str) -> Option<GateKind> {
+        Some(match name {
+            "and" => GateKind::And,
+            "nand" => GateKind::Nand,
+            "or" => GateKind::Or,
+            "nor" => GateKind::Nor,
+            "xor" => GateKind::Xor,
+            "xnor" => GateKind::Xnor,
+            "buf" => GateKind::Buf,
+            "not" => GateKind::Not,
+            "bufif0" => GateKind::Bufif0,
+            "bufif1" => GateKind::Bufif1,
+            "notif0" => GateKind::Notif0,
+            "notif1" => GateKind::Notif1,
+            "nmos" => GateKind::Nmos,
+            "pmos" => GateKind::Pmos,
+            "cmos" => GateKind::Cmos,
+            "rnmos" => GateKind::Rnmos,
+            "rpmos" => GateKind::Rpmos,
+            "rcmos" => GateKind::Rcmos,
+            "tran" => GateKind::Tran,
+            "tranif0" => GateKind::Tranif0,
+            "tranif1" => GateKind::Tranif1,
+            "rtran" => GateKind::Rtran,
+            "rtranif0" => GateKind::Rtranif0,
+            "rtranif1" => GateKind::Rtranif1,
+            "pullup" => GateKind::Pullup,
+            "pulldown" => GateKind::Pulldown,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GateKind::And => "and",
+            GateKind::Nand => "nand",
+            GateKind::Or => "or",
+            GateKind::Nor => "nor",
+            GateKind::Xor => "xor",
+            GateKind::Xnor => "xnor",
+            GateKind::Buf => "buf",
+            GateKind::Not => "not",
+            GateKind::Bufif0 => "bufif0",
+            GateKind::Bufif1 => "bufif1",
+            GateKind::Notif0 => "notif0",
+            GateKind::Notif1 => "notif1",
+            GateKind::Nmos => "nmos",
+            GateKind::Pmos => "pmos",
+            GateKind::Cmos => "cmos",
+            GateKind::Rnmos => "rnmos",
+            GateKind::Rpmos => "rpmos",
+            GateKind::Rcmos => "rcmos",
+            GateKind::Tran => "tran",
+            GateKind::Tranif0 => "tranif0",
+            GateKind::Tranif1 => "tranif1",
+            GateKind::Rtran => "rtran",
+            GateKind::Rtranif0 => "rtranif0",
+            GateKind::Rtranif1 => "rtranif1",
+            GateKind::Pullup => "pullup",
+            GateKind::Pulldown => "pulldown",
+        }
+    }
+
+    /// How many terminals the gate takes: the fewest, and the most when
+    /// the count is fixed.
+    pub fn terminals(self) -> (usize, Option<usize>) {
+        match self {
+            GateKind::And
+            | GateKind::Nand
+            | GateKind::Or
+            | GateKind::Nor
+            | GateKind::Xor
+            | GateKind::Xnor
+            | GateKind::Buf
+            | GateKind::Not => (2, None),
+            GateKind::Bufif0
+            | GateKind::Bufif1
+            | GateKind::Notif0
+            | GateKind::Notif1
+            | GateKind::Nmos
+            | GateKind::Pmos
+            | GateKind::Rnmos
+            | GateKind::Rpmos
+            | GateKind::Tranif0
+            | GateKind::Tranif1
+            | GateKind::Rtranif0
+            | GateKind::Rtranif1 => (3, Some(3)),
+            GateKind::Cmos | GateKind::Rcmos => (4, Some(4)),
+            GateKind::Tran | GateKind::Rtran => (2, Some(2)),
+            GateKind::Pullup | GateKind::Pulldown => (1, None),
+        }
+    }
+
+    /// How many of the gate's first terminals are outputs, and so must be
+    /// connected to something that takes a value.
+    pub fn outputs(self) -> (usize, Option<usize>) {
+        match self {
+            GateKind::Buf | GateKind::Not => (1, None),
+            GateKind::Tran
+            | GateKind::Tranif0
+            | GateKind::Tranif1
+            | GateKind::Rtran
+            | GateKind::Rtranif0
+            | GateKind::Rtranif1 => (0, Some(0)),
+            _ => (1, Some(1)),
+        }
+    }
+}
+
+/// A port of a definition, as its header lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    /// Empty for a blank slot in a non-ANSI header.
+    pub name: String,
+    /// `None` for a blank slot or a port with no direction declaration.
+    pub direction: Option<Direction>,
+    pub loc: Loc,
+}
+
+/// A parameter of a definition's header, with its default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub loc: Loc,
+}
+
+/// A definition the design instantiates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Def {
+    pub name: String,
+    pub kind: DefKind,
+    /// Where the definition was written; `None` for a built-in gate.
+    pub loc: Option<Loc>,
+    /// The ports in the order the header lists them. A gate has none:
+    /// its terminals are positional.
+    pub ports: Vec<Port>,
+    /// The parameters the header lists, in order.
+    pub params: Vec<Param>,
+}
+
+/// What an instance connects to one port of its definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connection {
+    /// The port, by its index in the definition's list.
+    pub port: Option<u32>,
+    /// The expression; `None` for an unconnected port or a rejected ref actual.
+    pub expr: Option<ExprId>,
+    pub loc: Loc,
+}
+
+/// A parameter override, as the instance writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Override {
+    /// The parameter's name for a named override, `.W(8)`.
+    pub name: Option<String>,
+    /// The expression written. `None` for an empty override, `.N()`, and
+    /// when a data type, an assignment pattern, a cast or a call of a
+    /// constant function stands in its place, `#(.T(int))`, `#(.p('{1}))`
+    /// or `#(.W(8'(x)))`: the value those give is on the instantiated
+    /// parameter.
+    pub value: Option<ExprId>,
+    pub loc: Loc,
+}
+
+/// One instance of the instance tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instance {
+    pub def: DefId,
+    /// The instance's name; empty when the construct allows none, as a
+    /// gate's does.
+    pub name: String,
+    pub parent: Option<InstanceId>,
+    /// The enclosing scope in the parent instance, including generate blocks.
+    pub parent_scope: Option<ScopeId>,
+    pub children: Vec<InstanceId>,
+    /// The scope the instance declares its objects in; `None` for a
+    /// gate, which declares nothing.
+    pub scope: Option<ScopeId>,
+    pub processes: Vec<ProcessId>,
+    pub connections: Vec<Connection>,
+    pub params: Vec<Override>,
+    pub time_scale: Option<TimeScale>,
+    pub loc: Loc,
+}
+
+/// A scope: an instance's own, or a named block's (IEEE 1364-2005
+/// §9.8.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub name: String,
+    pub parent: Option<ScopeId>,
+    pub instance: InstanceId,
+    /// The objects declared in the scope, in source order.
+    pub objects: Vec<ObjectId>,
+    pub loc: Loc,
+}
+
+/// The strength, the charge and the delay a net's declaration gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetProps {
+    pub drive: Option<Drive>,
+    pub charge: Option<Charge>,
+    pub delay: Option<Delay>,
+}
+
+/// Where an instance's parameter value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterOrigin {
+    Default,
+    Positional,
+    Named,
+    Defparam,
+}
+
+/// What an object is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjKind {
+    Net(NetType),
+    Var,
+    /// A parameter or a localparam, with its default as written and its
+    /// value once evaluated.
+    Param {
+        local: bool,
+        default: Option<Loc>,
+        value: Option<Const>,
+        origin: ParameterOrigin,
+        value_loc: Option<Loc>,
+    },
+    /// A specparam of a module body, with its value once evaluated (IEEE
+    /// 1364-2005 §3.12; IEEE 1800 §6.20.5). It gives a delay or a timing
+    /// check its value; no parameter takes its value from it.
+    Specparam {
+        value: Option<Const>,
+    },
+    Event,
+}
+
+impl ObjKind {
+    /// Includes named event variables (IEEE 1800 §15.5).
+    pub fn is_variable(&self) -> bool {
+        matches!(self, Self::Var | Self::Event)
+    }
+}
+
+/// A net, a variable, a parameter, a specparam or an event that a scope declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub name: String,
+    pub scope: ScopeId,
+    pub kind: ObjKind,
+    pub ty: TypeId,
+    /// The direction, when the object is a port.
+    pub port: Option<Direction>,
+    /// Whether the rules for implicit nets declared the object.
+    pub implicit: bool,
+    /// A net's strength, charge and delay.
+    pub net: Option<NetProps>,
+    pub loc: Loc,
+}
+
+/// Which construct a procedural process comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Construct {
+    /// A static variable's declaration assignment, applied before processes start.
+    VariableInit,
+    Initial,
+    Always,
+    AlwaysComb,
+    AlwaysFF,
+    AlwaysLatch,
+    Final,
+}
+
+/// One assignment of a continuous assignment statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assign {
+    pub lhs: ExprId,
+    pub rhs: ExprId,
+    pub loc: Loc,
+}
+
+/// What a process runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProcessKind {
+    /// A variable initializer, an `initial`, an `always` or a `final` construct with its
+    /// statement.
+    Procedural { construct: Construct, body: StmtId },
+    /// A continuous assignment, or a net declaration assignment.
+    Continuous {
+        assigns: Box<[Assign]>,
+        drive: Option<Drive>,
+        delay: Option<Delay>,
+    },
+    /// A gate or switch instance of the parent instance.
+    Gate {
+        instance: InstanceId,
+        drive: Option<Drive>,
+        delay: Option<Delay>,
+    },
+}
+
+/// What the kernel schedules: a process of one instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Process {
+    pub kind: ProcessKind,
+    pub instance: InstanceId,
+    pub scope: ScopeId,
+    pub loc: Loc,
+}
+
+/// What a hierarchical path names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    Instance(InstanceId),
+    Scope(ScopeId),
+    Object(ObjectId),
+}
+
+/// An elaborated design.
+#[derive(Debug)]
+pub struct Design {
+    pub sources: Sources,
+    defs: Vec<Def>,
+    instances: Vec<Instance>,
+    scopes: Vec<Scope>,
+    block_segments: HashMap<ScopeId, usize>,
+    objects: Vec<Object>,
+    types: Vec<Type>,
+    exprs: Vec<Expr>,
+    stmts: Vec<Stmt>,
+    processes: Vec<Process>,
+    roots: Vec<InstanceId>,
+    /// Where the constructs elaboration could not read were, so a tool
+    /// can tell a design nothing is missing from.
+    unread: Vec<Loc>,
+    names: HashMap<(ScopeId, Box<str>), ObjectId>,
+    /// Bound ref port declarations, each mapped to the ultimate variable.
+    ref_bindings: HashMap<ObjectId, ObjectId>,
+}
+
+/// Puts a design together, table by table.
+#[derive(Debug)]
+pub(crate) struct Builder {
+    design: Design,
+}
+
+impl Builder {
+    pub fn new(sources: Sources) -> Self {
+        Builder {
+            design: Design {
+                sources,
+                defs: Vec::new(),
+                instances: Vec::new(),
+                scopes: Vec::new(),
+                block_segments: HashMap::new(),
+                objects: Vec::new(),
+                types: Vec::new(),
+                exprs: Vec::new(),
+                stmts: Vec::new(),
+                processes: Vec::new(),
+                roots: Vec::new(),
+                unread: Vec::new(),
+                names: HashMap::new(),
+                ref_bindings: HashMap::new(),
+            },
+        }
+    }
+
+    pub fn add_type(&mut self, ty: Type) -> TypeId {
+        let id = TypeId::from(self.design.types.len() as u32);
+        self.design.types.push(ty);
+        id
+    }
+
+    pub fn add_def(&mut self, def: Def) -> DefId {
+        let id = DefId::from(self.design.defs.len() as u32);
+        self.design.defs.push(def);
+        id
+    }
+
+    pub fn add_scope(&mut self, scope: Scope) -> ScopeId {
+        let id = ScopeId::from(self.design.scopes.len() as u32);
+        self.design.scopes.push(scope);
+        id
+    }
+
+    pub fn set_block_segment(&mut self, scope: ScopeId, ordinal: usize) {
+        self.design.block_segments.insert(scope, ordinal);
+    }
+
+    pub fn add_object(&mut self, object: Object) -> ObjectId {
+        let id = ObjectId::from(self.design.objects.len() as u32);
+        let key = (object.scope, Box::from(identifier_key(&object.name)));
+        self.design.names.insert(key, id);
+        self.design.scopes[object.scope.index()].objects.push(id);
+        self.design.objects.push(object);
+        id
+    }
+
+    pub fn add_expr(&mut self, expr: Expr) -> ExprId {
+        let id = ExprId::from(self.design.exprs.len() as u32);
+        self.design.exprs.push(expr);
+        id
+    }
+
+    pub fn add_stmt(&mut self, stmt: Stmt) -> StmtId {
+        let id = StmtId::from(self.design.stmts.len() as u32);
+        self.design.stmts.push(stmt);
+        id
+    }
+
+    /// A statement's index before its content is known, for a block that
+    /// names itself; fill it with [`Builder::set_stmt`].
+    pub fn reserve_stmt(&mut self) -> StmtId {
+        self.add_stmt(Stmt {
+            kind: StmtKind::Unsupported,
+            loc: Loc::new(0, 0, 0),
+        })
+    }
+
+    pub fn set_stmt(&mut self, id: StmtId, stmt: Stmt) {
+        self.design.stmts[id.index()] = stmt;
+    }
+
+    /// Gives a parameter the lowered expression of its default.
+    pub fn add_process(&mut self, process: Process) -> ProcessId {
+        let id = ProcessId::from(self.design.processes.len() as u32);
+        self.design.instances[process.instance.index()]
+            .processes
+            .push(id);
+        self.design.processes.push(process);
+        id
+    }
+
+    pub fn add_instance(&mut self, instance: Instance) -> InstanceId {
+        let id = InstanceId::from(self.design.instances.len() as u32);
+        if let Some(parent) = instance.parent {
+            self.design.instances[parent.index()].children.push(id);
+        }
+        self.design.instances.push(instance);
+        id
+    }
+
+    /// Records where a construct elaboration could not read was.
+    pub fn add_unread(&mut self, loc: Loc) {
+        self.design.unread.push(loc);
+    }
+
+    pub fn add_root(&mut self, root: InstanceId) {
+        self.design.roots.push(root);
+    }
+
+    /// Lists a scope's objects in source order.
+    pub fn sort_scope(&mut self, scope: ScopeId) {
+        let objects = &self.design.scopes[scope.index()].objects;
+        let mut order: Vec<ObjectId> = objects.clone();
+        order.sort_by_key(|object| self.design.objects[object.index()].loc.start);
+        self.design.scopes[scope.index()].objects = order;
+    }
+
+    /// Gives an instance the scope it declares its objects in.
+    pub fn set_scope(&mut self, instance: InstanceId, scope: ScopeId) {
+        self.design.instances[instance.index()].scope = Some(scope);
+    }
+
+    pub fn bind_ref_port(
+        &mut self,
+        instance: InstanceId,
+        index: usize,
+        formal: ObjectId,
+        storage: Option<ObjectId>,
+    ) {
+        if let Some(storage) = storage {
+            self.design.ref_bindings.insert(formal, storage);
+        } else {
+            self.design.instances[instance.index()].connections[index].expr = None;
+        }
+    }
+
+    /// Gives an instance the time scale its delays are read in.
+    pub fn set_time_scale(&mut self, instance: InstanceId, scale: Option<TimeScale>) {
+        self.design.instances[instance.index()].time_scale = scale;
+    }
+
+    pub fn design(&self) -> &Design {
+        &self.design
+    }
+
+    pub fn finish(self) -> Design {
+        self.design
+    }
+}
+
+impl Design {
+    pub fn sources(&self) -> &Sources {
+        &self.sources
+    }
+
+    pub fn defs(&self) -> &[Def] {
+        &self.defs
+    }
+
+    pub fn def(&self, id: DefId) -> &Def {
+        &self.defs[id.index()]
+    }
+
+    pub fn instances(&self) -> &[Instance] {
+        &self.instances
+    }
+
+    pub fn instance(&self, id: InstanceId) -> &Instance {
+        &self.instances[id.index()]
+    }
+
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    pub fn scope(&self, id: ScopeId) -> &Scope {
+        &self.scopes[id.index()]
+    }
+
+    pub fn objects(&self) -> &[Object] {
+        &self.objects
+    }
+
+    pub fn object(&self, id: ObjectId) -> &Object {
+        &self.objects[id.index()]
+    }
+
+    /// The variable whose storage a reference to this declaration reads or writes.
+    /// An ordinary variable or a top-level variable port owns its storage.
+    /// An instantiated `ref` port shares its actual's storage, including
+    /// through other ports. An unbound instance `ref` port or a non-variable
+    /// returns `None`.
+    pub fn variable_storage(&self, id: ObjectId) -> Option<ObjectId> {
+        let object = self.object(id);
+        if !object.kind.is_variable() {
+            return None;
+        }
+        if object.port == Some(Direction::Ref)
+            && self
+                .instance(self.scope(object.scope).instance)
+                .parent
+                .is_some()
+        {
+            self.ref_bindings.get(&id).copied()
+        } else {
+            Some(id)
+        }
+    }
+
+    pub fn types(&self) -> &[Type] {
+        &self.types
+    }
+
+    pub fn r#type(&self, id: TypeId) -> &Type {
+        &self.types[id.index()]
+    }
+
+    pub fn exprs(&self) -> &[Expr] {
+        &self.exprs
+    }
+
+    pub fn expr(&self, id: ExprId) -> &Expr {
+        &self.exprs[id.index()]
+    }
+
+    pub fn stmts(&self) -> &[Stmt] {
+        &self.stmts
+    }
+
+    pub fn stmt(&self, id: StmtId) -> &Stmt {
+        &self.stmts[id.index()]
+    }
+
+    pub fn processes(&self) -> &[Process] {
+        &self.processes
+    }
+
+    pub fn process(&self, id: ProcessId) -> &Process {
+        &self.processes[id.index()]
+    }
+
+    /// The top-level instances, in the order the design lists their
+    /// modules.
+    pub fn roots(&self) -> &[InstanceId] {
+        &self.roots
+    }
+
+    /// The instances an instance holds.
+    pub fn children(&self, instance: InstanceId) -> &[InstanceId] {
+        &self.instance(instance).children
+    }
+
+    /// The processes that run in an instance.
+    pub fn processes_of(&self, instance: InstanceId) -> impl Iterator<Item = ProcessId> + '_ {
+        self.instance(instance).processes.iter().copied()
+    }
+
+    /// The objects declared in an instance's own scope; a gate declares
+    /// none.
+    pub fn objects_of(&self, instance: InstanceId) -> &[ObjectId] {
+        self.instance(instance)
+            .scope
+            .map_or(&[], |scope| self.scope(scope).objects.as_slice())
+    }
+
+    /// The object a scope declares under a name.
+    pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<ObjectId> {
+        self.names
+            .get(&(scope, Box::from(identifier_key(name))))
+            .copied()
+    }
+
+    /// Where a location of the design sits in the original sources.
+    pub fn place(&self, loc: Loc) -> Option<Place> {
+        self.sources.place(loc)
+    }
+
+    /// The file, line and column a location starts at.
+    pub fn position(&self, loc: Loc) -> Option<Position> {
+        self.sources.position(loc)
+    }
+
+    /// The hierarchical name of an instance, including enclosing generate scopes.
+    pub fn instance_path(&self, instance: InstanceId) -> String {
+        let instance = self.instance(instance);
+        let mut path = instance.parent_scope.map_or_else(String::new, |scope| {
+            let mut path = self.scope_path(scope);
+            path.push('.');
+            path
+        });
+        Self::write_path_name(&mut path, &instance.name);
+        path
+    }
+
+    /// The hierarchical name of an instance, generate, or procedural scope.
+    /// A scope without a name, the scope of a loop's variables, is no
+    /// segment of a path, unless two scopes of one name would then share a
+    /// path: IEEE 1800 §9.3.5 gives a block without a name no name, so the
+    /// named blocks of two such blocks are told apart by `unnamedblk<n>`,
+    /// the block that holds the second, where the first keeps the plain
+    /// path.
+    pub fn scope_path(&self, scope: ScopeId) -> String {
+        let found = self.scope(scope);
+        if found.name.is_empty() {
+            return match found.parent {
+                Some(parent) => self.scope_path(parent),
+                None => self.instance_path(found.instance),
+            };
+        }
+        if let Some(parent) = found.parent {
+            let mut path = self.scope_path(parent);
+            if let Some(n) = self.block_segments.get(&scope) {
+                path.push_str(&format!(".unnamedblk{n}"));
+            }
+            path.push('.');
+            Self::write_path_name(&mut path, &found.name);
+            path
+        } else {
+            self.instance_path(found.instance)
+        }
+    }
+
+    /// The path of what a scope holds: the path of a scope with a name, and
+    /// for one without, the path of the scope around it with the
+    /// `unnamedblk<n>` segment both references make up for it, so two blocks
+    /// without a name do not share one.
+    fn container_path(&self, scope: ScopeId) -> String {
+        let mut path = self.scope_path(scope);
+        if self.scope(scope).name.is_empty() {
+            path.push_str(&format!(".unnamedblk{}", self.block_segments[&scope]));
+        }
+        path
+    }
+
+    /// The hierarchical name of an object, through its enclosing scopes. A
+    /// variable of a scope without a name, a block's or a loop's, is named
+    /// through the `unnamedblk<n>` segment of that scope.
+    pub fn object_path(&self, object: ObjectId) -> String {
+        let object = self.object(object);
+        let mut path = self.container_path(object.scope);
+        path.push('.');
+        Self::write_path_name(&mut path, &object.name);
+        path
+    }
+
+    /// Finds an instance, scope or object by its hierarchical name.
+    pub fn find(&self, path: &str) -> Option<Found> {
+        let segments = path_segments(path)?;
+        self.find_by_walk(&segments)
+            .or_else(|| self.find_by_path(&segments))
+    }
+
+    /// Finds a scope or an object by the path `scope_path` writes for it
+    /// when a segment names a block without a name, which the walk of
+    /// `find_by_walk` does not take.
+    fn find_by_path(&self, wanted: &[PathSegment<'_>]) -> Option<Found> {
+        let (last, parent) = wanted.split_last()?;
+        for (index, scope) in self.scopes.iter().enumerate() {
+            let id = ScopeId::from(index as u32);
+            let named = !scope.name.is_empty();
+            let holder = self.container_path(id);
+            let segments = path_segments(&holder)?;
+            if named && segments == wanted {
+                return Some(Found::Scope(id));
+            }
+            if last.index.is_none() && segments == parent {
+                if let Some(object) = self.lookup(id, last.identifier) {
+                    return Some(Found::Object(object));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_by_walk(&self, segments: &[PathSegment<'_>]) -> Option<Found> {
+        let (first, rest) = segments.split_first()?;
+        let root = self
+            .roots
+            .iter()
+            .copied()
+            .find(|root| first.matches_local_name(&self.instance(*root).name))?;
+        let mut found = Found::Instance(root);
+        for (index, segment) in rest.iter().enumerate() {
+            let scope = match found {
+                Found::Instance(instance) => self.instance(instance).scope?,
+                Found::Scope(scope) => scope,
+                Found::Object(_) => return None,
+            };
+            if let Some(child) = self
+                .children(self.scope(scope).instance)
+                .iter()
+                .copied()
+                .find(|child| {
+                    let child = self.instance(*child);
+                    child.parent_scope == Some(scope) && segment.matches_local_name(&child.name)
+                })
+            {
+                found = Found::Instance(child);
+            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(id, candidate)| {
+                // A scope without a name is no segment of a path, so what
+                // it holds is named through the scope around it, as
+                // `scope_path` writes it. Of several of one name the one
+                // that owns the plain path is the one this path names.
+                segment.matches_local_name(&candidate.name)
+                    && self.named_parent(candidate.parent) == Some(scope)
+                    && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
+            }) {
+                found = Found::Scope(ScopeId::from(id as u32));
+            } else if index + 1 == rest.len() && segment.index.is_none() {
+                return self.lookup(scope, segment.identifier).map(Found::Object);
+            } else {
+                return None;
+            }
+        }
+        Some(found)
+    }
+
+    /// The nearest scope with a name, from `scope` outward.
+    fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
+        while let Some(id) = scope {
+            let found = self.scope(id);
+            if !found.name.is_empty() {
+                return Some(id);
+            }
+            scope = found.parent;
+        }
+        None
+    }
+
+    fn write_path_name(path: &mut String, name: &str) {
+        path.push_str(name);
+        // An index on an escaped name already follows its delimiting space.
+        if name.starts_with('\\') && !name.contains(char::is_whitespace) {
+            path.push(' ');
+        }
+    }
+
+    /// Where the constructs elaboration could not read were, in the
+    /// order found.
+    pub fn unread(&self) -> &[Loc] {
+        &self.unread
+    }
+
+    /// Whether elaboration read every construct of the design. One it
+    /// could not read is reported where it stands, and the design is not
+    /// run.
+    pub fn is_complete(&self) -> bool {
+        self.unread.is_empty()
+    }
+
+    /// The expression as Verilog writes it, for a diagnostic.
+    pub fn expr_text(&self, id: ExprId) -> String {
+        let mut out = String::new();
+        self.write_expr(&mut out, id, 0);
+        out
+    }
+
+    /// The statement as Verilog writes it, without its line breaks, for a
+    /// diagnostic.
+    pub fn stmt_text(&self, id: StmtId) -> String {
+        let mut out = String::new();
+        self.write_stmt(&mut out, id);
+        out
+    }
+
+    fn write_identifier(out: &mut String, name: &str) {
+        out.push_str(name);
+        // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
+        if name.starts_with('\\') {
+            out.push(' ');
+        }
+    }
+
+    /// How tightly an expression binds, by the operator precedence of
+    /// IEEE 1364-2005 §5.1 table; a higher number binds tighter.
+    fn precedence(&self, id: ExprId) -> u8 {
+        match &self.expr(id).kind {
+            ExprKind::Conditional { .. } => 1,
+            ExprKind::Binary { op, .. } => match op {
+                BinaryOp::LogicalOr | BinaryOp::Implies | BinaryOp::Equiv => 2,
+                BinaryOp::LogicalAnd => 3,
+                BinaryOp::BitOr => 4,
+                BinaryOp::BitXor | BinaryOp::BitXnor => 5,
+                BinaryOp::BitAnd => 6,
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::CaseEq
+                | BinaryOp::CaseNe
+                | BinaryOp::WildcardEq
+                | BinaryOp::WildcardNe => 7,
+                BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => 8,
+                BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::ArithShiftLeft
+                | BinaryOp::ArithShiftRight => 9,
+                BinaryOp::Add | BinaryOp::Sub => 10,
+                BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 11,
+                BinaryOp::Pow => 12,
+            },
+            ExprKind::Unary { .. } => 13,
+            ExprKind::Const(_)
+            | ExprKind::Ref(_)
+            | ExprKind::Concat(_)
+            | ExprKind::Replicate { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::MinTypMax { .. }
+            | ExprKind::Unsupported => 14,
+        }
+    }
+
+    fn write_expr(&self, out: &mut String, id: ExprId, required: u8) {
+        let parens = self.precedence(id) < required;
+        if parens {
+            out.push('(');
+        }
+        let expr = self.expr(id);
+        match &expr.kind {
+            ExprKind::Unsupported => out.push_str("<unsupported>"),
+            ExprKind::Const(value) => self.write_const(out, value),
+            ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
+            ExprKind::Unary { op, operand } => {
+                out.push_str(op.symbol());
+                let mut text = String::new();
+                self.write_expr(&mut text, *operand, 13);
+                // `-` then `-2` must not read as the one token `--`.
+                if text.starts_with(|c| "+-&|^~!<>=*/%".contains(c)) {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let level = self.precedence(id);
+                self.write_expr(out, *lhs, level);
+                out.push(' ');
+                out.push_str(op.symbol());
+                out.push(' ');
+                self.write_expr(out, *rhs, level + 1);
+            }
+            ExprKind::Conditional {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.write_expr(out, *cond, 2);
+                out.push_str(" ? ");
+                self.write_expr(out, *then, 1);
+                out.push_str(" : ");
+                self.write_expr(out, *otherwise, 1);
+            }
+            ExprKind::Concat(parts) => {
+                out.push('{');
+                self.write_list(out, parts);
+                out.push('}');
+            }
+            ExprKind::Replicate { count, parts } => {
+                out.push('{');
+                self.write_expr(out, *count, 14);
+                out.push('{');
+                self.write_list(out, parts);
+                out.push_str("}}");
+            }
+            ExprKind::Select { base, select } => {
+                self.write_expr(out, *base, 14);
+                match select {
+                    Select::Bit(index) => {
+                        out.push('[');
+                        self.write_expr(out, *index, 0);
+                        out.push(']');
+                    }
+                    Select::Part { left, right } => {
+                        out.push('[');
+                        self.write_expr(out, *left, 0);
+                        out.push(':');
+                        self.write_expr(out, *right, 0);
+                        out.push(']');
+                    }
+                    Select::Up { base, width } | Select::Down { base, width } => {
+                        out.push('[');
+                        self.write_expr(out, *base, 0);
+                        out.push_str(if matches!(select, Select::Up { .. }) {
+                            " +: "
+                        } else {
+                            " -: "
+                        });
+                        self.write_expr(out, *width, 0);
+                        out.push(']');
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => match callee {
+                Callee::System(name) => {
+                    out.push('$');
+                    out.push_str(name);
+                    out.push('(');
+                    self.write_list(out, args);
+                    out.push(')');
+                }
+                Callee::Function(name) => {
+                    out.push_str(name);
+                    out.push_str("(…)");
+                }
+            },
+            ExprKind::MinTypMax { min, typ, max } => {
+                self.write_expr(out, *min, 0);
+                out.push(':');
+                self.write_expr(out, *typ, 0);
+                out.push(':');
+                self.write_expr(out, *max, 0);
+            }
+        }
+        if parens {
+            out.push(')');
+        }
+    }
+
+    fn write_list(&self, out: &mut String, ids: &[ExprId]) {
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            self.write_expr(out, *id, 0);
+        }
+    }
+
+    fn write_const(&self, out: &mut String, value: &Const) {
+        match value {
+            Const::Int { value, signed } => {
+                // A two-state value that fits in 64 bits prints as a
+                // decimal: plain for the width of an unsized literal.
+                let width = value.width();
+                match value.to_u64() {
+                    Some(bits) => {
+                        // A sized decimal carries the unsigned magnitude of its
+                        // bit pattern; signedness is encoded by 's in the base.
+                        if width != 32 || !signed || bits > i32::MAX as u64 {
+                            out.push_str(&width.to_string());
+                            out.push('\'');
+                            if *signed {
+                                out.push('s');
+                            }
+                            out.push('d');
+                        }
+                        out.push_str(&bits.to_string());
+                    }
+                    None => {
+                        out.push_str(&width.to_string());
+                        out.push('\'');
+                        if *signed {
+                            out.push('s');
+                        }
+                        out.push('b');
+                        out.push_str(&value.to_string());
+                    }
+                }
+            }
+            Const::Fill(bit) => {
+                out.push('\'');
+                out.push(bit.as_char());
+            }
+            Const::Real(value) => {
+                // A real keeps its decimal point, or `1.0` reads as an integer.
+                let text = value.to_string();
+                out.push_str(&text);
+                if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    out.push_str(".0");
+                }
+            }
+            Const::Str(bytes) => {
+                out.push('"');
+                for &byte in bytes {
+                    match byte {
+                        b'"' => out.push_str("\\\""),
+                        b'\\' => out.push_str("\\\\"),
+                        b'\n' => out.push_str("\\n"),
+                        0x20..=0x7e => out.push(byte as char),
+                        _ => out.push_str(&format!("\\{byte:03o}")),
+                    }
+                }
+                out.push('"');
+            }
+            Const::Time { value, unit } => {
+                out.push_str(&value.to_string());
+                out.push_str(unit.name());
+            }
+            Const::Type(ty) => out.push_str(&self.r#type(*ty).name()),
+            Const::Array(elements) => {
+                out.push_str("'{");
+                for (index, element) in elements.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_const(out, element);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    fn write_stmt(&self, out: &mut String, id: StmtId) {
+        let stmt = self.stmt(id);
+        match &stmt.kind {
+            StmtKind::Null => out.push(';'),
+            StmtKind::Unsupported => out.push_str("<unsupported>;"),
+            StmtKind::Block { name, stmts } => {
+                out.push_str("begin");
+                if let Some(name) = name {
+                    out.push_str(" : ");
+                    out.push_str(name);
+                }
+                for stmt in stmts.iter() {
+                    out.push(' ');
+                    self.write_stmt(out, *stmt);
+                }
+                out.push_str(" end");
+            }
+            StmtKind::Parallel { name, join, stmts } => {
+                out.push_str("fork");
+                if let Some(name) = name {
+                    out.push_str(" : ");
+                    out.push_str(name);
+                }
+                for stmt in stmts.iter() {
+                    out.push(' ');
+                    self.write_stmt(out, *stmt);
+                }
+                out.push(' ');
+                out.push_str(match join {
+                    Join::All => "join",
+                    Join::Any => "join_any",
+                    Join::None => "join_none",
+                });
+            }
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                out.push_str("if (");
+                out.push_str(&self.expr_text(*cond));
+                out.push_str(") ");
+                self.write_stmt(out, *then);
+                if let Some(otherwise) = otherwise {
+                    out.push_str(" else ");
+                    self.write_stmt(out, *otherwise);
+                }
+            }
+            StmtKind::Case {
+                kind,
+                selector,
+                arms,
+                default,
+                ..
+            } => {
+                out.push_str(match kind {
+                    CaseKind::Case => "case (",
+                    CaseKind::CaseZ => "casez (",
+                    CaseKind::CaseX => "casex (",
+                });
+                out.push_str(&self.expr_text(*selector));
+                out.push(')');
+                for arm in arms.iter() {
+                    out.push(' ');
+                    self.write_list(out, &arm.patterns);
+                    out.push_str(": ");
+                    match arm.body {
+                        Some(body) => self.write_stmt(out, body),
+                        None => out.push(';'),
+                    }
+                }
+                if let Some(body) = default {
+                    out.push_str(" default: ");
+                    self.write_stmt(out, *body);
+                }
+                out.push_str(" endcase");
+            }
+            StmtKind::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                out.push_str("for (");
+                if let Some(init) = init {
+                    let text = self.stmt_text(*init);
+                    out.push_str(text.trim_end_matches(';'));
+                }
+                out.push_str("; ");
+                if let Some(cond) = cond {
+                    out.push_str(&self.expr_text(*cond));
+                }
+                out.push_str("; ");
+                if let Some(step) = step {
+                    let text = self.stmt_text(*step);
+                    out.push_str(text.trim_end_matches(';'));
+                }
+                out.push_str(") ");
+                self.write_stmt(out, *body);
+            }
+            StmtKind::While { cond, body } => {
+                out.push_str("while (");
+                out.push_str(&self.expr_text(*cond));
+                out.push_str(") ");
+                self.write_stmt(out, *body);
+            }
+            StmtKind::Repeat { count, body } => {
+                out.push_str("repeat (");
+                out.push_str(&self.expr_text(*count));
+                out.push_str(") ");
+                self.write_stmt(out, *body);
+            }
+            StmtKind::Forever { body } => {
+                out.push_str("forever ");
+                self.write_stmt(out, *body);
+            }
+            StmtKind::Delay { delay, body } => {
+                self.write_delay(out, delay);
+                self.write_body(out, *body);
+            }
+            StmtKind::Event { control, body } => {
+                self.write_event(out, control);
+                self.write_body(out, *body);
+            }
+            StmtKind::Wait { cond, body } => {
+                out.push_str("wait (");
+                out.push_str(&self.expr_text(*cond));
+                out.push(')');
+                self.write_body(out, *body);
+            }
+            StmtKind::Disable { name, .. } => {
+                out.push_str("disable ");
+                Self::write_identifier(out, name);
+                out.push(';');
+            }
+            StmtKind::Trigger { event } => {
+                out.push_str("-> ");
+                out.push_str(&self.expr_text(*event));
+                out.push(';');
+            }
+            StmtKind::ProceduralAssign { kind, lhs, rhs } => {
+                out.push_str(match kind {
+                    ProcdAssignKind::Assign => "assign ",
+                    ProcdAssignKind::Deassign => "deassign ",
+                    ProcdAssignKind::Force => "force ",
+                    ProcdAssignKind::Release => "release ",
+                });
+                out.push_str(&self.expr_text(*lhs));
+                if let Some(rhs) = rhs {
+                    out.push_str(" = ");
+                    out.push_str(&self.expr_text(*rhs));
+                }
+                out.push(';');
+            }
+            StmtKind::Assign {
+                blocking,
+                lhs,
+                rhs,
+                control,
+            } => {
+                out.push_str(&self.expr_text(*lhs));
+                out.push_str(if *blocking { " = " } else { " <= " });
+                if let Some(control) = control {
+                    match control {
+                        TimingControl::Delay(delay) => self.write_delay(out, delay),
+                        TimingControl::Event(event) => self.write_event(out, event),
+                    }
+                    out.push(' ');
+                }
+                out.push_str(&self.expr_text(*rhs));
+                out.push(';');
+            }
+            StmtKind::Call { call } => {
+                out.push_str(&self.expr_text(*call));
+                out.push(';');
+            }
+        }
+    }
+
+    fn write_body(&self, out: &mut String, body: Option<StmtId>) {
+        match body {
+            Some(body) => {
+                out.push(' ');
+                self.write_stmt(out, body);
+            }
+            None => out.push(';'),
+        }
+    }
+
+    fn write_delay(&self, out: &mut String, delay: &Delay) {
+        out.push('#');
+        if delay.values.len() == 1 {
+            out.push_str(&self.expr_text(delay.values[0]));
+        } else {
+            out.push('(');
+            self.write_list(out, &delay.values);
+            out.push(')');
+        }
+    }
+
+    fn write_event(&self, out: &mut String, control: &EventControl) {
+        if let Some(count) = control.repeat {
+            out.push_str("repeat (");
+            self.write_expr(out, count, 0);
+            out.push_str(") ");
+        }
+        out.push('@');
+        if control.implicit {
+            out.push('*');
+            return;
+        }
+        out.push('(');
+        for (index, item) in control.items.iter().enumerate() {
+            if index > 0 {
+                out.push_str(" or ");
+            }
+            if let Some(edge) = item.edge {
+                out.push_str(match edge {
+                    Edge::Posedge => "posedge ",
+                    Edge::Negedge => "negedge ",
+                });
+            }
+            out.push_str(&self.expr_text(item.expr));
+        }
+        out.push(')');
+    }
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Found::Instance(_) => f.write_str("an instance"),
+            Found::Object(_) => f.write_str("an object"),
+            Found::Scope(_) => f.write_str("a scope"),
+        }
+    }
+}
+
+/// One component of a lookup path. An index is distinct from brackets in an
+/// escaped identifier, and a dot in an escaped identifier is part of that
+/// component.
+pub(crate) struct PathSegment<'a> {
+    pub(crate) identifier: &'a str,
+    pub(crate) index: Option<i128>,
+}
+
+impl PartialEq for PathSegment<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && identifier_key(self.identifier) == identifier_key(other.identifier)
+    }
+}
+
+impl<'a> PathSegment<'a> {
+    fn matches_local_name(&self, name: &str) -> bool {
+        PathSegment::parse(name)
+            .is_some_and(|(candidate, rest)| rest.is_empty() && *self == candidate)
+    }
+
+    /// Reads one identifier and its optional index, leaving the next dot.
+    fn parse(path: &'a str) -> Option<(Self, &'a str)> {
+        let boundary = if path.starts_with('\\') {
+            path.find(char::is_whitespace)
+        } else {
+            path.find(['.', '['])
+        };
+        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
+        if identifier.is_empty() {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
+            let (index, rest) = select.split_once(']')?;
+            (Some(index.trim().parse().ok()?), rest.trim_start())
+        } else {
+            (None, rest)
+        };
+        Some((Self { identifier, index }, rest))
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside
+/// an escaped identifier (IEEE 1364-2005 §2.7.1).
+pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
+    let mut segments = Vec::new();
+    loop {
+        let (segment, rest) = PathSegment::parse(path)?;
+        segments.push(segment);
+        if rest.is_empty() {
+            return Some(segments);
+        }
+        path = rest.strip_prefix('.')?;
+    }
+}

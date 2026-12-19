@@ -19,10 +19,11 @@ TOOLS = Path(__file__).resolve().parent.parent
 SCRIPT = TOOLS / "corpus"
 REPO = TOOLS.parent.parent
 ROOT_MANIFEST = REPO / "corpus" / "manifest.toml"
+PROFILE = REPO / "tools" / "cocotb-profile" / "cocotb_profile.py"
 
 sys.path.insert(0, str(TOOLS.parent))
 
-from testsupport import load_fixture  # noqa: E402
+from testsupport import load_fixture, load_module  # noqa: E402
 
 FAKE_IVERILOG = """#!/bin/sh
 while [ $# -gt 0 ]; do
@@ -37,6 +38,7 @@ echo program > "$out"
 
 FAKE_VVP = """#!/bin/sh
 [ -n "$FAKE_HANG" ] && exec sleep 1000
+[ -n "$FAKE_CHILD" ] && { ( sleep 2; touch "$FAKE_CHILD" ) & echo started; exec sleep 1000; }
 if [ -n "$FAKE_STOP" ]; then echo '- $stop called at 0'; exit 0; fi
 if [ -n "$FAKE_EXIT" ]; then echo "crash"; exit "$FAKE_EXIT"; fi
 echo "hello from the testbench"
@@ -59,9 +61,9 @@ chmod +x "$mdir/V$top"
 
 TINY = {"rtl/tiny.v": "module tiny;\nendmodule\n", "tb/tb.v": "module tb;\nendmodule\n"}
 
-# A stand-in for the cocotb runner: it records what it is asked to do and
-# writes what a bench that passed leaves behind, the dump when the recipe
-# asks for one.
+# A stand-in for the cocotb runner: it records the build call it is given
+# and what it is asked to test, and writes what a bench that passed leaves
+# behind, the dump when the build asks for one.
 FAKE_COCOTB = {
     "cocotb/__init__.py": "__version__ = '0.0.0'\n",
     "cocotb_tools/__init__.py": "",
@@ -82,17 +84,23 @@ class Runner:
         self.sim = sim
 
     def build(self, **call):
-        sources = [str(s) for s in call["sources"]]
-        Path("build-call.json").write_text(
-            json.dumps(
-                {
-                    "sources": sources,
-                    "build_args": call["build_args"],
-                    "waves": call["waves"],
-                }
-            )
-        )
-        self.dump = call["waves"] or any(s.endswith("iapyx_dump.v") for s in sources)
+        record = {
+            "sources": [str(s) for s in call["sources"]],
+            "includes": [str(i) for i in call["includes"]],
+            "defines": call["defines"],
+            "parameters": call["parameters"],
+            "build_args": call["build_args"],
+            "hdl_toplevel": call["hdl_toplevel"],
+            "build_dir": str(call["build_dir"]),
+            "always": call["always"],
+            "waves": call["waves"],
+            "log_file": str(call["log_file"]),
+        }
+        Path("build-call.json").write_text(json.dumps(record))
+        if os.environ.get("FAKE_COCOTB_BUILD_FAIL"):
+            Path("build.log").write_text("the compiler refused the design\\n")
+            raise RuntimeError("the build failed")
+        self.dump = call["waves"] or any(s.endswith("iapyx_dump.v") for s in record["sources"])
 
     def test(self, **call):
         Path("test-call.json").write_text(
@@ -139,6 +147,19 @@ archive = FIXTURE.archive
 design = FIXTURE.design
 manifest = FIXTURE.manifest
 fake_simulators = FIXTURE.fake_simulators
+recording_simulators = FIXTURE.recording_simulators
+recorded = FIXTURE.recorded
+
+
+def load_script():
+    """tools/corpus/corpus, loaded as a module."""
+    return load_module("corpus", SCRIPT)
+
+
+def load_profiler():
+    """tools/cocotb-profile/cocotb_profile.py, loaded as a module: the tool
+    whose `build` and `test` make the build call the runner makes."""
+    return load_module("cocotb_profile", PROFILE)
 
 
 def corpus(home, *arguments, env=None, sim_bin=None):
@@ -184,6 +205,11 @@ class CorpusCase(unittest.TestCase):
 
     def design_home(self, name="tiny"):
         return self.home / "designs" / name
+
+    def recording(self):
+        """The fake simulators replaced by recorders; the file their calls land in."""
+        self.sims = recording_simulators(self.tmp / "record")
+        return self.tmp / "calls.jsonl"
 
     def fetched(self, entry=None, files=None, name="tiny"):
         """Write a manifest with one fetched design whose archive exists."""

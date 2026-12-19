@@ -1,6 +1,6 @@
 [package]
 name = "iapyx"
-description = "A from-scratch Verilog and SystemVerilog simulator. Placeholder release: no functionality yet."
+description = "A from-scratch Verilog and SystemVerilog simulator with name resolution, expression typing, constant evaluation and elaboration into design tables."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,3 +10,14 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["verilog", "systemverilog", "simulation", "eda", "hdl"]
 categories = ["science", "simulation"]
+
+[dependencies]
+iapyx-syntax = { path = "../iapyx-syntax" }
+iapyx-preproc = { path = "../iapyx-preproc" }
+iapyx-value = { path = "../iapyx-value" }
+
+[dev-dependencies]
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["process", "fs"] }

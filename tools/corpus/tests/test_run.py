@@ -2,10 +2,16 @@
 
 import json
 import os
+import signal
 import sys
+import time
 import unittest
 
-from support import REPO, CorpusCase, design, manifest
+from support import REPO, SCRIPT, TINY, CorpusCase, design, manifest, recorded
+from testsupport import assert_cli_cancellation
+
+CHILD_DELAY = 2
+MARGIN = 0.3
 
 
 class Run(CorpusCase):
@@ -21,6 +27,56 @@ class Run(CorpusCase):
             self.assertEqual(report["tiny"][sim]["status"], "completes")
             self.assertEqual(sorted(report["tiny"][sim]["run"]), ["max", "median", "min"])
         self.assertIn("hello from the testbench", (self.home / "build" / "tiny" / "icarus.log").read_text())
+
+    def test_the_verilog_commands_carry_every_manifest_option_in_order(self):
+        entry = design(
+            paths=["rtl/tiny.v", "tb/tb.v", "inc/defs.vh"],
+            defines=["FEATURE"],
+            includes=["inc"],
+            build_args={"icarus": ["-gno-icarus-misc"], "verilator": ["-Wno-lint"]},
+            plusargs=["+seed=7"],
+        )
+        path = self.fetched(entry, files={**TINY, "inc/defs.vh": "`define FEATURE 1\n"})
+        calls = self.recording()
+        result = self.run_fake(path, "--json", env={"FAKE_SIM_ARGS": str(calls), "IAPYX_CORPUS_JOBS": "3"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["tiny"]
+        self.assertEqual([report[sim]["status"] for sim in ("icarus", "verilator")], ["completes"] * 2)
+        source, build = self.design_home(), self.home / "build" / "tiny"
+        files = [str(source / "rtl/tiny.v"), str(source / "tb/tb.v")]
+        options = ["-DFEATURE", f"-I{source / 'inc'}"]
+        self.assertEqual(
+            recorded(calls),
+            [
+                [
+                    str(self.sims / "iverilog"),
+                    "-g2012",
+                    "-o",
+                    str(build / "icarus" / "tb.vvp"),
+                    "-s",
+                    "tb",
+                    *options,
+                    "-gno-icarus-misc",
+                    *files,
+                ],
+                [str(self.sims / "vvp"), str(build / "icarus" / "tb.vvp"), "+seed=7"],
+                [
+                    str(self.sims / "verilator"),
+                    "--binary",
+                    "--timing",
+                    "-j",
+                    "3",
+                    "--Mdir",
+                    str(build / "verilator"),
+                    "--top-module",
+                    "tb",
+                    *options,
+                    "-Wno-lint",
+                    *files,
+                ],
+                [str(build / "verilator" / "Vtb")],
+            ],
+        )
 
     def test_only_one_reference_runs_when_asked(self):
         path = self.fetched()
@@ -51,6 +107,28 @@ class Run(CorpusCase):
         result = self.run_fake(path, "--json", "--timeout", "2", env={"FAKE_HANG": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+
+    def test_a_simulator_that_leaves_a_child_behind_takes_it_down_at_the_timeout(self):
+        path = self.fetched()
+        marker = self.tmp / "late"
+        launched = time.monotonic()
+        result = self.run_fake(path, "--json", "--timeout", "1", env={"FAKE_CHILD": str(marker)})
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+        self.assertIn("started", (self.home / "build" / "tiny" / "icarus.log").read_text())
+        self.assertFalse(marker.exists())
+
+    def test_external_cancellation_takes_down_the_simulator_group(self):
+        path = self.fetched()
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("IAPYX_CORPUS_")}
+        environment.update(IAPYX_CORPUS_HOME=str(self.home), IAPYX_CORPUS_SIM_BIN=str(self.sims))
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=signum):
+                assert_cli_cancellation(
+                    self, SCRIPT, ["run", "--manifest", str(path), "--sim", "icarus", "--timeout", "30"],
+                    environment, self.sims, signum,
+                )
 
     def test_ci_requires_enough_designs_under_both(self):
         entries = self.fetched_entries(design(), design(name="second"))

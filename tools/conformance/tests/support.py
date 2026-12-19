@@ -1,11 +1,8 @@
-import hashlib
-import io
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +13,7 @@ REPO = TOOL_DIR.parent.parent
 
 sys.path.insert(0, str(TOOL_DIR.parent))
 
-from testsupport import load_module  # noqa: E402
+from testsupport import load_module, tar_gz  # noqa: E402
 
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 REVISION = "c" * 40
@@ -99,19 +96,10 @@ def write_suite(root, files, libraries=LIBS, third_party=()):
 
 
 def fake_archive(directory, name, files):
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{name}.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        files = {"LICENSE": LICENSE, **files}
-        for relative, text in files.items():
-            data = text.encode("utf-8")
-            info = tarfile.TarInfo(f"{name}/{relative}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return {
-        "url": path.as_uri(),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-    }
+    files = {"LICENSE": LICENSE, **files}
+    members = {f"{name}/{relative}": text for relative, text in files.items()}
+    path, digest = tar_gz(directory / f"{name}.tar.gz", members)
+    return {"url": path.as_uri(), "sha256": digest}
 
 
 def write_pin(path, archive, revision=REVISION):
@@ -127,6 +115,7 @@ FAKE_SIMULATOR = """\
 import os
 import pathlib
 import signal
+import subprocess
 import sys
 import time
 
@@ -156,6 +145,11 @@ def behave(act, phase):
     # suite that tests --build-timeout. The sleep outlasts any limit the
     # tests pass, so a hang is always recorded as a timeout.
     if (act, phase) in (("hang", "run"), ("hang-build", "build")):
+        time.sleep(60)
+    if (act, phase) == ("spawn", "run"):
+        child = "import sys, time; time.sleep(2); open(sys.argv[1], 'w').write('late')"
+        subprocess.Popen([sys.executable, "-c", child, os.environ["FAKE_MARKER"]])
+        print("started", flush=True)
         time.sleep(60)
 
 
