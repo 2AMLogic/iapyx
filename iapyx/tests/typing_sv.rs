@@ -15629,6 +15629,49 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
     }
 }
 
+/// The operand of `$bits` is not evaluated, so a pop named there neither
+/// writes the queue nor needs a const receiver to be writable, and an
+/// argument of a method that gives no value leaves the call unapplied
+/// (IEEE 1800-2017 §20.6.2, §7.10.2).
+#[test]
+fn type_query_operand_and_unevaluable_argument_of_array_methods() {
+    fn value(source: &str) -> (Option<i128>, usize) {
+        let parse = Language::SystemVerilog.parse(source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let r = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(|v| v.to_i128());
+        (r, diagnostics.all().len())
+    }
+    assert_eq!(
+        value(
+            "module m; int q[$]; function automatic int f(); return $bits(q.pop_front()); \
+             endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{1}; \
+             return $bits(q.pop_front()); endfunction localparam int R = f(); endmodule"
+        ),
+        (Some(32), 0)
+    );
+    let (r, errors) = value(
+        "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
+         endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+         return q.size(); endfunction localparam int R = f(); endmodule",
+    );
+    assert_eq!(r, None);
+    assert!(errors >= 1);
+}
+
 /// What is not read of a method that writes an array is reported where it
 /// is written: a pop that is an operand of a larger expression, a method
 /// that gives no value where a value is read, a wrong number of arguments

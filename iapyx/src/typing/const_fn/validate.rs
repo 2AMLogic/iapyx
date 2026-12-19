@@ -472,7 +472,13 @@ fn call_children(
                 name.first_token_text()
                     .is_some_and(|text| ArrayMethod::writes_name(identifier_key(text)))
             });
-        let access = if writes { Access::Write } else { access };
+        // The operand of a type query is not evaluated, so a writing method
+        // named there stays a names-only lookup.
+        let access = if writes && access != Access::Names {
+            Access::Write
+        } else {
+            access
+        };
         check_path(callee.syntax(), access, locals, scope)?;
         // A name in an index of the receiver is checked even when the branch
         // is not run; the value of the index is required only where the

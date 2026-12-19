@@ -1934,6 +1934,11 @@ impl Frame {
                 inner.method_arguments(Method::Array(method), &ty, call, true)
             })
             .map_err(|_| ())?;
+        // A supplied argument that gives no value was reported where it was
+        // read; the method is not applied as if it had none.
+        if args.iter().any(Option::is_none) {
+            return Err(());
+        }
         Ok(Some(ArrayCall {
             name,
             ty,
