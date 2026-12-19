@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #504**: feat(names): read members of an aggregate given to a type parameter
+- **Issue #519** (closed): Retire the elaborator evaluator: concatenation and replication (#481)
+- **PR #535**: feat(elab): read concatenations through the typing evaluator
 - **PR #527**: docs: measure the two constant-expression evaluators per family
 - **PR #530**: feat(elab): evaluate string parameter lengths in constant expressions
 - **PR #529**: feat(typing): read a slice of a queue

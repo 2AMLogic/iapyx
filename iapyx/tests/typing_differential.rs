@@ -5532,3 +5532,202 @@ fn queue_slices_match_verilator_at_runtime() {
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// The array query functions over a dynamic array and a queue (IEEE
+/// 1800-2017 §20.7, §7.5.1, §7.10.1): `$size`, `$left`, `$right`, `$high`,
+/// `$low` and `$increment` read the outermost dimension from the elements
+/// the array holds, which is `[0:size-1]`: over a local, an argument, a
+/// member of a struct, an element of an array, a queue inside a queue and a
+/// slice; after `push_back`, a pop, a `delete` and a `new`; of a bounded
+/// queue, which reads by what it kept; and for integral, two-state, string
+/// and struct elements. Verilator 5.054 reads the same function bodies at
+/// run time, but cannot pass a queue of queues to a function, so that one
+/// is queried where it is declared. All six functions compare over arrays
+/// of every length, including the empty and singleton cases. Icarus
+/// Verilog 13.0 aborts on an assertion in `vthread.cc` where it runs such a
+/// function, and neither reference reads a constant of either type. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the array queries of a dynamic array and a queue",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int q[$]; int z; } holder_t;",
+        functions: r#"function automatic int six_d(input int d[]);
+                        return 100000 * $size(d) + 10000 * $left(d) + 1000 * ($right(d) + 1)
+                             + 100 * ($high(d) + 1) + 10 * $low(d) + ($increment(d) + 1);
+                      endfunction
+                      function automatic int six_q(input int q[$]);
+                        return 100000 * $size(q) + 10000 * $left(q) + 1000 * ($right(q) + 1)
+                             + 100 * ($high(q) + 1) + 10 * $low(q) + ($increment(q) + 1);
+                      endfunction
+                      function automatic int d_three();
+                        int d[] = '{10, 20, 30};
+                        return six_d(d);
+                      endfunction
+                      function automatic int q_four();
+                        int q[$] = '{3, 7, 9, 11};
+                        return six_q(q);
+                      endfunction
+                      function automatic int d_two();
+                        int d[] = '{1, 2};
+                        return six_d(d);
+                      endfunction
+                      function automatic int grown();
+                        int q[$] = '{3};
+                        q.push_back(4);
+                        q.push_back(5);
+                        return six_q(q);
+                      endfunction
+                      function automatic int popped();
+                        int q[$] = '{3, 7, 9, 11};
+                        int x = q.pop_front();
+                        return six_q(q) + x;
+                      endfunction
+                      function automatic int renewed();
+                        int d[];
+                        d = new[5];
+                        return six_d(d);
+                      endfunction
+                      function automatic int bounded();
+                        int b[$:1] = '{4, 5, 6};
+                        return six_q(b);
+                      endfunction
+                      function automatic int sliced();
+                        int q[$] = '{3, 7, 9, 11};
+                        int b[$];
+                        b = q[1:$];
+                        return six_q(b);
+                      endfunction
+                      function automatic int row();
+                        int m[][];
+                        m = new[3];
+                        m[0] = '{5};
+                        m[1] = '{6, 7};
+                        m[2] = '{8, 9, 10};
+                        return six_d(m[2]) + six_d(m[0]);
+                      endfunction
+                      function automatic int member();
+                        holder_t h;
+                        h.q = '{1, 2, 3};
+                        return six_q(h.q);
+                      endfunction
+                      function automatic int element();
+                        int m[2][];
+                        m[0] = '{1};
+                        m[1] = '{2, 3, 4};
+                        return six_d(m[1]) + six_d(m[0]);
+                      endfunction
+                      function automatic int structs();
+                        rec_t q[$] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+                        return 100000 * $size(q) + 10000 * $left(q) + 1000 * ($right(q) + 1)
+                             + 100 * ($high(q) + 1) + 10 * $low(q) + ($increment(q) + 1);
+                      endfunction
+                      function automatic int strings();
+                        string s[] = '{"a", "bb", "ccc"};
+                        return 100000 * $size(s) + 10000 * $left(s) + 1000 * ($right(s) + 1)
+                             + 100 * ($high(s) + 1) + 10 * $low(s) + ($increment(s) + 1);
+                      endfunction
+                      function automatic int from_fixed();
+                        int a[3] = '{1, 2, 3};
+                        int d[] = a;
+                        return six_d(d);
+                      endfunction
+                      function automatic int narrow();
+                        bit [3:0] q[$] = '{4'd1, 4'd2, 4'd3, 4'd4};
+                        return 100000 * $size(q) + 10000 * $left(q) + 1000 * ($right(q) + 1)
+                             + 100 * ($high(q) + 1) + 10 * $low(q) + ($increment(q) + 1);
+                      endfunction
+                      function automatic int nested();
+                        int qq[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        return 1000 * (100000 * $size(qq) + 10000 * $left(qq)
+                                       + 100 * ($right(qq) + 1) + ($increment(qq) + 1))
+                               + 10 * $size(qq[1]) + $low(qq[1]) + ($high(qq[1]) + 1);
+                      endfunction
+                      function automatic int emptied_d();
+                        int d[] = '{1, 2, 3};
+                        d.delete();
+                        return six_d(d);
+                      endfunction
+                      function automatic int emptied_q();
+                        int q[$] = '{1, 2};
+                        q.delete();
+                        return six_q(q);
+                      endfunction
+                      function automatic int empty_d();
+                        int d[];
+                        return six_d(d);
+                      endfunction
+                      function automatic int empty_q();
+                        int q[$];
+                        return six_q(q);
+                      endfunction
+                      function automatic int one_d();
+                        int d[] = '{42};
+                        return six_d(d);
+                      endfunction
+                      function automatic int one_q();
+                        int q[$] = '{7};
+                        return six_q(q);
+                      endfunction
+                      function automatic int dims();
+                        int d[] = '{1, 2};
+                        int q[$] = '{1};
+                        int m[][];
+                        m = new[2];
+                        return 100 * $dimensions(d) + 10 * $unpacked_dimensions(d) + $dimensions(m);
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "d_three()",
+        "q_four()",
+        "d_two()",
+        "grown()",
+        "popped()",
+        "renewed()",
+        "bounded()",
+        "sliced()",
+        "row()",
+        "member()",
+        "element()",
+        "structs()",
+        "strings()",
+        "from_fixed()",
+        "narrow()",
+        "nested()",
+        "emptied_d()",
+        "emptied_q()",
+        "empty_d()",
+        "empty_q()",
+        "one_d()",
+        "one_q()",
+        "dims()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "array-queries");
+    let output = run_verilator(&dir, "array_queries", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that query a dynamic array or a queue, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
