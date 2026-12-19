@@ -12292,6 +12292,521 @@ fn a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator
     );
 }
 
+// The rule holds wherever the name is written outside the class: after a
+// package, after `$unit` or after the class that declares a nested one
+// (§8.25.1). A typedef names the default specialization, as it does by a
+// first name, and the unadorned name is a type where no `::` follows.
+#[test]
+fn a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qualifier() {
+    let design = resolve(concat!(
+        "package pk;\n",
+        "  class C #(int p = 1); int own = C::p; endclass\n",
+        "  typedef C C_t;\n",
+        "endpackage\n",
+        "class Outer #(type T = int);\n",
+        "  class Inner #(int q = 2); int own = Inner::q; endclass\n",
+        "endclass\n",
+        "module top;\n",
+        "  int a = pk::C#()::p;\n",
+        "  int b = $unit::Outer#()::Inner#()::q;\n",
+        "  int c = pk::C_t::p;\n",
+        "  pk::C d;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let class = |name: &str| {
+        let id = design
+            .elements()
+            .iter()
+            .position(|element| element.name == name)
+            .unwrap_or_else(|| panic!("no class {name:?}"));
+        design.element_by_id(id).scope
+    };
+    let p = design.symbols_of(class("C"))["p"];
+    assert_eq!(target(&design, "pk::C#()::p"), Target::Symbol(p));
+    assert_eq!(target(&design, "pk::C_t::p"), Target::Symbol(p));
+    let inner = nested_class(&design, class("Outer"), "Inner");
+    let q = design.symbols_of(design.element_by_id(inner).scope)["q"];
+    assert_eq!(
+        target(&design, "$unit::Outer#()::Inner#()::q"),
+        Target::Symbol(q)
+    );
+    for (program, line, at, name) in [
+        (
+            concat!(
+                "package pk; class C #(int p = 1); endclass endpackage\n",
+                "module top;\n",
+                "  int a = pk::C::p;\n",
+                "endmodule\n",
+            ),
+            3,
+            "C::p",
+            "C",
+        ),
+        (
+            concat!(
+                "class C #(int p = 1); endclass\n",
+                "module top;\n",
+                "  int a = $unit::C::p;\n",
+                "endmodule\n",
+            ),
+            3,
+            "C::p",
+            "C",
+        ),
+        (
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass endclass\n",
+                "module top;\n",
+                "  int a = Outer::Inner::q;\n",
+                "endmodule\n",
+            ),
+            3,
+            "Inner::q",
+            "Inner",
+        ),
+        (
+            concat!(
+                "class Outer #(type T = int); class Inner #(int q = 2); endclass endclass\n",
+                "module top;\n",
+                "  int a = Outer#()::Inner::q;\n",
+                "endmodule\n",
+            ),
+            3,
+            "Inner::q",
+            "Inner",
+        ),
+        (
+            concat!(
+                "class Outer; class Inner #(int q = 2); endclass\n",
+                "  function int f(); return Inner::q; endfunction\n",
+                "endclass\n",
+                "module top; endmodule\n",
+            ),
+            2,
+            "Inner::q",
+            "Inner",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[
+                format!(
+                    "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)`"
+                )
+                .as_str(),
+            ],
+        );
+    }
+}
+
+// A scoped constructor creates the object (§8.8). An ordinary method called
+// through a class name needs a compatible implicit receiver (§8.10, §8.23).
+#[test]
+fn scoped_constructor_creates_its_receiver() {
+    let design = resolve(concat!(
+        "class B; function new(int n); endfunction endclass\n",
+        "class D; endclass\n",
+        "module top; B b = B::new(5); D d = D::new(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "B::new"),
+        Target::Symbol(design.symbols_of(body(&design, "B"))["new"])
+    );
+    assert_eq!(target(&design, "D::new"), Target::Builtin);
+}
+
+#[test]
+fn scoped_outer_method_needs_an_outer_object() {
+    let program = |qualifier: &str| {
+        format!(
+            "class Outer;
+  {qualifier}function int f(); return 1; endfunction
+  class Inner;
+    function int g(); return Outer::f(); endfunction
+  endclass
+endclass
+module top; Outer::Inner i = new; initial $display(i.g()); endmodule
+"
+        )
+    };
+    error_at(
+        &program(""),
+        4,
+        "f()",
+        &["`f` is a method of the class `Outer` that is not static"],
+    );
+    clean(&resolve(&program("static ")));
+}
+
+#[test]
+fn scoped_instance_method_requires_the_receivers_specialization() {
+    let program = |qualifier: &str, objects: &str| {
+        format!(
+            "class C #(int N = 1);
+  function int f(); return N; endfunction
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; {objects} initial $display(c.g()); endmodule
+"
+        )
+    };
+    let other = ["different specialization of class `C`"];
+    for qualifier in ["C#(3)", "C#(.N(3))", "C#()", "C#(N + 1)"] {
+        error_at(&program(qualifier, "C#(2) c = new;"), 3, "f()", &other);
+    }
+    clean(&resolve(&program("C#(3)", "C#(3) c = new;")));
+    // A scope prefix can use the specialization without declaring a handle.
+    let only_constructor = "class C #(int N = 1);
+  function int f(); return N; endfunction
+  function int g(); return C#(3)::f(); endfunction
+endclass
+module top; initial void'(C#(2)::new()); endmodule";
+    error_at(only_constructor, 3, "f()", &other);
+    error_at(
+        &program("C#(3)", "localparam int M = 2; C#(M) c = new;"),
+        3,
+        "f()",
+        &other,
+    );
+    clean(&resolve(&program("C#()", "C c = new;")));
+    clean(&resolve(&program("C#(N)", "C#(2) c = new; C#(3) d = new;")));
+    error_at(
+        &program("C#(3)", "C#(3) c = new; C#(2) d = new;"),
+        3,
+        "f()",
+        &other,
+    );
+    clean(&resolve(&program("C#(N + 0)", "C#(2) c = new;")));
+    let typed = |qualifier: &str| {
+        format!(
+            "class G #(type T = int); typedef G#(T) Self_t;
+  function int f(); return 1; endfunction
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; G#(bit) c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    clean(&resolve(&typed("G#(T)")));
+    clean(&resolve(&typed("Self_t")));
+    error_at(
+        &typed("G#(int)"),
+        3,
+        "f()",
+        &["different specialization of class `G`"],
+    );
+    let derived = |qualifier: &str| {
+        format!(
+            "class B #(int N = 1); function int f(); return N; endfunction endclass
+class D extends B#(2);
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; D d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&derived("B#(2)")));
+    error_at(
+        &derived("B#(3)"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+}
+
+#[test]
+fn scoped_inherited_method_uses_the_derived_qualifiers_arguments() {
+    let typed = |argument: &str| {
+        format!(
+            "class B #(type T = int); function int f(); return 1; endfunction endclass
+class D #(type U = int) extends B#(U);
+  function int g(); return D#({argument})::f(); endfunction
+endclass
+module top; D#(bit) d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&typed("U")));
+    clean(&resolve(&typed("bit")));
+    error_at(
+        &typed("int"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+
+    let valued = |argument: &str| {
+        format!(
+            "class B #(int N = 1); function int f(); return N; endfunction endclass
+class D #(int M = 1) extends B#(M);
+  function int g(); return D#({argument})::f(); endfunction
+endclass
+module top; D#(2) d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&valued("M")));
+    clean(&resolve(&valued("2")));
+    error_at(
+        &valued("1"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+}
+
+#[test]
+fn scoped_nested_method_uses_the_enclosing_specialization() {
+    let program = |requested: &str, outer: i32| {
+        format!(
+            "class Outer #(int N = 1);
+  class Inner;
+    function int f(); return N; endfunction
+    function int g(); return Outer#({requested})::Inner::f(); endfunction
+  endclass
+endclass
+module top; Outer#({outer})::Inner c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    clean(&resolve(&program("3", 3)));
+    clean(&resolve(&program("N", 2)));
+    clean(&resolve(&program("", 1)));
+    for requested in ["3", ""] {
+        error_at(
+            &program(requested, 2),
+            4,
+            "f()",
+            &["different specialization of class `Inner`"],
+        );
+    }
+}
+
+#[test]
+fn scoped_method_compares_type_aliases_and_named_enums() {
+    let program = |actual: &str, requested: &str| {
+        format!(
+            "typedef int my_t;
+typedef my_t alias_t;
+typedef enum {{ A, B }} first_t;
+typedef enum {{ X, Y }} second_t;
+typedef first_t same_t;
+class C #(type T = int);
+  function int f(); return 1; endfunction
+  function int g(); return C#({requested})::f(); endfunction
+endclass
+module top; C#({actual}) c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    for (actual, requested) in [("int", "alias_t"), ("my_t", "int"), ("first_t", "same_t")] {
+        clean(&resolve(&program(actual, requested)));
+    }
+    for (actual, requested) in [("bit", "my_t"), ("alias_t", "bit"), ("first_t", "second_t")] {
+        error_at(
+            &program(actual, requested),
+            8,
+            "f()",
+            &["different specialization of class `C`"],
+        );
+    }
+}
+
+#[test]
+fn scoped_method_evaluates_packed_type_arguments_in_their_own_scope() {
+    let program = |upper: i32| {
+        format!(
+            "class C #(int N = 2, type T = bit);
+  function int f(); return 1; endfunction
+  function int g(); return C#(N, bit [N-1:0])::f(); endfunction
+endclass
+module top; localparam int N = {upper}; C#(2, bit [N:0]) c = new;
+  initial $display(c.g());
+endmodule"
+        )
+    };
+    clean(&resolve(&program(1)));
+    error_at(
+        &program(2),
+        3,
+        "f()",
+        &["different specialization of class `C`"],
+    );
+}
+
+#[test]
+fn scoped_instance_method_needs_an_object_in_a_property_initializer() {
+    let program = |method: &str, property: &str| {
+        format!(
+            "class C;
+  {method}function int f(); return 1; endfunction
+  {property}int x = C::f();
+endclass
+module top; C c = new; endmodule"
+        )
+    };
+    clean(&resolve(&program("", "")));
+    clean(&resolve(&program("static ", "static ")));
+    error_at(
+        &program("", "static "),
+        3,
+        "f()",
+        &["`f` is a method of the class `C` that is not static"],
+    );
+}
+
+// Outside the class, `::` after the name of a class reaches a class
+// parameter, a typedef, a nested class and a static property, function or
+// task (§8.7, §8.10). A property or a method that is not static belongs to
+// an object, so `D::x`, `D::f` and `D::t` are reported at the member,
+// through a typedef, a derived class and a qualifier as directly. The body
+// of a method declared outside the class is read in the class (§8.24), so
+// `F::x` there is not reported.
+#[test]
+fn a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_the_class() {
+    let classes = concat!(
+        "package pk;\n",
+        "  class D #(int p = 1);\n",
+        "    static int s = 1;\n",
+        "    int x = 2;\n",
+        "    static function int g(); return 3; endfunction\n",
+        "    function int f(); return 4; endfunction\n",
+        "    task t(); $display(\"t\"); endtask\n",
+        "    static task u(); $display(\"u\"); endtask\n",
+        "    typedef int T;\n",
+        "    class N; endclass\n",
+        "    function int own(); return D::s + D::g() + D::f(); endfunction\n",
+        "  endclass\n",
+        "endpackage\n",
+        "class E extends pk::D; endclass\n",
+        "class Outer;\n",
+        "  class Inner; function int f(); return 5; endfunction endclass\n",
+        "endclass\n",
+        "class F; int x; static int s = 6; extern function int f(); endclass\n",
+        "function int F::f(); return F::x; endfunction\n",
+        "class H; extern static function int g(); endclass\n",
+        "function int H::g(); return 7; endfunction\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top;\n  typedef pk::D#(2) D_t;\n  int a = pk::D#()::s + pk::D#()::p + D_t::s;\n  int b = E::s + E::p;\n  int c = pk::D#()::g() + D_t::g() + E::g();\n  int d = F::s;\n  int e = H::g();\n  initial pk::D#()::u();\n  pk::D#()::T v;\n  pk::D#()::N n;\n  $display(a, b, c, d, e, v, n);\nendmodule\n"
+    ));
+    clean(&design);
+    let class = |name: &str| {
+        let id = design
+            .elements()
+            .iter()
+            .position(|element| element.name == name)
+            .unwrap_or_else(|| panic!("no class {name:?}"));
+        design.element_by_id(id).scope
+    };
+    let d = class("D");
+    assert_eq!(
+        target(&design, "D::s"),
+        Target::Symbol(design.symbols_of(d)["s"])
+    );
+    assert_eq!(
+        target(&design, "pk::D#()::p"),
+        Target::Symbol(design.symbols_of(d)["p"])
+    );
+    assert_eq!(
+        target(&design, "D_t::s"),
+        Target::Symbol(design.symbols_of(d)["s"])
+    );
+    assert_eq!(
+        target(&design, "E::p"),
+        Target::Symbol(design.symbols_of(d)["p"])
+    );
+    let line = classes.lines().count() + 3;
+    let message = |member: &str, what: &str, owner: &str, how: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({text})"
+        )
+    };
+    for (statement, at, path, member, what, owner, how) in [
+        (
+            "int v = pk::D#()::x;",
+            "x;",
+            "pk::D#()::x",
+            "x",
+            "property",
+            "D",
+            "read",
+        ),
+        (
+            "int v = D_t::x;",
+            "x;",
+            "D_t::x",
+            "x",
+            "property",
+            "D",
+            "read",
+        ),
+        ("int v = E::x;", "x;", "E::x", "x", "property", "D", "read"),
+        (
+            "int v = pk::D#()::f();",
+            "f();",
+            "pk::D#()::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = D_t::f() + 1;",
+            "f()",
+            "D_t::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = E::f() + 1;",
+            "f()",
+            "E::f",
+            "f",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "initial pk::D#()::t();",
+            "t();",
+            "pk::D#()::t",
+            "t",
+            "method",
+            "D",
+            "called",
+        ),
+        (
+            "int v = Outer::Inner::f();",
+            "f();",
+            "Outer::Inner::f",
+            "f",
+            "method",
+            "Inner",
+            "called",
+        ),
+    ] {
+        error_at(
+            &format!("{classes}module top;\n  typedef pk::D#(2) D_t;\n  {statement}\nendmodule\n"),
+            line,
+            at,
+            &[message(member, what, owner, how, path).as_str()],
+        );
+    }
+    // A class does not hold an object of the class it declares either.
+    error_at(
+        concat!(
+            "class Outer; class Inner; function int f(); return 2; endfunction endclass\n",
+            "  function int g(); return Inner::f(); endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+        2,
+        "f()",
+        &[message("f", "method", "Inner", "called", "Inner::f").as_str()],
+    );
+}
+
 // The return type of an out-of-block method is read in the scope of its
 // declaration (§8.24), but the declaration is exempt from the requirement
 // to specialize a parameterized class before `::` (§8.25.1).
@@ -12579,6 +13094,63 @@ fn an_extends_clause_is_checked_as_a_class_type() {
     clean(&resolve(
         "class C #(int P); endclass class X extends C#(2); endclass class Y extends C#(.P(3)); endclass\n",
     ));
+}
+
+#[test]
+fn a_base_class_an_extends_clause_cannot_bind_is_reported_once() {
+    // The clause is read when its base is bound and again when the class is
+    // walked (§8.26). A name neither reading binds is reported once, at
+    // the name in the clause, whichever way the lookup fails: not declared,
+    // in the compilation unit and inside a module, declared after the
+    // clause, or ambiguous between two wildcard imports.
+    let not_declared = "`Missing` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import";
+    for (program, line, name, message) in [
+        (
+            "class X extends Missing; endclass\nmodule top; endmodule\n",
+            1,
+            "Missing",
+            not_declared,
+        ),
+        (
+            "module top; class X extends Missing; endclass endmodule\n",
+            1,
+            "Missing",
+            not_declared,
+        ),
+        (
+            "class A extends B;\nendclass\nclass B extends A;\nendclass\nmodule top; endmodule\n",
+            1,
+            "B",
+            "`B` is used before its declaration: the design element is declared at 3:1",
+        ),
+        (
+            "package p; class A; endclass endpackage\npackage q; class A; endclass endpackage\nimport p::*;\nimport q::*;\nclass X extends A;\nendclass\nmodule top; endmodule\n",
+            5,
+            "A",
+            "`A` is ambiguous: it is exported by `p` and `q`",
+        ),
+    ] {
+        error_at(program, line, name, &[message]);
+    }
+    // Two clauses that miss the same name are each reported once, at
+    // their own name.
+    assert_eq!(
+        reported(
+            "class X extends Missing; endclass\nclass Y extends Missing; endclass\nmodule top; endmodule\n"
+        ),
+        [
+            format!("t.sv:1:17: error: {not_declared}"),
+            format!("t.sv:2:17: error: {not_declared}"),
+        ]
+    );
+    // A base that binds and is refused for another reason is reported
+    // once, as before.
+    error_at(
+        "typedef int T;\nclass X extends T; endclass\nmodule top; endmodule\n",
+        2,
+        "T",
+        &["`T` is not a class and cannot be extended"],
+    );
 }
 
 #[test]
