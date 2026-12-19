@@ -2117,8 +2117,8 @@ against the standard by the rule tests in `tests/typing_sv.rs`.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 968 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,611 comparisons with zero mismatches, the 18 calls
+  On 2026-12-19, across 974 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,623 comparisons with zero mismatches, the 18 calls
   of `array_element_assignments_match_both_references` 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
