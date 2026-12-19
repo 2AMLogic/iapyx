@@ -2187,6 +2187,10 @@ impl Builder {
             STMT => {
                 let statement = ast::Stmt::from_syntax(node.clone());
                 if let Some((block, label_node)) = statement.block_scope() {
+                    if label_node.is_none() && block.child_node(BLOCK_ITEM).is_none() {
+                        self.walk_statements(scope, file, block);
+                        return;
+                    }
                     let label = label_node.as_ref().and_then(path::identifier);
                     let inner = self.new_scope(
                         ScopeKind::Block,
@@ -2207,20 +2211,6 @@ impl Builder {
                     }
                     self.walk_statements(inner, file, block);
                     return;
-                }
-                let mut elements = node
-                    .children_with_tokens()
-                    .filter(|element| !element.is_trivia());
-                let label = match (elements.next(), elements.next()) {
-                    (Some(SyntaxElement::Node(first)), Some(next))
-                        if first.kind() == NAME && next.kind() == COLON =>
-                    {
-                        path::identifier(&first).map(|label| (label, first))
-                    }
-                    _ => None,
-                };
-                if let Some((label, first)) = label {
-                    self.declare(scope, &label, SymbolKind::Label, first, file);
                 }
                 self.walk_statements(scope, file, &node);
             }

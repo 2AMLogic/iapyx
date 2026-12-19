@@ -457,8 +457,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names are not names after the block (IEEE 1364-2005 §9.8.1; IEEE 1800
   §9.8.1). A label before `begin` or `fork` names the block (IEEE 1800
   §9.3.5). A closing label must match the opening name. A label before a
-  `for` names an enclosing block that `disable` can target. The
-  hierarchical path and `%m` include that label. For example, a block
+  statement such as `for` or `if` names an enclosing block that `disable`
+  can target. The hierarchical path and `%m` include that label. An
+  unnamed `begin` or `fork` with no declarations leaves labels inside it
+  in the enclosing scope. For example, a block
   named `body` inside the loop `loop_label` has the path
   `top.loop_label.body`. A block
   label shares the namespace of its

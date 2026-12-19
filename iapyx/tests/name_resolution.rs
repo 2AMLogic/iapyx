@@ -286,17 +286,42 @@ fn a_labeled_for_declares_the_enclosing_scope() {
         assert_eq!(design.symbols()[label].kind, SymbolKind::Scope);
     }
 
+    for (open, close) in [("", ""), ("begin", "end"), ("fork", "join")] {
+        let design = resolve(&format!(
+            "module top; int i;
+             initial {open} loop_label: for (i = 0; i < 1; i++) begin : body int v; end {close}
+             initial $display(top.loop_label.body.v);
+             endmodule"
+        ));
+        clean(&design);
+        let Target::Symbol(v) = target(&design, "top.loop_label.body.v") else {
+            panic!("expected the variable in the loop body")
+        };
+        assert_eq!(design.symbols()[v].kind, SymbolKind::Var);
+    }
+}
+
+#[test]
+fn labeled_control_statements_expose_their_body_scopes() {
     let design = resolve(
-        "module top; int i;
-         initial loop_label: for (i = 0; i < 1; i++) begin : body int v; end
-         initial $display(top.loop_label.body.v);
+        "module top;
+         initial begin
+             left: if (1) begin : body int v; end
+             right: repeat (1) begin : body byte v; end
+         end
+         initial $display(top.left.body.v, top.right.body.v);
          endmodule",
     );
     clean(&design);
-    let Target::Symbol(v) = target(&design, "top.loop_label.body.v") else {
-        panic!("expected the variable in the loop body")
+    let Target::Symbol(left) = target(&design, "top.left.body.v") else {
+        panic!("expected the variable in the conditional body")
     };
-    assert_eq!(design.symbols()[v].kind, SymbolKind::Var);
+    let Target::Symbol(right) = target(&design, "top.right.body.v") else {
+        panic!("expected the variable in the repeat body")
+    };
+    assert_eq!(design.symbols()[left].kind, SymbolKind::Var);
+    assert_eq!(design.symbols()[right].kind, SymbolKind::Var);
+    assert_ne!(left, right);
 }
 
 // ---- declaration order (§6.5, §3.12.1, §13.7, §23.8.1)

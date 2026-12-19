@@ -4191,6 +4191,22 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
             "top.loop_label.unnamedblk1.body 32",
         ),
         (
+            r#"initial begin
+                left: if (1) begin : body
+                    int v;
+                    $display("%m %0d", $bits(v));
+                end
+                right: repeat (1) begin : body
+                    byte v;
+                    $display("%m %0d", $bits(v));
+                end
+                $finish;
+            end"#,
+            "top.left.body 32\ntop.right.body 8",
+            None,
+            "top.left.body 32\ntop.right.unnamedblk1_1.body 8",
+        ),
+        (
             r#"initial begin : \worker int v; $display("%m %0d", $bits(v)); end : worker"#,
             "top.worker 32",
             Some("top.worker 32"),
@@ -4211,7 +4227,7 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
         let program = format!("module top; {body} endmodule");
         assert_eq!(
             ours(&program, Language::SystemVerilog, false).unwrap(),
-            [expected]
+            expected.lines().collect::<Vec<_>>()
         );
         let source = work.path().join(format!("block{index}.sv"));
         fs::write(&source, program).expect("the source");
@@ -4224,7 +4240,11 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
             if let Some(expected) = expected {
                 let printed =
                     printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
-                assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+                assert_eq!(
+                    lines(&printed),
+                    expected.lines().collect::<Vec<_>>(),
+                    "{simulator} {version}"
+                );
             } else {
                 assert!(
                     printed

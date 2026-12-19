@@ -11991,6 +11991,69 @@ fn block_closing_labels_must_match_the_opening_name() {
 }
 
 #[test]
+fn labeled_control_statements_keep_distinct_paths_for_their_blocks() {
+    let source = r#"module top;
+        event ready;
+        initial begin
+            left: if (1) begin : body
+                int v;
+                $display("%m %0d", $bits(v));
+            end
+            right: repeat (1) begin : body
+                byte v;
+                $display("%m %0d", $bits(v));
+            end
+            choices: case (1)
+                1: begin : body int v; end
+                default: ;
+            endcase
+            conditional_loop: while (0) begin : body int v; end
+            infinite_loop: forever begin : body int v; end
+            waited: wait (1) begin : body int v; end
+            delayed: #1 begin : body int v; end
+            triggered: @(ready) begin : body int v; end
+        end
+    endmodule"#;
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    assert!(design.is_complete());
+    let mut paths = Vec::new();
+    for (index, _) in design
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, object)| object.name == "v")
+    {
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = design.object_path(id);
+        assert_eq!(design.find(&path), Some(Found::Object(id)), "{path}");
+        paths.push(path);
+    }
+    assert_eq!(
+        paths,
+        [
+            "top.left.body.v",
+            "top.right.body.v",
+            "top.choices.body.v",
+            "top.conditional_loop.body.v",
+            "top.infinite_loop.body.v",
+            "top.waited.body.v",
+            "top.delayed.body.v",
+            "top.triggered.body.v",
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(source),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top.left.body 32", "top.right.body 8"]
+    );
+}
+
+#[test]
 fn labeled_for_blocks_enclose_the_header_body_and_disable() {
     for header in ["int i = 0", "i = 0"] {
         let source = format!(

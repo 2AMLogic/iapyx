@@ -37,7 +37,11 @@ impl Elaborator<'_> {
         if let Some((block, label)) = written.block_scope() {
             return self.block(ctx, block, label, written.kind());
         }
-        let kind = match written.kind() {
+        self.lower_statement_kind(ctx, written.kind(), loc)
+    }
+
+    fn lower_statement_kind(&mut self, ctx: Ctx, written: &WrittenKind, loc: Loc) -> StmtId {
+        let kind = match written {
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
             WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
@@ -136,8 +140,8 @@ impl Elaborator<'_> {
             .scope = Some(ctx.scope);
     }
 
-    /// A `begin ... end` or a `fork ... join` block. A named block opens a
-    /// scope, and so does a block without a name that declares something:
+    /// An explicit block or the implicit block of a statement label. A named
+    /// block opens a scope, and so does a block without a name that declares something:
     /// the declarations at its start declare in that scope, and a name of
     /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
     /// A block without a name that declares is of IEEE 1800; read as
@@ -193,18 +197,14 @@ impl Elaborator<'_> {
         for item in &items {
             self.block_item(ctx, item);
         }
-        let mut stmts = Vec::new();
-        if let WrittenKind::For(statement) = body {
-            let kind = self.for_stmt(ctx, statement.syntax());
-            stmts.push(self.builder.add_stmt(Stmt {
-                kind,
-                loc: self.loc(statement.syntax()),
-            }));
+        let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
+            self.branches(node)
+                .into_iter()
+                .map(|statement| self.lower_stmt(ctx, &statement))
+                .collect()
         } else {
-            for statement in self.branches(node) {
-                stmts.push(self.lower_stmt(ctx, &statement));
-            }
-        }
+            vec![self.lower_statement_kind(ctx, body, loc)]
+        };
         if name.is_some() {
             self.blocks.pop();
         }

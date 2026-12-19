@@ -1015,14 +1015,13 @@ impl AstNode for Stmt {
 
 impl Stmt {
     /// The explicit block, or the implicit sequential block around a
-    /// labeled `for`. Its label and the loop's header belong to distinct scopes.
+    /// labeled statement (IEEE 1800 §9.3.5).
     pub fn block_scope(&self) -> Option<(&SyntaxNode, Option<SyntaxNode>)> {
         let prefix = self.node.child_node(NAME);
         let block = match self.kind() {
             StmtKind::Seq(block) => block.syntax(),
             StmtKind::Par(block) => block.syntax(),
-            StmtKind::For(_) if prefix.is_some() => return Some((&self.node, prefix)),
-            _ => return None,
+            _ => return prefix.map(|label| (&self.node, Some(label))),
         };
         Some((block, prefix.or_else(|| block.child_node(NAME))))
     }
