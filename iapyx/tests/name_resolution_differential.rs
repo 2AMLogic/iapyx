@@ -103,6 +103,20 @@
 //! value given to a type parameter; the resolver agrees on each, which
 //! `parameterized_classes_agree_with_verilator` holds both to.
 //!
+//! The programs with an aggregate written in place where a type parameter
+//! is given its type (IEEE 1800 §8.25, §7.2) have Verilator 5.054 for
+//! their one reference as well. It reads a member of a value of that type
+//! and refuses one the aggregate does not declare, a field declared twice
+//! in it and a field of a type that is not declared or is not a type; the
+//! resolver agrees on each, which
+//! `aggregates_given_to_type_parameters_agree_with_verilator` holds both
+//! to. It passes a method of the generic class that reads a member for a
+//! specialization giving the parameter an aggregate, where the resolver
+//! reads the method in the default specialization, and a member read
+//! through a type parameter of a module that an instantiation gives a
+//! typedef of a struct, where the resolver reads the class as it is
+//! written; the same test holds those programs each to its own verdict.
+//!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
 //! warns of the unadorned name of a parameterized class before `::` and
@@ -3084,6 +3098,245 @@ fn parameterized_classes_agree_with_verilator() {
         ),
     ];
     let work = Scratch::new("iapyx-names", "parameterized-classes");
+    let mut failures = Vec::new();
+    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
+        let program = format!("{classes}{body}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Any type can be supplied as a type parameter (IEEE 1800 §8.25), an
+/// aggregate written in place included. Its members are read as a
+/// declaration's are (§7.2, §7.3), and the names inside it are read where
+/// it is written; a member it does not declare is refused. Verilator 5.054
+/// is the one reference, Icarus Verilog 13.0 reading no class. It reads
+/// each member and refuses each name the resolver refuses. It passes a
+/// method of the generic class that reads a member for a specialization
+/// giving the parameter an aggregate, where the resolver reads the method
+/// in the default specialization, and a member read through a type
+/// parameter of a module that an instantiation gives a typedef of a struct,
+/// where the resolver reads the class as it is written: those programs each
+/// hold to their own verdict.
+#[test]
+fn aggregates_given_to_type_parameters_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class C #(type T = int); T x; T y; endclass\n",
+        "class F #(type V = struct packed {int a; bit [7:0] b;});\n",
+        "  V z;\n",
+        "  function int f(); return z.a; endfunction\n",
+        "endclass\n",
+        "class B #(type U = int); C #(U) c; endclass\n",
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "member_through_an_aggregate_written_by_name",
+            "module top; C #(.T(struct packed {int a; bit [7:0] b;})) s; initial $display(s.x.a, s.x.b, s.y.b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_an_aggregate_written_by_position",
+            "module top; C #(struct packed {int a; bit [7:0] b;}) s; initial $display(s.x.a, s.x.b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_typedef_of_an_aggregate",
+            "module top; typedef struct packed {int a; bit [7:0] b;} S; C #(S) s; initial $display(s.x.a, s.x.b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_the_default_aggregate_and_a_method_of_the_class",
+            "module top; F f; initial $display(f.z.a, f.z.b, f.f()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_nested_aggregate",
+            "module top; C #(struct packed {int a; struct packed {bit [7:0] b;} n;}) s; initial $display(s.x.a, s.x.n.b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_an_unpacked_aggregate",
+            "module top; C #(struct {int a; int b;}) s; initial $display(s.x.a, s.x.b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_field_of_a_class_type",
+            "module top; C #(struct {D d; int a;}) s; initial $display(s.x.a, s.x.d.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_typedef_of_a_specialization",
+            "module top; typedef C #(struct packed {int a;}) CD_t; CD_t e; initial $display(e.x.a); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_an_aggregate_a_base_class_is_given",
+            "typedef C #(struct packed {int a;}) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.a); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_union_written_in_place",
+            "module top; C #(union packed {bit [7:0] a; bit [7:0] c;}) u; initial $display(u.x.a, u.x.c); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_of_each_of_two_aggregates",
+            "module top; C #(struct packed {int a; int b;}) s; C #(struct packed {int q;}) t; initial $display(s.x.a, s.y.b, t.x.q); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_names_of_an_enum_written_in_place",
+            "module top; C #(enum {RED, GREEN}) e; initial $display(e.x == RED, e.x.next(), e.x.name()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_nested_aggregate_of_another_parameterized_class",
+            "module top; B #(struct packed {int a;}) b; initial $display(b.c.x.a); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_named_through_a_scope_qualifier_with_an_aggregate",
+            "module top; C #(struct packed {int a;})::T v; initial $display(v.a); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_aggregate_does_not_declare",
+            "module top; C #(struct packed {int a;}) s; initial $display(s.x.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`x` is a variable and has no member `q` (s.x.q)"],
+        ),
+        (
+            "a_member_the_typedef_of_an_aggregate_does_not_declare",
+            "module top; typedef struct packed {int a;} S; C #(S) t; initial $display(t.x.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`x` is a variable and has no member `q` (t.x.q)"],
+        ),
+        (
+            "a_member_the_default_aggregate_does_not_declare",
+            "module top; F f; initial $display(f.z.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`z` is a variable and has no member `q` (f.z.q)"],
+        ),
+        (
+            "a_member_a_nested_aggregate_does_not_declare",
+            "module top; C #(struct packed {int a; struct packed {bit [7:0] b;} n;}) s; initial $display(s.x.n.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`n` is a variable and has no member `q` (s.x.n.q)"],
+        ),
+        (
+            "a_member_the_class_of_a_field_does_not_declare",
+            "module top; C #(struct {D d; int a;}) s; initial $display(s.x.d.q); endmodule\n",
+            &["Member 'q' not found in class 'D'"],
+            &["`d` is a variable and has no member `q` (s.x.d.q)"],
+        ),
+        (
+            "a_member_a_type_named_through_a_scope_qualifier_does_not_declare",
+            "module top; C #(struct packed {int a;})::T v; initial $display(v.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`v` is a variable and has no member `q` (v.q)"],
+        ),
+        (
+            "a_member_the_aggregate_a_base_class_is_given_does_not_declare",
+            "typedef C #(struct packed {int a;}) TD; class X extends TD; endclass\n\
+             module top; X v; initial $display(v.x.q); endmodule\n",
+            &["Member 'q' not found in structure"],
+            &["`x` is a variable and has no member `q` (v.x.q)"],
+        ),
+        (
+            "a_member_of_the_other_of_two_aggregates",
+            "module top; C #(struct packed {int a; int b;}) s; C #(struct packed {int q;}) t; initial $display(s.x.a, t.y.b); endmodule\n",
+            &["Member 'b' not found in structure"],
+            &["`y` is a variable and has no member `b` (t.y.b)"],
+        ),
+        (
+            "a_field_of_the_aggregate_declared_twice",
+            "module top; C #(struct packed {int a; int a;}) s; initial $display(s.x.a); endmodule\n",
+            &["Duplicate declaration of MEMBERDTYPE 'a'"],
+            &["`a` is already declared in this scope as a variable"],
+        ),
+        (
+            "a_field_of_the_aggregate_of_an_undeclared_type",
+            "module top; C #(struct packed {Q q; int a;}) s; initial $display(s.x.a); endmodule\n",
+            &["Can't find typedef/interface: 'Q'"],
+            &["`Q` is not declared"],
+        ),
+        (
+            "a_field_of_the_aggregate_whose_name_is_a_net",
+            "module top; wire w; C #(struct packed {w a; int b;}) s; initial $display(s.x.b); endmodule\n",
+            &["Expecting a data type: 'w', found: VAR 'w'"],
+            &["`w` is a net, not a type"],
+        ),
+        (
+            "a_member_of_a_value_of_a_built_in_type",
+            "module top; C #(bit [7:0]) a; initial $display(a.x.m); endmodule\n",
+            &["Unsupported: Member call on object"],
+            &["`x` is a variable and has no member `m` (a.x.m)"],
+        ),
+        (
+            "a_member_a_method_reads_for_a_specialization_that_gives_an_aggregate",
+            "class G #(type T = int); T x; function int g(); return x.a; endfunction endclass\n\
+             module top; G #(struct packed {int a;}) s; initial $display(s.g()); endmodule\n",
+            &[],
+            &["`x` is a variable and has no member `a` (x.a)"],
+        ),
+        (
+            "a_member_read_through_a_type_parameter_of_a_module",
+            "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n\
+             module top; typedef struct packed {int a;} S; leaf #(S) u(); endmodule\n",
+            &[],
+            &["`x` is a variable and has no member `a` (c.x.a)"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
     let mut failures = Vec::new();
     for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
         let program = format!("{classes}{body}");

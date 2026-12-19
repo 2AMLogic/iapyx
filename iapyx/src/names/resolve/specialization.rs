@@ -411,7 +411,7 @@ impl Builder {
 
     fn concrete_type(&self, reference: &TypeRef) -> Option<DataType> {
         let (scope, node) = match &reference.name {
-            TypeName::Inline { scope, node } => (scope, node),
+            TypeName::Inline { scope, node, .. } => (scope, node),
             TypeName::Resolved(ty) => return Some((**ty).clone()),
             _ => return None,
         };
