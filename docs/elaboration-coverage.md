@@ -5,7 +5,9 @@ how each status is known. The sections follow the clauses of IEEE
 1364-2005 and IEEE 1800 that define them; a section Verilog-2005 already
 had is read for both languages, and one of IEEE 1800 only when the text is
 read as SystemVerilog. The representation the constructs elaborate into
-is in [elaborated-design.md](elaborated-design.md).
+is in [elaborated-design.md](elaborated-design.md). The two evaluators
+that read a constant expression are compared in
+[constant-evaluators.md](constant-evaluators.md).
 
 The pinned suite's elaboration tests have per-tool results in
 [elaboration-conformance.md](elaboration-conformance.md), with each iapyx
@@ -94,6 +96,19 @@ run.
 - The rules the rows stand on, with what the references do where they
   disagree, are in
   [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows).
+
+## The constant evaluators
+
+The row "Expression width, signedness and constant evaluation" names two
+readers of a constant expression: the elaborator's own evaluator
+(`iapyx/src/elab/plan/eval.rs`) and the typing layer's, which a constant
+function already runs with. [constant-evaluators.md](constant-evaluators.md)
+measures, for every entry point of the first and every construct family,
+whether the two give the same value, names the layer each difference
+leaves at fault with its clause, and lists the issues that retire the
+elaborator's copy one family at a time. Each of those issues deletes its
+row there and the sentences of the coverage row that describe the
+elaborator's own reading of its family.
 
 ## Where the references disagree
 
