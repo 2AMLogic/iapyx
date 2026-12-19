@@ -15,18 +15,20 @@
 //! of a later stage, is reported where it stands as not elaborated yet, and
 //! each gives [`Value::Error`].
 //!
-//! An operand of a concatenation or of a replication is read with the state
-//! type of its expression, so that a select after the concatenation reads
-//! `0` outside the vector when every operand is two-state, where a
-//! four-state vector reads `x` (IEEE 1800-2017 §11.5.1, §6.11.2). An
-//! operator over two-state operands is two-state, and so is a number
-//! literal inside it when its value holds no unknown bit, but not as an
-//! operand of a concatenation (§5.7). An unknown bit produced by an
-//! evaluation makes the expression four-state; a conditional evaluates the
-//! branch its condition selects when the condition is known, so the other
-//! branch produces none (§11.4.11). The state of the type of an expression,
-//! as the typing layer reads it, is read for the type a parameter with no
-//! written type takes from its value (§6.20.2).
+//! A concatenation, a replication and the select after them (IEEE 1800-2017
+//! §11.4.12, Annex A.8.1) are not read here: the scope reads them through the
+//! typing layer's evaluator ([`Constants::concatenated`]), which gives their
+//! value and the state type of their expression, so a select after them
+//! reads `0` outside the vector when every operand is two-state, where a
+//! four-state vector reads `x` (§11.5.1, §6.11.2).
+//!
+//! An operator over two-state operands is two-state, and so is a number
+//! literal inside it when its value holds no unknown bit (§5.7). An unknown
+//! bit produced by an evaluation makes the expression four-state; a
+//! conditional evaluates the branch its condition selects when the condition
+//! is known, so the other branch produces none (§11.4.11). The state of the
+//! type of an expression is read for the type a parameter with no written
+//! type takes from its value (§6.20.2).
 //!
 //! A constant system function is read with the definition the typing layer
 //! gives it (`crate::typing::system`): the array query functions, `$bits`,
@@ -176,6 +178,17 @@ pub struct Called {
     pub dimensions: Option<Dimensions>,
 }
 
+/// A concatenation, a replication or the select after one (IEEE 1800-2017
+/// §11.4.12, Annex A.8.1), as the scope reads it through the typing layer:
+/// the value, and whether a two-state type gives the expression, which the
+/// operands of an enclosing operator and a select past its range read (IEEE
+/// 1800-2017 §6.11.2, §11.5.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Concatenated {
+    pub value: Value,
+    pub two_state: bool,
+}
+
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
     /// The constant a name denotes. A name that names nothing is reported
@@ -260,6 +273,29 @@ pub trait Constants {
             value: Value::Error,
             two_state: None,
             dimensions: None,
+        }
+    }
+
+    /// A concatenation, a replication or the select after one (IEEE 1800-2017
+    /// §11.4.12, Annex A.8.1), read by the typing layer's evaluator over
+    /// this scope. With a `target`, the type of the parameter the expression
+    /// initializes, the value is converted to it as an assignment converts
+    /// it (§6.20.2), and one the type cannot take is an error at the
+    /// expression. Where the expression stands in a branch a known
+    /// condition leaves, `want_value` is clear: the expression is typed and
+    /// not evaluated, and gives the initial value of its type (§11.4.11). A
+    /// scope that reads no typing layer reports the construct and gives an
+    /// error value.
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        _target: Option<&crate::typing::DataType>,
+        _want_value: bool,
+    ) -> Concatenated {
+        self.unsupported(node, "a concatenation or a replication");
+        Concatenated {
+            value: Value::Error,
+            two_state: false,
         }
     }
 
@@ -359,11 +395,22 @@ fn eval_condition_typed(
     Err(node.text_range())
 }
 
+/// The value of a constant expression in the width of the type written for
+/// the parameter it initializes, or of the element of a pattern it gives. A
+/// concatenation is then read in the type of that width, as the typing
+/// layer converts an assignment to it (IEEE 1800-2017 §6.20.2), so a string
+/// it cannot take is an error; any other expression is read on its own and
+/// resized.
 pub(super) fn eval_with_width(
     cx: &mut impl Constants,
     node: &SyntaxNode,
     width: Option<u32>,
 ) -> Value {
+    let inner = unwrapped(node);
+    if matches!(inner.kind(), CONCAT | REPLICATION) {
+        let target = width.map(|width| crate::typing::DataType::vector(width, Sign::Unsigned));
+        return cx.concatenated(&inner, target.as_ref(), true).value;
+    }
     prepare(&mut Preparation::value(cx), node).0.evaluate(width)
 }
 
@@ -403,20 +450,21 @@ pub(super) fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
 
 /// What is read of the state type of an expression, as the typing layer
 /// reads it (IEEE 1800-2017 §6.11.2, §11.3.4, §5.7). An expression is
-/// two-state where it stands as an operand of an operator or of a
-/// concatenation when `operand` and `known` both hold, and the type of it
-/// is two-state when `of_type` and `known` both hold.
+/// two-state where it stands as an operand of an operator when `operand`
+/// and `known` both hold, and the type of it is two-state when `of_type`
+/// and `known` both hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct State {
-    /// A two-state type gives the expression's type: a name, a cast to a
-    /// data type or a call has the type it declares, an operator over
-    /// operands of two-state types has a two-state type, and a number
-    /// literal is of a four-state type whatever its digits (§5.7).
+    /// A two-state type gives the expression's type: a name, a select of a
+    /// constant, a concatenation, a cast to a data type or a call has the
+    /// type it declares, an operator over operands of two-state types has a
+    /// two-state type, and a number literal is of a four-state type
+    /// whatever its digits (§5.7).
     of_type: bool,
-    /// The expression gives a two-state type to the operator or to the
-    /// concatenation it stands in: as `of_type`, and a number literal
-    /// inside an operator also when its value holds no unknown bit, where
-    /// one standing as an operand of a concatenation is four-state.
+    /// The expression gives a two-state type to the operator it stands in:
+    /// as `of_type`, and a number literal inside an operator also when its
+    /// value holds no unknown bit, where one read as an operand of a
+    /// concatenation is four-state.
     operand: bool,
     /// Evaluation has produced no unknown bit in the expression, even one
     /// a later operator masks. The branch of a conditional that a known
@@ -440,9 +488,9 @@ impl State {
         known: true,
     };
 
-    /// The state of a name, of a select of one, of a cast to a data type
-    /// or of a call: the state of its type, with the unknown bits of its
-    /// value seen.
+    /// The state of a name, of a select of one, of a concatenation, of a
+    /// cast to a data type or of a call: the state of its type, with the
+    /// unknown bits of its value seen.
     fn of_type(two_state: bool, value: &Value) -> Self {
         Self {
             of_type: two_state,
@@ -453,7 +501,7 @@ impl State {
 
     /// The state of a number literal, whose type is four-state whatever its
     /// digits (§5.7): inside an operator it is two-state when its value
-    /// holds no unknown bit, and as an operand of a concatenation never.
+    /// holds no unknown bit, and read as an operand of a concatenation never.
     fn literal(known: bool, concat_operand: bool) -> Self {
         Self {
             of_type: false,
@@ -465,7 +513,7 @@ impl State {
     /// The state of an expression whose type has a two-state element when
     /// each operand is two-state as an operand, whether or not a number
     /// literal is among the operands' own operands: a flag, a comparison, a
-    /// logical operator or a reduction, a conditional or a concatenation.
+    /// logical operator or a reduction, or a conditional.
     fn of_operands(self) -> Self {
         Self {
             of_type: self.operand,
@@ -481,11 +529,6 @@ impl State {
             operand: self.operand && other.operand,
             known: self.known && other.known,
         }
-    }
-
-    /// Whether the expression is two-state where it stands as an operand.
-    fn two_state(self) -> bool {
-        self.operand && self.known
     }
 
     /// Whether a two-state type gives the expression's type.
@@ -638,7 +681,8 @@ fn prepare(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prep
 /// Parentheses and min:typ:max preserve the context of the selected
 /// expression. Operators prepare their own operands in expression context.
 /// `concat_operand` reads a number literal as an operand of a
-/// concatenation, of a four-state type (§5.7, §11.4.12).
+/// concatenation, of a four-state type (§5.7, §11.4.12): a signing cast
+/// reads the state its operand would give one.
 fn prepare_expr(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
@@ -701,22 +745,19 @@ fn prepare_expr(
     (Prepared::Value(value), state)
 }
 
+/// A leaf of an expression. A name is read here; a concatenation, a
+/// replication and the select after them by the typing layer through the
+/// scope (IEEE 1800-2017 §11.4.12), with the state of the type that layer
+/// gives them.
 fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
     match node.kind() {
         PATH_EXPR => path(cx, node),
-        CONCAT => concat(cx, node),
-        REPLICATION => match replication(cx, node) {
-            Ok(Some((bits, state))) => (Value::Int(bits, Sign::Unsigned), state),
-            Ok(None) => (
-                unsupported(
-                    cx.scope,
-                    node,
-                    "a replication with a zero count outside a concatenation with other operands",
-                ),
-                State::FOUR_STATE,
-            ),
-            Err(value) => (value, State::FOUR_STATE),
-        },
+        CONCAT | REPLICATION => {
+            let Concatenated { value, two_state } =
+                cx.scope.concatenated(node, None, cx.want_value);
+            let state = State::of_type(two_state, &value);
+            (value, state)
+        }
         _ => unread_leaf(cx, node),
     }
 }
@@ -1799,234 +1840,6 @@ fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prep
             )),
             value => Prepared::Value(value),
         },
-    }
-}
-
-/// An operand of a concatenation or of a replication: its value, and the
-/// state of its expression, two-state where it stands when a two-state type
-/// gives it and its evaluation produced no unknown bit (IEEE 1800-2017
-/// §6.11.2). The type is
-/// that of the operand's expression: a name or a select of a constant has
-/// the declared type; an operator, a conditional, a nested concatenation or
-/// a replication has a two-state type when each of its operands has one; a
-/// cast has the type it casts to and a call the type of its result, where
-/// the evaluator reads it. An unknown bit produced during evaluation makes
-/// the operand four-state even if a later operation masks it. A number
-/// literal standing as the operand, including as the typical expression in
-/// min:typ:max, is four-state whatever its digits (§5.7). An operand whose
-/// type is not read, a call the scope reports, counts as four-state.
-fn read_operand(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
-    eval_typed(prepare_expr(cx, node, true))
-}
-
-/// The operands between the braces of `node`, a concatenation or the list
-/// a replication repeats: their bits, and whether every operand is of a
-/// two-state type. IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes
-/// the vector unsigned. §11.3.4 describes result values. iapyx interprets
-/// the vector as two-state when every operand has a two-state type, so even
-/// a known value from a four-state operand makes the vector four-state.
-/// A replication with a count of zero has no bits
-/// and is ignored (§11.4.12.1; IEEE 1364-2005 §5.4): it is legal only with
-/// an operand of a positive size beside it, and it leaves the state type of
-/// the vector to the operands that remain. `list` names the construct the
-/// operands stand in, for a diagnostic.
-fn operands(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-    list: &str,
-) -> Result<(Vec<Vec4>, State), Value> {
-    let mut parts: Vec<Vec4> = Vec::new();
-    let mut state = State::TWO_STATE;
-    let mut zero_count: Option<SyntaxNode> = None;
-    for operand in iapyx_syntax::ast::exprs(node) {
-        let repeated = unwrapped(&operand);
-        if repeated.kind() == REPLICATION {
-            match replication(cx, &repeated) {
-                Ok(Some((bits, repeated))) => {
-                    parts.push(bits);
-                    state = state.both(repeated);
-                    continue;
-                }
-                Ok(None) => {
-                    zero_count.get_or_insert(repeated);
-                    continue;
-                }
-                Err(value) => return Err(value),
-            }
-        }
-        let (value, operand_state) = read_operand(cx, &operand);
-        state = state.both(operand_state);
-        match value {
-            Value::Int(bits, _) => parts.push(bits),
-            // Both references read a string operand as its characters (IEEE
-            // 1800-2017 §6.16, §11.4.12), a form elaboration has yet to read;
-            // the typing evaluator defers to the same words.
-            Value::Str(_) => {
-                return Err(unsupported(
-                    cx.scope,
-                    &operand,
-                    &format!("a string operand in {list}"),
-                ))
-            }
-            Value::Real(_) => {
-                return Err(unsupported(
-                    cx.scope,
-                    &operand,
-                    &format!("a real operand in {list}"),
-                ))
-            }
-            Value::Error => return Err(Value::Error),
-            _ => {
-                return Err(unsupported(
-                    cx.scope,
-                    &operand,
-                    &format!("an array or a type parameter operand in {list}"),
-                ))
-            }
-        }
-    }
-    if parts.iter().all(|part| part.width() == 0) {
-        if let Some(repeated) = zero_count {
-            return Err(unsupported(
-                cx.scope,
-                &repeated,
-                "a replication with a zero count outside a concatenation with other operands",
-            ));
-        }
-    }
-    Ok((parts, state.of_operands()))
-}
-
-/// IEEE 1800-2017 §11.4.12 joins the operands into one vector, read as
-/// [`operands`] reads them, and the single select after it is applied.
-fn concat(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
-    let (parts, state) = match operands(cx, node, "a concatenation") {
-        Ok(read) => read,
-        Err(value) => return (value, State::FOUR_STATE),
-    };
-    let Some(total) = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>()) else {
-        return (
-            unsupported(cx.scope, node, "a concatenation wider than 2^32 bits"),
-            State::FOUR_STATE,
-        );
-    };
-    if total > 1 << 22 {
-        return (
-            unsupported(cx.scope, node, "a concatenation wider than 2^22 bits"),
-            State::FOUR_STATE,
-        );
-    }
-    let references: Vec<&Vec4> = parts.iter().collect();
-    match selected(cx, Vec4::concat(&references), state.two_state(), node) {
-        Ok(bits) => (Value::Int(bits, Sign::Unsigned), state),
-        Err(value) => (value, State::FOUR_STATE),
-    }
-}
-
-/// Apply the single select allowed after a concatenation or replication
-/// (IEEE 1800-2017 Annex A.8.1, A.8.4). §11.5.1 specifies `0` or `x` for
-/// an invalid bit-select according to the vector's type. For a part-select,
-/// iapyx represents the specified out-of-range `x` as `0` in a two-state
-/// result (§6.11.2).
-fn selected(
-    cx: &mut Preparation<'_, impl Constants>,
-    bits: Vec4,
-    two_state: bool,
-    node: &SyntaxNode,
-) -> Result<Vec4, Value> {
-    let mut selects = node.child_nodes(SELECT);
-    let Some(select) = selects.next() else {
-        return Ok(bits);
-    };
-    let selected = match part_select(cx, &bits, None, two_state, &select) {
-        Value::Int(selected, _) => selected,
-        value => return Err(value),
-    };
-    match selects.next() {
-        None => Ok(selected),
-        Some(second) => Err(unsupported(
-            cx.scope,
-            &second,
-            "a second select of a concatenation or a replication",
-        )),
-    }
-}
-
-/// `{n{...}}`: `Ok(None)` for a count of zero, which is legal inside a
-/// concatenation only, beside an operand of a positive size (IEEE
-/// 1800-2017 §11.4.12.1). The operands are read at any count, so one that
-/// is not integral is reported at a count of zero too. The bits come with
-/// whether every operand is of a two-state type, as a concatenation gives
-/// them.
-fn replication(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-) -> Result<Option<(Vec4, State)>, Value> {
-    let count = node
-        .children()
-        .next()
-        .map(|count| eval(cx.scope, &count))
-        .unwrap_or(Value::Error);
-    let Value::Int(count_bits, _) = &count else {
-        return Err(match count {
-            Value::Error => Value::Error,
-            _ => unsupported(
-                cx.scope,
-                node,
-                "a replication whose count is not a constant integer",
-            ),
-        });
-    };
-    let positive_count = count_bits
-        .to_u128()
-        .and_then(|count| u32::try_from(count).ok())
-        .filter(|count| *count > 0);
-    if positive_count.is_none() {
-        if !count_bits.is_zero() {
-            return Err(unsupported(
-                cx.scope,
-                node,
-                "a replication whose count is not a known nonnegative integer",
-            ));
-        }
-        if node.child_node(SELECT).is_some() {
-            return Err(unsupported(
-                cx.scope,
-                node,
-                "a select of a replication with a zero count",
-            ));
-        }
-    }
-    let Some(inner) = node.child_node(CONCAT) else {
-        return Err(Value::Error);
-    };
-    let (parts, state) = operands(cx, &inner, "a replication")?;
-    let Some(count) = positive_count else {
-        return Ok(None);
-    };
-    let unit = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>());
-    let total = unit.and_then(|unit| width::replication(unit, count));
-    match total {
-        Some(total) if total <= 1 << 22 => {
-            let references: Vec<&Vec4> = parts.iter().collect();
-            selected(
-                cx,
-                Vec4::concat(&references).replicate(count),
-                state.two_state(),
-                node,
-            )
-            .map(|bits| Some((bits, state)))
-        }
-        Some(_) => Err(unsupported(
-            cx.scope,
-            node,
-            "a replication wider than 2^22 bits",
-        )),
-        None => Err(unsupported(
-            cx.scope,
-            node,
-            "a replication whose width overflows",
-        )),
     }
 }
 

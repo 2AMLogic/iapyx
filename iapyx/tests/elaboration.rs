@@ -2669,17 +2669,20 @@ fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
 /// concatenation or after a replication read the operands as one unsigned
 /// vector (IEEE 1800-2017 Annex A.8.1, A.8.4; §11.4.12), as the same select
 /// reads a constant of a name (§11.5.1): a position outside the vector
-/// reads the default of a four-state type, `x`. The select is read in a
-/// parameter, with the width of the select, in a declaration range, as an
-/// override, in a generate condition and on an operand of another
-/// concatenation. Icarus Verilog 13.0 reports a syntax error at each
-/// select; Verilator 5.054 reads `10101001`, `10010110`, `00101101` and
-/// `0` for X2 to X5, a four-state constant being read as `0` outside its
-/// range. The grammar takes one select, written in the direction of the
-/// vector: Verilator 5.054 rejects a second select and a select of a
-/// replication with a count of zero, and reads `[2:9]` as indices 16:9
-/// (the selection of `[9+:8]`), warning that the range is ascending and out
-/// of range.
+/// reads the default of a four-state type, `x`. A concatenation, a
+/// replication and the select after them are read by the typing layer's
+/// evaluator wherever elaboration reads a constant, so
+/// `tests/typing_sv.rs` reads the same expressions in a flat scope, and
+/// this test reads them where elaboration does: in a parameter, with the
+/// width of the select, in a declaration range, as an override, in a
+/// generate condition and on an operand of another concatenation. Icarus
+/// Verilog 13.0 reports a syntax error at each select; Verilator 5.054
+/// reads `10101001`, `10010110`, `00101101` and `0` for X2 to X5, a
+/// four-state constant being read as `0` outside its range. The grammar
+/// takes one select, written in the direction of the vector: Verilator
+/// 5.054 rejects a second select and a select of a replication with a count
+/// of zero, and reads `[2:9]` as indices 16:9 (the selection of `[9+:8]`),
+/// warning that the range is ascending and out of range.
 ///
 /// A replication with a count of zero inside a concatenation, alone or in
 /// its parentheses, has no bits and is ignored beside at least one operand
@@ -2688,9 +2691,10 @@ fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
 /// `{ {0{A}}, B }` and `{ ({0{A}}), B }` and `1010010110100101` for
 /// `{2{ {0{A}}, B }}` in both languages, and reject `{0{A}}`, `{ {0{A}} }`,
 /// `{ ({0{A}}) }`, `{ {0{A}}, {0{B}} }`, `{3{ {0{A}} }}` and a real among
-/// the operands of a replication with a count of zero. The operand of no
-/// bits leaves the state type of the vector to the operands that remain.
-/// A replication with a positive count carries its operands' state type.
+/// the operands of a replication with a count of zero, as elaboration does
+/// in the words of the typing layer. The operand of no bits leaves the
+/// state type of the vector to the operands that remain. A replication
+/// with a positive count carries its operands' state type.
 #[test]
 fn a_select_after_a_concatenation_or_a_replication_is_read() {
     let top = concat!(
@@ -2811,52 +2815,59 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         }
     }
 
-    for (initializer, reported, what) in [
-        ("{A, B}[2:9]", "[2:9]", "a reversed select of a constant"),
+    // The forms both references reject, in the words of the typing layer
+    // that reads them: errors of the design where the standard forbids them
+    // (IEEE 1800-2017 §11.5.1, §11.4.12.1), and a select of a replication
+    // with a zero count, which names no bit, as not read yet.
+    let alone = "a replication with a count of zero shall appear only in a concatenation with an \
+                 operand of a positive size";
+    for (initializer, reported, code, message) in [
         (
-            "{0{A}}",
-            "{0{A}}",
-            "a replication with a zero count outside a concatenation with other operands",
+            "{A, B}[2:9]",
+            "[2:9]",
+            Code::Parameter,
+            "the left bound of a part-select is on the wrong side of its right bound for the \
+             declared direction",
         ),
         (
-            "{ {0{A}} }",
             "{0{A}}",
-            "a replication with a zero count outside a concatenation with other operands",
+            "{0{A}}",
+            Code::Parameter,
+            "a replication count shall be positive",
         ),
+        ("{ {0{A}} }", "{ {0{A}} }", Code::Parameter, alone),
         (
             "{ {0{A}}, {0{B}} }",
-            "{0{A}}",
-            "a replication with a zero count outside a concatenation with other operands",
+            "{ {0{A}}, {0{B}} }",
+            Code::Parameter,
+            alone,
         ),
-        (
-            "{3{ {0{A}} }}",
-            "{0{A}}",
-            "a replication with a zero count outside a concatenation with other operands",
-        ),
-        (
-            "{ ({0{A}}) }",
-            "{0{A}}",
-            "a replication with a zero count outside a concatenation with other operands",
-        ),
+        ("{3{ {0{A}} }}", "{ {0{A}} }", Code::Parameter, alone),
+        ("{ ({0{A}}) }", "{ ({0{A}}) }", Code::Parameter, alone),
         (
             "{ {0{1.5}}, 4'hF }",
             "1.5",
-            "a real operand in a replication",
+            Code::Parameter,
+            "an operand of a concatenation shall be integral, and this is a real",
         ),
         (
             "{ {0{A}}[3], 4'hF }",
-            "{0{A}}",
-            "a select of a replication with a zero count",
+            "{0{A}}[3]",
+            Code::Unsupported,
+            "a select of a replication with a zero count (IEEE 1364-2005 §5.4; IEEE 1800 \
+             clause 11) is not elaborated yet",
         ),
         (
             "{ {64'hx000_0000_0000_0000{A}}, B }",
-            "{64'hx000_0000_0000_0000{A}}",
-            "a replication whose count is not a known nonnegative integer",
+            "64'hx000_0000_0000_0000",
+            Code::Parameter,
+            "a replication count shall be constant",
         ),
         (
             "{ {64'h1_0000_0000{A}}, B }",
             "{64'h1_0000_0000{A}}",
-            "a replication whose count is not a known nonnegative integer",
+            Code::Parameter,
+            "the replication is too wide",
         ),
     ] {
         let text = format!(
@@ -2868,399 +2879,20 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{initializer}: {}", found.render());
         };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{initializer}");
-        assert!(
-            diagnostic.message.contains(what),
-            "{initializer}: {}",
-            diagnostic.message
-        );
+        assert_eq!(diagnostic.code, code, "{initializer}");
+        assert_eq!(diagnostic.message, message, "{initializer}");
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!("top.sv:3:{column}: {}", diagnostic.message)],
+            [format!("top.sv:3:{column}: {message}")],
             "{initializer}"
         );
-        assert!(!found.design.is_complete(), "{initializer}");
-    }
-}
-
-/// A, B and C contain only known bits. Under iapyx's interpretation of
-/// IEEE 1800-2017 §11.3.4 and §11.4.12, `{A,B}` and `{2{A}}` are two-state,
-/// while C's declared logic type makes both `{A,C}` and `{C,A}` four-state.
-/// Selecting bit 16 distinguishes the types because §11.5.1 gives an
-/// invalid bit-select `0` or `x`. For `[9+:8]` iapyx reads the out-of-range
-/// bit as `0` in the two-state result and `x` in the mixed result. L1 is a
-/// literal operand, of a four-state type whatever its digits (§5.7); Verilator
-/// 5.054, which holds no `x`, reads `00101101` for it. Operands that are not
-/// names are read by the test that follows.
-#[test]
-fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it() {
-    let top = concat!(
-        "module inner #(parameter V = 0); endmodule\n",
-        "module top;\n",
-        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
-        "  localparam logic [7:0] C = 8'h5A, D = 8'hA5;\n",
-        "  localparam int I = 32'h5A5A5A5A;\n",
-        "  localparam P1 = {A, B}[9+:8];\n",
-        "  localparam P2 = {A, B}[16];\n",
-        "  localparam P3 = {A, B}[-2+:4];\n",
-        "  localparam P4 = {2{A}}[9+:8];\n",
-        "  localparam P5 = {A, B}[7:0];\n",
-        "  localparam P6 = {I, I}[64+:8];\n",
-        "  localparam P7 = {(A), B}[9+:8];\n",
-        "  localparam Q1 = {C, D}[9+:8];\n",
-        "  localparam Q2 = {C, D}[16];\n",
-        "  localparam Q3 = {2{C}}[9+:8];\n",
-        "  localparam M1 = {A, C}[9+:8];\n",
-        "  localparam M2 = {C, A}[9+:8];\n",
-        "  localparam M3 = {C, A}[16];\n",
-        "  localparam M4 = {I, C}[64+:8];\n",
-        "  localparam L1 = {8'h5A, 8'hA5}[9+:8];\n",
-        "  wire [{A, B}[17:9]:0] w;\n",
-        "  inner #({2{A}}[9+:8]) u();\n",
-        "  if ({A, B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
-        "endmodule\n",
-    );
-    let found = systemverilog(top);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.is_complete());
-    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
-        ObjKind::Param {
-            value: Some(Const::Int { value, .. }),
-            ..
-        } => (value.width(), value.clone()),
-        other => panic!("`{path}` is {other:?}"),
-    };
-    for (path, width, expected) in [
-        ("top.P1", 8, "00101101"),
-        ("top.P2", 1, "0"),
-        ("top.P3", 4, "0100"),
-        ("top.P4", 8, "00101101"),
-        ("top.P5", 8, "10100101"),
-        ("top.P6", 8, "00000000"),
-        ("top.P7", 8, "00101101"),
-        ("top.Q1", 8, "x0101101"),
-        ("top.Q2", 1, "x"),
-        ("top.Q3", 8, "x0101101"),
-        ("top.M1", 8, "x0101101"),
-        ("top.M2", 8, "x0101101"),
-        ("top.M3", 1, "x"),
-        ("top.M4", 8, "xxxxxxxx"),
-        ("top.L1", 8, "x0101101"),
-        ("top.u.V", 8, "00101101"),
-    ] {
+        // An error of the design leaves it read whole; a construct not read
+        // yet leaves it incomplete.
         assert_eq!(
-            integer(path),
-            (width, Vec4::parse(expected).unwrap()),
-            "{path}"
+            found.design.is_complete(),
+            code != Code::Unsupported,
+            "{initializer}"
         );
-    }
-    assert_eq!(
-        found
-            .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(45, 0)]
-    );
-    assert!(found.design.find("top.taken").is_some());
-    assert!(found.design.find("top.skipped").is_none());
-
-    // An operand that is not a name of a constant is reported as it was,
-    // once, at the operand.
-    for (initializer, code, what) in [
-        ("{ $foo, 1'b1 }", Code::Unsupported, "a system name"),
-        (
-            "{ NOSUCH, 1'b1 }",
-            Code::Parameter,
-            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
-        ),
-        (
-            "{ {NOSUCH, 1'b1}, A }",
-            Code::Parameter,
-            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
-        ),
-    ] {
-        let text = format!(
-            "module top;\n  localparam bit [7:0] A = 8'h5A;\n  localparam X = {initializer};\nendmodule\n"
-        );
-        let found = systemverilog(&text);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{initializer}: {}", found.render())
-        };
-        assert_eq!(diagnostic.code, code, "{initializer}");
-        assert!(
-            diagnostic.message.contains(what),
-            "{initializer}: {}",
-            diagnostic.message
-        );
-        assert!(found.has_errors(), "{initializer}");
-    }
-}
-
-/// An operand of a concatenation that is not a name of a constant has the
-/// type of its own expression. Under iapyx's interpretation of IEEE
-/// 1800-2017 §11.4.12 and §6.11.2, an operator, a select, a nested
-/// concatenation and a nested replication over two-state constants give a
-/// two-state type, so a select after the concatenation reads `0` outside
-/// the vector. A call gives the type of its result: `$bits` an `int` and
-/// `mask()` its declared `bit [7:0]`, so T7 to T12 read two-state too. An
-/// operand that reads a four-state constant or whose value holds an unknown
-/// bit gives a four-state type, and the select reads `x`. A number literal
-/// standing as an operand is four-state whatever its digits (§5.7), which
-/// is L1 in the test above.
-/// Verilator 5.054, which holds no `x`, reads `00101101` for R1 to R3 and
-/// `01010010` for R4, a select wholly outside the vector; Icarus Verilog
-/// 13.0 reports a syntax error at each select.
-#[test]
-fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
-    let top = concat!(
-        "module inner #(parameter V = 0); endmodule\n",
-        "module top;\n",
-        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
-        "  localparam logic [7:0] C = 8'h5A;\n",
-        "  localparam logic L = 1'b1;\n",
-        "  localparam string S = \"Z\";\n",
-        "  localparam byte unsigned CH = S[0];\n",
-        "  function automatic bit [7:0] mask();\n",
-        "    mask = 8'h5A;\n",
-        "  endfunction\n",
-        "  localparam R1 = {A + 8'd0, B}[9+:8];\n",
-        "  localparam R2 = {A[7:0], B}[9+:8];\n",
-        "  localparam R3 = { {A, B} }[9+:8];\n",
-        "  localparam R4 = { 2{ {A, B} } }[33+:8];\n",
-        "  localparam R5 = { {A + 8'd0, B} }[9+:8];\n",
-        "  localparam R6 = {2{A + 8'd0}}[17:9];\n",
-        "  localparam R7 = { {2{A, B}} }[33+:8];\n",
-        "  localparam R8 = { ~A, B }[9+:8];\n",
-        "  localparam R9 = { (A[3:0]), (B[3:0]) }[6+:4];\n",
-        "  localparam R10 = { A ? B : A, B }[9+:8];\n",
-        "  localparam R11 = {S[0], B}[9+:8];\n",
-        "  localparam R12 = {CH, B}[9+:8];\n",
-        "  localparam R13 = { A ? A : B, B }[9+:8];\n",
-        "  localparam R14 = {(A:A:A), B}[9+:8];\n",
-        "  localparam R15 = {(8'h01 / (8'hff + 8'h01)) & 16'd0, B}[17+:16];\n",
-        "  localparam S11 = {L ? A : B, B}[9+:8];\n",
-        "  localparam T12 = {$bits(B) ? A : B, B}[9+:8];\n",
-        "  localparam S13 = {(A:8'h5a:A), B}[9+:8];\n",
-        "  localparam S14 = {(A / 8'd0) ? A : A, B}[9+:8];\n",
-        "  localparam S15 = {(A / 8'd0) & 8'd0, B}[9+:8];\n",
-        "  localparam S16 = {((A / 8'd0) !== 8'h00), B}[8+:2];\n",
-        "  localparam S17 = {((A / 8'd0) || A), B}[8+:2];\n",
-        "  localparam S18 = {(&((A / 8'd0) & 8'hfe)), B}[8+:2];\n",
-        "  localparam S19 = {(A >> ((A / 8'd0) & 8'd0)), B}[9+:8];\n",
-        "  localparam S1 = {A + C, B}[9+:8];\n",
-        "  localparam S2 = { {A + 8'd0, C}, B }[25:18];\n",
-        "  localparam S3 = { {A, C}, B }[25:18];\n",
-        "  localparam S4 = { {2{A + C}} }[9+:8];\n",
-        "  localparam S5 = { A + 8'hx0, B }[9+:8];\n",
-        "  localparam S6 = { A / 8'd0, B }[9+:8];\n",
-        "  localparam T7 = { $bits(A), B }[40+:8];\n",
-        "  localparam T8 = { A + $bits(A), B }[48+:8];\n",
-        "  localparam T9 = { mask(), B }[9+:8];\n",
-        "  localparam T10 = { A + mask(), B }[9+:8];\n",
-        "  wire [{A + 8'd0, B}[17:9]:0] w;\n",
-        "  inner #({ {A, B} }[9+:8]) u();\n",
-        "  if ({A[7:0], B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
-        "endmodule\n",
-    );
-    let found = systemverilog(top);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.is_complete());
-    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
-        ObjKind::Param {
-            value: Some(Const::Int { value, .. }),
-            ..
-        } => (value.width(), value.clone()),
-        other => panic!("`{path}` is {other:?}"),
-    };
-    for (path, width, expected) in [
-        ("top.R1", 8, "00101101"),
-        ("top.R2", 8, "00101101"),
-        ("top.R3", 8, "00101101"),
-        ("top.R4", 8, "00000000"),
-        ("top.R5", 8, "00101101"),
-        ("top.R6", 9, "000101101"),
-        ("top.R7", 8, "00000000"),
-        ("top.R8", 8, "01010010"),
-        ("top.R9", 4, "0010"),
-        ("top.R10", 8, "01010010"),
-        ("top.R11", 8, "00101101"),
-        ("top.R12", 8, "00101101"),
-        ("top.R13", 8, "00101101"),
-        ("top.R14", 8, "00101101"),
-        ("top.R15", 16, "0000000000000000"),
-        ("top.S11", 8, "x0101101"),
-        ("top.S13", 8, "x0101101"),
-        ("top.S14", 8, "x0101101"),
-        ("top.S15", 8, "x0000000"),
-        ("top.S16", 2, "x1"),
-        ("top.S17", 2, "x1"),
-        ("top.S18", 2, "x0"),
-        ("top.S19", 8, "x0101101"),
-        ("top.T12", 8, "00101101"),
-        ("top.S1", 8, "x1011010"),
-        ("top.S2", 8, "xx010110"),
-        ("top.S3", 8, "xx010110"),
-        ("top.S4", 8, "x1011010"),
-        ("top.S5", 8, "xxxxxxxx"),
-        ("top.S6", 8, "xxxxxxxx"),
-        ("top.T7", 8, "00000000"),
-        ("top.T8", 8, "00000000"),
-        ("top.T9", 8, "00101101"),
-        ("top.T10", 8, "01011010"),
-        ("top.u.V", 8, "00101101"),
-    ] {
-        assert_eq!(
-            integer(path),
-            (width, Vec4::parse(expected).unwrap()),
-            "{path}"
-        );
-    }
-    assert_eq!(
-        found
-            .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(45, 0)]
-    );
-    assert!(found.design.find("top.taken").is_some());
-    assert!(found.design.find("top.skipped").is_none());
-}
-
-/// `c ? a : b` evaluates the arm its condition selects and not the other
-/// (IEEE 1800-2017 §11.4.11), so where a select after a concatenation reads
-/// the state type of each operand (§11.4.12, §11.5.1, §6.11.2), an unknown
-/// bit that only the evaluation of the arm left would produce is not seen.
-/// The arm left is still read for its diagnostics, and the width and the
-/// signedness of both arms are the conditional's. An unknown bit in the arm
-/// selected, or an arm of a four-state type, is read as before. The typing
-/// layer reads these rows the same way in
-/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`.
-#[test]
-fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects() {
-    for (expression, expected) in [
-        ("{YES ? A : (A / ZERO), B}[9+:8]", "00101101"),
-        ("{YES ? A : {A / ZERO}, B}[9+:8]", "00101101"),
-        ("{NO ? (A / ZERO) : A, B}[9+:8]", "00101101"),
-        ("{NO ? {A / ZERO} : A, B}[9+:8]", "00101101"),
-        ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
-        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "0"),
-        ("{YES ? A : (A / ZERO) & ZERO, B}[9+:8]", "00101101"),
-        ("{YES ? A : {A, A / ZERO}, B}[17:9]", "000101101"),
-        ("{YES ? A : ((A / ZERO) == A), B}[8+:2]", "10"),
-        ("{YES ? A : $clog2(X), B}[40+:8]", "00000000"),
-        ("{YES ? A : $signed($clog2(X)), B}[40+:8]", "00000000"),
-        ("{NO ? $unsigned($clog2(X)) : A, B}[40+:8]", "00000000"),
-        ("{NO ? $clog2(X) : A, B}[40+:8]", "00000000"),
-        ("{YES ? A : B, B}[9+:8]", "00101101"),
-        ("{NO ? A : B, B}[9+:8]", "01010010"),
-        // The bits of the arm selected, inside the vector.
-        ("{YES ? A : (A / ZERO), B}[9:2]", "10101001"),
-        ("{NO ? (A / ZERO) : A, B}[9:2]", "10101001"),
-        // An unknown bit in the arm selected, and an arm of a four-state
-        // type, selected or left.
-        ("{YES ? (A / ZERO) : A, B}[9:2]", "xx101001"),
-        ("{YES ? (A / ZERO) : A, B}[9+:8]", "xxxxxxxx"),
-        ("{NO ? A : (A / ZERO), B}[9+:8]", "xxxxxxxx"),
-        ("{YES ? A : C, B}[9+:8]", "x0101101"),
-        ("{NO ? C : A, B}[9+:8]", "x0101101"),
-        ("{YES ? A : 8'hx0, B}[9+:8]", "x0101101"),
-        // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
-        (
-            "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
-            "0000000000101101",
-        ),
-    ] {
-        let found = systemverilog(&format!(
-            "module top;
-                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
-                localparam bit YES = 1, NO = 0;
-                localparam Q = {expression};
-              endmodule"
-        ));
-        assert!(
-            found.diagnostics.is_empty(),
-            "{expression}: {}",
-            found.render()
-        );
-        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
-            panic!("expected an integral parameter for {expression}")
-        };
-        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
-    }
-    // The arm left is still read: a name it does not declare, a construct
-    // elaboration does not read and a branch of another kind are reported
-    // there.
-    for (expression, reason) in [
-        (
-            "{YES ? A : missing, B}[9+:8]",
-            "`missing` does not name a parameter",
-        ),
-        (
-            "{NO ? missing : A, B}[9+:8]",
-            "`missing` does not name a parameter",
-        ),
-        (
-            "{YES ? A : (A inside {B}), B}[9+:8]",
-            "an `inside` expression",
-        ),
-        (
-            "{NO ? 1.5 : A, B}[9+:8]",
-            "a real operand in a concatenation",
-        ),
-    ] {
-        let found = systemverilog(&format!(
-            "module top;
-                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-                localparam bit YES = 1, NO = 0;
-                localparam Q = {expression};
-              endmodule"
-        ));
-        assert!(
-            problems(&found, Severity::Error)
-                .iter()
-                .any(|problem| problem.contains(reason)),
-            "{expression}: {:?}",
-            problems(&found, Severity::Error)
-        );
-    }
-    // The width and the signedness of both arms are the conditional's.
-    let found = systemverilog(
-        "module top;
-           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-           localparam bit YES = 1, NO = 0;
-           localparam W = YES ? A : 16'h0000;
-           localparam S = YES ? 8'sh5A : (signed'(A) / signed'(ZERO));
-           localparam U = YES ? A : (A / ZERO);
-           localparam R0 = YES ? A : (A / ZERO), R1 = NO ? (A / ZERO) : A;
-         endmodule",
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, width, signed) in [("W", 16, false), ("S", 8, true), ("U", 8, false)] {
-        match &found
-            .design
-            .object(object(&found, &format!("top.{name}")))
-            .kind
-        {
-            ObjKind::Param {
-                value:
-                    Some(Const::Int {
-                        value,
-                        signed: found,
-                    }),
-                ..
-            } => {
-                assert_eq!(value.width(), width, "{name}");
-                assert_eq!(*found, signed, "{name}");
-            }
-            other => panic!("`{name}` is {other:?}"),
-        }
-    }
-    for name in ["R0", "R1"] {
-        let Some(Const::Int { value, .. }) = top_parameter(&found, name) else {
-            panic!("`{name}` is not an integral parameter")
-        };
-        assert_eq!(value, Vec4::parse("01011010").unwrap(), "{name}");
     }
 }
 
@@ -3584,108 +3216,63 @@ fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     }
 }
 
-/// The eight rows of
-/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
-/// read in a parameter, with the casts and the calls beside them: the
-/// constant evaluator reads a select as the typing layer does (IEEE
-/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A data type cast uses the state
-/// of that type, so a cast to a two-state type reads `0` outside. A
-/// system function has the state of the type the typing layer gives it,
-/// `int` for `$bits`, `$clog2` and `$countones`, and a constant function the
-/// state of its declared return type. A signing cast keeps the state its
-/// operand would give a concatenation, including that of a computed
-/// operand or a bare literal.
+/// A concatenation in the branch of a conditional that a known condition
+/// leaves is typed and not evaluated (IEEE 1800-2017 §11.4.11), as a call
+/// in that branch is: a function it calls does not run, and it gives the
+/// initial value of its type. The width of both arms is still the
+/// conditional's, so a result beside a 40-bit branch is 40 bits wide. The
+/// branch is still read: a name it does not declare and an operand a
+/// concatenation shall not take are reported there.
 #[test]
-fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it() {
-    for (expression, expected) in [
-        ("{A + 8'd0, B}[9+:8]", "00101101"),
-        ("{A & 8'hFF, B}[9+:8]", "00101101"),
-        ("{A == B, B}[9+:8]", "00000000"),
-        ("{A ? B : A, B}[9+:8]", "01010010"),
-        ("{bit'(8'h5A), B}[9+:8]", "00000000"),
-        ("{~A, B}[9+:8]", "01010010"),
-        ("{A[7:0], B}[9+:8]", "00101101"),
-        ("{ {A, B} }[9+:8]", "00101101"),
-        ("{A, B}[9+:8]", "00101101"),
-        ("{byte'(8'h5A), B}[9+:8]", "00101101"),
-        ("{byte'(C), B}[9+:8]", "00101101"),
-        ("{bit'(8'hx0), B}[9+:8]", "00000000"),
-        ("{int'(C), B}[40+:8]", "00000000"),
-        ("{unsigned'(A), B}[9+:8]", "00101101"),
-        ("{signed'(A + 8'd0), B}[9+:8]", "00101101"),
-        ("{signed'(A << 8'd1), B}[9+:8]", "01011010"),
-        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "00000001"),
-        ("{unsigned'(A + 8'd0), B}[9+:8]", "00101101"),
-        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "00101101"),
-        ("{$bits(A), B}[40+:8]", "00000000"),
-        ("{$clog2(B), B}[40+:8]", "00000000"),
-        ("{$countones(A), B}[40+:8]", "00000000"),
-        ("{mask(), B}[9+:8]", "00101101"),
-        ("{A + mask(), B}[9+:8]", "01011010"),
-        ("{logic'(A), B}[9+:8]", "xxxxxxxx"),
-        ("{integer'(A), B}[40+:8]", "xxxxxxxx"),
-        ("{signed'(8'h5A), B}[9+:8]", "x0101101"),
-        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "x0101101"),
-        ("{signed'(A + C), B}[9+:8]", "x1011010"),
-        ("{$onehot(A), B}[8+:2]", "x0"),
-        ("{$clog2(X), B}[40+:8]", "xxxxxxxx"),
-        ("{wide(), B}[9+:8]", "x0101101"),
-        ("{(8'h5A), B}[9+:8]", "x0101101"),
-        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "x0101101"),
-        ("{C, B}[9+:8]", "x0101101"),
-        ("{A + C, B}[9+:8]", "x1011010"),
-        ("{A / 8'd0, B}[9+:8]", "xxxxxxxx"),
-        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "x0000000"),
-        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "x0000000"),
-        ("{signed'(A / ZERO), B}[9+:8]", "xxxxxxxx"),
-        ("{'1, A}[8+:2]", "x1"),
-        ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
-        ("{(A:A:A), B}[9+:8]", "00101101"),
-        ("{A & '1, B}[9+:8]", "00101101"),
-        // The arm a known condition leaves is not evaluated (IEEE 1800-2017
-        // §11.4.11), so an unknown bit only it would produce is not seen;
-        // one in the arm selected is, and so is an arm of a four-state type.
-        ("{Y ? A : (A / 8'd0), B}[9+:8]", "00101101"),
-        ("{N ? (A / 8'd0) : A, B}[9+:8]", "00101101"),
-        ("{Y ? A : $clog2(X), B}[40+:8]", "00000000"),
-        ("{Y ? (A / 8'd0) : A, B}[9+:8]", "xxxxxxxx"),
-        ("{Y ? A : C, B}[9+:8]", "x0101101"),
+fn a_concatenation_in_an_untaken_branch_is_typed_and_not_evaluated() {
+    const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+        localparam bit Y = 1'b1, N = 1'b0;
+        function automatic int spin(input int n);
+          while (1) ;
+          return n;
+        endfunction";
+    let found = systemverilog(&format!(
+        "module top; {DECLARATIONS}
+           localparam L = Y ? A : {{spin(1), B}};
+           localparam R = N ? {{spin(1), B}} : A;
+           localparam S = Y ? A : {{ {{spin(1), B}} }}[24:17];
+           localparam W = Y ? 16'h1234 : {{spin(1), B}};
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width, value) in [
+        ("L", 40, 0x5a),
+        ("R", 40, 0x5a),
+        ("S", 8, 0x5a),
+        ("W", 40, 0x1234),
     ] {
-        // A function no constant expression calls is reported, so the
-        // fixture declares the ones the expression reads.
-        let functions = [
-            (
-                "mask()",
-                "function automatic bit [7:0] mask(); mask = 8'h5a; endfunction",
-            ),
-            (
-                "wide()",
-                "function automatic logic [7:0] wide(); wide = 8'h5a; endfunction",
-            ),
-        ]
-        .into_iter()
-        .filter(|(call, _)| expression.contains(call))
-        .map(|(_, declaration)| declaration)
-        .collect::<Vec<_>>()
-        .join("\n");
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, width, false)),
+            "{name}"
+        );
+    }
+
+    for (expression, message) in [
+        (
+            "Y ? A : {spin(1), missing}",
+            "`missing` is not a name this scope knows",
+        ),
+        (
+            "Y ? A : {1.5, B}",
+            "an operand of a concatenation shall be integral, and this is a real",
+        ),
+    ] {
         let found = systemverilog(&format!(
-            "module top;
-                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
-                localparam bit Y = 1'b1, N = 1'b0;
-                {functions}
-                localparam Q = {expression};
-              endmodule"
+            "module top; {DECLARATIONS} localparam P = {expression}; endmodule"
         ));
         assert!(
-            found.diagnostics.is_empty(),
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
             "{expression}: {}",
             found.render()
         );
-        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
-            panic!("expected an integral parameter for {expression}")
-        };
-        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
     }
 }
 
@@ -9699,55 +9286,57 @@ fn a_doubled_dollar_system_name_is_not_a_bit_vector_query_in_a_process_expressio
     }
 }
 
-/// A parameter of the string type as an operand of a concatenation is a
-/// form both references read as its characters. The elaborator's own
-/// evaluator has yet to read it: a parameter initializer that writes it is
-/// reported as not elaborated yet at the operand, and not as an error of
-/// the design. In a constant function it is read as a string (IEEE 1800-2017
-/// §6.16): a function that returns it from one declared `int` is an error
-/// at the expression, and one that stores it in a string reads its
-/// characters.
+/// A parameter of the string type as an operand of a concatenation is read
+/// as its characters, by both references: Icarus Verilog 13.0 prints `6162`
+/// in `%h` for `T = {S}`, Verilator 5.054 reads `$bits({S})` as 16 and
+/// `localparam string T = {S, "cd"};` as `abcd`, and both refuse a typed
+/// target, `localparam [15:0] T = {S};`. A concatenation is read by the
+/// typing layer's evaluator in a parameter initializer as in a constant
+/// function (IEEE 1800-2017 §11.4.12 with §6.16), so `{S}` is a string: a
+/// parameter with no written type takes the string type, a string parameter
+/// keeps its characters, an integral parameter refuses it, and a function
+/// declared `int` cannot return it. A string literal is still the unsigned
+/// constant it stands for (IEEE 1364-2005 §2.6.1).
 #[test]
-fn a_string_operand_of_a_concatenation_is_unread_in_an_initializer_and_read_in_a_constant_function()
-{
-    for source in [
-        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S};\nendmodule",
-        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S, 8'h41};\nendmodule",
-    ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render());
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+fn a_string_operand_of_a_concatenation_is_read_in_an_initializer_and_in_a_constant_function() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam T = {S}, U = {S, 8'h41};\n",
+        "  localparam string V = {S, \"cd\"}, W = {2{S}};\n",
+        "  localparam [15:0] L = {\"ab\"};\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for (name, expected) in [("T", "ab"), ("U", "abA"), ("V", "abcd"), ("W", "abab")] {
         assert_eq!(
-            diagnostic.section,
-            Some(Section::Typing),
-            "{}",
-            found.render()
-        );
-        assert_eq!(
-            diagnostic.message,
-            "a string operand in a concatenation (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-            "{}",
-            found.render()
-        );
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some("S"),
-            "{}",
-            found.render()
+            top_parameter(&found, name),
+            Some(Const::Str(expected.as_bytes().to_vec())),
+            "{name}"
         );
     }
-
-    // A string literal is the unsigned constant it stands for, and is read.
-    let found = systemverilog("module top; localparam [15:0] T = {\"ab\"}; endmodule");
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(
-        top_parameter(&found, "T"),
+        top_parameter(&found, "L"),
         Some(Const::int(0x6162, 16, false))
     );
 
-    // In a constant function the concatenation is a string, which a
+    // An integral parameter takes no string.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  localparam [15:0] T = {S};\nendmodule",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
+    assert_eq!(
+        diagnostic.message,
+        "`{S}` is a value of type `string`, and the target has type `logic [15:0]`",
+        "{}",
+        found.render()
+    );
+    assert_eq!(top_parameter(&found, "T"), None);
+
+    // In a constant function the concatenation is a string too, which a
     // function declared `int` cannot return.
     let found = systemverilog(
         "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {S};\n  endfunction\n  localparam N = f();\nendmodule",
@@ -9773,7 +9362,7 @@ fn a_string_operand_of_a_concatenation_is_unread_in_an_initializer_and_read_in_a
     let found = systemverilog(
         "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    string t;\n    t = {S, \"c\"};\n    return t.len() * 10 + t.getc(2);\n  endfunction\n  localparam N = f();\nendmodule",
     );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(!found.has_errors(), "{}", found.render());
     assert_eq!(
         top_parameter(&found, "N"),
         Some(Const::int(3 * 10 + 99, 32, true))
@@ -13768,6 +13357,75 @@ fn a_display_probe_refuses_bits_of_a_select_of_a_block_variable() {
     }
 }
 
+/// A concatenation in a probe is read by the typing layer over the scope
+/// the call stands in, as a name in it is read by the plan: a parameter and
+/// a specparam of the module give their values, a parameter a block around
+/// the call declares hides the parameter of the module and gives the value
+/// of the instance, a specparam the call precedes is refused, and a
+/// variable a block declares hides the name and is no constant.
+#[test]
+fn a_display_probe_reads_a_concatenation_in_the_scope_of_the_call() {
+    for (program, expected) in [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam [3:0] D = 3;\n",
+                "  localparam [7:0] B = 8'hA5;\n",
+                "  initial $display(\"%m %0d %0d\", {D, 4'hF}, { {0{B}}, B });\n",
+                "endmodule\n",
+            ),
+            Ok(vec!["top 63 165".to_owned()]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  initial begin : b\n",
+                "    localparam bit [3:0] P = 5;\n",
+                "    $display(\"%m %0d\", {P, P});\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Ok(vec!["top.b 85".to_owned()]),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  initial $display(\"%m %0d\", {D, 4'hF});\n",
+                "  specparam [3:0] D = 3;\n",
+                "endmodule\n",
+            ),
+            Err("`D` is used before its specparam declaration".to_owned()),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  initial begin : b\n",
+                "    int P;\n",
+                "    $display(\"%m %0d\", {P, 4'h0});\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Err(
+                "`P` is a variable: a constant expression may only read parameters, localparams, \
+                 specparams, genvars and the members of enums"
+                    .to_owned(),
+            ),
+        ),
+    ] {
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(program),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")),
+            expected,
+            "{program}"
+        );
+    }
+}
+
 /// `$bits` of a string value, `inside` with a string and a `case` with a
 /// string selector are forms the references read (Icarus Verilog 13.0 reads
 /// no `inside` and aborts on the `case`). The elaborator's own evaluator has
@@ -14490,6 +14148,15 @@ const EVALUATOR_PROBE_FUNCTIONS: &[(&str, &str)] = &[
         "bits",
         "function automatic logic [3:0] bits(input logic [3:0] x); return ~x; endfunction",
     ),
+    (
+        "swap",
+        "function automatic int swap(input logic [7:0] x); return {x[3:0], x[7:4]}; endfunction",
+    ),
+    (
+        "codes",
+        "function automatic int codes(input string s); string t; t = {s, \"d\"}; return t.len() * \
+         10 + t.getc(2); endfunction",
+    ),
 ];
 
 /// A value elaboration holds as the typing layer holds it.
@@ -14514,7 +14181,13 @@ fn typed_constant(constant: &Const) -> iapyx::typing::Value {
 /// where they agree (#511): elaboration, reading a `localparam`, and the
 /// typing layer, reading the same declaration into a scope. The families
 /// where they differ, with the clause each difference turns on, are the
-/// table of `docs/constant-evaluators.md`.
+/// table of `docs/constant-evaluators.md`. A concatenation, a replication
+/// and the select after them (#519) have no evaluator of elaboration's own
+/// any more: elaboration reads them through the typing layer's evaluator
+/// wherever it reads a constant, and a constant function runs in it, so
+/// the family is held to one value in both uses; this test reads it in a
+/// parameter, where a range bound, a condition and a probe read it the
+/// same way.
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     use iapyx::typing::{Binding, Diagnostics, Evaluator};
@@ -14570,6 +14243,25 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "{B, B}",
                 "{X[9], B[9]}",
                 "{B[9] & B[9], 1'b1}",
+                // The state type of the vector: two-state operands read `0`
+                // outside it and a literal operand reads `x` (IEEE 1800-2017
+                // §11.4.12, §11.5.1).
+                "{B, B}[8]",
+                "{8'h5A, 8'hA5}[9+:8]",
+                // A replication with a count of zero is ignored beside an
+                // operand of a positive size (§11.4.12.1).
+                "{ {0{V}}, B }",
+                "{3{ {0{B}}, B }}",
+                // A string operand makes the whole a string (§6.16).
+                "{S}",
+                "{S, \"cd\"}",
+                "{2{S}}",
+                "{S}[0]",
+                "{S, 8'hFF}[2]",
+                // The family inside a constant function, which runs in the
+                // typing layer's evaluator for each parameter it initializes.
+                "swap(8'hA5)",
+                "codes(S)",
             ],
         ),
         (
