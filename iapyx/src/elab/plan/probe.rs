@@ -468,6 +468,23 @@ impl Constants for ScopeConstants<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
+    }
+
     fn concatenated(
         &mut self,
         node: &SyntaxNode,
@@ -517,18 +534,21 @@ impl Constants for ScopeConstants<'_> {
 }
 
 impl Probe<'_> {
-    /// The value and the type of a parameter a block around the call
-    /// declares, from the elaborated design that lowered the block once per
-    /// instance (IEEE 1364-2005 §9.8.1). A cast in a probe can be read
-    /// even when procedural expression lowering does not support it.
+    /// The value and type of a block parameter in the instance that contains
+    /// the probe (IEEE 1364-2005 §9.8.1).
     fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Value)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
+        // Lowering resolves block parameters before reporting unsupported
+        // procedural expressions, such as casts and string method calls.
         if elaborated.diagnostics.iter().any(|diagnostic| {
             diagnostic.severity == Severity::Error
                 && !(diagnostic.code == Code::Unsupported
-                    && diagnostic.section == Some(Section::SvExpressions))
+                    && matches!(
+                        diagnostic.section,
+                        Some(Section::SvExpressions | Section::TasksFunctions)
+                    ))
         }) {
             return None;
         }
@@ -633,6 +653,30 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            Some(self.reference),
+            // A block around the call may declare what an argument names.
+            &|name| self.site(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
+        );
+        let messages = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone());
+        self.errors.extend(messages);
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
     }
 
     fn concatenated(

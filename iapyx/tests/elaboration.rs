@@ -6914,8 +6914,8 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
 /// report the name where it stands. A parameter read by its simple name, an
 /// upward simple name from a generate block, and a defparam that names its
 /// target through the hierarchy (§23.10.1) are unchanged, and a method call
-/// on a constant of the scope and a name a package qualifies are not taken
-/// for a hierarchical name.
+/// on a constant of the scope, the methods of a string aside, and a name a
+/// package qualifies are not taken for a hierarchical name.
 #[test]
 fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
     const RULE: &str = "is a hierarchical name: a constant expression reads none \
@@ -7134,19 +7134,19 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             );
         }
     }
-    // A method call on a constant of the scope, a member select of one and
-    // a name a package qualifies are no hierarchical names: each stays
-    // reported as not elaborated yet.
+    // A method call on a constant of the scope, the methods of a string
+    // aside, a member select of one and a name a package qualifies are no
+    // hierarchical names: each stays reported as not elaborated yet.
     for (program, at, what) in [
         (
             concat!(
                 "module top;\n",
                 "  parameter string S = \"abc\";\n",
-                "  parameter N = S.toupper();\n",
+                "  parameter N = S.atoi();\n",
                 "endmodule\n",
             ),
             "top.sv:3:17",
-            "a method call (`S.toupper`)",
+            "a method call (`S.atoi`)",
         ),
         (
             concat!(
@@ -7292,6 +7292,11 @@ fn string_length_in_a_constant_expression_returns_a_signed_int() {
     assert_eq!(top_parameter(&found, "HI"), Some(Const::int(0, 1, false)));
 }
 
+/// A misused `len` is rejected where it stands: with an argument, with a
+/// `with` clause (IEEE 1800-2017 Annex A.8.2), and called on a value that is
+/// not a string (§6.16.1). The value it is called on is read by elaboration
+/// and the call by the typing layer, so the report of the argument is in the
+/// words of that layer.
 #[test]
 fn string_length_rejects_arguments_and_nonstring_receivers() {
     for (declaration, expression, column, message) in [
@@ -7299,7 +7304,7 @@ fn string_length_rejects_arguments_and_nonstring_receivers() {
             "string S = \"a\"",
             "S.len(1)",
             18,
-            "`len` takes no arguments",
+            "the `len` method of a string takes no arguments, not 1",
         ),
         (
             "string S = \"a\"",
@@ -7325,6 +7330,371 @@ fn string_length_rejects_arguments_and_nonstring_receivers() {
             found.render()
         );
         assert_eq!(top_parameter(&found, "N"), None);
+    }
+}
+
+/// A method of a string that is called wrongly is reported by the typing
+/// layer that reads it (IEEE 1800-2017 Annex A.8.2, §6.16): without the
+/// parentheses its argument needs, with a `with` clause, with another
+/// number of arguments, and on a value that is not a string. Each is an
+/// error of the design, which stays complete. A select before the method
+/// and a method of a string elaboration does not read stay reported as not
+/// elaborated yet, and no method call is taken for a hierarchical name.
+#[test]
+fn string_methods_report_a_misused_call_and_keep_other_methods_unread() {
+    for (declaration, expression, column, message) in [
+        (
+            "string S = \"a\"",
+            "S.getc",
+            20,
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "string S = \"a\"",
+            "S.substr",
+            20,
+            "`substr` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "string S = \"a\"",
+            "S.getc(1, 2)",
+            18,
+            "the `getc` method of a string takes 1 argument, not 2",
+        ),
+        (
+            "string S = \"a\"",
+            "S.substr(1)",
+            18,
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "string S = \"a\"",
+            "S.compare()",
+            18,
+            "the `compare` method of a string takes 1 argument, not 0",
+        ),
+        (
+            "string S = \"a\"",
+            "S.getc(0) with (1)",
+            28,
+            "`getc` does not accept a `with` clause",
+        ),
+        (
+            "string S = \"a\"",
+            "S.toupper() with (1)",
+            30,
+            "`toupper` does not accept a `with` clause",
+        ),
+        ("int I = 4", "I.getc(0)", 18, "`getc` requires a string"),
+        (
+            "PACKED = \"abc\"",
+            "PACKED.substr(0, 1)",
+            18,
+            "`substr` requires a string",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            [format!("top.sv:3:{column}: {message}")],
+            "{expression}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "N"), None, "{expression}");
+    }
+    for (declaration, expression, what) in [
+        (
+            "string S = \"abc\"",
+            "S[0].len()",
+            "a method call (`S[0].len`)",
+        ),
+        ("string S = \"abc\"", "S.atoi()", "a method call (`S.atoi`)"),
+        (
+            "string S = \"abc\"",
+            "S.bogus()",
+            "a method call (`S.bogus`)",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{expression}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{expression}");
+        assert_eq!(diagnostic.section, Some(Section::Typing), "{expression}");
+        assert!(
+            diagnostic.message.ends_with(&format!(
+                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+            )),
+            "{expression}: {}",
+            diagnostic.message
+        );
+        assert_eq!(top_parameter(&found, "N"), None, "{expression}");
+    }
+}
+
+/// The methods of a string parameter in a constant expression (IEEE
+/// 1800-2017 §6.16.1, §6.16.3 to §6.16.8) are read through the typing
+/// evaluator over the elaboration scope, in a parameter initializer as in a
+/// constant function. The elaborator's own evaluator reported every method
+/// but `len` as a call it does not read, where the typing evaluator and
+/// Verilator 5.054 read each (the “String methods” row the measurement of
+/// `docs/constant-evaluators.md` held for #511): for `S = "abc"`,
+/// `S.getc(0)`, `S.getc(5)` and `S.getc(-1)` read 97, 0 and 0,
+/// `S.toupper()` and `S.tolower()` the string in its case,
+/// `S.compare("abc")` and `S.icompare("ABC")` 0, and `S.substr(1, 2)`
+/// `"bc"`. `getc` gives a signed `byte` (§6.16.3, §6.11.1); the empty string
+/// reads 0 from `len` and from `getc`; an index that is negative or past the
+/// string reads 0, and a `substr` outside the string the empty string
+/// (§6.16.3, §6.16.8). An arm a conditional does not take reads the type of
+/// the method and not its value (§11.4.11). A constant function returns no
+/// string here, so its functions compare the string a method gives: `upper`
+/// and `lower` give 10 when `toupper` and `tolower` turn `aBc` to the case
+/// asked for, and `part` 201 when `substr` gives `bc`. A constant function
+/// that an argument of a method calls runs, and counts as called: it is not
+/// reported as a function no constant expression read.
+#[test]
+fn string_methods_are_read_in_a_parameter_initializer_and_in_a_constant_function() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "abc", MIXED = "aBc", EMPTY = "";
+             localparam G0 = S.getc(0), G2 = S.getc(2), G5 = S.getc(5), GN = S.getc(-1), GE = EMPTY.getc(0);
+             localparam string UP = S.toupper(), LOW = S.tolower();
+             localparam string WHOLE = S.substr(0, 2), PART = S.substr(1, 2), BACK = S.substr(2, 3);
+             localparam string OFF = S.substr(-1, 1), NONE = EMPTY.substr(0, 0);
+             localparam SAME = S.compare("abc"), NEXT = S.compare("aab"), FOLD = S.icompare("ABC"), CASE = S.icompare("aab");
+             localparam UNTAKEN = 1 ? 5 : S.getc(9);
+             function automatic int len(input string s); return s.len(); endfunction
+             function automatic int getc(input string s, input int i); return s.getc(i); endfunction
+             function automatic int upper(input string s);
+               string u;
+               u = s.toupper();
+               return (u.compare("ABC") == 0) * 10 + (u.compare("aBc") == 0);
+             endfunction
+             function automatic int lower(input string s);
+               string u;
+               u = s.tolower();
+               return (u.compare("abc") == 0) * 10 + (u.compare("aBc") == 0);
+             endfunction
+             function automatic int part(input string s, input int i, input int j);
+               string u;
+               u = s.substr(i, j);
+               return u.len() * 100 + (u.compare("bc") == 0);
+             endfunction
+             function automatic int compare(input string a, input string b); return a.compare(b); endfunction
+             function automatic int icompare(input string a, input string b); return a.icompare(b); endfunction
+             function automatic int next(input int x); return x + 1; endfunction
+             localparam string BY_FUNCTION = S.substr(next(0), next(1));
+             localparam FOLDED = S.compare(S.toupper());
+             localparam FL = len(S), FE = len(EMPTY), FG2 = getc(S, 2), FGN = getc(S, -1), FGE = getc(EMPTY, 0);
+             localparam FUP = upper(MIXED), FLOW = lower(MIXED), FPART = part(S, 1, 2), FNONE = part(EMPTY, 0, 0);
+             localparam FSAME = compare(S, "abc"), FNEXT = compare(S, "aab"), FFOLD = icompare(S, "ABC");
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let byte = |value| Some(Const::int(value, 8, true));
+    let int = |value| Some(Const::int(value, 32, true));
+    let text = |value: &str| Some(Const::Str(value.as_bytes().to_vec()));
+    for (name, expected) in [
+        ("G0", byte(97)),
+        ("G2", byte(99)),
+        ("G5", byte(0)),
+        ("GN", byte(0)),
+        ("GE", byte(0)),
+        ("FL", int(3)),
+        ("FE", int(0)),
+        ("FG2", int(99)),
+        ("FGN", int(0)),
+        ("FGE", int(0)),
+        ("SAME", int(0)),
+        ("NEXT", int(1)),
+        ("FOLD", int(0)),
+        ("CASE", int(1)),
+        ("FSAME", int(0)),
+        ("FNEXT", int(1)),
+        ("FFOLD", int(0)),
+        ("FUP", int(10)),
+        ("FLOW", int(10)),
+        ("FPART", int(201)),
+        ("FNONE", int(0)),
+        ("FOLDED", int(32)),
+        ("UP", text("ABC")),
+        ("LOW", text("abc")),
+        ("WHOLE", text("abc")),
+        ("PART", text("bc")),
+        ("BACK", text("")),
+        ("OFF", text("")),
+        ("NONE", text("")),
+        ("BY_FUNCTION", text("bc")),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            expected,
+            "{name}: {}",
+            found.render()
+        );
+    }
+    // The arm not taken gives the signed `byte` of `getc` to the type of the
+    // conditional, as a call of a constant function does, and no value.
+    assert_eq!(
+        top_parameter(&found, "UNTAKEN"),
+        Some(Const::int(5, 32, true)),
+        "{}",
+        found.render()
+    );
+}
+
+/// The methods of a string are read wherever a constant expression stands:
+/// in a range bound, in a generate condition and in an instance override.
+#[test]
+fn string_methods_are_read_in_a_range_bound_a_generate_condition_and_an_instance_override() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter string S = \"abc\", parameter N = S.len(), parameter M = S.compare(\"ab\"));\n",
+        "  wire [S.getc(0) - 97:0] narrow;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  localparam string S = \"abc\";\n",
+        "  wire [S.len():0] wide;\n",
+        "  if (S.compare(\"abc\") == 0) begin : taken\n",
+        "    localparam string T = S.toupper();\n",
+        "  end\n",
+        "  leaf #(.S(\"hello\")) u();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (path, width) in [("top.wide", 4), ("top.u.narrow", 8)] {
+        let net = found.design.object(object(&found, path));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(width), "{path}");
+    }
+    for (path, value) in [("top.u.N", 5), ("top.u.M", 7)] {
+        assert!(
+            matches!(
+                &found.design.object(object(&found, path)).kind,
+                ObjKind::Param { value: Some(v), .. } if *v == Const::int(value, 32, true)
+            ),
+            "{path}: {}",
+            found.render()
+        );
+    }
+    assert_eq!(
+        top_parameter(&found, "taken.T"),
+        Some(Const::Str(b"ABC".to_vec())),
+        "{}",
+        found.render()
+    );
+}
+
+/// A `$display` probe reads the methods of a string parameter through the
+/// typing evaluator, as it reads the parameter itself.
+#[test]
+fn a_display_probe_reads_the_methods_of_a_string_parameter() {
+    let program = concat!(
+        "module top;\n",
+        "  localparam string S = \"abc\";\n",
+        "  initial $display(\"%m %0d %0d\", S.len(), S.getc(1));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top 3 98"]
+    );
+}
+
+/// A method of a string in an arm a conditional does not take is still held
+/// to what a constant expression may hold (IEEE 1800-2017 §11.2.1,
+/// §11.4.11): a variable in its arguments is reported where it stands, as it
+/// is in an index of the string, and a constant function it calls is read, so
+/// it is not reported as a function no constant expression read.
+#[test]
+fn an_untaken_string_method_checks_its_arguments_for_constancy() {
+    let program = |expression: &str| {
+        systemverilog(&format!(
+            concat!(
+                "module top;\n",
+                "  localparam string S = \"abc\";\n",
+                "  int signal;\n",
+                "  function automatic int idx(); return 1; endfunction\n",
+                "  localparam N = {};\n",
+                "endmodule\n",
+            ),
+            expression
+        ))
+    };
+    for expression in ["1 ? 42 : S.getc(signal)", "1 ? 42 : S[signal]"] {
+        let found = program(expression);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error.starts_with("top.sv:5:")
+                && error.ends_with(
+                    "`signal` is a variable: a constant expression may only read parameters, \
+                         localparams, specparams, genvars and the members of enums"
+                )),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+    for expression in ["1 ? 42 : S.getc(idx())", "1 ? 42 : S[idx()]"] {
+        let found = program(expression);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "N"),
+            Some(Const::int(42, 32, true)),
+            "{expression}"
+        );
+    }
+}
+
+/// A `$display` probe reads the arguments of a method of a string where the
+/// call stands: a parameter of the block around it hides the module's
+/// (IEEE 1364-2005 §12.2.1), and a specparam is read as a process reads it
+/// (IEEE 1800-2017 §6.20.5), as an index of the string reads them.
+#[test]
+fn a_display_probe_reads_a_method_argument_where_the_call_stands() {
+    for read in ["S.getc(I)", "S[I]"] {
+        let block = format!(
+            concat!(
+                "module top;\n",
+                "  parameter string S = \"abc\";\n",
+                "  parameter I = 0;\n",
+                "  initial begin : b\n",
+                "    localparam I = 1;\n",
+                "    $display(\"%m %0d\", {});\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            read
+        );
+        assert_eq!(block_probe(&block).unwrap(), ["top.b 98"], "{read}");
+        let specparam = format!(
+            concat!(
+                "module top;\n",
+                "  localparam string S = \"abc\";\n",
+                "  specparam I = 1;\n",
+                "  initial $display(\"%m %0d\", {});\n",
+                "endmodule\n",
+            ),
+            read
+        );
+        assert_eq!(block_probe(&specparam).unwrap(), ["top 98"], "{read}");
     }
 }
 

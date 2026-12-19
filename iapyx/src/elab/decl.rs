@@ -1122,6 +1122,27 @@ impl RangeConstants<'_, '_> {
             self.reference_position(),
             &|name| self.site_declaration(name),
         );
+        self.read_by_typing(result)
+    }
+
+    fn read_method(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::plan::string_method_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            want_value,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
+        );
+        self.read_by_typing(result)
+    }
+
+    /// What the typing evaluator read of a constant expression of the
+    /// finished plan: its diagnostics are reported and the constant
+    /// functions it ran are recorded as read.
+    fn read_by_typing(&mut self, result: super::plan::CallResult) -> eval::Called {
         self.recorded(result.ran, &result.diagnostics);
         eval::Called {
             value: result.value,
@@ -1282,6 +1303,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
         name: &str,
     ) -> eval::Called {
         self.read_function(call, name, false)
+    }
+
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        Some(self.read_method(node, want_value))
     }
 
     fn concatenated(
