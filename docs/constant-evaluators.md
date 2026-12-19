@@ -41,7 +41,7 @@ otherwise: of 206 such probes, 35 carry the same message.
 differs was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
-`tools/oracle` first on `PATH`), each printing `%b` and `%0d`. Icarus
+`tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
 alone.
@@ -81,16 +81,16 @@ issue deletes the row once the family has moved.
 | Family | Read by `eval.rs` with | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
 |---|---|---|---|---|---|---|---|---|
 | Number and string literals | `literal`, `based`, `read_string`, the unbased arm of `prepare_expr` | 42 | 36 | 1 | 5 | t 2 | differ (#513): an unsized decimal past 32 bits; a based number of 4097 bits; a time literal | [#513](https://github.com/2AMLogic/iapyx/issues/513) |
-| Names: a parameter, a type parameter, a variable, a function, a hierarchical or scoped name, a system name, an unknown name | `path`, `single_name` | 23 | 14 | 9 | 0 |  | | agree in value; every rejected name differs in its words | [#514](https://github.com/2AMLogic/iapyx/issues/514) |
+| Names: a parameter, a type parameter, a variable, a function, a hierarchical or scoped name, a system name, an unknown name | `path`, `single_name` | 23 | 14 | 9 | 0 |  | agree in value; every rejected name differs in its words | [#514](https://github.com/2AMLogic/iapyx/issues/514) |
 | Selects of a named constant: bit, part and indexed part selects, an element of an array parameter | `part_select`, `fixed_select`, `indexed_select`, `element_select`, `select_bits` | 97 | 66 | 25 | 6 | t 5, e 1 | differ (#515): a bit of an array element, a real index, a second select | [#515](https://github.com/2AMLogic/iapyx/issues/515) |
-| The index of a string, `S[i]` | `string_index`, through `crate::typing::getc_index` | 37 | 32 | 5 | 0 |  | | agree (#516); prior context #472 | [#516](https://github.com/2AMLogic/iapyx/issues/516) |
+| The index of a string, `S[i]` | `string_index`, through `crate::typing::getc_index` | 37 | 32 | 5 | 0 |  | agree (#516); prior context #472 | [#516](https://github.com/2AMLogic/iapyx/issues/516) |
 | Unary operators | `unary`, `unary_value` | 60 | 46 | 8 | 6 | t 6 | differ (#517): `!` of a real; a string literal as the operand | [#517](https://github.com/2AMLogic/iapyx/issues/517) |
 | Binary operators over integral and real operands | `binary_expr`, `binary_operands`, `binary_value`, `integral_binary`, `compound_assignment` | 216 | 195 | 12 | 9 | t 1 | differ (#517): an unknown bit in a real operand, a NaN in a comparison, a string literal operand | [#517](https://github.com/2AMLogic/iapyx/issues/517) |
 | The conditional expression | `conditional`, `conditional_branches`, `string_arm` | 80 | 65 | 8 | 7 | t 4, e 3 | differ (#518): string with integral branches, aggregate branches, a NaN condition, the untaken arm | [#518](https://github.com/2AMLogic/iapyx/issues/518) |
 | Concatenation and replication, with the select after them | `operands`, `concat`, `replication`, `selected` | 112 | 87 | 24 | 1 | t 1 | differ (#519): a string parameter in braces | [#519](https://github.com/2AMLogic/iapyx/issues/519) |
 | Casts: size, signing, integer type, named type, `real`, `string` | `cast`, `cast_size`, `cast_width`, `size_cast` | 155 | 109 | 22 | 24 | t 15, e 2 | differ (#520): most differences of the table | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | `$signed` and `$unsigned` | `sign_function`, `sign_value`, `string_literal` | 37 | 24 | 11 | 2 | t 2 | differ (#520): a named argument and a scoped system name | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
-| Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
+| Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
 | Bit-vector queries and `$countbits` | `bit_query`, `count_bits`, `is_fixed_bit_stream` | 70 | 58 | 11 | 1 | t 1 | differ (#522): a named argument | [#522](https://github.com/2AMLogic/iapyx/issues/522) |
 | `$bits` and `$clog2` | `system_call`, `bits_of_type`, `cast_size` for the `$bits` operand | 102 | 77 | 18 | 7 | t 6 | differ (#523): an array, a string, a net or a variable as the operand; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Array query functions | `array_query`, `queried_dimensions`, `declared_dimensions`, `call_dimensions`, `cast_dimensions`, `string_leaf` | 118 | 96 | 13 | 9 | t 7 | differ (#523): a net or a variable as the argument; a string parameter; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
@@ -98,7 +98,7 @@ issue deletes the row once the family has moved.
 | Conversions: `$itor`, `$rtoi`, `$realtobits`, `$bitstoreal` | `conversion` | 73 | 47 | 14 | 12 | t 4, e 4 | differ (#524): the same three, and a real argument of `$itor` | [#524](https://github.com/2AMLogic/iapyx/issues/524) |
 | String methods | `call`, which reports a name of more than one segment | 19 | 7 | 2 | 10 | t 10 | differ (#525): every method of a string parameter | [#525](https://github.com/2AMLogic/iapyx/issues/525) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
+| Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | **19 families** | | **1381** | **1063** | **206** | **112** | t 73, e 11 | 3 families agree, 15 differ, and names agree in value only | |
 
 Of the 112 probes that differ, 73 are read by the typing evaluator
@@ -116,15 +116,15 @@ each layer already pins against its reference:
 | Literals | `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`, `tests/elaboration.rs::elaboration_and_typing_agree_on_integer_literal_bits`, `tests/elaboration.rs::real_string_and_time_literals_take_their_values`, `tests/elaboration.rs::a_string_parameter_keeps_each_byte_of_its_literal` |
 | Names | `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block` |
 | Selects | `tests/elaboration.rs::a_select_of_a_two_state_constant_past_its_range_reads_zero`, `tests/elaboration.rs::an_indexed_part_select_of_a_constant_is_read_from_its_base`, `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_read` |
-`tests/elaboration.rs::elaboration_and_typing_agree_on_the_index_of_a_string`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`, `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns` |
-`elab::plan::tests::an_unknown_bit_propagates_through_a_constant_expression`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`, `tests/typing_sv.rs::implication_and_equivalence`, `tests/typing_sv.rs::signed_wide_values_convert_to_real_before_mixed_arithmetic`, `tests/typing_sv.rs::ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values` |
-| Concatenation and replication | `tests/elaboration.rs::a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand`, `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it` | | 112 | 87 | 24 | 1 | t 1
-`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`, `tests/elaboration.rs::a_size_cast_reads_its_operand_as_an_assignment_to_its_size`, `tests/elaboration.rs::sign_functions_keep_the_bits_and_set_the_signedness`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function` |
+| The index of a string | `tests/elaboration.rs::elaboration_and_typing_agree_on_the_index_of_a_string`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`, `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns` |
+| Unary and binary operators, the conditional expression | `elab::plan::tests::an_unknown_bit_propagates_through_a_constant_expression`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`, `tests/typing_sv.rs::implication_and_equivalence`, `tests/typing_sv.rs::signed_wide_values_convert_to_real_before_mixed_arithmetic`, `tests/typing_sv.rs::ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values` |
+| Concatenation and replication | `tests/elaboration.rs::a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it`, `tests/elaboration.rs::a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand`, `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it` |
+| Casts, `$signed` and `$unsigned` | `tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`, `tests/elaboration.rs::a_size_cast_reads_its_operand_as_an_assignment_to_its_size`, `tests/elaboration.rs::sign_functions_keep_the_bits_and_set_the_signedness`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function` |
 | Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
-`tests/elaboration.rs::bit_vector_queries_preserve_their_result_width_and_inspect_all_bits`, `tests/elaboration.rs::countbits_counts_the_bits_its_control_bits_name`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names` |
-`tests/elaboration.rs::array_queries_give_the_dimensions_of_a_constant`, `tests/elaboration.rs::array_queries_keep_declared_bounds_through_grouping_and_selects`, `tests/elaboration.rs::fixed_size_queries_use_the_declared_types_of_nets_and_variables`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters` |
+| Bit-vector queries and `$countbits` | `tests/elaboration.rs::bit_vector_queries_preserve_their_result_width_and_inspect_all_bits`, `tests/elaboration.rs::countbits_counts_the_bits_its_control_bits_name`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names` |
+| `$bits`, `$clog2` and the array query functions | `tests/elaboration.rs::array_queries_give_the_dimensions_of_a_constant`, `tests/elaboration.rs::array_queries_keep_declared_bounds_through_grouping_and_selects`, `tests/elaboration.rs::fixed_size_queries_use_the_declared_types_of_nets_and_variables`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters` |
 | What only the typing evaluator reads | `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
-`tests/elaboration.rs::mathematical_functions_give_a_real_of_their_arguments`, `tests/elaboration.rs::conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
+| Mathematical functions and conversions | `tests/elaboration.rs::mathematical_functions_give_a_real_of_their_arguments`, `tests/elaboration.rs::conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 
 ## What the probe did not read
 
@@ -143,7 +143,7 @@ These parts of `eval.rs` have no probe here. Each is **untested**.
 
 Each row is a probe the two evaluators read differently. "Reference" is
 what Verilator 5.054 printed for it, with Icarus Verilog 13.0 where the
-probe stands alone. A reference that rejects is a rejection by both; a
+probe stands alone. A reference marked "inconclusive" stopped on an internal error of Verilator 5.054, which says nothing of the language; one that rejects is a rejection by both; a
 reference that prints a value sides with the layer that prints it.
 
 ### Risk 1: `Value::Error` for a hierarchical name or a construct of a later stage
@@ -217,23 +217,23 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `NAN ? 1 : 2` | 1 | no value, no report | 1 | IEEE 1800-2017 §11.4.11 | typing |
 | `-"abc"`, `!"abc"`, `"a" + 1`, `"a" ? 1 : 2`, `"" ? 1 : 2` | `Value::Error`: "an incomplete binary expression", "an incomplete conditional expression" or "this operator on a string" | `0x9E9D9D` in 24 bits, 0, 98, 1, 2 | as typing | IEEE 1800-2017 §5.9: a string literal is the packed constant of its characters | elaboration |
 | `!S` | `Value::Error`: "this operator on a string" | 0 | compiles, with a width warning | IEEE 1800-2017 §11.4.9, Table 11-21 | elaboration |
-| `P ? S : 66`, `P ? 66 : S` | the string of both arms | no value: "the branches of `?:` are `string` and ..." | rejects | IEEE 1800-2017 §11.4.11, §6.16.3: the conversion is an assignment's | elaboration |
+| `P ? S : 66`, `P ? 66 : S` | the string of both arms | no value: "the branches of `?:` are `string` and ..." | compiles; printed with `%s` (the `%b` of the first probe run is a format error on a string, not a verdict), `abc` and `B`: the taken arm, the integral arm read as a byte | IEEE 1800-2017 §11.4.11 does not say what the result type of a `string` arm beside an integral one is, and §6.16.3 names the assignment conversion only | neither is settled by the clause: elaboration and Verilator agree, typing alone rejects; decide with a differential test before moving the family |
 | `P ? A : A` | `Value::Error`: "an array or a type parameter as a branch" | the array | rejects | IEEE 1800-2017 §11.4.11 leaves aggregates open | neither pinned; record the reference first |
 | `P ? 1 : w` | `Value::Error` at `w` in the untaken arm | 1 | 1 | IEEE 1800-2017 §11.4.11 evaluates the selected branch | elaboration |
 | `{S}` | `Value::Error`: "a string operand in a concatenation" | the string | the string | IEEE 1800-2017 §11.4.12 with §6.16 | elaboration |
 | `(4)'(1)`, `(P)'(1)`, `(P+1)'(1)`, `(2+2)'(1)` | the cast: 4, 8, 9, 4 bits | the size alone: 4, 8, 9, 4 in 32 bits | as elaboration | IEEE 1800-2017 §6.24.1, Annex A.8.5: the size is a constant expression | typing |
-| `(X)'(1)`, `(1.5)'(1)`, `(R)'(1)` | `Value::Error` at the size | `X`, 1.5, 2.5 | rejects | IEEE 1800-2017 §6.24.1: a positive constant integer | typing |
+| `(X)'(1)`, `(1.5)'(1)`, `(R)'(1)` | `Value::Error` at the size | `X`, 1.5, 2.5 | `(1.5)'(1)` and `(R)'(1)`: rejects ("Value too wide"); `(X)'(1)`: inconclusive, an internal error of Verilator 5.054 | IEEE 1800-2017 §6.24.1: a positive constant integer | typing |
 | `V'(0)`, `P'(0)` | the cast: 165 and 8 bits | no value: "`V` is not a type" | as elaboration | IEEE 1800-2017 §6.24.1, Annex A.8.5 | typing |
 | `bit'("a")`, `int'("a")`, `longint'("a")`, `unsigned'("a")`, `int'(S)`, `realtime'(P)`, `shortreal'(P)`, `const'(P)`, `string'(R)` | `Value::Error`: "this cast", "a string cast given a real" | the cast (`int'(S)` 6382179, `string'(R)` `"2.5"`) | as typing (`string'(R)` compiles) | IEEE 1800-2017 §6.24.1, §6.24.2, §6.16.3 | elaboration |
-| `8'(S)`, `16'(S)`, `string'(X)` | `Value::Error` at the operand | the bytes of the string | rejects | IEEE 1800-2017 §6.24.1: the operand of a size cast is an integral expression | typing |
+| `8'(S)`, `16'(S)`, `string'(X)` | `Value::Error` at the operand | the bytes of the string | inconclusive: an internal error of Verilator 5.054 for each | IEEE 1800-2017 §6.24.1: the operand of a size cast is an integral expression | typing |
 | `$size(w)`, `$size(v)`, `$left(w)`, `$size(w [1:0])`, `$size(v[0])` | `Value::Error` at the name | 8, 5, 7, 2, 0 | as typing | IEEE 1800-2017 §20.7 | elaboration |
 | `$bits(A)`, `$bits(S)` | `Value::Error`: "an expression whose type is not known yet" | 128, 24 | as typing | IEEE 1800-2017 §20.6 | elaboration |
 | `$bits(int [3:0])`, `$size(int [1:0])` | `Value::Error`: "`int` takes no range" | 128, 2 | rejects | IEEE 1800-2017 Annex A.2.2.1 | typing |
 | `$bits(T [1:0])` | `Value::Error` | 4 | 8 | IEEE 1800-2017 §6.20.3, Annex A.2.2.1 | both |
 | `$size(S)`, `$left(S)` | 24, 23 | 1, 0 | 24, 24 | IEEE 1800-2017 §20.7 gives a string no dimension | neither pinned; decide with a differential test |
-| `$ln(S)`, `$itor(S)`, `$rtoi(S)`, `$realtobits(S)`, `$bitstoreal(S)` | the bytes of the string as a number | no value | rejects | IEEE 1800-2017 §20.4, §20.8 | elaboration |
+| `$ln(S)`, `$itor(S)`, `$rtoi(S)`, `$realtobits(S)`, `$bitstoreal(S)` | the bytes of the string as a number | no value | inconclusive: an internal error of Verilator 5.054 for each | IEEE 1800-2017 §20.4, §20.8 | elaboration |
 | `real'(S)` | 6382179.0 | NaN, and no report | compiles, printing 6382179 | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
-| `$itor(R)` | 3, the integer Icarus Verilog rounds to | 2.5 | rejects | IEEE 1364-2005 §17.4 takes an integer | both: each should report it |
+| `$itor(R)` | 3, the integer Icarus Verilog rounds to | 2.5 | inconclusive: an internal error of Verilator 5.054 | IEEE 1364-2005 §17.4 takes an integer | both: each should report it |
 | `S.len()`, `S.getc(0)`, `S.getc(5)`, `S.getc(-1)`, `S.tolower()`, `S.compare("abc")`, `S.icompare("ABC")`, `S.substr(1, 2)`, `EMPTY.len()` | `Value::Error`: "a call through a hierarchical name" | 3, 97, 0, 0, the string, 0, 0, `"bc"`, 0 | as typing | IEEE 1800-2017 §6.16.3, Table 6-9 | elaboration |
 
 ## Order of retirement
