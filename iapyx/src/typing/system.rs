@@ -128,6 +128,9 @@ pub(crate) fn bitstoreal(bits: &Vec4) -> f64 {
 pub(crate) const COUNTBITS_ARGUMENTS: &str =
     "`$countbits` takes a value and one or more control bits";
 
+/// What a control argument of `$countbits` shall be (IEEE 1800-2017 §20.9).
+const CONTROL_BIT: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
+
 /// What a bit-vector query reports of an operand of the string type: an
 /// error of the design at the operand, because the operand shall be a
 /// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
@@ -559,7 +562,7 @@ impl Evaluator<'_> {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
-            self.bit_query(query, name, &args, range, want)
+            self.bit_query(call, query, name, &args, range, want)
         } else if name == "countbits" {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
@@ -1050,12 +1053,37 @@ impl Evaluator<'_> {
     /// A bit-vector query takes a self-determined integral argument.
     fn bit_query(
         &mut self,
+        call: Option<&ast::Call>,
         query: BitQuery,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if let [arg] = args {
+            // A system function has no argument of a name (IEEE 1800-2017
+            // Annex A.8.2): a named argument is not read; Icarus Verilog
+            // 13.0 and Verilator refuse the call.
+            if arg.name().is_some() {
+                return self.unsupported(
+                    arg.syntax().text_range(),
+                    format!("a named argument to `${name}`"),
+                );
+            }
+            // The comma of `(v,)` is an omitted argument beside `v` (IEEE
+            // 1800-2017 Annex A.8.2), and the query takes one: Icarus
+            // Verilog 13.0 and Verilator refuse the call.
+            if call
+                .and_then(ast::Call::args)
+                .is_some_and(|list| list.has_trailing_comma())
+            {
+                return self.error(range, format!("`${name}` takes one argument"));
+            }
+            if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression"))
+            {
+                return Evaluated::error();
+            }
+        }
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
@@ -1109,6 +1137,9 @@ impl Evaluator<'_> {
                 );
             }
         }
+        if !self.written_expression(value, "`$countbits` requires a bit-stream expression") {
+            return Evaluated::error();
+        }
         let evaluated = self.argument(value, SELF, want);
         if !self.bit_stream_operand("countbits", value, &evaluated) {
             return Evaluated::error();
@@ -1121,19 +1152,17 @@ impl Evaluator<'_> {
         // the remaining controls are still checked.
         let mut known = true;
         for control in controls {
+            if !self.written_expression(control, CONTROL_BIT) {
+                return Evaluated::error();
+            }
             let evaluated = self.argument(control, SELF, want);
-            let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+            let Some(bits) = self.control_argument(control, &evaluated) else {
                 return Evaluated::error();
             };
             match bits {
                 Some(bits) => match control_bit(&bits) {
                     Some(bit) => wanted.push(bit),
-                    None => {
-                        return self.error(
-                            control.syntax().text_range(),
-                            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
-                        );
-                    }
+                    None => return self.error(control.syntax().text_range(), CONTROL_BIT),
                 },
                 None => known = false,
             }
@@ -1148,5 +1177,42 @@ impl Evaluator<'_> {
                 )
             }),
         )
+    }
+
+    /// The bits of a control argument of `$countbits`: an integral value,
+    /// `None` after a diagnostic. A control is one of `'0`, `'1`, `'x` and
+    /// `'z` (IEEE 1800-2017 §20.9), and a real or a string is none of them,
+    /// an error at the control bit as Icarus Verilog 13.0 refuses the call.
+    fn control_argument(
+        &mut self,
+        control: &ast::Arg,
+        evaluated: &Evaluated,
+    ) -> Option<Option<Vec4>> {
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if !evaluated.ty.is_integral() {
+            self.error(control.syntax().text_range(), CONTROL_BIT);
+            return None;
+        }
+        Some(evaluated.value.as_ref().and_then(integral_bits))
+    }
+
+    /// Whether an argument of a bit-vector query or of `$countbits` writes
+    /// an expression of a kind the function reads. One that writes none, a
+    /// data type keyword, or a lone keyword literal such as `null`, of the
+    /// `chandle` type (IEEE 1800-2017 §6.14; Annex A.8.2), is an error of
+    /// the design at the argument with `message`, the words the function
+    /// gives an operand of another kind; each reference refuses
+    /// `$countones(int)`.
+    fn written_expression(&mut self, argument: &ast::Arg, message: &str) -> bool {
+        if matches!(
+            argument.expr(),
+            Some(ast::Expr::Node(_)) | Some(ast::Expr::Str(_))
+        ) {
+            return true;
+        }
+        self.error(argument.syntax().text_range(), message.to_owned());
+        false
     }
 }
