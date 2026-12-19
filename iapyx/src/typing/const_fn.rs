@@ -2319,6 +2319,16 @@ impl Frame {
                     path.parts.push(Part::StringByte(index));
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
+                // A slice is a value of its own, not part of a variable
+                // the function can write (§7.10.1).
+                Selected::Slice(..) => {
+                    evaluator.diags.unsupported(
+                        step.text_range(),
+                        "a slice of a queue as what a method is called on or an assignment \
+                         writes",
+                    );
+                    return Err(());
+                }
             }
             reached = reached.and_then(|value| match (path.parts.last(), value) {
                 (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),

@@ -5336,3 +5336,191 @@ fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_run
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):
+/// `q[lo:hi]` gives a queue with the elements at the indices from `lo` to
+/// `hi`, `$` in a bound the last element, a range that reaches past the
+/// first or the last element the elements the queue holds there, and a
+/// range that names none a queue that holds none; it is assigned to a
+/// queue and to a dynamic array, and a select after it reads the slice.
+/// Verilator 5.054 runs the same function bodies at run time, and does not
+/// parse a method called on a slice. Of `int q[$] = '{3, 7, 9}` it gives
+/// the last element for `q[5:9]` and the whole queue for `q[-9:-1]`, where
+/// the standard gives none, so a range past the last element is checked
+/// against the standard in `tests/typing_sv.rs` alone. A slice of a queue
+/// that holds none and a slice assigned to a bounded queue are checked
+/// there too, as `docs/typing-coverage.md` records what Verilator does
+/// with them. Icarus Verilog 13.0 compiles a slice and aborts on an
+/// assertion in `vthread.cc` where it runs one. All self-determined
+/// results in this fixture have the return type `int`.
+#[test]
+fn queue_slices_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare slices of a queue") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 100000 + n;
+                      endfunction
+                      function automatic int slice_low_high();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_to_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_reversed();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[2:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_from_negative();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[-2:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_past_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:9];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_last_to_last();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[$:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_whole();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_one();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[1:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_high_before_low();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[9:1];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_shrunk();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        int x = q.pop_back();
+                        b = q[1:$];
+                        return 1000000 * x + fold(b);
+                      endfunction
+                      function automatic int slice_grown();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        q.push_back(4);
+                        b = q[2:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_of_argument(input int q[$]);
+                        int b[$];
+                        b = q[1:$];
+                        return fold(b);
+                      endfunction
+                      function automatic int slice_argument();
+                        int q[$] = '{4, 5, 6};
+                        return slice_of_argument(q);
+                      endfunction
+                      function automatic int slice_selected();
+                        int q[$] = '{3, 7, 9};
+                        return q[1:$][1] * 10 + q[0:1][0] + q[2:1][0];
+                      endfunction
+                      function automatic int slice_to_dynamic();
+                        int q[$] = '{3, 7, 9};
+                        int d[];
+                        d = q[0:1];
+                        return 10 * d.size() + d[1];
+                      endfunction
+                      function automatic int slice_copied();
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[0:1];
+                        b[0] = 5;
+                        return 1000 * q.size() + 100 * q[0] + 10 * b.size() + b[0];
+                      endfunction
+                      function automatic int slice_struct();
+                        rec_t q[$];
+                        rec_t b[$];
+                        q = '{'{1, 2}, '{3, 4}, '{5, 6}};
+                        b = q[1:$];
+                        return 100 * b.size() + 10 * b[1].x + b[0].y;
+                      endfunction
+                      function automatic int slice_nested();
+                        int qq[$][$];
+                        int b[$][$];
+                        qq = '{'{1, 2}, '{3, 4, 5}};
+                        b = qq[0:0];
+                        return 100 * b.size() + 10 * b[0].size() + b[0][1];
+                      endfunction
+                      function automatic int slice_bytes();
+                        bit [7:0] q[$] = '{8'h12, 8'h34};
+                        bit [7:0] b[$];
+                        b = q[1:$];
+                        return 10 * b.size() + int'(b[0]);
+                      endfunction
+                      function automatic int slice_bounds(input int n);
+                        int q[$] = '{3, 7, 9};
+                        int b[$];
+                        b = q[n:n + 1];
+                        return fold(b);
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "slice_low_high()",
+        "slice_to_last()",
+        "slice_reversed()",
+        "slice_from_negative()",
+        "slice_past_last()",
+        "slice_last_to_last()",
+        "slice_whole()",
+        "slice_one()",
+        "slice_high_before_low()",
+        "slice_shrunk()",
+        "slice_grown()",
+        "slice_argument()",
+        "slice_selected()",
+        "slice_to_dynamic()",
+        "slice_copied()",
+        "slice_struct()",
+        "slice_nested()",
+        "slice_bytes()",
+        "slice_bounds(0)",
+        "slice_bounds(1)",
+        "slice_bounds(2)",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "queue-slices");
+    let output = run_verilator(&dir, "queue_slices", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that slice a queue, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

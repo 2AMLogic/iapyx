@@ -149,6 +149,31 @@ pub(crate) enum Selected {
     /// §6.16, Table 6-9); `None` for an index outside the string or one that
     /// is not known.
     StringByte(Option<i128>),
+    /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
+    /// its high bound (IEEE 1800-2017 §7.10.1).
+    Slice(Bound, Bound),
+}
+
+/// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): a constant
+/// index, the last element a queue holds, or one that is not known, which
+/// arises where no value is read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Bound {
+    Known(i128),
+    Last,
+    Unknown,
+}
+
+impl Bound {
+    /// The index the bound names in a queue of `len` elements; `None`
+    /// where it is not known.
+    fn index(self, len: usize) -> Option<i128> {
+        match self {
+            Bound::Known(number) => Some(number),
+            Bound::Last => Some(len as i128 - 1),
+            Bound::Unknown => None,
+        }
+    }
 }
 
 /// After resolving the leading names to a value, only dot members and
@@ -178,6 +203,17 @@ fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
         Unwrapped::Token(token) if token.kind() == SyntaxKind::DOLLAR => Some(token.text_range()),
         _ => None,
     }
+}
+
+/// The `$` of an index that is more than `$` alone, as `q[$ - 1]`: `$`
+/// names the last element of a queue and is no operand (IEEE 1800-2017
+/// §7.10.1).
+fn dollar_inside(expr: &SyntaxNode) -> Option<TextRange> {
+    last_index(expr).is_none().then(|| {
+        expr.descendant_tokens()
+            .find(|token| token.kind() == SyntaxKind::DOLLAR)
+            .map(|token| token.text_range())
+    })?
 }
 
 /// Where a packed selection reads or writes, and how to read its bits.
@@ -1171,7 +1207,55 @@ impl Evaluator<'_> {
                     _ => None,
                 },
             ),
+            // A slice of a queue is a queue of the same type with the
+            // elements at the indices from its low to its high bound, `$`
+            // the last one; a range that names no element the queue holds
+            // gives a queue that holds none (IEEE 1800-2017 §7.10.1). The
+            // slice is a value of its own and shares nothing with the
+            // queue.
+            Ok(Selected::Slice(low, high)) => {
+                let selected = match value {
+                    Some(Value::Array(elements)) => {
+                        let (Some(low), Some(high)) =
+                            (low.index(elements.len()), high.index(elements.len()))
+                        else {
+                            return Evaluated::new(ty.clone(), None);
+                        };
+                        let start = low.max(0);
+                        let end = high.min(elements.len() as i128 - 1);
+                        let range = match (usize::try_from(start), usize::try_from(end)) {
+                            (Ok(start), Ok(end)) if start <= end => Some(start..=end),
+                            _ => None,
+                        };
+                        Some(range.map_or_else(Vec::new, |range| elements[range].to_vec()))
+                    }
+                    _ => None,
+                };
+                Evaluated::new(ty.clone(), selected.map(Value::Array))
+            }
             Err(reported) => reported,
+        }
+    }
+
+    /// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): `$` is the
+    /// index of the last element, and any other bound is a constant index
+    /// read as the index of an element is. Where a value is read, a bound
+    /// that is not known is an error at the bound.
+    fn slice_bound(&mut self, expr: &SyntaxNode, want: bool) -> Result<Bound, Evaluated> {
+        if last_index(expr).is_some() {
+            return Ok(Bound::Last);
+        }
+        if let Some(dollar) = dollar_inside(expr) {
+            return Err(self.unsupported(dollar, "`$` as an expression"));
+        }
+        match self.index_for(expr, want) {
+            Index::Known { number } => Ok(Bound::Known(number)),
+            Index::Unknown if !want => Ok(Bound::Unknown),
+            Index::Unknown => Err(self.error(
+                expr.text_range(),
+                "a bound of a slice of a queue shall be a known integer",
+            )),
+            Index::Broken => Err(Self::poison()),
         }
     }
 
@@ -1220,13 +1304,14 @@ impl Evaluator<'_> {
                 return Ok(Selected::Last);
             }
             if exprs.len() != 1 || operator.is_some() {
-                // A queue also has a slice `q[msb:lsb]` (§7.10.1), which is
-                // not read yet.
-                if exprs.len() == 2
-                    && operator.is_none()
-                    && matches!(array.dims.first(), Some(ArrayDimension::Queue { .. }))
-                {
-                    return Err(self.unsupported(select.text_range(), "a slice of a queue"));
+                // A queue also has a slice `q[lo:hi]` (§7.10.1), of no
+                // other array.
+                if let ([low, high], None) = (exprs.as_slice(), operator) {
+                    if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
+                        let low = self.slice_bound(low, want)?;
+                        let high = self.slice_bound(high, want)?;
+                        return Ok(Selected::Slice(low, high));
+                    }
                 }
                 return Err(self.error(
                     select.text_range(),
@@ -1237,6 +1322,9 @@ impl Evaluator<'_> {
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
+            if let Some(dollar) = dollar_inside(&exprs[0]) {
+                return Err(self.unsupported(dollar, "`$` as an expression"));
+            }
             let position = match self.index_for(&exprs[0], want) {
                 Index::Known { number } => match array.dims.first() {
                     Some(ArrayDimension::Fixed(range)) => range.position(number),
