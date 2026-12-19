@@ -7,12 +7,11 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T18:29:04Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T20:28:30Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#47**: docs: add kernel architecture note with measured execution prototype *(held: champion critical-file hold)*
 - **#74**: chore: add release workflow, changelog and version agreement check *(held: champion merge-risk hold)*
 
 ## Very Important
@@ -32,10 +31,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#515**: Retire the elaborator evaluator: selects of a named constant (#481)
-- **#518**: Retire the elaborator evaluator: the conditional expression (#481)
-- **#519**: Retire the elaborator evaluator: concatenation and replication (#481)
-- **#522**: Retire the elaborator evaluator: bit-vector queries and $countbits (#481)
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -52,20 +48,33 @@ Issues currently being built (`loom:building`).
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
-- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
+- **#513**: Retire the elaborator evaluator: number and string literals (#481)
+- **#514**: Retire the elaborator evaluator: names and hierarchical names (#481)
+- **#515**: Retire the elaborator evaluator: selects of a named constant (#481)
+- **#516**: Retire the elaborator evaluator: the index of a string (#481, prior context #472)
+- **#518**: Retire the elaborator evaluator: the conditional expression (#481)
+- **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
+- **#522**: Retire the elaborator evaluator: bit-vector queries and $countbits (#481)
+- **#524**: Retire the elaborator evaluator: math functions and conversions (#481)
+- **#525**: Retire the elaborator evaluator: string methods (#481)
+- **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#532**: feat(typing): read array queries of a dynamic array and a queue
+- **#536**: refactor(elab): read bit-vector queries through the typing evaluator
+- **#537**: refactor(elab): read math functions and conversions through typing
+- **#538**: refactor(elab): read the conditional expression through the typing evaluator
+- **#542**: refactor(elab): read constant-expression names through the typing layer
+- **#544**: refactor(elab): read constant selects through the typing evaluator
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#47**: docs: add kernel architecture note with measured execution prototype — closes #18 *(held: champion critical-file hold)*
 - **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion merge-risk hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
@@ -82,12 +91,11 @@ Issues carrying `loom:curated`.
 - **#515**: Retire the elaborator evaluator: selects of a named constant (#481) *(curated)*
 - **#516**: Retire the elaborator evaluator: the index of a string (#481, prior context #472) *(curated)*
 - **#518**: Retire the elaborator evaluator: the conditional expression (#481) *(curated)*
-- **#519**: Retire the elaborator evaluator: concatenation and replication (#481) *(curated)*
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481) *(curated)*
 - **#522**: Retire the elaborator evaluator: bit-vector queries and $countbits (#481) *(curated)*
-- **#523**: Retire the elaborator evaluator: $bits, $clog2 and the array query functions (#481) *(curated)*
 - **#524**: Retire the elaborator evaluator: math functions and conversions (#481) *(curated)*
 - **#525**: Retire the elaborator evaluator: string methods (#481) *(curated)*
+- **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -107,15 +115,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
-| In Progress (`loom:building`) | 7 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 14 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 16 |
+| Held, no other bucket | 5 |
+| PRs awaiting review | 6 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 13 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
