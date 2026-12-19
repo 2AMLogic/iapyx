@@ -14161,6 +14161,51 @@ fn an_interface_class_checks_every_extends_target_for_cycles() {
 }
 
 #[test]
+fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization() {
+    // T is the formal of I (§8.25, §8.26), including when a class named
+    // T in the enclosing scope would close a cycle. Its default can be
+    // overridden, so it supplies no fixed base of the generic declaration.
+    for outer in ["interface class T extends I#(Extra); endclass", ""] {
+        for (bases, first_base) in [("Root, T", Some("Root")), ("T, Root", None)] {
+            let design = resolve(&format!(
+                "module top;\n\
+                 interface class Root; endclass\n\
+                 interface class Extra; endclass\n\
+                 interface class I #(type T = Extra) extends {bases}; endclass\n\
+                 {outer}\n\
+                 I#(Extra) h;\n\
+                 endmodule\n"
+            ));
+            clean(&design);
+            let class = design.element_by_id(named_element(&design, "I"));
+            assert_eq!(
+                target(&design, "T"),
+                Target::Symbol(design.symbols_of(class.scope)["T"])
+            );
+            assert_eq!(
+                class.base,
+                first_base.map(|name| named_element(&design, name))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_value_parameter_in_the_class_header_cannot_name_a_base_class() {
+    error_at(
+        concat!(
+            "module top;\n",
+            "  interface class T; endclass\n",
+            "  interface class I #(int T = 1) extends T; endclass\n",
+            "endmodule\n",
+        ),
+        3,
+        "T;",
+        &["`T` is not a class and cannot be extended"],
+    );
+}
+
+#[test]
 fn a_diamond_of_specialized_interface_bases_is_legal() {
     // A shared ancestor is legal (§8.26). Each base has its own assignment.
     let design = resolve(concat!(

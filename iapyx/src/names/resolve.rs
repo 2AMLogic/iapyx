@@ -5430,12 +5430,23 @@ impl Builder {
         first: bool,
     ) -> Option<(ElementId, TextRange)> {
         let path = class_type.path()?;
-        let scope = self.scopes[self.elements[element].scope]
-            .parent
-            .unwrap_or(self.unit);
-        let file = self.elements[element].file;
+        let class = &self.elements[element];
+        let file = class.file;
         let parsed = path::parse(path.syntax());
         let last = parsed.segments.last()?;
+        // The header parameters are already visible in `extends` (§8.25).
+        // Other names are looked up outside the class, before its body.
+        let parameter = self
+            .class_parameters(element)
+            .into_iter()
+            .find(|&id| self.symbols[id].name == parsed.segments[0].text);
+        let scope = match parameter.map(|id| &self.symbols[id].kind) {
+            // A type parameter can denote a different base in each
+            // specialization. The generic declaration has no fixed edge here.
+            Some(SymbolKind::TypeParam { .. }) if parsed.segments.len() == 1 => return None,
+            Some(_) => class.scope,
+            None => self.scopes[class.scope].parent.unwrap_or(self.unit),
+        };
         let assignment = class_type.parameters().or_else(|| last.assignment.clone());
         let (named, scope_arguments) = if parsed.segments.len() > 1 {
             // A qualified base such as `p::A` resolves like any other path.
