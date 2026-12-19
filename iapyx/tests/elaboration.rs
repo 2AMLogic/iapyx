@@ -13428,8 +13428,12 @@ fn bit_query_inline_operands_agree_with_parameters() {
                 "{operand}: {name}"
             );
         }
+        let probe = source.replace(
+            r#"$display("%m %0d %0d", A, B)"#,
+            &format!(r#"$display("%m %0d %0d", $countones(V), $countones({operand}))"#),
+        );
         assert_eq!(
-            block_probe(&source).unwrap(),
+            block_probe(&probe).unwrap(),
             [format!("top {expected} {expected}")]
         );
     }
@@ -13450,7 +13454,11 @@ fn bit_query_does_not_evaluate_an_untaken_array_query_dimension() {
     );
     let found = systemverilog(&source);
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert_eq!(block_probe(&source).unwrap(), ["top 7"]);
+    let probe = source.replace(
+        r#"$display("%m %0d", Q)"#,
+        r#"$display("%m %0d", 1 ? 7 : $countones($size(V, dim(70))))"#,
+    );
+    assert_eq!(block_probe(&probe).unwrap(), ["top 7"]);
     for argument in ["dim(1, 2)", "v", "1.5", "0"] {
         let source = format!("module top; {declarations} logic v; localparam Q = 1 ? 7 : $countones($size(V, {argument})); endmodule");
         let found = systemverilog(&source);
