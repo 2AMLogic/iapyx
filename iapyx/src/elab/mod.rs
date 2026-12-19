@@ -1048,7 +1048,10 @@ impl Elaborator<'_> {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
                     ty,
-                    kind: ObjKind::Specparam { value },
+                    kind: ObjKind::Specparam {
+                        value,
+                        ordered: !specparam.declared.in_specify,
+                    },
                     port: None,
                     implicit: false,
                     net: None,
@@ -1429,8 +1432,10 @@ impl Elaborator<'_> {
 
     fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
         let object = self.design().object(id);
-        if matches!(object.kind, ObjKind::Specparam { .. }) {
-            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+        if let ObjKind::Specparam { ordered, .. } = object.kind {
+            if let Some(message) =
+                plan::specparam_order_error(&object.name, ordered.then_some(object.loc), loc)
+            {
                 self.error(Code::Parameter, loc, message);
                 return false;
             }
@@ -1639,7 +1644,7 @@ impl Elaborator<'_> {
                     .iter()
                     .any(|specparam| specparam.declared.decl == *assign.syntax())
             })
-            .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
+            .map(|assign| (assign.syntax().clone(), assign.is_pulse_limit()))
             .collect();
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
         let outside = if in_generate {
@@ -1817,6 +1822,12 @@ fn specify_items_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<Item>) {
             ast::GenerateKind::Block(block) => specify_items_in(block.syntax(), true, found),
             ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
                 specify_items_in(&inner, true, found)
+            }
+            // A generate region inside a generate block is still inside it.
+            ast::GenerateKind::Item(Item::Generate(region)) => {
+                for item in region.items() {
+                    specify_items_in(item.syntax(), in_block, found);
+                }
             }
             ast::GenerateKind::Item(item @ (Item::Specparam(_) | Item::Specify(_))) if in_block => {
                 found.push(item)

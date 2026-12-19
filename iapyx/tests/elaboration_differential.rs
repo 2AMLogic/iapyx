@@ -2808,6 +2808,40 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
         ),
         (
             concat!(
+                "module top(input a, output y);\n",
+                "  assign #D y = a;\n",
+                "  specify specparam D = 3; endspecify\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (0) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
                 "module m #(parameter W = 4)(input a, output logic b);\n",
                 "  specparam d = W + 1;\n",
                 "  localparam L = 3;\n",

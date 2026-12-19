@@ -3703,6 +3703,7 @@ fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
         {
             ObjKind::Specparam {
                 value: Some(Const::Int { value, .. }),
+                ..
             } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{name}"),
             other => panic!("`top.{name}` is {other:?}"),
         }
@@ -4270,7 +4271,7 @@ fn a_specparam_declaration_is_read_with_its_value() {
     assert!(found.design.is_complete());
     let design = &found.design;
     let specparam = |path: &str| match &design.object(object(&found, path)).kind {
-        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        ObjKind::Specparam { value, .. } => (value.clone(), design.object(object(&found, path)).ty),
         kind => panic!("`{path}` is {kind:?}, not a specparam"),
     };
     assert_eq!(specparam("top.delay").0, Some(Const::int(50, 32, true)));
@@ -5577,7 +5578,7 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
         found.render()
     );
     match &found.design.object(object(&found, "top.rise")).kind {
-        ObjKind::Specparam { value } => {
+        ObjKind::Specparam { value, .. } => {
             assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
         }
         kind => panic!("`rise` is {kind:?}, not a specparam"),
@@ -5634,7 +5635,7 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
     assert!(found.design.is_complete());
     let design = &found.design;
     let specparam = |path: &str| match &design.object(object(&found, path)).kind {
-        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        ObjKind::Specparam { value, .. } => (value.clone(), design.object(object(&found, path)).ty),
         kind => panic!("`{path}` is {kind:?}, not a specparam"),
     };
     for (name, rise) in [("top.one", 10), ("top.two", 14)] {
@@ -5687,7 +5688,7 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
         assert!(found.diagnostics.is_empty(), "{program}\n{}", found.render());
         assert!(found.design.is_complete(), "{program}");
         match &found.design.object(object(&found, "top.d")).kind {
-            ObjKind::Specparam { value } => {
+            ObjKind::Specparam { value, .. } => {
                 assert_eq!(value, &Some(Const::int(5, 32, true)), "{program}")
             }
             kind => panic!("`d` is {kind:?}, not a specparam"),
@@ -5756,7 +5757,7 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     );
     assert!(!found.design.is_complete());
     match &found.design.object(object(&found, "top.t")).kind {
-        ObjKind::Specparam { value } => assert_eq!(value, &Some(Const::int(1, 32, true))),
+        ObjKind::Specparam { value, .. } => assert_eq!(value, &Some(Const::int(1, 32, true))),
         kind => panic!("`t` is {kind:?}, not a specparam"),
     }
 }
@@ -5924,7 +5925,7 @@ fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement()
             // the assignment reads one.
             for (path, value) in [("top.rise", 1), ("top.inner", 2)] {
                 match &found.design.object(object(&found, path)).kind {
-                    ObjKind::Specparam { value: found } => {
+                    ObjKind::Specparam { value: found, .. } => {
                         assert_eq!(found, &Some(Const::int(value, 32, true)), "{program}")
                     }
                     kind => panic!("`{path}` is {kind:?}, not a specparam"),
@@ -5973,6 +5974,103 @@ fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement()
             .diagnostics
             .iter()
             .all(|diagnostic| diagnostic.code == Code::Parameter));
+    }
+}
+
+/// A specify block is inside a generate block wherever a generate region
+/// stands between: a region nested in a block does not hide it, whichever
+/// branch the condition takes. Icarus Verilog 13.0 refuses the block and
+/// Verilator 5.054 refuses the nested region.
+#[test]
+fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
+    for condition in ["1", "0"] {
+        let program = format!(
+            "module top; if ({condition}) begin : g generate specify specparam d=2; endspecify endgenerate end endmodule\n"
+        );
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            errors[0].contains("a specify block may not be declared inside a generate block"),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(errors[0].starts_with("top.sv:1:"), "{errors:?}");
+    }
+}
+
+/// A specparam a specify block declares binds no order: a delay, a process
+/// or a width that reads it may stand before the block (IEEE 1800-2017
+/// §6.20.5 asks for the declaration first only of a specparam outside a
+/// specify block). A specparam of the body still must come first.
+#[test]
+fn a_specparam_of_a_specify_block_may_be_read_before_the_block() {
+    for statement in [
+        "wire w; assign #D w=1;",
+        "wire #D w;",
+        "wire w; not #(D) gate1(w, 1'b0);",
+        "initial #D $display(1);",
+        "initial $display(D);",
+        "wire w; assign #(D, D) w=1;",
+        "leaf #(.K(1)) u(.x(1'b0)); wire w; assign #D w=1;",
+    ] {
+        let program = format!(
+            "module top;\n{statement}\nspecify specparam D=2; endspecify\nendmodule\nmodule leaf #(parameter K=1)(input wire x); endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .all(|error| !error.contains("before its specparam declaration")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(!found.has_errors(), "{program}\n{}", found.render());
+    }
+    // The control: the body's own specparam still must come first.
+    let found = systemverilog("module top; wire w; assign #D w=1; specparam D=2; endmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:29: `D` is used before its specparam declaration"],
+        "{}",
+        found.render()
+    );
+}
+
+/// The scalar `PATHPULSE$` specparam is the global pulse limit (IEEE
+/// 1800-2017 §30.7.1): it is reported at its name, alone and beside a path.
+#[test]
+fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
+    for (program, expected) in [
+        (
+            "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
+            vec!["top.sv:1:31: a `PATHPULSE$` specparam"],
+        ),
+        (
+            "module top(input a, output y);\nspecify\nspecparam PATHPULSE$ = 3;\n(a => y) = 1;\nendspecify\nendmodule\n",
+            vec!["top.sv:3:11: a `PATHPULSE$` specparam", "top.sv:4:1: a path declaration"],
+        ),
+        (
+            "module top; specparam PATHPULSE$a$b = 3; endmodule\n",
+            vec!["top.sv:1:23: a `PATHPULSE$` specparam"],
+        ),
+    ] {
+        let found = systemverilog(program);
+        let section =
+            " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+        let reported: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .map(|error| error.replace(section, ""))
+            .collect();
+        assert_eq!(reported, expected, "{program}\n{}", found.render());
+        assert!(
+            found
+                .design
+                .objects()
+                .iter()
+                .all(|object| !object.name.starts_with("PATHPULSE$")),
+            "{program}"
+        );
     }
 }
 
@@ -6120,7 +6218,7 @@ fn a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placem
         found.render()
     );
     match &found.design.object(object(&found, "top.rise")).kind {
-        ObjKind::Specparam { value } => {
+        ObjKind::Specparam { value, .. } => {
             assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
         }
         kind => panic!("`rise` is {kind:?}, not a specparam"),
@@ -6192,7 +6290,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
             // The control: the specparam of the module body is declared
             // with its value, and the delay of the assignment reads it.
             match &found.design.object(object(&found, "top.rise")).kind {
-                ObjKind::Specparam { value } => {
+                ObjKind::Specparam { value, .. } => {
                     assert_eq!(value, &Some(Const::int(1, 32, true)), "{program}")
                 }
                 kind => panic!("`rise` is {kind:?}, not a specparam"),
@@ -6272,7 +6370,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
     match &found.design.object(object(&found, "top.d")).kind {
-        ObjKind::Specparam { value } => {
+        ObjKind::Specparam { value, .. } => {
             assert_eq!(value, &Some(Const::int(5, 32, true)), "{}", found.render())
         }
         kind => panic!("`d` is {kind:?}, not a specparam"),
