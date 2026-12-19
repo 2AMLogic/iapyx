@@ -517,6 +517,12 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
+        let has_value_name = |name: &str| {
+            self.scopes
+                .declaration(self.id, name)
+                .is_some_and(|(_, declaration)| declaration.is_value_name())
+        };
+        evaluator.has_value_name = Some(&has_value_name);
         evaluator.on_undefined_escape = Some(&report);
         evaluate(&mut evaluator)
     }
@@ -551,6 +557,36 @@ impl ScopeView<'_, '_> {
         self.evaluation.typing_declarations.borrow_mut().pop();
         ty
     }
+}
+
+/// A probe can visit a block that statement lowering skipped. Resolve the
+/// variable's type at its declaration in that block.
+pub(in crate::elab::plan) fn probe_variable_type(
+    plan: &Plan,
+    scope: ScopeId,
+    decl: &SyntaxNode,
+    item: &ast::DeclItem,
+    site_declaration: &dyn Fn(&str, usize) -> Option<Declaration>,
+) -> DataType {
+    let at = std::cell::Cell::new(decl.text_range().start.as_usize());
+    let scopes = Scopes {
+        plan,
+        building: None,
+        site_declaration: &|name| site_declaration(name, at.get()),
+        reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
+        allow_specparam_values: false,
+        read_at: None,
+    };
+    scopes.with_evaluator(
+        scope,
+        &Evaluation::default(),
+        &mut Diagnostics::new(),
+        |evaluator| {
+            let ty = evaluator.type_in(decl).unwrap_or_else(DataType::logic);
+            at.set(item.syntax().text_range().start.as_usize());
+            evaluator.with_dimensions(&ty, item)
+        },
+    )
 }
 
 impl Resolver for ScopeView<'_, '_> {
@@ -776,7 +812,7 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
 }
 
 /// A value of elaboration as typing holds it.
-fn typed_value(value: &Value) -> Option<Typed> {
+pub(in crate::elab::plan) fn typed_value(value: &Value) -> Option<Typed> {
     match value {
         Value::Int(bits, sign) => Some(Typed::Int(bits.clone(), *sign)),
         Value::Real(real) => Some(Typed::Real(*real)),
@@ -1378,15 +1414,13 @@ pub(in crate::elab) struct ExpressionResult {
     pub ran: HashSet<Loc>,
 }
 
-/// A concatenation, a replication or the select after one, read in the
-/// scopes being built through the typing layer: what the constant evaluator
-/// asks of the scope (`Constants::concatenated`).
+/// A delegated constant expression in the scope being built.
 pub(super) fn expression(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-) -> super::Concatenated {
+) -> super::TypedExpression {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -1400,7 +1434,7 @@ pub(super) fn expression(
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    super::Concatenated {
+    super::TypedExpression {
         value: result.value,
         two_state: result.two_state,
     }
@@ -1436,10 +1470,10 @@ pub(in crate::elab) fn expression_resolved(
     )
 }
 
-/// A concatenation, a replication or the select after one (IEEE 1800-2017
-/// §11.4.12, Annex A.8.1), evaluated by the typing layer's evaluator over
-/// the scope `id`. With a `target`, the type of the parameter the
-/// expression initializes, the value is converted to it as an assignment
+/// A concatenation, replication, select or bit-vector query (IEEE 1800-2017
+/// §11.4.12, §20.9) evaluated by the typing layer over the scope `id`.
+/// With a `target`, the type of the parameter the expression initializes,
+/// the value is converted to it as an assignment
 /// converts it (§6.20.2), and a string it cannot take is an error there.
 /// Without one, the type of the expression is read first, without its
 /// value: a parameter with no written type takes that type from the
@@ -1462,7 +1496,11 @@ fn read(
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
-            evaluator.evaluate(node, target)
+            let value = evaluator.evaluate(node, target);
+            if value.is_some() && !evaluator.check_constant_expression(node, false) {
+                return None;
+            }
+            value
         })
     };
     let mut diagnostics = Diagnostics::new();
