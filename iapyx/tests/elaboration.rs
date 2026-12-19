@@ -8351,6 +8351,83 @@ fn declaration_initialization_is_distinct_from_an_initial_block() {
     assert_eq!(found.design.stmt_text(user), "n = 7;");
 }
 
+/// The default of an input port (IEEE 1800 §23.2.2.4) is the value the port
+/// takes in an instance that leaves it unconnected: a continuous assignment
+/// drives a net port, as a net declaration assignment does, and a variable
+/// port takes its initializer. A connection, by order or by name, leaves no
+/// default assignment, and the top-level instance reads like any other.
+#[test]
+fn an_input_port_default_applies_where_the_port_is_left_unconnected() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 2, parameter logic [W-1:0] D = '1)\n",
+        "             (input logic [W-1:0] a = D, input var logic [W-1:0] v = 2'b01,\n",
+        "              input logic [W-1:0] c = '0, output logic [W-1:0] y);\n",
+        "  assign y = a & v;\n",
+        "endmodule\n",
+        "module top(input logic [1:0] p = 2'b11);\n",
+        "  logic [1:0] s, t, u;\n",
+        "  leaf omitted ();\n",
+        "  leaf #(.D(2'b10)) empty (.a(), .v());\n",
+        "  leaf named (.a(s), .v(t), .c(u), .y());\n",
+        "  leaf positional (s, t, u);\n",
+        "  if (1) begin : g leaf generated (); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let continuous = |path: &str| -> Vec<(String, ExprId)> {
+        assigns(&found, path)
+            .into_iter()
+            .map(|(lhs, rhs)| (refers(&found, lhs), rhs))
+            .collect()
+    };
+    let initializers = |path: &str| -> Vec<StmtId> {
+        found
+            .design
+            .processes_of(instance(&found, path))
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                } => Some(*body),
+                _ => None,
+            })
+            .collect()
+    };
+    let defaults =
+        |path: &str| -> Vec<String> { continuous(path).into_iter().map(|(lhs, _)| lhs).collect() };
+    for path in ["top.omitted", "top.empty", "top.g.generated"] {
+        assert_eq!(defaults(path), ["a", "c", "y"].map(str::to_owned), "{path}");
+        let initialized = initializers(path);
+        let [init] = initialized.as_slice() else {
+            panic!("`{path}` does not hold one initializer: {initialized:?}")
+        };
+        let StmtKind::Assign { lhs, rhs, .. } = found.design.stmt(*init).kind else {
+            panic!("`{path}` holds a statement that is no assignment");
+        };
+        assert_eq!(refers(&found, lhs), "v", "{path}");
+        assert_eq!(integer(&found, rhs), (2, "01".to_owned(), false), "{path}");
+    }
+    for path in ["top.named", "top.positional"] {
+        assert_eq!(defaults(path), ["y"].map(str::to_owned), "{path}");
+        assert!(initializers(path).is_empty(), "{path}");
+    }
+    assert_eq!(defaults("top"), ["p"].map(str::to_owned));
+    assert!(initializers("top").is_empty());
+    // The default is read in each instance: `a = D` names the parameter of
+    // that instance, which the override gave `2'b10`.
+    for (path, value) in [("top.omitted", 3), ("top.empty", 2)] {
+        let Ref(parameter) = expr(&found, continuous(path)[0].1).kind else {
+            panic!("`{path}.a` is not driven by a name");
+        };
+        let object = found.design.object(parameter);
+        assert_eq!(object.name, "D", "{path}");
+        let ObjKind::Param { value: taken, .. } = &object.kind else {
+            panic!("`{path}.D` is not a parameter");
+        };
+        assert_eq!(taken.as_ref(), Some(&Const::int(value, 2, false)), "{path}");
+    }
+}
+
 #[test]
 fn combined_time_declarations_and_resetall_restore_the_right_defaults() {
     let found = systemverilog(concat!(
@@ -8492,21 +8569,17 @@ fn a_wide_plain_decimal_keeps_its_magnitude() {
 }
 
 #[test]
-fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
-    let found = plain(concat!(
+fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
+    let found = systemverilog(concat!(
         "module child(input logic a = 1'b1, output wire q); assign q = a; endmodule\n",
         "module top; wire connected, openport;\n",
         "  child u(1'b0, connected), v(, openport);\n",
         "endmodule\n",
     ));
-    assert!(!found.design.is_complete());
-    assert!(
-        found.render().contains("default value"),
-        "{}",
-        found.render()
-    );
-    for path in ["top.u", "top.v"] {
-        let drives_a =
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (path, drives_a) in [("top.u", false), ("top.v", true)] {
+        let found_one =
             found
                 .design
                 .processes_of(instance(&found, path))
@@ -8517,7 +8590,41 @@ fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
                     }),
                     _ => false,
                 });
-        assert!(!drives_a, "{path} drives its input with the default");
+        assert_eq!(found_one, drives_a, "{path}");
+    }
+    // IEEE 1364-2005 A.2.1.2 gives an initializer to an output variable
+    // alone.
+    let verilog = plain("module m(input a = 1'b1); endmodule");
+    assert!(problems(&verilog, Severity::Error)
+        .iter()
+        .any(|problem| problem.contains("only an output variable may have a port initializer")));
+}
+
+#[test]
+fn input_port_defaults_require_a_constant_even_when_connected() {
+    for (default, error) in [
+        (
+            "MISSING",
+            "`MISSING` is not a name this scope knows",
+        ),
+        ("signal", "`signal` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        ("T", "an input port default requires a value expression"),
+    ] {
+        for actual in [".a(1'b0)", ".a()", ""] {
+            let program = format!(
+                "module leaf #(parameter type T = logic)\n\
+                 (input wire signal, input wire a = {default}); endmodule\n\
+                 module top; leaf u({actual}); endmodule"
+            );
+            let found = systemverilog(&program);
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors, [format!("top.sv:2:36: {error}")], "{program}");
+            assert_eq!(
+                found.design.processes_of(instance(&found, "top.u")).count(),
+                0,
+                "{program}"
+            );
+        }
     }
 }
 
