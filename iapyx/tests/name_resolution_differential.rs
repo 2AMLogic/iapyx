@@ -141,9 +141,19 @@
 //! or called by a static method without an object; the resolver refuses and
 //! accepts the same programs, which `class_member_access_agrees_with_verilator`
 //! holds both to. Verilator 5.054 refuses a name written in a class nested
-//! in the declaring class beyond the first level of nesting, and a `new`
-//! that calls a constructor declared `local`; the resolver accepts both, and
-//! the same test holds those programs each to its own verdict.
+//! in the declaring class beyond the first level of nesting; the resolver
+//! accepts it, and the same test holds those programs each to its own
+//! verdict.
+//!
+//! The programs with a constructor declared `local` or `protected` that
+//! `new` or `new(...)` calls without naming its class (IEEE 1800 §8.7,
+//! §8.18) have Verilator 5.054 for their one reference as well. The class
+//! constructed is the one the context names, the variable whose declaration
+//! the `new` initializes or the value it is assigned to. Verilator refuses
+//! the call outside the classes that may call the constructor and accepts
+//! it inside them; the resolver refuses and accepts the same programs,
+//! which `constructors_declared_local_or_protected_agree_with_verilator`
+//! holds both to.
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -3774,9 +3784,9 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
 /// declares the member: the resolver reads it there at any depth of
 /// nesting, and lets a class nested in a derived class read what the
 /// derived class reads, where Verilator 5.054 refuses beyond the first
-/// level. Verilator 5.054 also refuses a `new` that calls a constructor
-/// declared `local` or `protected`; the resolver reads no member there.
-/// Those programs this test holds each to its own verdict.
+/// level; those programs this test holds each to its own verdict. A `new`
+/// that calls a constructor declared `local` or `protected` is in
+/// `constructors_declared_local_or_protected_agree_with_verilator`.
 #[test]
 fn class_member_access_agrees_with_verilator() {
     let Some((_, _, version)) = references()
@@ -4030,7 +4040,7 @@ fn class_member_access_agrees_with_verilator() {
                 "module top;\n  D d = new;\nendmodule\n",
             )
             .to_owned(),
-            (vec![hidden("new", "local")], Vec::new()),
+            refused(hidden("new", "local"), ours_hidden("new", "local", "D")),
         ),
         (
             "new_parenthesized_calls_a_protected_constructor_outside",
@@ -4039,7 +4049,7 @@ fn class_member_access_agrees_with_verilator() {
                 "module top;\n  initial begin D d; d = new(); end\nendmodule\n",
             )
             .to_owned(),
-            (vec![hidden("new", "protected")], Vec::new()),
+            refused(hidden("new", "protected"), ours_hidden("new", "protected", "D")),
         ),
         (
             "local_static_property_read_by_nested_class",
@@ -4536,6 +4546,210 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         programs.push((label, program, verdict));
     }
     let work = Scratch::new("iapyx-names", "member-access");
+    let mut failures = Vec::new();
+    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        if !verdict_as_expected(&verdict, verilator_expected) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A constructor declared `local` is called in its class alone, and one
+/// declared `protected` there and in a class derived from it (IEEE 1800
+/// §8.18). `new` and `new(...)` without a class name construct an object of
+/// the class its context names: the variable whose declaration it
+/// initializes, or the value it is assigned to (§8.7). Verilator 5.054 is
+/// the one reference, Icarus Verilog 13.0 reading no class. It refuses each
+/// `new` written outside the classes that call the constructor, wherever
+/// the class is named: by its name, through a typedef, in a constructor
+/// declared outside the class, at the compilation unit, in a task, in a
+/// method of another class, through a member of a handle and through an
+/// element of an array of handles; and it accepts one written in the class,
+/// in a class derived from a class whose constructor is `protected`, a
+/// derived class whose own constructor is implicit, a class that declares
+/// no constructor and one whose constructor anyone calls. The resolver
+/// refuses and accepts the same programs.
+#[test]
+fn constructors_declared_local_or_protected_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let hidden = |qualifier: &str| format!("'new' is hidden as '{qualifier}' within this context");
+    let ours_hidden =
+        |qualifier: &str, owner: &str| format!("`new` is `{qualifier}` in the class `{owner}`");
+    type Verdicts = (Vec<String>, Vec<String>);
+    let refused = |verilator: String, ours: String| (vec![verilator], vec![ours]);
+    let accepted: Verdicts = (Vec::new(), Vec::new());
+    let programs: Vec<(&str, String, Verdicts)> = vec![
+        (
+            "local_in_a_declaration",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top;\n  D d = new;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "protected_assigned_in_a_block",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "module top;\n  initial begin D d; d = new(); end\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("protected"), ours_hidden("protected", "D")),
+        ),
+        (
+            "local_with_arguments",
+            concat!(
+                "class D; local function new(int a); endfunction endclass\n",
+                "module top; D d = new(1); endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_through_a_typedef",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "typedef D T;\n",
+                "module top; T t = new; endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_declared_outside_the_class",
+            concat!(
+                "class D; extern local function new(); endclass\n",
+                "function D::new(); endfunction\n",
+                "module top; D d = new; endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_at_the_compilation_unit",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "D g = new;\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_in_a_task",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top; task t(D d); d = new; endtask endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_in_a_method_of_another_class",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "class U; D d; function void f(); d = new; endfunction endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_through_a_member_of_a_handle",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "class H; D h; endclass\n",
+                "module top;\n  initial begin H hh = new; hh.h = new; end\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_through_an_element_of_an_array",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top; D d[2]; initial d[0] = new; endmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "D")),
+        ),
+        (
+            "local_inside_the_class",
+            concat!(
+                "class D; local function new(); endfunction\n",
+                "  static function D make(); D d = new; return d; endfunction\n",
+                "endclass\n",
+                "module top; initial begin D d = D::make(); end endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "protected_in_a_derived_class",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "class E extends D; function E make(); E e = new; return e; endfunction endclass\n",
+                "module top; initial begin E e = new; end endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "derived_class_with_an_implicit_constructor",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "class E extends D; endclass\n",
+                "module top; initial begin E e = new; end endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "class_with_no_constructor",
+            "class D; endclass\nmodule top; D d = new; endmodule\n".to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "constructor_anyone_calls",
+            "class D; function new(); endfunction endclass\nmodule top; D d = new; endmodule\n"
+                .to_owned(),
+            accepted.clone(),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "constructors");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
     {

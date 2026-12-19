@@ -13188,6 +13188,143 @@ fn a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_de
 }
 
 #[test]
+fn a_constructor_declared_local_or_protected_is_called_only_where_its_class_reads_it() {
+    let hidden = |qualifier: &str, owner: &str, written: &str, text: &str| {
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        format!(
+            "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
+        )
+    };
+    let local = "class C; local function new(); endfunction endclass\n";
+    let protected = "class C; protected function new(int a); endfunction endclass\n";
+    for (program, line, at, message) in [
+        // The declaration a `new` initializes names the class (§8.7).
+        (
+            format!("{local}module top; C c = new; endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        (
+            format!("{protected}module top; initial begin C c; c = new(1); end endmodule\n"),
+            2,
+            "new(1);",
+            hidden("protected", "C", "module `top`", "c = new(1)"),
+        ),
+        // Through a typedef, a handle's member and an element of an array.
+        (
+            format!("{local}typedef C T;\nmodule top; T t = new; endmodule\n"),
+            3,
+            "new;",
+            hidden("local", "C", "module `top`", "t = new"),
+        ),
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "class H; C h; endclass\n",
+                "module top; initial begin H hh = new; hh.h = new; end endmodule\n",
+            )
+            .to_owned(),
+            3,
+            "new; end endmodule",
+            hidden("local", "C", "module `top`", "hh.h = new"),
+        ),
+        (
+            format!("{local}module top; C c[2]; initial c[0] = new; endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c[0] = new"),
+        ),
+        // Where the `new` is written: another class, a task, the compilation unit.
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "class D; C c; function void f(); c = new; endfunction endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            2,
+            "new;",
+            hidden("local", "C", "the class `D`", "c = new"),
+        ),
+        (
+            format!("{local}module top; task t(C c); c = new; endtask endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        (
+            format!("{local}typedef C T;\nC g = new;\n"),
+            3,
+            "new;",
+            hidden("local", "C", "the compilation unit", "g = new"),
+        ),
+        // A constructor declared outside its class keeps its qualifier (§8.24).
+        (
+            concat!(
+                "class C; extern local function new(); endclass\n",
+                "function C::new(); endfunction\n",
+                "module top; C c = new; endmodule\n",
+            )
+            .to_owned(),
+            3,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        // A `protected` constructor is called in the class alone when no
+        // class derived from it is where the `new` is written.
+        (
+            format!("{protected}module top; C c = new(1); endmodule\n"),
+            2,
+            "new(1);",
+            hidden("protected", "C", "module `top`", "c = new(1)"),
+        ),
+    ] {
+        error_at(&program, line, at, &[&message]);
+    }
+    // The class that declares the constructor, and a class derived from a
+    // `protected` one, call it.
+    clean(&resolve(concat!(
+        "class C; local function new(); endfunction\n",
+        "  static function C make(); C c = new; return c; endfunction\n",
+        "endclass\nmodule top; C c = C::make(); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; protected function new(); endfunction endclass\n",
+        "class D extends C; function D make(); D d = new; return d; endfunction endclass\n",
+        "module top; endmodule\n",
+    )));
+    // A constructor anyone can call, and a class that declares none.
+    clean(&resolve(
+        "class C; function new(); endfunction endclass\nmodule top; C c = new; endmodule\n",
+    ));
+    clean(&resolve(
+        "class C; endclass\nmodule top; C c = new; endmodule\n",
+    ));
+    // A derived class whose own constructor is implicit is not the base's.
+    clean(&resolve(concat!(
+        "class C; protected function new(); endfunction endclass\n",
+        "class D extends C; endclass\n",
+        "module top; initial begin D d = new; end endmodule\n",
+    )));
+    // `new[3]` allocates an array; no constructor is called.
+    clean(&resolve(
+        "module top; initial begin int a[] = new[3]; int b[] = new[3](7); end endmodule\n",
+    ));
+    // A context the resolver does not read is not checked: the return type
+    // of a function, an argument of a call and a member through an instance.
+    clean(&resolve(concat!(
+        "class C; local function new(); endfunction endclass\n",
+        "function C gen(); return new; endfunction\n",
+        "module top; initial begin C c; c = gen(); end endmodule\n",
+    )));
+}
+
+#[test]
 fn hidden_members_require_the_declaring_specialization() {
     for visibility in ["local", "protected"] {
         let hidden = format!("`s` is `{visibility}` in the class `C`");

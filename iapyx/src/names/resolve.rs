@@ -5965,8 +5965,113 @@ impl Builder {
             ),
             kind if opens_scope(kind) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+            DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
+                self.walk(scope, file, &child);
+                self.check_new(scope, file, &child);
+            }
             _ => self.walk(scope, file, &child),
         }
+    }
+
+    /// A constructor declared `local` is called in its class alone, and one
+    /// declared `protected` there and in a class derived from it (IEEE 1800
+    /// §8.18). `new` and `new(...)` without a class name construct an object
+    /// of the class its context names (§8.7): the variable whose declaration
+    /// it initializes, or the value it is assigned to, through a handle's
+    /// member and an element of an array. A `new[...]` that allocates an
+    /// array calls no constructor, and a context that names no class, the
+    /// return type of a function and an argument of a call, is not read.
+    fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let Some(expression) = context.child_node(EXPR) else {
+            return;
+        };
+        let Some(allocated) = expression.child_node(NEW_EXPR) else {
+            return;
+        };
+        let Some(new) = allocated
+            .first_token()
+            .filter(|token| token.kind() == KW_new)
+        else {
+            return;
+        };
+        if allocated.child_node(SELECT).is_some() {
+            return;
+        }
+        let declared = match context.kind() {
+            DECL_ITEM => context
+                .child_node(NAME)
+                .and_then(|name| path::identifier(&name))
+                .and_then(|name| self.scopes[scope].symbols.get(&name).copied()),
+            _ => {
+                // The walk has read the left side before this check.
+                let target = context
+                    .child_node(LVALUE)
+                    .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+                    .and_then(|path| {
+                        self.references
+                            .iter()
+                            .rev()
+                            .find(|reference| reference.node == path)?
+                            .target
+                    });
+                match target {
+                    Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
+                    _ => None,
+                }
+            }
+        };
+        let Some(reference) = declared.and_then(|symbol| self.named_types.get(&symbol)) else {
+            return;
+        };
+        let Some((members, _)) = self.denoted(reference, &[]) else {
+            return;
+        };
+        if self.scopes[members].kind != ScopeKind::Class {
+            return;
+        }
+        let Some(class) = self.scopes[members].element else {
+            return;
+        };
+        let Some(&constructor) = self.scopes[self.elements[class].scope].symbols.get("new") else {
+            return;
+        };
+        let Some(qualifier) = self
+            .member_qualifiers
+            .get(&constructor)
+            .and_then(|qualifiers| qualifiers.visibility)
+        else {
+            return;
+        };
+        let read_in = self.enclosing_classes(scope, file, &allocated);
+        if read_in.iter().any(|&written| {
+            written == class || (qualifier == "protected" && self.derives_from(written, class))
+        }) {
+            return;
+        }
+        let owner = &self.elements[class].name;
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        let written = self.where_written(scope);
+        let text: String = context
+            .text()
+            .trim()
+            .trim_end_matches(';')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.error(
+            file,
+            new.text_range(),
+            format!(
+                "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
+            ),
+        );
     }
 
     /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
