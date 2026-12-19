@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #527**: docs: measure the two constant-expression evaluators per family
+- **PR #530**: feat(elab): evaluate string parameter lengths in constant expressions
+- **PR #529**: feat(typing): read a slice of a queue
+- **PR #528**: fix(elab): reject a hierarchical name in a constant expression
+- **PR #509**: feat(typing): read `new` for a dynamic array and `$` for a queue
+- **PR #510**: feat(elab): declare the specparams a specify block declares
+- **Issue #511** (closed): Measure elaborator eval.rs vs typing Evaluator agreement per construct family (#481 step 1)
 - **PR #463**: Bump Repo Skills 0.29.15 -> 0.29.23
 - **PR #507**: feat: elaborate parameters and localparams declared in a block
 - **PR #502**: feat(typing): read the methods that write a dynamic array and a queue
