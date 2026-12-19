@@ -6,14 +6,16 @@
 //! and signedness (IEEE 1800 §11.8.2). Self-determined operands, including
 //! concatenation elements and shift counts, keep their own type.
 //!
-//! What a name means is left to [`Constants`]: the scope the expression is
-//! written in answers for a simple identifier, and runs a call of a constant
-//! function with the arguments read here and the names of the body read
-//! where the function was declared (IEEE 1364-2005 §10.3.5). A hierarchical
-//! name is an error where it stands: no constant expression reads one (IEEE
-//! 1800-2017 §6.20.2, §11.2.1). Anything else the tree may hold, a construct
-//! of a later stage, is reported where it stands as not elaborated yet, and
-//! each gives [`Value::Error`].
+//! What a name means is the typing layer's reading of it, in the scope the
+//! expression is written in ([`Constants::name`]): a parameter, a loop
+//! index or a type parameter gives its value, and a variable, a function or
+//! a name the scope does not know is rejected where it stands. The scope
+//! runs a call of a constant function with the arguments read here and the
+//! names of the body read where the function was declared (IEEE 1364-2005
+//! §10.3.5). A hierarchical name is an error where it stands: no constant
+//! expression reads one (IEEE 1800-2017 §6.20.2, §11.2.1). Anything else the
+//! tree may hold, a construct of a later stage, is reported where it stands
+//! as not elaborated yet, and each gives [`Value::Error`].
 //!
 //! An operand of a concatenation or of a replication is read with the state
 //! type of its expression, so that a select after the concatenation reads
@@ -48,7 +50,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
-use crate::typing::data_type::Range;
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::digits;
 use crate::typing::string_byte;
 use crate::typing::system::{
@@ -148,15 +150,77 @@ pub(super) fn implicit_range(bits: Option<u32>) -> Vec<(i128, i128)> {
 }
 
 impl Constant {
-    /// A loop index variable at one of its iterations: an integer, so
-    /// four-state, with no declared bounds.
-    pub fn index(value: i128) -> Self {
+    /// A constant of the type the typing layer gives it: a select reads the
+    /// packed range the type declares and whether its element is two-state
+    /// (IEEE 1800-2017 §11.5.1), and the array query functions its
+    /// dimensions (§20.7).
+    pub(super) fn of_type(ty: &DataType, value: Value) -> Self {
         Self {
-            value: Value::integer(value),
-            range: None,
-            two_state: false,
-            dimensions: Dimensions::of_value(&Value::integer(value)),
+            dimensions: dimensions_of(ty, &value),
+            value,
+            range: packed_range(ty),
+            two_state: two_state(ty),
         }
+    }
+}
+
+/// The packed range a type declares, `[msb:lsb]`, when it declares one: a
+/// vector of a single dimension. An integer type keyword and a scalar
+/// declare none.
+fn packed_range(ty: &DataType) -> Option<(i128, i128)> {
+    match ty {
+        DataType::Vector(vector) => match vector.dims.as_slice() {
+            [range] => Some((range.left, range.right)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the element of a type is two-state, through the unpacked
+/// dimensions of an array: a select of it reads `0` where a four-state type
+/// reads `x` (IEEE 1800-2017 §11.5.1).
+fn two_state(ty: &DataType) -> bool {
+    match ty {
+        DataType::Array(array) => two_state(&array.element_type()),
+        ty => ty.is_integral() && ty.is_two_state(),
+    }
+}
+
+/// The dimensions the array query functions read of a constant's type (IEEE
+/// 1800-2017 §20.7): the unpacked ones first and the packed ones after, as
+/// declared, with the implicit bit range of a vector that declares none; a
+/// type parameter's type and a string are read by the value.
+fn dimensions_of(ty: &DataType, value: &Value) -> Dimensions {
+    if let Value::Type(ty) = value {
+        return Dimensions::of_type(ty);
+    }
+    match ty {
+        DataType::Array(array) => {
+            let [ArrayDimension::Fixed(range)] = array.dims.as_slice() else {
+                return Dimensions::default();
+            };
+            let mut dimensions = Dimensions {
+                ranges: vec![(range.left, range.right)],
+                unpacked: 1,
+            };
+            let first = match value {
+                Value::Array { elements, .. } => elements.first(),
+                _ => None,
+            };
+            let inner = dimensions_of(&array.element, first.unwrap_or(value));
+            dimensions.ranges.extend(inner.ranges);
+            dimensions.unpacked += inner.unpacked;
+            dimensions
+        }
+        DataType::Vector(vector) => Dimensions {
+            ranges: match vector.dims.as_slice() {
+                [range] => vec![(range.left, range.right)],
+                _ => implicit_range(Some(vector.width())),
+            },
+            unpacked: 0,
+        },
+        _ => Dimensions::of_value(value),
     }
 }
 
@@ -177,13 +241,18 @@ pub struct Called {
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
-    /// The constant a name denotes. A name that names nothing is reported
-    /// and gives `None`.
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant>;
+    /// The constant a name denotes, read by the typing layer's evaluator in
+    /// the scope the expression stands in: `path` is the name's path
+    /// expression, and the read stops before `before`, a select of the path
+    /// or the name a method call writes after its receiver. A name that
+    /// names no value gives `None`; the scope reports it, unless the
+    /// declaration it names carries its own diagnostic.
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant>;
 
-    /// The parameter a name denotes in this scope, or in the generate blocks
-    /// that enclose it, when it is one. Reports nothing, so a name that is
-    /// not a parameter may still be read another way, as a data type.
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one. Reports nothing, so a name that is not one may still be
+    /// read another way: as the data type a type parameter names (IEEE 1800
+    /// §6.20.3), or as the size of a size cast (§6.24.1).
     fn lookup(&mut self, name: &str) -> Option<Value> {
         let _ = name;
         None
@@ -680,7 +749,7 @@ fn prepare_expr(
 
 fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
     match node.kind() {
-        PATH_EXPR => path(cx, node),
+        PATH_EXPR => name(cx, node),
         CONCAT => concat(cx, node),
         REPLICATION => match replication(cx, node) {
             Ok(Some((bits, state))) => (Value::Int(bits, Sign::Unsigned), state),
@@ -839,23 +908,6 @@ fn based(
     Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
-/// The one identifier a name is, when the expression is a name with no
-/// select; the simple name, as an escaped identifier writes it.
-pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
-    // The parser may wrap an expression in more than one `EXPR` node.
-    let mut node = node.clone();
-    while node.kind() == EXPR {
-        node = node.children().next()?;
-    }
-    if node.kind() != PATH_EXPR || node.child_nodes(SELECT).next().is_some() {
-        return None;
-    }
-    let mut names = node.child_nodes(PATH_NAME);
-    let name = names.next()?;
-    let name = name.first_token_text()?;
-    names.next().is_none().then(|| super::simple_name(name))
-}
-
 /// The rule a hierarchical name breaks in a constant expression (IEEE
 /// 1800-2017 §6.20.2, §11.2.1).
 const HIERARCHICAL_NAME: &str =
@@ -879,7 +931,7 @@ fn joined_name(
         .first()
         .and_then(SyntaxNode::first_token_text)
         .filter(|name| cx.has_value_name(&super::simple_name(name)));
-    if let (Some(receiver), [_, method]) = (receiver, names) {
+    if let (Some(_), [_, method]) = (receiver, names) {
         // Only a simple receiver and a dot introduce this method. Selects
         // and scope qualification have their own semantics.
         if node.language().is_systemverilog()
@@ -893,7 +945,7 @@ fn joined_name(
                 .map(|e| e.kind())
                 .eq([PATH_NAME, DOT, PATH_NAME])
         {
-            return string_length(cx, node, receiver, call);
+            return string_length(cx, node, method, call);
         }
     }
 
@@ -922,7 +974,7 @@ fn joined_name(
 fn string_length(
     cx: &mut impl Constants,
     path: &SyntaxNode,
-    receiver: &str,
+    method: &SyntaxNode,
     call: Option<&iapyx_syntax::ast::Call>,
 ) -> (Value, State) {
     if let Some(call) = call {
@@ -936,9 +988,9 @@ fn string_length(
             return (error, State::FOUR_STATE);
         }
     }
-    match cx.constant(receiver, path).map(|constant| constant.value) {
+    match cx.name(path, Some(method)).map(|constant| constant.value) {
         Some(Value::Str(bytes)) => (Value::int32(bytes.len() as i128), State::TWO_STATE),
-        None | Some(Value::Error) => (Value::Error, State::FOUR_STATE),
+        None => (Value::Error, State::FOUR_STATE),
         Some(_) => (
             invalid(cx, path, "`len` requires a string"),
             State::FOUR_STATE,
@@ -946,59 +998,55 @@ fn string_length(
     }
 }
 
-/// A simple identifier, with an optional constant part select (IEEE 1364-2005
-/// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7). A
-/// select reads in the declared type of the constant, so that comes with the
-/// value.
-fn path(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
-    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
+/// A name, with the selects after it: a simple identifier with an optional
+/// constant part select (IEEE 1364-2005 §5.2), or an element of an unpacked
+/// array parameter (IEEE 1800 §6.7). The constant the name denotes is the
+/// typing layer's reading of it in the scope the expression stands in
+/// ([`Constants::name`]), and a select reads in the declared type of that
+/// constant. A system name is the typing layer's to reject; a path of
+/// several names elaboration rejects by its own rules ([`joined_name`]).
+fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
     if node
         .first_token()
         .is_some_and(|token| token.kind() == SYSTEM_IDENT)
     {
-        return (
-            unsupported(cx.scope, node, "a system name"),
-            State::FOUR_STATE,
-        );
+        // A system task or a system function no constant expression reads.
+        cx.scope.name(node, None);
+        return (Value::Error, State::FOUR_STATE);
     }
+    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if names.len() != 1 {
         return joined_name(cx.scope, node, &names, None);
     }
-    let Some(name) = names[0].first_token_text() else {
-        return (Value::Error, State::FOUR_STATE);
-    };
-    let Constant {
+    let before = node.child_node(SELECT);
+    let Some(Constant {
         value,
         range,
         two_state,
         ..
-    } = match cx.scope.constant(name, node) {
-        Some(constant) => constant,
-        None => return (Value::Error, State::FOUR_STATE),
+    }) = cx.scope.name(node, before.as_ref())
+    else {
+        return (Value::Error, State::FOUR_STATE);
     };
-    let selected = if matches!(value, Value::Error) {
-        value
+    let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
+    let selected = if let Value::Array { .. } = value {
+        element_select(cx, &value, two_state, &selects)
     } else {
-        let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
-        if let Value::Array { .. } = value {
-            element_select(cx, &value, two_state, &selects)
-        } else {
-            match selects.as_slice() {
-                [] => value,
-                [select] => match &value {
-                    Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
-                    Value::Str(bytes) => {
-                        // A character of a string is a two-state byte.
-                        return (string_index(cx, bytes, select), State::TWO_STATE);
-                    }
-                    _ => unsupported(
-                        cx.scope,
-                        select,
-                        "a select of a value that is not an integer",
-                    ),
-                },
-                _ => unsupported(cx.scope, node, "a multi-dimensional select of a constant"),
-            }
+        match selects.as_slice() {
+            [] => value,
+            [select] => match &value {
+                Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
+                Value::Str(bytes) => {
+                    // A character of a string is a two-state byte.
+                    return (string_index(cx, bytes, select), State::TWO_STATE);
+                }
+                _ => unsupported(
+                    cx.scope,
+                    select,
+                    "a select of a value that is not an integer",
+                ),
+            },
+            _ => unsupported(cx.scope, node, "a multi-dimensional select of a constant"),
         }
     };
     let state = State::of_type(two_state, &selected);
@@ -2149,7 +2197,7 @@ fn cast_size(cx: &impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
         return None;
     }
     // Leave a name without a value declaration to the type-cast path.
-    if single_name(size).is_some_and(|name| !cx.has_value_name(&name)) {
+    if param::single_name(size).is_some_and(|name| !cx.has_value_name(&name)) {
         return None;
     }
     Some(size.clone())
@@ -3212,12 +3260,11 @@ fn declared_dimensions(cx: &mut impl Constants, node: &SyntaxNode) -> Option<Dim
         return None;
     }
     let mut names = node.child_nodes(PATH_NAME);
-    let name = super::simple_name(names.next()?.first_token_text()?);
-    if names.next().is_some() {
+    if names.next().is_none() || names.next().is_some() {
         return None;
     }
     let selects = node.child_nodes(SELECT).count();
-    let constant = cx.constant(&name, &node)?;
+    let constant = cx.name(&node, node.child_node(SELECT).as_ref())?;
     if selects == 0 {
         return Some(constant.dimensions);
     }
@@ -3239,7 +3286,7 @@ mod tests {
     struct Reports(Vec<String>);
 
     impl Constants for Reports {
-        fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
+        fn name(&mut self, _path: &SyntaxNode, _before: Option<&SyntaxNode>) -> Option<Constant> {
             None
         }
 
