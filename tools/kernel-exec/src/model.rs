@@ -228,12 +228,15 @@ pub fn exec(body: &[Op], width: usize, state: &[Value], regs: &mut [Value], outs
             }
             Op::Eq { dst, a, b } => {
                 let mut v = vec![ZERO; width];
-                v[0] = if known(reg_value(regs, a)) && known(reg_value(regs, b)) {
-                    if reg_value(regs, a) == reg_value(regs, b) {
-                        ONE
-                    } else {
-                        ZERO
-                    }
+                let (va, vb) = (reg_value(regs, a), reg_value(regs, b));
+                let mismatch = va
+                    .iter()
+                    .zip(vb)
+                    .any(|(&p, &q)| p <= ONE && q <= ONE && p != q);
+                v[0] = if mismatch {
+                    ZERO
+                } else if known(va) && known(vb) {
+                    ONE
                 } else {
                     X
                 };

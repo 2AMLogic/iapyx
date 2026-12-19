@@ -1,4 +1,4 @@
-use crate::{Design, Lanes, NativeFn, Op, Reg};
+use crate::{Design, Lanes, Layout, NativeCode, NativeFn, Op, Reg};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     types, AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName, Value,
@@ -9,8 +9,17 @@ use cranelift_module::{Linkage, Module};
 use std::time::{Duration, Instant};
 
 pub struct Jit {
-    _module: JITModule,
-    pub fns: Vec<NativeFn>,
+    module: JITModule,
+    fns: Vec<NativeFn>,
+    layout: Layout,
+}
+
+impl Jit {
+    /// Hands the compiled functions, the module that owns their code and the
+    /// layout they were compiled for to an `Engine`.
+    pub fn into_code(self) -> NativeCode {
+        NativeCode::new(Box::new(self.module), self.fns, self.layout)
+    }
 }
 
 struct Emitter<'a, 'b> {
@@ -211,7 +220,9 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     let xab = self.bor(xa, xb);
                     any_x = self.bor(any_x, xab);
                     let dvb = self.bxor(va, vb);
-                    diff = self.bor(diff, dvb);
+                    let nxab = self.bnot(xab);
+                    let kd = self.band(nxab, dvb);
+                    diff = self.bor(diff, kd);
                 }
                 for w in 0..self.nwords {
                     self.set(dst, 0, w, self.zero);
@@ -220,19 +231,19 @@ impl<'a, 'b> Emitter<'a, 'b> {
                 let has_x = self.b.ins().icmp(IntCC::NotEqual, any_x, self.zero);
                 match self.lanes {
                     Lanes::One => {
+                        // `diff` holds the known-differing positions.
                         let same = self.b.ins().icmp(IntCC::Equal, diff, self.zero);
-                        let x = self.b.ins().select(has_x, self.one, self.zero);
-                        let v0 = self.b.ins().select(same, self.one, self.zero);
-                        let v = self.b.ins().select(has_x, self.one, v0);
+                        let x0 = self.b.ins().select(has_x, self.one, self.zero);
+                        let x = self.b.ins().select(same, x0, self.zero);
+                        let v = self.b.ins().select(same, self.one, self.zero);
                         self.set(dst, 0, 0, x);
                         self.set(dst, 1, 0, v);
                     }
                     Lanes::SixtyFour => {
-                        let hx = any_x;
-                        let eq = self.bnot(diff);
-                        let v = self.bor(eq, hx);
-                        self.set(dst, 0, 0, hx);
-                        self.set(dst, 1, 0, v);
+                        let nd = self.bnot(diff);
+                        let x = self.band(any_x, nd);
+                        self.set(dst, 0, 0, x);
+                        self.set(dst, 1, 0, nd);
                     }
                 }
             }
@@ -258,17 +269,15 @@ impl<'a, 'b> Emitter<'a, 'b> {
                     let x0 = self.band(ka, xa);
                     let x1 = self.band(kb, xb);
                     let x2 = self.bor(x0, x1);
-                    let x3 = self.bor(xa, xb);
-                    let x4 = self.bor(x3, conflict);
+                    let x4 = self.bor(xa, conflict);
                     let x5 = self.band(sx, x4);
                     let x = self.bor(x2, x5);
                     let v0 = self.band(ka, va);
                     let v1 = self.band(kb, vb);
                     let v2 = self.bor(v0, v1);
-                    let v3 = self.band(va, vb);
+                    let v3 = self.bor(va, conflict);
                     let v4 = self.band(sx, v3);
-                    let v5 = self.bor(v2, v4);
-                    let v = self.bor(v5, x);
+                    let v = self.bor(v2, v4);
                     self.set(dst, 0, w, x);
                     self.set(dst, 1, w, v);
                 }
@@ -290,6 +299,7 @@ impl<'a, 'b> Emitter<'a, 'b> {
 }
 
 pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String> {
+    design.validate()?;
     let start = Instant::now();
     let builder = JITBuilder::with_flags(
         &[("opt_level", "speed")],
@@ -376,8 +386,9 @@ pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String>
         .collect();
     Ok((
         Jit {
-            _module: module,
+            module,
             fns,
+            layout: Layout::of(design, lanes),
         },
         start.elapsed(),
     ))

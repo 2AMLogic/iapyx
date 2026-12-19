@@ -71,6 +71,96 @@ pub struct Design {
     pub processes: Vec<Process>,
 }
 
+impl Design {
+    /// Checks every register and variable index against the declared sizes,
+    /// so that no back end (least of all generated native code) can address
+    /// outside the state, register or output buffers.
+    pub fn validate(&self) -> Result<(), String> {
+        let var_ok = |v: Var| (v.0 as usize) < self.nvars;
+        if self.nvars == 0 || !(1..=64).contains(&self.width) {
+            return Err("design needs nvars >= 1 and 1 <= width <= 64".into());
+        }
+        for (i, p) in self.processes.iter().enumerate() {
+            let reg_ok = |r: Reg| (r.0 as usize) < p.nregs;
+            if !p.sens.iter().chain(&p.outs).all(|&v| var_ok(v)) {
+                return Err(format!("process {i}: variable out of range"));
+            }
+            let mut stores = 0;
+            for op in &p.body {
+                let ok = match *op {
+                    Op::Const { dst, .. } => reg_ok(dst),
+                    Op::Load { dst, var } => reg_ok(dst) && var_ok(var),
+                    Op::And { dst, a, b }
+                    | Op::Or { dst, a, b }
+                    | Op::Xor { dst, a, b }
+                    | Op::Add { dst, a, b }
+                    | Op::Eq { dst, a, b } => reg_ok(dst) && reg_ok(a) && reg_ok(b),
+                    Op::Not { dst, a } => reg_ok(dst) && reg_ok(a),
+                    Op::Mux { dst, sel, a, b } => {
+                        reg_ok(dst) && reg_ok(sel) && reg_ok(a) && reg_ok(b)
+                    }
+                    Op::Store { var, src } => {
+                        stores += 1;
+                        var_ok(var) && reg_ok(src)
+                    }
+                };
+                if !ok {
+                    return Err(format!("process {i}: operand out of range"));
+                }
+            }
+            if stores != p.outs.len() {
+                return Err(format!(
+                    "process {i}: {stores} stores for {} declared outputs",
+                    p.outs.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The buffer geometry compiled native code relies on: lane configuration,
+/// width, state size and the number of stored outputs of each process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    lanes: Lanes,
+    width: usize,
+    nvars: usize,
+    stores: Vec<usize>,
+}
+
+impl Layout {
+    pub fn of(design: &Design, lanes: Lanes) -> Self {
+        Layout {
+            lanes,
+            width: design.width,
+            nvars: design.nvars,
+            stores: design.processes.iter().map(|p| p.outs.len()).collect(),
+        }
+    }
+}
+
+/// Compiled process bodies together with the object that owns their code
+/// (the JIT module or the loaded library) and the layout they were compiled
+/// for. An [`Engine`] takes the whole value, so the code cannot be unloaded
+/// while it can still be called, and it refuses a layout that does not match.
+pub struct NativeCode {
+    _owner: Box<dyn std::any::Any>,
+    fns: Vec<NativeFn>,
+    layout: Layout,
+}
+
+impl NativeCode {
+    #[cfg(any(feature = "jit", feature = "aot"))]
+    pub(crate) fn new(owner: Box<dyn std::any::Any>, fns: Vec<NativeFn>, layout: Layout) -> Self {
+        NativeCode {
+            _owner: owner,
+            fns,
+            layout,
+        }
+    }
+}
+
 pub struct Rng(u64);
 
 impl Rng {
@@ -270,8 +360,11 @@ pub fn mux_planes(xa: u64, va: u64, xb: u64, vb: u64, sx: u64, sv: u64) -> (u64,
     let ka = !sx & sv;
     let kb = !sx & !sv;
     let conflict = (xa ^ xb) | (va ^ vb);
-    let x = (ka & xa) | (kb & xb) | (sx & ((xa | xb) | conflict));
-    let v = (ka & va) | (kb & vb) | (sx & va & vb) | x;
+    // A known select passes the chosen operand's planes through unchanged, so
+    // a selected Z stays Z. An unknown select keeps a bit only where both
+    // operands agree exactly (value and unknown planes); every other bit is X.
+    let x = (ka & xa) | (kb & xb) | (sx & (xa | conflict));
+    let v = (ka & va) | (kb & vb) | (sx & (va | conflict));
     (x, v)
 }
 
@@ -391,28 +484,27 @@ pub fn exec_body(
                 }
             }
             Op::Eq { dst, a, b } => {
+                // A bit position where both operands are known and differ
+                // decides the result as 0 even if other bits are unknown.
                 let mut any_x = 0u64;
-                let mut diff = 0u64;
+                let mut known_diff = 0u64;
                 for w in 0..nwords {
-                    any_x |= rx[at(a, w, nwords)] | rx[at(b, w, nwords)];
-                    diff |= rv[at(a, w, nwords)] ^ rv[at(b, w, nwords)];
+                    let (xa, xb) = (rx[at(a, w, nwords)], rx[at(b, w, nwords)]);
+                    any_x |= xa | xb;
+                    known_diff |= !xa & !xb & (rv[at(a, w, nwords)] ^ rv[at(b, w, nwords)]);
                 }
                 for w in 0..nwords {
                     rx[at(dst, w, nwords)] = 0;
                     rv[at(dst, w, nwords)] = 0;
                 }
-                let x = if lanes == Lanes::One {
-                    u64::from(any_x != 0)
+                let (x, v) = if lanes == Lanes::One {
+                    let mismatch = known_diff != 0;
+                    (u64::from(any_x != 0 && !mismatch), u64::from(!mismatch))
                 } else {
-                    any_x
-                };
-                let eq = if lanes == Lanes::One {
-                    u64::from(diff == 0)
-                } else {
-                    !diff
+                    (any_x & !known_diff, !known_diff)
                 };
                 rx[at(dst, 0, nwords)] = x;
-                rv[at(dst, 0, nwords)] = eq | x;
+                rv[at(dst, 0, nwords)] = v;
             }
             Op::Mux { dst, sel, a, b } => {
                 let (sx, sv) = match lanes {
@@ -447,9 +539,12 @@ pub fn exec_body(
     }
 }
 
+/// Update rounds one time slot may take before it is declared a zero-delay loop.
+pub const MAX_SLOT_ROUNDS: u64 = 1_000_000;
+
 pub type NativeFn = unsafe extern "C" fn(*const u64, *mut u64);
 
-pub enum Body {
+enum Body {
     Interp { body: Vec<Op>, regs: Vec<u64> },
     Native(NativeFn),
 }
@@ -459,8 +554,9 @@ pub struct Engine {
     width: usize,
     nwords: usize,
     nvars: usize,
-    pub state: Vec<u64>,
+    state: Box<[u64]>,
     bodies: Vec<Body>,
+    code: Option<NativeCode>,
     outs: Vec<(Vec<Var>, Vec<u64>)>,
     fanout: Vec<Vec<u32>>,
     active: Vec<u32>,
@@ -468,11 +564,16 @@ pub struct Engine {
     nba_vars: Vec<Var>,
     nba_vals: Vec<u64>,
     pub evaluations: u64,
+    /// Update rounds over the engine's lifetime (reporting only).
     pub rounds: u64,
+    /// Update rounds in the current time slot (zero-delay loop detection).
+    slot_rounds: u64,
+    slot_round_limit: u64,
 }
 
 impl Engine {
     pub fn new(design: &Design, lanes: Lanes) -> Self {
+        design.validate().expect("invalid design");
         let nwords = lanes.words(design.width);
         let n = design.processes.len();
         let mut fanout = vec![Vec::new(); design.nvars];
@@ -487,15 +588,17 @@ impl Engine {
                     o.push(var);
                 }
             }
-            outs.push((o, vec![0; proc.outs.len() * 2 * nwords]));
+            let buf = vec![0; o.len() * 2 * nwords];
+            outs.push((o, buf));
         }
         Engine {
             lanes,
             width: design.width,
             nwords,
             nvars: design.nvars,
-            state: vec![0; 2 * design.nvars * nwords],
+            state: vec![0; 2 * design.nvars * nwords].into_boxed_slice(),
             bodies: Vec::new(),
+            code: None,
             outs,
             fanout,
             active: Vec::with_capacity(n),
@@ -504,6 +607,8 @@ impl Engine {
             nba_vals: Vec::new(),
             evaluations: 0,
             rounds: 0,
+            slot_rounds: 0,
+            slot_round_limit: MAX_SLOT_ROUNDS,
         }
     }
 
@@ -511,7 +616,7 @@ impl Engine {
         let start = std::time::Instant::now();
         let mut engine = Engine::new(design, lanes);
         let nwords = engine.nwords;
-        let bodies = design
+        engine.bodies = design
             .processes
             .iter()
             .map(|p| Body::Interp {
@@ -519,13 +624,30 @@ impl Engine {
                 regs: vec![0; 2 * p.nregs * nwords],
             })
             .collect();
-        engine.install(bodies);
         (engine, start.elapsed())
     }
 
-    pub fn install(&mut self, bodies: Vec<Body>) {
-        assert_eq!(bodies.len(), self.outs.len());
-        self.bodies = bodies;
+    /// An engine that runs compiled code. Fails unless `code` was compiled
+    /// for exactly this design's layout and lane configuration; the engine
+    /// then owns the code for as long as it can call it.
+    pub fn native(design: &Design, lanes: Lanes, code: NativeCode) -> Result<Self, String> {
+        design.validate()?;
+        if code.layout != Layout::of(design, lanes) {
+            return Err("native code was compiled for a different layout".into());
+        }
+        let mut engine = Engine::new(design, lanes);
+        engine.bodies = code.fns.iter().map(|&f| Body::Native(f)).collect();
+        engine.code = Some(code);
+        Ok(engine)
+    }
+
+    /// Overrides [`MAX_SLOT_ROUNDS`], mainly so tests can reach the guard quickly.
+    pub fn set_slot_round_limit(&mut self, limit: u64) {
+        self.slot_round_limit = limit;
+    }
+
+    pub fn state(&self) -> &[u64] {
+        &self.state
     }
 
     pub fn set_state(&mut self, state: &[u64]) {
@@ -565,6 +687,10 @@ impl Engine {
     fn eval(&mut self, p: usize) {
         if let Body::Native(f) = self.bodies[p] {
             let out = self.outs[p].1.as_mut_ptr();
+            // SAFETY: `native` verified that the code's layout equals this
+            // engine's, so `state` (fixed-size, private) and this process's
+            // output buffer have exactly the sizes the code addresses, and
+            // `self.code` keeps the code loaded while the engine exists.
             unsafe { f(self.state.as_ptr(), out) };
         } else if let Body::Interp { body, regs } = &mut self.bodies[p] {
             let (state, out) = (&self.state, &mut self.outs[p].1);
@@ -581,6 +707,7 @@ impl Engine {
     }
 
     fn drain(&mut self) {
+        self.slot_rounds = 0;
         loop {
             while let Some(p) = self.active.pop() {
                 self.queued[p as usize] = false;
@@ -590,7 +717,8 @@ impl Engine {
                 break;
             }
             self.rounds += 1;
-            assert!(self.rounds < 1_000_000, "zero-delay loop");
+            self.slot_rounds += 1;
+            assert!(self.slot_rounds < self.slot_round_limit, "zero-delay loop");
             let vars = std::mem::take(&mut self.nba_vars);
             let vals = std::mem::take(&mut self.nba_vals);
             let stride = 2 * self.nwords;

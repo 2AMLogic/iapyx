@@ -1,5 +1,3 @@
-#[cfg(any(feature = "jit", feature = "aot"))]
-use kernel_exec_proto::Body;
 use kernel_exec_proto::{Design, Engine, Lanes, Rng};
 use std::time::{Duration, Instant};
 
@@ -17,13 +15,9 @@ struct Row {
 enum Built {
     Interp(Engine),
     #[cfg(feature = "jit")]
-    Jit(Box<kernel_exec_proto::jit::Jit>, Engine),
+    Jit(Engine),
     #[cfg(feature = "aot")]
-    Aot(
-        Box<kernel_exec_proto::aot::Aot>,
-        Engine,
-        kernel_exec_proto::aot::AotTiming,
-    ),
+    Aot(Engine, kernel_exec_proto::aot::AotTiming),
 }
 
 fn build(backend: &str, design: &Design, lanes: Lanes, state: &[u64]) -> (Built, Duration) {
@@ -36,21 +30,17 @@ fn build(backend: &str, design: &Design, lanes: Lanes, state: &[u64]) -> (Built,
         #[cfg(feature = "jit")]
         "jit" => {
             let (jit, t) = kernel_exec_proto::jit::compile(design, lanes).expect("jit");
-            let bodies = jit.fns.iter().map(|&f| Body::Native(f)).collect();
-            let mut engine = Engine::new(design, lanes);
+            let mut engine = Engine::native(design, lanes, jit.into_code()).expect("jit layout");
             engine.set_state(state);
-            engine.install(bodies);
-            (Built::Jit(Box::new(jit), engine), t)
+            (Built::Jit(engine), t)
         }
         #[cfg(feature = "aot")]
         "aot" => {
             let (aot, t) = kernel_exec_proto::aot::compile(design, lanes).expect("aot");
-            let bodies = aot.fns.iter().map(|&f| Body::Native(f)).collect();
-            let mut engine = Engine::new(design, lanes);
+            let mut engine = Engine::native(design, lanes, aot.into_code()).expect("aot layout");
             engine.set_state(state);
-            engine.install(bodies);
             let total = t.emit + t.cc + t.load;
-            (Built::Aot(Box::new(aot), engine, t), total)
+            (Built::Aot(engine, t), total)
         }
         other => panic!("unknown backend {other}"),
     }
@@ -60,9 +50,9 @@ fn engine(b: &mut Built) -> &mut Engine {
     match b {
         Built::Interp(e) => e,
         #[cfg(feature = "jit")]
-        Built::Jit(_, e) => e,
+        Built::Jit(e) => e,
         #[cfg(feature = "aot")]
-        Built::Aot(_, e, _) => e,
+        Built::Aot(e, _) => e,
     }
 }
 
@@ -189,7 +179,7 @@ fn main() {
                         evaluations = engine(&mut built).evaluations;
                         match &built {
                             #[cfg(feature = "aot")]
-                            Built::Aot(_, _, t) => {
+                            Built::Aot(_, t) => {
                                 detail = format!(
                                     "emit {} ms, cc {} ms, load {} ms",
                                     ms(t.emit),

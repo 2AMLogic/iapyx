@@ -1,12 +1,21 @@
-use crate::{Design, Lanes, NativeFn, Op, Reg};
+use crate::{Design, Lanes, Layout, NativeCode, NativeFn, Op, Reg};
 use libloading::Library;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct Aot {
-    _library: Library,
-    pub fns: Vec<NativeFn>,
+    library: Library,
+    fns: Vec<NativeFn>,
+    layout: Layout,
+}
+
+impl Aot {
+    /// Hands the loaded functions, the library that owns their code and the
+    /// layout they were compiled for to an `Engine`.
+    pub fn into_code(self) -> NativeCode {
+        NativeCode::new(Box::new(self.library), self.fns, self.layout)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -175,7 +184,13 @@ impl CEmitter {
                 let mut diffs = Vec::new();
                 for w in 0..self.nwords {
                     xs.push(format!("{} | {}", self.r(a, 'x', w), self.r(b, 'x', w)));
-                    diffs.push(format!("{} ^ {}", self.r(a, 'v', w), self.r(b, 'v', w)));
+                    diffs.push(format!(
+                        "~({xa} | {xb}) & ({} ^ {})",
+                        self.r(a, 'v', w),
+                        self.r(b, 'v', w),
+                        xa = self.r(a, 'x', w),
+                        xb = self.r(b, 'x', w)
+                    ));
                 }
                 for w in 1..self.nwords {
                     let xn = self.r(dst, 'x', w);
@@ -184,20 +199,23 @@ impl CEmitter {
                     self.define(&vn, "UINT64_C(0)".to_string());
                 }
                 let (xn, vn) = (self.r(dst, 'x', 0), self.r(dst, 'v', 0));
+                // `diffs` are the known-differing positions: they decide 0.
                 match self.lanes {
                     Lanes::One => {
                         let h = self.tmp();
                         self.define(&h, format!("({})", xs.join(" | ")));
-                        self.define(&xn, format!("{h} != 0"));
-                        self.define(&vn, format!("{h} ? 1 : (({}) == 0)", diffs.join(" | ")));
+                        let d = self.tmp();
+                        self.define(&d, format!("(({}) == 0)", diffs.join(" | ")));
+                        self.define(&xn, format!("{d} & ({h} != 0)"));
+                        self.define(&vn, d.clone());
                     }
                     Lanes::SixtyFour => {
                         let hx = self.tmp();
                         self.define(&hx, format!("({})", xs.join(" | ")));
                         let eq = self.tmp();
                         self.define(&eq, format!("~({})", diffs.join(" | ")));
-                        self.define(&xn, hx.clone());
-                        self.define(&vn, format!("{eq} | {hx}"));
+                        self.define(&xn, format!("{hx} & {eq}"));
+                        self.define(&vn, eq.clone());
                     }
                 }
             }
@@ -222,15 +240,13 @@ impl CEmitter {
                     self.define(&kb, format!("~{sx} & ~{sv}"));
                     let conflict = self.tmp();
                     self.define(&conflict, format!("({xa} ^ {xb}) | ({va} ^ {vb})"));
-                    let x = format!(
-                        "({ka} & {xa}) | ({kb} & {xb}) | ({sx} & (({xa} | {xb}) | {conflict}))"
-                    );
+                    let x = format!("({ka} & {xa}) | ({kb} & {xb}) | ({sx} & ({xa} | {conflict}))");
                     let t = self.tmp();
                     self.define(&t, x);
                     self.define(&xn, t.clone());
                     self.define(
                         &vn,
-                        format!("({ka} & {va}) | ({kb} & {vb}) | ({sx} & {va} & {vb}) | {t}"),
+                        format!("({ka} & {va}) | ({kb} & {vb}) | ({sx} & ({va} | {conflict}))"),
                     );
                 }
             }
@@ -329,6 +345,7 @@ pub fn cc_version() -> String {
 }
 
 pub fn compile(design: &Design, lanes: Lanes) -> Result<(Aot, AotTiming), String> {
+    design.validate()?;
     let dir = work_dir();
     let result = compile_in(design, lanes, &dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -344,11 +361,11 @@ fn compile_in(design: &Design, lanes: Lanes, dir: &Path) -> Result<(Aot, AotTimi
     let t1 = Instant::now();
     run_cc(dir)?;
     let cc = t1.elapsed();
-    let (aot, load) = load(design, dir)?;
+    let (aot, load) = load(design, lanes, dir)?;
     Ok((aot, AotTiming { emit, cc, load }))
 }
 
-fn load(design: &Design, dir: &Path) -> Result<(Aot, Duration), String> {
+fn load(design: &Design, lanes: Lanes, dir: &Path) -> Result<(Aot, Duration), String> {
     let t0 = Instant::now();
     let library = unsafe { Library::new(dir.join("kernel.so")) }.map_err(|e| e.to_string())?;
     let mut fns = Vec::with_capacity(design.processes.len());
@@ -359,8 +376,9 @@ fn load(design: &Design, dir: &Path) -> Result<(Aot, Duration), String> {
     }
     Ok((
         Aot {
-            _library: library,
+            library,
             fns,
+            layout: Layout::of(design, lanes),
         },
         t0.elapsed(),
     ))
