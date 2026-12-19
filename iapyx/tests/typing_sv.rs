@@ -1726,14 +1726,14 @@ fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
          localparam AA V = 8'hA5; int pos; localparam int values[2] = '{1, 2}; \
-         function automatic int base(); return values.size(); endfunction \
+         function automatic int base(); return values.nothing(); endfunction \
          function automatic int runtime_base(); return pos; endfunction \
          function automatic int bad_width(); return V[2 +: $time()]; endfunction \
          function automatic int missing_base(); return missing; endfunction",
     );
     for (expression, message) in [
-        ("$left(V[base() +: 1])", "method call"),
-        ("$left(V[base() -: 1])", "method call"),
+        ("$left(V[base() +: 1])", "not a method"),
+        ("$left(V[base() -: 1])", "not a method"),
         ("$left(V[missing_base() +: 1])", "missing"),
         ("$bits(V[missing_base() + $time() +: 1])", "missing"),
         ("$bits(V[bad_width() -: 1])", "$time"),
@@ -4124,45 +4124,38 @@ fn a_constant_function_iterates_with_foreach() {
         }
     }
 
-    // The values of a dynamic array, a queue and an associative array are
-    // not read: a loop variable for such a dimension is reported where it
-    // is written, and a skipped slot reads nothing.
-    for (locals, statement, context, construct) in [
-        (
-            "int d[]; int n = 0;",
-            "foreach (d[i]) n++;",
-            "foreach (d[",
-            "dynamic array",
-        ),
-        (
-            "int q[$]; int n = 0;",
-            "foreach (q[i]) n++;",
-            "foreach (q[",
-            "queue",
-        ),
+    // The values of an associative array are not read, and the elements of
+    // a dynamic array or a queue nested in another dimension are not read
+    // for each pass of the loop over it: a loop variable for such a
+    // dimension is reported where it is written.
+    for (locals, statement, context, construct, nested) in [
         (
             "int a[string]; int n = 0;",
             "foreach (a[i]) n++;",
             "foreach (a[",
             "associative array",
+            "",
         ),
         (
             "int a[*]; int n = 0;",
             "foreach (a[i]) n++;",
             "foreach (a[",
             "associative array",
+            "",
         ),
         (
             "int a[2][]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
             "dynamic array",
+            ", nested in another dimension of its array,",
         ),
         (
             "int a[2][$]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
             "queue",
+            ", nested in another dimension of its array,",
         ),
     ] {
         let source = format!(
@@ -4190,7 +4183,14 @@ fn a_constant_function_iterates_with_foreach() {
         };
         assert_eq!(
             unsupported.message,
-            format!("`foreach` over a {construct} in a constant function is not supported yet"),
+            if nested.is_empty() {
+                "`foreach` over an associative array in a constant function is not supported yet"
+                    .to_owned()
+            } else {
+                format!(
+                    "`foreach` over a {construct}{nested} in a constant function is not supported yet"
+                )
+            },
             "{source}"
         );
         let (start, end) = unsupported.range.as_usize();
@@ -9595,19 +9595,19 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "a type as the key of an assignment pattern, written with a select or a qualifier",
         ),
         (
-            "localparam int A[] = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern for a dynamic array",
-        ),
-        (
-            "localparam int A[$] = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern for a queue",
-        ),
-        (
             "localparam int A[*] = '{1, 2};",
             "'{1, 2}",
             "an assignment pattern for an associative array",
+        ),
+        (
+            "localparam int A[] = '{0: 1, default: 0};",
+            "'{0: 1, default: 0}",
+            "a keyed assignment pattern for a dynamic array or a queue",
+        ),
+        (
+            "localparam int A[$] = '{default: 0};",
+            "'{default: 0}",
+            "a keyed assignment pattern for a dynamic array or a queue",
         ),
         (
             "localparam real R = '{1.5};",
@@ -12391,15 +12391,17 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
     );
 }
 
-/// The methods of a value of another type than a string or an enum are
-/// not read, and are reported as unsupported where they are called. The
-/// diagnostic names the call, not the whole expression.
+/// The methods of a value of another type than a string, an enum, a
+/// dynamic array or a queue are not read, and are reported as unsupported
+/// where they are called. The diagnostic names the call, not the whole
+/// expression. `size` of a fixed-size array is an error, as
+/// `dynamic_arrays_and_queues_have_values` shows.
 #[test]
 fn methods_of_values_are_not_read_yet() {
     let scope = scope_of_sv(
         "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5; localparam int A[2] = '{1, 2};",
     );
-    for text in ["R.num", "A.size()"] {
+    for text in ["R.num", "R.size()"] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
@@ -12421,14 +12423,14 @@ fn methods_of_values_are_not_read_yet() {
             diagnostics.messages()
         );
     }
-    let node = expr_sv("1 + A.size()");
+    let node = expr_sv("1 + R.size()");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
     });
     let range = diagnostics.unsupported_constructs()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
-    assert_eq!(&node.text()[offset..offset + range.len()], "A.size()");
+    assert_eq!(&node.text()[offset..offset + range.len()], "R.size()");
 }
 
 // ---- regressions from review of the typing increment ------------------------------
@@ -14583,5 +14585,716 @@ fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
             Some(0xffff_ffff),
             "{text}"
         );
+    }
+}
+
+// ---- dynamic arrays and queues (IEEE 1800-2017 §7.5, §7.10, §10.9) ---------------
+
+/// The fixtures of the dynamic arrays and the queues: a constant of each
+/// type from an assignment pattern, and the functions that read and write
+/// their elements.
+const COLLECTIONS: &str = r#"localparam int A[] = '{5, 6, 7};
+           localparam int Q[$] = '{3, 4, 5};
+           typedef struct { int q[$]; int z; } s_t;
+           int pos;
+           function automatic int pick(input int i); int d[] = '{5, 6, 7}; return d[i]; endfunction
+           function automatic int write(input int i, input int v);
+             int d[] = '{5, 6, 7}; d[i] = v; return d.size() * 1000 + d[1] * 100 + d[i];
+           endfunction
+           function automatic int bump();
+             int d[] = '{1, 2}; d[1] += 5; d[0]++; d[1]++; return d[1] * 10 + d[0];
+           endfunction
+           function automatic int assigned(); int d[] = '{1, 2}; d = '{7, 8, 9}; return d.size() * 100 + d[2]; endfunction
+           function automatic int from_fixed(); int a[2] = '{1, 2}; int d[]; d = a; return d.size() * 10 + d[1]; endfunction
+           function automatic int copied(); int d[] = '{1, 2}; int e[]; e = d; e[0] = 9; return d[0] * 10 + e[0]; endfunction
+           function automatic int to_queue(); int d[] = '{1, 2}; int q[$]; q = d; return q.size() * 100 + q[1] + q[3]; endfunction
+           function automatic int arg(input int d[]); return d.size() * 100 + d[1]; endfunction
+           function automatic int queue_arg(input int q[$]); return q.size() * 100 + q[2]; endfunction
+           function automatic int member(); s_t s; s.q = '{4, 5}; s.q[1] = 8; return s.q.size() * 100 + s.q[1]; endfunction
+           function automatic int still_read(); int d[]; d[3] = pos; return 1; endfunction"#;
+
+/// A dynamic array and a queue hold a value (IEEE 1800-2017 §7.5.1,
+/// §7.10.1, §10.9): a positional assignment pattern gives one as many
+/// elements as it has values, each converted to the element type, with a
+/// replication and a nested pattern as for a fixed-size array, and an
+/// array of another kind gives it its elements (§7.6). An element is read
+/// by its index from 0; one past the elements the array holds, a negative
+/// one and one that is not known read the default value of the element
+/// type. `size` gives the number of elements (§7.5.3, §7.10.2); it is no
+/// method of a fixed-size array, which Verilator 5.054 rejects too. An
+/// empty pattern gives no element, and a bounded queue holds elements up to
+/// its bound as an index, keeping the first of any more (§7.10.3).
+#[test]
+fn dynamic_arrays_and_queues_have_values() {
+    let scope = scope_of_sv(&format!(
+        "{COLLECTIONS} \
+         localparam int R[] = '{{3{{1, 2}}}}; localparam int M[$] = '{{2{{1, 2}}, 9}}; \
+         localparam int E[] = '{{}}; localparam int F[$] = '{{}}; \
+         localparam byte K[] = '{{300, -1}}; \
+         typedef struct {{ int a; byte b; }} st_t; localparam st_t S[] = '{{'{{1, 2}}, '{{300, 3}}}}; \
+         localparam string W[] = '{{\"a\", \"bc\"}}; \
+         localparam int G[1:3] = '{{7, 8, 9}}; localparam int B[] = G; localparam int C[3] = A; \
+         localparam int D[][2] = '{{'{{1, 2}}, '{{3, 4}}}}; \
+         localparam int N[2][] = '{{'{{5}}, '{{6, 7}}}}; localparam int H[] = N[1]; \
+         int v[]; int w[$]; int i;"
+    ));
+
+    for (text, expected) in [
+        ("A.size()", 2 + 1),
+        ("Q.size()", 3),
+        ("E.size()", 0),
+        ("F.size()", 0),
+        ("R.size()", 6),
+        ("M.size()", 5),
+        ("S.size()", 2),
+        ("W.size()", 2),
+        ("B.size()", 3),
+        ("D.size()", 2),
+        ("N[1].size()", 2),
+        ("H.size()", 2),
+        ("A[0]", 5),
+        ("A[2]", 7),
+        ("A[3]", 0),
+        ("A[-1]", 0),
+        ("A[1'bx]", 0),
+        ("Q[2]", 5),
+        ("Q[3]", 0),
+        ("R[5]", 2),
+        ("R[6]", 0),
+        ("M[4]", 9),
+        ("E[0]", 0),
+        ("K[0]", 44),
+        ("K[1]", -1),
+        ("S[1].a", 300),
+        ("S[0].b", 2),
+        ("S[5].a", 0),
+        ("W[1].len()", 2),
+        ("W[2].len()", 0),
+        ("B[1]", 8),
+        ("C[1]", 6),
+        ("D[1][0]", 3),
+        ("N[0][0]", 5),
+        ("N[0][1]", 0),
+        ("N[1][9]", 0),
+        ("H[1]", 7),
+        ("A[2] + Q[1] * 10", 47),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of an element and of `size` is read without a value too.
+    assert_eq!(typed_sv(&scope, "v[i]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "w.size()"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
+
+    // A keyed pattern is reported where it is written.
+    for (declarations, construct, message) in [(
+        "localparam int A[] = '{0: 1, default: 0};",
+        "'{0: 1, default: 0}",
+        "a keyed assignment pattern for a dynamic array or a queue",
+    )] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let reported = diagnostics.all();
+        assert_eq!(
+            reported.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            reported[0].message.contains(message),
+            "{declarations}: {}",
+            reported[0].message
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(
+            &source[start..end],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+        assert!(scope.get("A").is_none(), "{declarations}");
+    }
+
+    // `size` is no method of a fixed-size array: an error at its name.
+    let source = "module m; function automatic int f(); int a[2]; return a.size(); endfunction \
+                   localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").is_none());
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        error
+            .message
+            .contains("`size` is not a method of a value of type `int $ [0:1]`"),
+        "{}",
+        error.message
+    );
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
+/// Keyed entries charge each stored shortreal at its destination width,
+/// including copies of a default and recursively matched type keys.
+#[test]
+fn keyed_patterns_charge_shortreals_at_their_stored_width() {
+    let scope = scope_of_sv(
+        "typedef shortreal samples_t[];
+         typedef struct { samples_t samples; } rec_t;
+         function automatic int named(); rec_t s = '{samples:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int default_member(); rec_t s = '{default:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int default_row(); shortreal s[1][] = '{default:'{16385{1.0}}}; return s[0].size(); endfunction
+         function automatic int type_key(); rec_t s = '{samples_t:'{16385{1.0}}}; return s.samples.size(); endfunction
+         function automatic int recursive_key(); rec_t s[1] = '{samples_t:'{16385{1.0}}}; return s[0].samples.size(); endfunction
+         function automatic int copies(); shortreal s[2][] = '{default:'{16385{1.0}}}; return s[1].size(); endfunction",
+    );
+    for call in [
+        "named()",
+        "default_member()",
+        "default_row()",
+        "type_key()",
+        "recursive_key()",
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(16385), "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "copies()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048640 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+/// A constant function reads and writes an element of a dynamic array or of
+/// a queue of its own, of an argument it received and of a member of a
+/// struct (IEEE 1800-2017 §13.4, §7.5.1, §7.10.1, §7.6): a write in range
+/// gives the element its value in the element's type and keeps the other
+/// elements, by a compound assignment and by `++` too; an index past the
+/// elements the array holds, or a negative one, gives no element a value,
+/// and the right-hand side is still read. A whole array is assigned from a
+/// pattern, from a fixed-size array and between the two kinds, and a copy
+/// does not share its elements. A method that writes the array is reported
+/// as unsupported at the method.
+/// A write through a part select of the element just past a queue's last
+/// one appends it, and a `shortreal` or a bounded queue is charged at the
+/// width it keeps (IEEE 1800-2017 §7.10.2, §7.10.3, §6.12).
+#[test]
+fn queue_appends_through_part_selects_and_charges_what_is_kept() {
+    let scope = scope_of_sv(
+        "function automatic int part_append();
+           bit [7:0] q[$]; q[q.size()][3:0] = 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int part_compound();
+           bit [7:0] q[$]; q[q.size()][3:0] += 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int part_full();
+           bit [7:0] q[$:0] = '{1}; q[q.size()][3:0] = 4'd5; return 100 * q.size() + q[0];
+         endfunction
+         function automatic int shorts(); shortreal a[] = '{16385{1.0}}; return a.size(); endfunction
+         function automatic int fixed_shorts(); shortreal a[16385] = '{16385{1.0}}; return int'(a[16384]); endfunction
+         function automatic int capped(); bit [65535:0] q[$:1] = '{17{'0}}; return q.size(); endfunction",
+    );
+    for (text, expected) in [
+        ("part_append()", 105),
+        ("part_compound()", 105),
+        ("part_full()", 101),
+        ("shorts()", 16385),
+        ("fixed_shorts()", 1),
+        ("capped()", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues() {
+    let scope = scope_of_sv(COLLECTIONS);
+    for (text, expected) in [
+        ("pick(1)", 6),
+        ("pick(3)", 0),
+        ("pick(-1)", 0),
+        ("write(1, 9)", 3909),
+        ("write(5, 9)", 3600),
+        ("write(-1, 1)", 3600),
+        ("bump()", 82),
+        ("assigned()", 309),
+        ("from_fixed()", 22),
+        ("copied()", 19),
+        ("to_queue()", 202),
+        ("arg(A)", 306),
+        ("queue_arg(Q)", 305),
+        ("member()", 208),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The right-hand side is read through an index that names no element.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "still_read()", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`pos`")),
+        "{diagnostics:?}"
+    );
+
+    for (statement, method) in [
+        ("q.push_back(1);", "push_back"),
+        ("q.push_front(1);", "push_front"),
+        ("q.pop_front();", "pop_front"),
+        ("q.pop_back();", "pop_back"),
+        ("q.insert(0, 1);", "insert"),
+        ("q.delete(0);", "delete"),
+        ("q.delete();", "delete"),
+        ("d.delete();", "delete"),
+        ("void'(d.delete());", "delete"),
+        ("s.q.push_back(1);", "push_back"),
+        ("outer.s.q.pop_front();", "pop_front"),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; int z; }} s_t; \
+             typedef struct {{ s_t s; }} outer_t; \
+             function automatic int f(); int d[]; int q[$]; s_t s; outer_t outer; \
+             {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.errors()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message,
+            format!(
+                "the `{method}` method of {}, which writes it, in a constant function is not supported yet",
+                if statement.starts_with("d.") || statement.starts_with("void'(d.") {
+                    "a dynamic array"
+                } else {
+                    "a queue"
+                }
+            ),
+            "{source}"
+        );
+        let (start, end) = unsupported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+    }
+}
+
+/// A statement that calls a name that does not write a queue is not reported
+/// as a writing method: `size` is read, and a name that is no method is an
+/// error of the source, not a construct that is not read yet.
+#[test]
+fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
+    for statement in ["q.size();", "q.bogus();"] {
+        let source = format!(
+            "module m; function automatic int f(); int q[$]; {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics
+                .unsupported_constructs()
+                .iter()
+                .all(|unsupported| !unsupported.message.contains("which writes it")),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+/// An element appended to a queue counts against the constant width limit
+/// whatever its kind, as the same elements given by a pattern do.
+#[test]
+fn a_queue_append_counts_against_the_width_limit() {
+    for declarations in [
+        "typedef struct { bit [65535:0] payload; int field; } rec_t;
+         function automatic int f(); rec_t q[$]; for (int i = 0; i < 16; i++) q[i].field = 1; return q.size(); endfunction",
+        "function automatic int f(); int q[$]; for (int i = 0; i < 40000; i++) q[i] = i; return q.size(); endfunction",
+        "function automatic int f(); logic [65535:0] q[$]; logic [65535:0] w = 'x; \
+         for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
+    ] {
+        let source = format!("module m; {declarations} localparam int R = f(); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{source}");
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|message| message.message.contains("the widest a value may be")),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+/// A `foreach` over a dynamic array or a queue in a constant function runs
+/// its body once for each element the array holds when the loop starts, the
+/// loop variable taking 0 on (IEEE 1800-2017 §12.7.5): a local, an argument,
+/// a member of a struct and a constant of the scope. An array that holds no
+/// element runs the body not at all, and the body may write the elements.
+#[test]
+fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
+    let scope = scope_of_sv(&format!(
+        "{COLLECTIONS} localparam int E[] = '{{}}; \
+         function automatic int total(input int a[]); int n = 0; foreach (a[i]) n += a[i] * (i + 1); return n; endfunction \
+         function automatic int over_queue(input int q[$]); int n = 0; foreach (q[i]) n = n * 10 + q[i]; \
+         return n * 100 + q.size(); endfunction \
+         function automatic int none(input int a[]); int n = 7; foreach (a[i]) n++; return n; endfunction \
+         function automatic int writes(); int d[] = '{{1, 2, 3}}; foreach (d[i]) d[i] *= i; \
+         return d[0] * 100 + d[1] * 10 + d[2]; endfunction \
+         function automatic int of_member(); s_t s; int n = 0; s.q = '{{4, 5}}; foreach (s.q[i]) n = n * 10 + s.q[i]; return n; endfunction \
+         function automatic int of_constant(); int n = 0; foreach (A[i]) n += A[i]; return n; endfunction \
+         function automatic int bounded(); int q[$:2] = '{{3, 4}}; int n = 0; foreach (q[i]) n += q[i]; return n; endfunction"
+    ));
+    for (text, expected) in [
+        ("total(A)", 38),
+        ("total(E)", 0),
+        ("over_queue(Q)", 34503),
+        ("none(E)", 7),
+        ("writes()", 26),
+        ("of_member()", 45),
+        ("of_constant()", 18),
+        ("bounded()", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A queue bounded `[$:1]` holds two elements, the bound being its last
+/// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
+/// write at the index just past a queue's last element appends, and one past
+/// a dynamic array's is dropped (§7.10.2, §7.5.1). A `foreach` over an empty
+/// array still checks its header, a method that writes a queue is
+/// unsupported in an expression as it is in a statement, and an aggregate of
+/// a dynamic size counts what it stores against the width limit.
+#[test]
+fn queues_append_and_keep_their_bound_in_constant_functions() {
+    let scope = scope_of_sv(
+        "function automatic int full(); int q[$:1] = '{7, 8}; return 100 * q.size() + q[1]; endfunction \
+         function automatic int pattern_cut(); int q[$:1] = '{7, 8, 9}; return 100 * q.size() + q[1]; endfunction \
+         function automatic int cut(); int u[$] = '{7, 8, 9}; int q[$:1]; q = u; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int appended(); int q[$] = '{7}; q[q.size()] = 8; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int bounded_append(); int q[$:1] = '{7, 8}; q[q.size()] = 9; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int partial_append(); int q[$] = '{7}; q[1][3:0] = 4'h5; \
+           return 100 * q.size() + q[1]; endfunction \
+         function automatic int dynamic_append(); int d[] = '{7}; d[d.size()] = 8; \
+           return 100 * d.size() + d[1]; endfunction",
+    );
+    for (text, expected) in [
+        ("full()", 208),
+        ("pattern_cut()", 208),
+        ("cut()", 208),
+        ("appended()", 208),
+        ("bounded_append()", 208),
+        ("partial_append()", 205),
+        ("dynamic_append()", 100),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressions() {
+    for (body, needle, unsupported) in [
+        (
+            "int d[]; foreach (d[i, j, k]) return 1; return 0;",
+            "loop variables",
+            false,
+        ),
+        ("int q[$]; return q.pop_front();", "pop_front", true),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {body} endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let reported = if unsupported {
+            diagnostics.unsupported_constructs().len() == 1 && diagnostics.errors().is_empty()
+        } else {
+            diagnostics.errors().len() == 1
+        };
+        assert!(reported, "{body}: {:?}", diagnostics.messages());
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(needle)),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+    }
+}
+
+/// An aggregate of a dynamic size counts the bits it stores against the
+/// constant width limit, and one whose fixed outer dimensions alone would
+/// allocate past it is not allocated.
+#[test]
+fn variable_size_aggregates_count_against_the_width_limit() {
+    for (declarations, name) in [
+        (
+            "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
+             function automatic int g(); int e[2000000][]; return e.size(); endfunction \
+             localparam int R = f(); localparam int S = g();",
+            "S",
+        ),
+    ] {
+        let source = format!("module m; {declarations} endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
+    }
+}
+
+/// A read of the next queue slot for a compound assignment or increment
+/// uses the element's default, and the subsequent write appends when there
+/// is room (§7.10.2).
+#[test]
+fn queue_append_operators_read_the_default_element() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } rec_t;
+         function automatic int bounded_members();
+           rec_t q[$:0]; q[q.size()].x = 7 + q.size(); q[0].y += 3;
+           q[q.size()].x++; q[5].y = 9;
+           return 100 * q.size() + 10 * q[0].x + q[0].y; endfunction
+         function automatic int compound(); int q[$]; q[q.size()] += 4;
+           return 100 * q.size() + q[0]; endfunction
+         function automatic int increment(); int q[$]; q[q.size()]++;
+           return 100 * q.size() + q[0]; endfunction
+         function automatic int bounded(); int q[$:1] = '{7};
+           q[q.size()] += 4; q[q.size()]++; q[q.size()] += 9;
+           return 100 * q.size() + q[1]; endfunction
+         function automatic int decrement(); int q[$]; q[0]--;
+           return 100 * q.size() + q[0]; endfunction",
+    );
+    for (text, expected) in [
+        ("compound()", 104),
+        ("increment()", 101),
+        ("bounded()", 204),
+        ("bounded_members()", 173),
+        ("decrement()", 99),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn large_queue_bounds_keep_representable_elements() {
+    let scope = scope_of_sv(
+        "function automatic int f(); int q[$:65'h10000000000000000] = '{7, 8};
+           int u[$] = '{9, 10}; int n = q.size() * 100 + q[1];
+           q = u; q[q.size()] = 11;
+           return n * 1000 + 100 * q.size() + q[2]; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(208311));
+}
+
+#[test]
+fn replacement_of_a_nested_queue_updates_the_width_budget() {
+    let scope = scope_of_sv(
+        "typedef logic [65535:0] word_t;
+         typedef struct { word_t q[$]; } s_t;
+         function automatic int shrink(); s_t s; word_t w = '0;
+           for (int i = 0; i < 16; i++) s.q[i] = w;
+           s.q = '{}; s.q[0] = w;
+           return s.q.size(); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "shrink()").to_i128(), Some(1));
+
+    let declarations = "typedef logic [65535:0] word_t;
+         typedef struct { word_t q[$]; } s_t;
+         function automatic int f(); s_t s; word_t w = '0;
+           s.q[0] = w; s.q = '{16{w}}; s.q[16] = w;
+           return s.q.size(); endfunction";
+    let source = format!("module m; {declarations} localparam int R = f(); endmodule");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
+#[test]
+fn keyed_patterns_charge_variable_size_children() {
+    for declaration in [
+        "s_t s = '{a:u, b:u};",
+        "s_t s = '{default:u};",
+        "s_t s = '{queue_t:u};",
+        "queue_t a[2] = '{0:u, 1:u};",
+        "queue_t a[2] = '{default:u};",
+        "queue_t a[2] = '{queue_t:u};",
+        "row_t a[2] = '{queue_t:u, default:'0};",
+    ] {
+        let source = format!(
+            "module m; typedef logic [65535:0] word_t;
+             typedef word_t queue_t[$]; typedef struct {{ queue_t a; queue_t b; }} s_t;
+             typedef struct {{ queue_t q; int n; }} row_t;
+             function automatic int f(); word_t w = '0; queue_t u = '{{9{{w}}}};
+             {declaration} return 1; endfunction
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{declaration}"
+        );
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|d| d.message.contains("the widest a value may be")),
+            "{declaration}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
+fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
+    let source = "module m; typedef struct { bit [65535:0] w; int q[$]; } s_t;
+         function automatic int f(); s_t a[17]; return a[0].w[0]; endfunction
+         function automatic int g(); s_t a[16]; return a[0].w[0]; endfunction
+         localparam int R = f(); localparam int S = g(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert_eq!(
+        scope
+            .get("S")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(0)
+    );
+}
+
+#[test]
+fn array_method_diagnostics_depend_on_the_receiver_and_name() {
+    for (body, method, unsupported) in [
+        ("return q.pop_front;", "pop_front", true),
+        ("return s.q.pop_front;", "pop_front", true),
+        ("q.pop_front; return 1;", "pop_front", true),
+        ("return q.sum();", "sum", true),
+        ("return d.sum;", "sum", true),
+        ("return a.sum();", "sum", true),
+        ("q.sum(); return 1;", "sum", true),
+        ("return d.pop_front();", "pop_front", false),
+        ("return d.pop_front;", "pop_front", false),
+        ("d.push_back(1); return 1;", "push_back", false),
+        ("q.bogus(); return 1;", "bogus", false),
+        ("return a.size();", "size", false),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; }} s_t;
+             function automatic int f(); int q[$]; int d[]; int a[2]; s_t s;
+             {body} endfunction localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let diagnostic = if unsupported {
+            assert!(
+                diagnostics.errors().is_empty(),
+                "{body}: {:?}",
+                diagnostics.all()
+            );
+            let [diagnostic] = diagnostics.unsupported_constructs() else {
+                panic!("{body}: {:?}", diagnostics.all());
+            };
+            diagnostic
+        } else {
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{body}: {:?}",
+                diagnostics.all()
+            );
+            let [diagnostic] = diagnostics.errors() else {
+                panic!("{body}: {:?}", diagnostics.all());
+            };
+            diagnostic
+        };
+        assert!(
+            diagnostic.message.contains(method),
+            "{body}: {diagnostic:?}"
+        );
+        let (start, end) = diagnostic.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
     }
 }

@@ -4431,3 +4431,191 @@ fn cases_inside_match_verilator() {
         mismatches.len()
     );
 }
+
+/// The value of a dynamic array and of a queue in a constant function
+/// (IEEE 1800-2017 §7.5, §7.10, §10.9, §12.7.5): a pattern gives the array
+/// its elements, an element is read and written by index, `size` counts the
+/// elements, an array of another kind gives it its elements, and `foreach`
+/// runs over them. Verilator 5.054 reads the same function bodies at run
+/// time, and rejects a parameter of either type (`can't convert a
+/// CONSDYNARRAY to constant`). Icarus Verilog 13.0 compiles the bodies and
+/// aborts on an assertion in `vthread.cc` where it runs them. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare dynamic arrays and queues") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t;",
+        functions: r#"function automatic int filled();
+                        int d[] = '{7, 8, 9};
+                        int e[];
+                        e = d; d[1] = 5; d[7] = 6;
+                        return d.size() * 1000 + d[1] * 100 + d[7] * 10 + e[1];
+                      endfunction
+                      function automatic int queued();
+                        int q[$];
+                        int n = 0;
+                        q = '{3, 4, 5};
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return n * 100 + q.size();
+                      endfunction
+                      function automatic int element(input int i, input int v);
+                        int d[] = '{5, 6, 7};
+                        d[i] = v;
+                        return d.size() * 1000 + d[1] * 100 + d[i];
+                      endfunction
+                      function automatic int bumped();
+                        int d[] = '{1, 2};
+                        d[1] += 5; d[0]++; d[1]++;
+                        return d[1] * 10 + d[0];
+                      endfunction
+                      function automatic int kinds(input int k);
+                        int a[2] = '{1, 2};
+                        int d[];
+                        int q[$];
+                        d = a; q = d; q[k] = 9;
+                        return d.size() * 1000 + q.size() * 100 + q[k] * 10 + q[1];
+                      endfunction
+                      function automatic int sizes();
+                        int d[];
+                        int q[$];
+                        int r = d.size();
+                        q = '{};
+                        r = r * 10 + q.size();
+                        d = '{1, 2, 3};
+                        r = r * 10 + d.size();
+                        return r;
+                      endfunction
+                      function automatic int each();
+                        int d[] = '{3, 4, 5};
+                        int n = 0;
+                        foreach (d[i]) n += d[i] * (i + 1);
+                        return n;
+                      endfunction
+                      function automatic int emptied();
+                        int d[] = '{1, 2};
+                        int n = 0;
+                        d = '{};
+                        foreach (d[i]) n++;
+                        return n * 10 + d.size() + d[0];
+                      endfunction
+                      function automatic int appended();
+                        int q[$] = '{7};
+                        q[q.size()] = 8;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int compound_append();
+                        int q[$];
+                        q[q.size()] += 4;
+                        return 100 * q.size() + q[0];
+                      endfunction
+                      function automatic int increment_append();
+                        int q[$];
+                        q[q.size()]++;
+                        return 100 * q.size() + q[0];
+                      endfunction
+                      function automatic int bounded_compound();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()] += 4;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_increment();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()]++;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_full();
+                        int q[$:1] = '{7, 8};
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_cut();
+                        int u[$] = '{7, 8, 9};
+                        int q[$:1];
+                        q = u;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int bounded_append();
+                        int q[$:1] = '{7, 8};
+                        q[q.size()] = 9;
+                        return 100 * q.size() + q[1];
+                      endfunction
+                      function automatic int part_append();
+                        bit [7:0] q[$];
+                        q[q.size()][3:0] = 4'd5;
+                        return 100 * q.size() + q[0];
+                      endfunction
+                      function automatic int member_append(input int increment);
+                        rec_t q[$];
+                        if (increment) q[q.size()].x++;
+                        else q[q.size()].x = 7;
+                        return 100 * q.size() + 10 * q[0].y + q[0].x;
+                      endfunction
+                      function automatic int row_append();
+                        int q[$][2];
+                        q[q.size()][1] = 7;
+                        return 100 * q.size() + 10 * q[0][0] + q[0][1];
+                      endfunction
+                      function automatic int nested_queue_append();
+                        int q[$][$];
+                        q[q.size()][0] += 7;
+                        return 100 * q.size() + 10 * q[0].size() + q[0][0];
+                      endfunction
+                      function automatic int dynamic_row_append();
+                        int q[$][];
+                        q[q.size()][0] = 7;
+                        return 100 * q.size() + q[0].size();
+                      endfunction
+                      function automatic int string_append();
+                        string q[$];
+                        q[q.size()][0] = 65;
+                        return 100 * q.size() + q[0].len();
+                      endfunction
+                      function automatic int dynamic_append();
+                        int d[] = '{7};
+                        d[d.size()] = 8;
+                        return 100 * d.size() + d[1];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "compound_append()",
+        "increment_append()",
+        "bounded_compound()",
+        "bounded_increment()",
+        "appended()",
+        "bounded_full()",
+        "bounded_cut()",
+        "bounded_append()",
+        "dynamic_append()",
+        "part_append()",
+        "member_append(0)",
+        "member_append(1)",
+        "row_append()",
+        "nested_queue_append()",
+        "dynamic_row_append()",
+        "string_append()",
+        "filled()",
+        "queued()",
+        "element(1, 9)",
+        "element(5, 9)",
+        "element(-1, 1)",
+        "bumped()",
+        "kinds(0)",
+        "kinds(1)",
+        "kinds(5)",
+        "sizes()",
+        "each()",
+        "emptied()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "dynamic-arrays");
+    let output = run_verilator(&dir, "dynamic_arrays", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

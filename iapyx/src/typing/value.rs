@@ -126,16 +126,65 @@ impl Value {
         std::str::from_utf8(self.as_bytes()?).ok()
     }
 
-    /// The string payload beyond the bytes per string already counted by
-    /// the caller's width estimate, including strings in aggregate members.
-    pub(crate) fn additional_string_bits(&self, included_bytes: usize) -> u128 {
+    /// The part of the value's width not already reserved by a declared
+    /// width. Without one, every stored bit counts; otherwise only the
+    /// string payload beyond the reserved byte per string counts.
+    pub(crate) fn unaccounted_bits(&self, declared: bool) -> u128 {
+        if !declared {
+            return self.stored_bits();
+        }
         match self {
-            Value::Str(bytes) => bytes.len().saturating_sub(included_bytes) as u128 * 8,
-            Value::Array(parts) | Value::Struct(parts) => parts
-                .iter()
-                .map(|part| part.additional_string_bits(included_bytes))
-                .sum(),
+            Value::Str(bytes) => bytes.len().saturating_sub(1) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => {
+                parts.iter().map(|part| part.unaccounted_bits(true)).sum()
+            }
             Value::Int(_, _) | Value::Real(_) => 0,
+        }
+    }
+
+    /// As `unaccounted_bits`, with each part charged at the width of the
+    /// type `ty` gives it: a `shortreal` stores 32 bits, not 64. A part the
+    /// type does not describe falls back to `unaccounted_bits`.
+    pub(crate) fn unaccounted_bits_of(&self, ty: &DataType, declared: bool) -> u128 {
+        if declared {
+            return self.unaccounted_bits(true);
+        }
+        match (self, ty) {
+            (Value::Real(_), DataType::Real(_)) => ty.value_bits().unwrap_or(64),
+            (Value::Array(parts), DataType::Array(array)) => {
+                let element = array.element_type();
+                parts
+                    .iter()
+                    .map(|part| part.unaccounted_bits_of(&element, false))
+                    .sum()
+            }
+            (
+                Value::Struct(parts),
+                DataType::Struct(StructType {
+                    packed: false,
+                    members,
+                    ..
+                }),
+            ) if parts.len() == members.len() => parts
+                .iter()
+                .zip(members.iter())
+                .map(|(part, member)| part.unaccounted_bits_of(&member.ty, false))
+                .sum(),
+            _ => self.stored_bits(),
+        }
+    }
+
+    /// The bits the value stores: its integral width, 64 for a real, and a
+    /// byte for each of a string, at least one, with the parts of an
+    /// aggregate added up.
+    pub(crate) fn stored_bits(&self) -> u128 {
+        match self {
+            Value::Int(bits, _) => u128::from(bits.width()),
+            Value::Real(_) => 64,
+            Value::Str(bytes) => bytes.len().max(1) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => {
+                parts.iter().map(Value::stored_bits).sum()
+            }
         }
     }
 
@@ -249,9 +298,18 @@ impl Value {
             DataType::Array(array) => match self {
                 Value::Array(elements) if self.fits(target) => {
                     let element = array.element_type();
+                    // A bounded queue keeps no element past its bound, an
+                    // index (IEEE 1800-2017 §7.10.3).
+                    let kept = match array.dims.first() {
+                        Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                            ArrayDimension::bounded_queue_capacity(*bound)
+                        }
+                        _ => usize::MAX,
+                    };
                     Value::Array(
                         elements
                             .iter()
+                            .take(kept)
                             .map(|value| value.convert_to(&element))
                             .collect(),
                     )
@@ -316,11 +374,19 @@ impl Value {
             Value::Str(_) => target.bit_width().is_some() || *target == DataType::String,
             Value::Array(elements) => match target {
                 DataType::Array(array) => {
-                    let Some(ArrayDimension::Fixed(range)) = array.dims.first() else {
-                        return false;
-                    };
-                    if range.checked_len() != Some(elements.len() as u128) {
-                        return false;
+                    let count = u128::try_from(elements.len()).ok();
+                    match array.dims.first() {
+                        Some(ArrayDimension::Fixed(range)) => {
+                            if range.checked_len() != count {
+                                return false;
+                            }
+                        }
+                        // A dynamic array or a queue holds any number of
+                        // elements (IEEE 1800-2017 §7.5, §7.10). A bounded
+                        // queue given more keeps the first `bound + 1` of
+                        // them (§7.10.3), as `convert_to` does.
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {}
+                        _ => return false,
                     }
                     let element = array.element_type();
                     elements.iter().all(|value| value.fits(&element))
@@ -344,8 +410,9 @@ impl Value {
 
     /// The default value of a type (IEEE 1800-2017 Table 6-7): `x` in a
     /// four-state integral type, `0` in a two-state one, 0.0 in a real, the
-    /// empty string, and an aggregate of the defaults of its parts. `None`
-    /// where no value of the type is read: a type that is none, or an
+    /// empty string, and an aggregate of the defaults of its parts; a
+    /// dynamic array and a queue hold no element. `None` where no value of
+    /// the type is read: a type that is none, an associative array, or an
     /// aggregate wider than [`MAX_WIDTH`], which is not allocated.
     pub(crate) fn initial(ty: &DataType) -> Option<Value> {
         if let Some(width) = ty.bit_width() {
@@ -361,7 +428,12 @@ impl Value {
                 union: false,
                 ..
             }) => {
-                if ty.value_bits()? > u128::from(MAX_WIDTH) {
+                if ty
+                    .value_bits()
+                    .or_else(|| initial_stored_bits(ty))
+                    .is_none_or(|bits| bits > u128::from(MAX_WIDTH))
+                    || allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH))
+                {
                     return None;
                 }
                 match ty {
@@ -370,6 +442,12 @@ impl Value {
                             Value::initial(&array.element_type())?;
                             usize::try_from(range.checked_len()?).ok()?
                         ])),
+                        // A dynamic array or a queue that nothing has given
+                        // an element holds none (IEEE 1800-2017 §7.5.1,
+                        // §7.10.1).
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                            Some(Value::Array(Vec::new()))
+                        }
                         _ => None,
                     },
                     DataType::Struct(record) => Some(Value::Struct(
@@ -392,6 +470,53 @@ impl Value {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
             Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => false,
         }
+    }
+}
+
+/// The stored width of an initializer whose type has no declared width.
+/// A variable-size dimension starts empty; every fixed part still counts.
+fn initial_stored_bits(ty: &DataType) -> Option<u128> {
+    match ty {
+        DataType::Real(_) => ty.value_bits(),
+        DataType::Array(array) => match array.dims.first()? {
+            ArrayDimension::Fixed(range) => range
+                .checked_len()?
+                .checked_mul(initial_stored_bits(&array.element_type())?),
+            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Some(0),
+            _ => None,
+        },
+        DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            members,
+            ..
+        }) => members.iter().try_fold(0u128, |total, member| {
+            total.checked_add(initial_stored_bits(&member.ty)?)
+        }),
+        _ => ty.value_bits(),
+    }
+}
+
+/// The values allocated for the default of `ty`, each at least one bit: a
+/// fixed dimension holds one for each element, and a dynamic array or a
+/// queue, which starts empty, none. `None` past what fits in a count.
+fn allocated_parts(ty: &DataType) -> Option<u128> {
+    match ty {
+        DataType::Array(array) => match array.dims.first()? {
+            ArrayDimension::Fixed(range) => range
+                .checked_len()?
+                .checked_mul(allocated_parts(&array.element_type())?.max(1)),
+            _ => Some(1),
+        },
+        DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            members,
+            ..
+        }) => members.iter().try_fold(1u128, |total, member| {
+            total.checked_add(allocated_parts(&member.ty)?)
+        }),
+        _ => Some(1),
     }
 }
 
@@ -923,13 +1048,32 @@ mod tests {
                 Value::real(0.0),
             ]))
         );
-        assert_eq!(
-            Value::initial(&DataType::Array(ArrayType {
+        // A dynamic array and a queue that nothing has given an element
+        // hold none, and an associative array is not read.
+        let dynamic = |dims| {
+            DataType::Array(ArrayType {
                 element: Box::new(DataType::int()),
-                dims: vec![ArrayDimension::Dynamic],
-            })),
-            None
+                dims,
+            })
+        };
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Dynamic])),
+            Some(Value::Array(Vec::new()))
         );
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Queue { bound: None }])),
+            Some(Value::Array(Vec::new()))
+        );
+        assert_eq!(Value::initial(&dynamic(vec![ArrayDimension::Any])), None);
+        // Any number of elements takes a dynamic array or a queue, a
+        // bounded queue too (it keeps the first `bound + 1`), and a fixed
+        // array its own.
+        let elements = |count: usize| Value::Array(vec![Value::int(0, 32, Sign::Signed); count]);
+        assert!(elements(3).fits(&dynamic(vec![ArrayDimension::Dynamic])));
+        assert!(elements(0).fits(&dynamic(vec![ArrayDimension::Queue { bound: None }])));
+        assert!(elements(2).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(2) }])));
+        assert!(elements(3).fits(&dynamic(vec![ArrayDimension::Queue { bound: Some(1) }])));
+        assert!(!elements(3).fits(&dynamic(vec![ArrayDimension::Any])));
         // An aggregate wider than the widest vector is not allocated.
         assert_eq!(
             Value::initial(&DataType::Array(ArrayType {
