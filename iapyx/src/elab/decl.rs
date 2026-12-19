@@ -1260,6 +1260,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             node,
             self.reference_position(),
             &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
             false,
             want_value,
         );
@@ -1271,6 +1272,33 @@ impl eval::Constants for RangeConstants<'_, '_> {
             value: result.value,
             two_state: result.two_state,
             dimensions: None,
+        }
+    }
+
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> eval::Concatenated {
+        let result = super::plan::expression_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            target,
+            want_value,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
+        );
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::Concatenated {
+            value: result.value,
+            two_state: result.two_state,
         }
     }
 

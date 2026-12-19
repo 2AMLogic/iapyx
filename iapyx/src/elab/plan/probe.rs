@@ -21,10 +21,11 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Constant, Constants, Dimensions};
+use super::eval::{self, Concatenated, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{expression_resolved, render_path, Parameter, Plan, ScopeId};
+use crate::typing::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -543,6 +544,31 @@ impl Constants for Reader<'_> {
         }
     }
 
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does,
+        // which reads no specparam either.
+        let read = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            target,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -659,6 +685,32 @@ impl Constants for Probe<'_> {
             value: result.value,
             two_state: result.two_state,
             dimensions: None,
+        }
+    }
+
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        let read = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            target,
+            want_value,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
+        );
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
         }
     }
 
