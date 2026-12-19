@@ -2761,6 +2761,11 @@ fn parameterized_classes_agree_with_verilator() {
         "package pk; class D; int m; endclass class Q #(int P); endclass endpackage\n",
         "class G #(type T = pk::D); T x; endclass\n",
         "class H #(type T = D, type U = T); U x; endclass\n",
+        "class QE; int n; endclass\n",
+        "class QU #(type T = QE, type U = T); endclass\n",
+        "class QB #(type T = QE); static T s; typedef T elem_t; endclass\n",
+        "class QC #(type U = QE) extends QB#(U); endclass\n",
+        "class QN #(type T = QE); class Inner; T x; endclass endclass\n",
     );
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
@@ -2902,6 +2907,54 @@ fn parameterized_classes_agree_with_verilator() {
             "module top; K #(.q(2)) a; initial $display(1); endmodule\n",
             &["it is a local parameter"],
             &["local parameter `q` of `K` cannot be overridden"],
+        ),
+        (
+            "qualified_dependent_default",
+            "module top; QU#(D)::U v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_dependent_default_rejects_a_member_of_the_default",
+            "module top; QU#(D)::U v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_type",
+            "module top; QC#(D)::elem_t v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_type_rejects_a_member_of_the_default",
+            "module top; QC#(D)::elem_t v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_static_property",
+            "module top;  initial $display(QC#(D)::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_static_property_rejects_a_member_of_the_default",
+            "module top;  initial $display(QC#(D)::s.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_class",
+            "module top; QN#(D)::Inner v; initial $display(v.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_class_rejects_a_member_of_the_default",
+            "module top; QN#(D)::Inner v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
         ),
         (
             "value_given_to_a_type_parameter",

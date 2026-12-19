@@ -2382,6 +2382,10 @@ impl Builder {
                                     .as_ref(),
                                 symbol,
                             ) {
+                                // `C#(D)::Inner` is `Inner` read in the
+                                // specialization `C#(D)` (§8.25.1).
+                                let mut reference = reference;
+                                reference.arguments.extend(qualified.iter().cloned());
                                 for &declared in &pending.symbols {
                                     self.named_types.insert(declared, reference.clone());
                                 }
@@ -6817,6 +6821,8 @@ impl Builder {
             SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
         ) {
             reference.arguments = scope_arguments;
+        } else {
+            reference.arguments.extend(scope_arguments);
         }
         Some(reference)
     }
@@ -7546,6 +7552,12 @@ impl Builder {
                                 symbol,
                             ) {
                                 given = reference.arguments;
+                                // What the class gives its bases' parameters
+                                // is part of the specialization (§8.26).
+                                if let SymbolKind::Element(element) = self.symbols[symbol].kind {
+                                    let inherited = self.base_bindings(element, &given, 0);
+                                    given.extend(inherited);
+                                }
                             }
                         }
                     }
@@ -10199,6 +10211,31 @@ impl Builder {
         )
     }
 
+    /// What the specialization `own` of `element` gives the type parameters
+    /// of its base classes, each read against what the derived class is
+    /// itself specialized with (§8.26).
+    fn base_bindings(
+        &self,
+        element: ElementId,
+        own: &[(SymbolId, TypeRef)],
+        depth: usize,
+    ) -> Vec<(SymbolId, TypeRef)> {
+        let mut bindings = own.to_vec();
+        let mut derived = element;
+        let mut seen = BTreeSet::from([derived]);
+        while let Some(base) = self.elements[derived].base {
+            if !seen.insert(base) {
+                break;
+            }
+            let own = bindings.clone();
+            for (parameter, argument) in &self.elements[derived].base_arguments {
+                bindings.push((*parameter, self.substituted(argument, &own, depth + 1)));
+            }
+            derived = base;
+        }
+        bindings.split_off(own.len())
+    }
+
     /// `denoted`, with the depth of typedefs and type parameters followed,
     /// which a cycle or a long chain keeps bounded.
     fn denoted_at(
@@ -10224,18 +10261,8 @@ impl Builder {
                 // is read against what it is itself specialized with, so
                 // an inherited member's type is read in the base's
                 // specialization (§8.26).
-                let mut derived = *element;
-                let mut seen = BTreeSet::from([derived]);
-                while let Some(base) = self.elements[derived].base {
-                    if !seen.insert(base) {
-                        break;
-                    }
-                    let own = bindings.clone();
-                    for (parameter, argument) in &self.elements[derived].base_arguments {
-                        bindings.push((*parameter, self.substituted(argument, &own, depth + 1)));
-                    }
-                    derived = base;
-                }
+                let inherited = self.base_bindings(*element, &bindings, depth);
+                bindings.extend(inherited);
                 Some((self.elements[*element].scope, bindings))
             }
             SymbolKind::Typedef { .. } => {
@@ -10258,13 +10285,34 @@ impl Builder {
                 {
                     self.denoted_at(given, &[], depth + 1)
                 } else {
+                    // A default is read in the specialization the qualifier
+                    // writes (`C#(D)::U`, `U = T`), then the enclosing one.
+                    let scoped = self.qualified_bindings(reference, enclosing, depth);
                     self.named_types
                         .get(&named)
-                        .and_then(|default| self.denoted_at(default, enclosing, depth + 1))
+                        .and_then(|default| self.denoted_at(default, &scoped, depth + 1))
                 }
             }
             _ => None,
         }
+    }
+
+    /// The specialization `reference` writes before `::`, each argument
+    /// read against `enclosing`, followed by `enclosing` itself.
+    fn qualified_bindings(
+        &self,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, TypeRef)],
+        depth: usize,
+    ) -> Vec<(SymbolId, TypeRef)> {
+        reference
+            .arguments
+            .iter()
+            .map(|(parameter, argument)| {
+                (*parameter, self.substituted(argument, enclosing, depth + 1))
+            })
+            .chain(enclosing.iter().cloned())
+            .collect()
     }
 
     /// `reference` with each type parameter `enclosing` gives a type to
@@ -10303,9 +10351,11 @@ impl Builder {
                 {
                     self.substituted(given, &[], depth + 1)
                 } else {
-                    self.named_types
-                        .get(&named)
-                        .map_or_else(|| reference.clone(), replace)
+                    let scoped = self.qualified_bindings(reference, enclosing, depth);
+                    self.named_types.get(&named).map_or_else(
+                        || reference.clone(),
+                        |default| self.substituted(default, &scoped, depth + 1),
+                    )
                 }
             }
             _ => TypeRef {

@@ -12864,3 +12864,54 @@ fn a_value_that_reads_alike_in_every_parent_is_checked_when_generate_activity_is
         "{rendered:#?}"
     );
 }
+
+#[test]
+fn a_scope_qualifier_specializes_defaults_inherited_types_and_nested_classes() {
+    // Each of the three reads `m` of `D`, not of the default `E`, and
+    // rejects `n` (§8.25.1, §8.26).
+    let forms = [
+        // A default that names another parameter.
+        (
+            "class C #(type T = E, type U = T); endclass ",
+            "C#(D)::U v; ",
+            "v",
+        ),
+        // A type and a static property inherited through `extends Base#(U)`.
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "C#(D)::elem_t v; ",
+            "v",
+        ),
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "C#(D)::T v; ",
+            "v",
+        ),
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "",
+            "C#(D)::s",
+        ),
+        // A nested class reached through the specialization.
+        (
+            "class C #(type T = E); class Inner; T x; endclass endclass ",
+            "C#(D)::Inner v; ",
+            "v.x",
+        ),
+    ];
+    for (classes, declaration, value) in forms {
+        clean(&resolve(&format!(
+            "{SPECIALIZED_BASE}{classes}module top; {declaration}initial $display({value}.m); endmodule\n"
+        )));
+        let errors = reported(&format!(
+            "{SPECIALIZED_BASE}{classes}module top; {declaration}initial $display({value}.n); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{classes}{declaration}{value}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{errors:?}");
+    }
+}
+
+const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";
