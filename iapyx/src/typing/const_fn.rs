@@ -178,24 +178,40 @@ impl Evaluator<'_> {
         call: &ast::Call,
         function: &ast::FunctionDecl,
     ) -> Evaluated {
-        match validate::call_tree(call, self.scope) {
-            Ok(functions) => {
-                for function in &functions {
-                    if !self.check_body_types(function) {
-                        return Self::poison();
-                    }
-                }
-            }
-            Err(error) => return self.invalid_function_body(error),
+        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
+            return Self::poison();
         }
         self.call_function(call, function, false)
     }
 
-    /// Type the expressions of a referenced body without running it, so an
-    /// error in a branch a call does not take is still reported (IEEE 1800
-    /// §13.4.3). The ports and the declarations of the body are only typed.
-    /// An expression naming a variable declared in a nested scope is left
-    /// to the call that runs it. Returns whether the body is well typed.
+    /// The conditional has already typed both operands. Check the function
+    /// bodies referenced by the skipped operand without requesting its value.
+    pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
+        let SyntaxElement::Node(node) = operand else {
+            return true;
+        };
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+    }
+
+    /// Check each referenced body once, including calls reached through
+    /// another function or a default argument.
+    fn check_call_bodies(
+        &mut self,
+        bodies: Result<Vec<ast::FunctionDecl>, validate::BodyError>,
+    ) -> bool {
+        match bodies {
+            Ok(functions) => functions
+                .iter()
+                .all(|function| self.check_body_types(function)),
+            Err(error) => {
+                self.invalid_function_body(error);
+                false
+            }
+        }
+    }
+
+    /// Type the declarations and expressions in their lexical scopes without
+    /// executing any statements of the referenced function (§13.4.3).
     fn check_body_types(&mut self, function: &ast::FunctionDecl) -> bool {
         let Some(name) = function.name() else {
             return true;
@@ -225,7 +241,7 @@ impl Evaluator<'_> {
         if return_type == DataType::Error {
             return self.diags.error_count() == errors;
         }
-        let Some(frame) = self.frame(
+        let Some(mut frame) = self.frame(
             function,
             name,
             variables,
@@ -235,11 +251,7 @@ impl Evaluator<'_> {
         ) else {
             return self.diags.error_count() == errors;
         };
-        let nested = validate::nested_names(function);
-        for root in validate::body_expressions(function, &nested) {
-            frame.read_declarations(self, |inner| inner.type_of(&root));
-        }
-        self.diags.error_count() == errors
+        frame.check_statement_types(self, function).is_ok() && self.diags.error_count() == errors
     }
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
@@ -655,7 +667,7 @@ impl Frame {
         expression: &SyntaxNode,
         target: Option<&DataType>,
     ) -> Result<Value, ()> {
-        if let Some(call) = whole_call(expression) {
+        if let Some(call) = whole_expression::<ast::Call>(expression) {
             if let Some((value, ty)) = self.pop_call(evaluator, &call)? {
                 let Some(target) = target else {
                     return Ok(value);
@@ -682,7 +694,7 @@ impl Frame {
         evaluator: &mut Evaluator<'_>,
         expression: &SyntaxNode,
     ) -> Result<Option<bool>, ()> {
-        if let Some(call) = whole_call(expression) {
+        if let Some(call) = whole_expression::<ast::Call>(expression) {
             if let Some((value, ty)) = self.pop_call(evaluator, &call)? {
                 if !readable_as_truth(&ty) {
                     return report(
@@ -752,6 +764,11 @@ impl Frame {
     fn scoped(&mut self, body: impl FnOnce(&mut Self) -> Ran) -> Ran {
         self.shadowed.push(Vec::new());
         let result = body(self);
+        self.leave_scope();
+        result
+    }
+
+    fn leave_scope(&mut self) {
         for (name, previous) in self
             .shadowed
             .pop()
@@ -768,12 +785,100 @@ impl Frame {
                 }
             }
         }
-        result
     }
 
-    /// Declares what a block item of the body declares, and reads its
-    /// initial value.
-    fn declare(&mut self, evaluator: &mut Evaluator<'_>, item: &SyntaxNode) -> Ran {
+    /// Visit each statement once, including both arms of a branch and the
+    /// body of a loop. Blocks and loop headers introduce lexical bindings.
+    fn check_statement_types(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        function: &ast::FunctionDecl,
+    ) -> Result<(), ()> {
+        use SyntaxKind::*;
+        enum Visit {
+            Node(SyntaxNode),
+            LeaveScope,
+        }
+        let mut pending: Vec<_> = function
+            .statements()
+            .map(|s| Visit::Node(s.syntax().clone()))
+            .collect();
+        pending.reverse();
+        while let Some(visit) = pending.pop() {
+            let Visit::Node(node) = visit else {
+                self.leave_scope();
+                continue;
+            };
+            match node.kind() {
+                SEQ_BLOCK | FOR_STMT | FOREACH_STMT => {
+                    self.shadowed.push(Vec::new());
+                    pending.push(Visit::LeaveScope);
+                    if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
+                        if let Some(array) = foreach.array() {
+                            self.read_declarations(evaluator, |inner| {
+                                inner.type_of(array.syntax())
+                            });
+                        }
+                        for name in foreach.loop_variables() {
+                            self.bind(
+                                name,
+                                Local::Variable(Binding::variable(DataType::int()), None),
+                            );
+                        }
+                        if let Some(body) = foreach.body() {
+                            pending.push(Visit::Node(body.syntax().clone()));
+                        }
+                        continue;
+                    }
+                }
+                BLOCK_ITEM | VAR_DECL => {
+                    self.declare(evaluator, &node, true)?;
+                    continue;
+                }
+                BLOCKING_ASSIGN => {
+                    if let Some((lvalue, value)) = assigned_constructor(&node) {
+                        self.read_declarations(evaluator, |inner| {
+                            let target = inner.type_of(&lvalue);
+                            if target != DataType::Error {
+                                inner.check_assignment(&value, &target);
+                            }
+                        });
+                        continue;
+                    }
+                }
+                TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                _ if ast::is_expr(&node) => {
+                    // A pattern, constructor or type operand needs its enclosing context.
+                    if !std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .any(|child| {
+                            matches!(
+                                child.kind(),
+                                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+                            )
+                        })
+                    {
+                        self.read_declarations(evaluator, |inner| inner.type_of(&node));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let start = pending.len();
+            pending.extend(node.children().map(Visit::Node));
+            pending[start..].reverse();
+        }
+        Ok(())
+    }
+
+    /// Bind a block or loop declaration. An untaken call checks the
+    /// initializer against the declared type without reading its value.
+    fn declare(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        item: &SyntaxNode,
+        type_only: bool,
+    ) -> Ran {
         let declaration = match ast::Item::from_node(item.clone()) {
             ast::Item::Var(decl) => Some(decl),
             ast::Item::Param(decl) => {
@@ -805,6 +910,13 @@ impl Frame {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
+                Some(init) if type_only => {
+                    self.read_declarations(evaluator, |inner| {
+                        inner.check_assignment(&init, &item_type)
+                    });
+                    None
+                }
+                None if type_only => None,
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),
             };
@@ -835,7 +947,7 @@ impl Frame {
             }
             ast::StmtKind::Seq(block) => self.scoped(|frame| {
                 for item in block.items() {
-                    frame.declare(evaluator, &item)?;
+                    frame.declare(evaluator, &item, false)?;
                 }
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
@@ -850,7 +962,35 @@ impl Frame {
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`if` has no condition");
                 };
-                match self.truth_of(evaluator, &condition)? {
+                let truth = self.truth_of(evaluator, &condition)?;
+                // The arm not taken still has its calls' bodies type-checked
+                // without being run, as the operand of `?:` has.
+                let skipped = if truth == Some(true) {
+                    statement.else_branch()
+                } else {
+                    statement.then_branch()
+                };
+                if let Some(skipped) = skipped {
+                    // The running function's own body is checked already.
+                    let node = skipped.syntax();
+                    let calls: Vec<_> = std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .filter_map(ast::Call::cast)
+                        .filter(|call| {
+                            let callee = call.callee();
+                            let segments: Vec<_> =
+                                callee.iter().flat_map(|c| c.segments()).collect();
+                            segments.as_slice() != [self.name.clone()]
+                        })
+                        .collect();
+                    for call in calls {
+                        let element = SyntaxElement::Node(call.syntax().clone());
+                        if !evaluator.check_untaken_calls(&element) {
+                            return Err(());
+                        }
+                    }
+                }
+                match truth {
                     Some(true) => statement
                         .then_branch()
                         .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
@@ -1122,7 +1262,7 @@ impl Frame {
                     _ => self.assign(evaluator, &assignment, clause.text_range()),
                 }
             }
-            SyntaxKind::VAR_DECL => self.declare(evaluator, clause),
+            SyntaxKind::VAR_DECL => self.declare(evaluator, clause, false),
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
@@ -1677,7 +1817,7 @@ impl Frame {
                     "the left-hand side of the assignment is not a value",
                 );
             };
-            let popped = match whole_call(&value) {
+            let popped = match whole_expression::<ast::Call>(&value) {
                 Some(call) => self.pop_call(evaluator, &call)?,
                 None => None,
             };
@@ -2038,6 +2178,7 @@ impl Frame {
         for part in &path.parts {
             current = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
+                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut()?,
                 (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
                 _ => return None,
             };
@@ -2160,6 +2301,16 @@ impl Frame {
                     path.parts.push(part);
                     ty = element;
                 }
+                Selected::Last => {
+                    let element = ty.array().expect("a queue").element_type();
+                    let empty =
+                        matches!(reached, Some(Value::Array(elements)) if elements.is_empty());
+                    path.parts.push(Part::Last {
+                        ty: element.clone(),
+                        empty,
+                    });
+                    ty = element;
+                }
                 Selected::Member(index, member_type) => {
                     path.parts.push(Part::Member(index));
                     ty = member_type;
@@ -2171,6 +2322,7 @@ impl Frame {
             }
             reached = reached.and_then(|value| match (path.parts.last(), value) {
                 (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
+                (Some(Part::Last { .. }), Value::Array(elements)) => elements.last(),
                 (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
                 _ => None,
             });
@@ -2184,7 +2336,9 @@ impl Frame {
     /// assignment may have shortened a queue the path goes through. An
     /// index at the end of a queue now appends, as the next index of a
     /// queue with room does, and one past it names no element (IEEE
-    /// 1800-2017 §7.10.1, §7.10.2).
+    /// 1800-2017 §7.10.1, §7.10.2). The `$` of a queue names the last
+    /// element it holds now, as Verilator 5.054 reads the left-hand side's
+    /// `$` after the right-hand side.
     fn refit(&self, name: &str, path: &mut Target) {
         let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
             return;
@@ -2215,6 +2369,19 @@ impl Frame {
                     }
                     *part = Part::Element(position);
                     reached = elements.get(position);
+                    ty = element;
+                }
+                Part::Last { ty: element, .. } => {
+                    let element = element.clone();
+                    let Some(Value::Array(elements)) = reached else {
+                        return;
+                    };
+                    // A queue that holds no element has none for `$` to name.
+                    *part = match elements.len().checked_sub(1) {
+                        Some(position) => Part::Element(position),
+                        None => Part::Missing(element.clone()),
+                    };
+                    reached = elements.last();
                     ty = element;
                 }
                 Part::Member(index) => {
@@ -2264,6 +2431,20 @@ impl Frame {
                 (Part::Element(position), Value::Array(elements)) => {
                     elements.get(*position).ok_or(())?
                 }
+                (Part::Last { ty, .. }, Value::Array(elements)) => match elements.last() {
+                    Some(last) => last,
+                    // A queue that holds no element has none for `$` to
+                    // name, and a read takes the default value (IEEE 1800-2017
+                    // §7.10.1).
+                    None => {
+                        initial = Value::initial(ty).ok_or_else(|| {
+                            evaluator
+                                .diags
+                                .error(range, "the array element has no default constant value")
+                        })?;
+                        &initial
+                    }
+                },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
@@ -2396,7 +2577,9 @@ impl Frame {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
                 Part::Append(_, ty) => Some(ty.clone()),
-                Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
+                Part::Element(_) | Part::Last { .. } => {
+                    reached_ty.array().map(|array| array.element_type())
+                }
                 Part::Member(index) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
                     _ => None,
@@ -2435,6 +2618,12 @@ impl Frame {
                 (Part::Element(position), Value::Array(elements)) => {
                     elements.get_mut(*position).ok_or(())?
                 }
+                // A queue that holds no element has none for `$` to name,
+                // and the write gives none a value (IEEE 1800-2017 §7.10.1).
+                (Part::Last { .. }, Value::Array(elements)) => match elements.last_mut() {
+                    Some(last) => last,
+                    None => return Ok(Flow::Next),
+                },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
                 }
@@ -2634,6 +2823,11 @@ struct Target {
 enum Part {
     /// An existing element at its position in the unpacked array.
     Element(usize),
+    /// The last element the queue holds, the one its `$` names (IEEE
+    /// 1800-2017 §7.10.1), in the type of its element. It is read from what
+    /// the queue holds when the path is fitted and when the write is stored:
+    /// the right-hand side may have removed the element `$` named first.
+    Last { ty: DataType, empty: bool },
     /// The next element of a queue with room to grow, at its evaluated index.
     Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
@@ -2666,7 +2860,7 @@ impl Target {
         for part in &self.parts {
             match part {
                 Part::Append(..) => return true,
-                Part::Missing(_) => return false,
+                Part::Missing(_) | Part::Last { empty: true, .. } => return false,
                 _ => {}
             }
         }
@@ -2678,10 +2872,22 @@ fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
 }
 
-/// The call an expression is, through the `EXPR` wrapper and grouping
-/// parentheses, when it is a call and nothing more: `q.pop_front()` in
-/// `x = q.pop_front();`. `None` for any other expression.
-fn whole_call(expression: &SyntaxNode) -> Option<ast::Call> {
+/// A plain assignment supplies the target type of a dynamic-array constructor.
+fn assigned_constructor(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
+    if !node
+        .children_with_tokens()
+        .any(|child| child.kind() == SyntaxKind::EQ)
+    {
+        return None;
+    }
+    let assign = ast::BlockingAssign::from_syntax(node.clone());
+    let value = assign.value()?;
+    whole_expression::<ast::NewExpr>(&value)?;
+    Some((assign.lvalue()?.expr()?, value))
+}
+
+/// The whole expression, through its wrapper and grouping parentheses.
+fn whole_expression<T: AstNode>(expression: &SyntaxNode) -> Option<T> {
     let mut node = expression.clone();
     // Each pass strips one pair of parentheses, which the parser bounds.
     for _ in 0..1024 {
@@ -2692,7 +2898,7 @@ fn whole_call(expression: &SyntaxNode) -> Option<ast::Call> {
             node = ast::ParenExpr::from_syntax(inner).inner()?;
             continue;
         }
-        return ast::Call::cast(inner);
+        return T::cast(inner);
     }
     None
 }
