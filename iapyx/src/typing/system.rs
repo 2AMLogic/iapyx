@@ -10,7 +10,7 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{Diagnostic, SyntaxKind};
+use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
@@ -629,7 +629,7 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         match name {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
-            "bits" => self.bits_function(args, range),
+            "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
@@ -697,11 +697,7 @@ impl Evaluator<'_> {
     /// keyword is a `DATA_TYPE` node, read as the type it writes; anything
     /// else is read as an expression, self-determined and without a value.
     fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
-        let written = arg
-            .syntax()
-            .children()
-            .find(|child| child.kind() == SyntaxKind::DATA_TYPE);
-        match written {
+        match Self::written_type(arg) {
             Some(node) => Evaluated::new(self.data_type(&node), None),
             None => match arg.expr() {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
@@ -712,14 +708,46 @@ impl Evaluator<'_> {
         }
     }
 
-    fn bits_function(&mut self, args: &[ast::Arg], range: TextRange) -> Evaluated {
+    /// The data type an argument writes, when it is a built-in type keyword:
+    /// a `DATA_TYPE` node.
+    fn written_type(arg: &ast::Arg) -> Option<SyntaxNode> {
+        arg.syntax()
+            .children()
+            .find(|child| child.kind() == SyntaxKind::DATA_TYPE)
+    }
+
+    /// `$bits(x)`: the number of bits of an expression or of a type. A value
+    /// of the string type has no size of its type: it gives 8 for each of
+    /// its characters, so its value is read (IEEE 1800-2017 §20.6, §6.16),
+    /// and the type alone has none.
+    fn bits_function(&mut self, args: &[ast::Arg], range: TextRange, want: bool) -> Evaluated {
         let [arg] = args else {
             return self.error(range, "`$bits` takes one argument");
         };
         let evaluated = self.type_or_expression(arg);
+        if evaluated.ty == DataType::Error {
+            return Evaluated::error();
+        }
+        let type_reference = matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        if evaluated.ty == DataType::String
+            && !evaluated.is_type
+            && Self::written_type(arg).is_none()
+            && !type_reference
+        {
+            let characters = want
+                .then(|| self.argument(arg, SELF, true).value)
+                .flatten()
+                .and_then(|value| match value {
+                    Value::Str(bytes) => Some(bytes.len()),
+                    _ => None,
+                });
+            return match characters {
+                Some(characters) => int(characters as i128 * 8),
+                None => Evaluated::new(DataType::int(), None),
+            };
+        }
         match bits_of(&evaluated.ty) {
             Some(width) => int(width as i128),
-            None if evaluated.ty == DataType::Error => Evaluated::error(),
             None => self.error(
                 arg.syntax().text_range(),
                 format!(
