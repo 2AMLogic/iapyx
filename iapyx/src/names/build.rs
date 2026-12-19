@@ -59,15 +59,47 @@ pub(super) struct PendingType {
 
 /// A type as a declaration writes it (IEEE 1800 §8.25): the class, the
 /// typedef or the type parameter it names, and, for a class with a
-/// parameter assignment, what the assignment gives each of its type
-/// parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// parameter assignment, the bindings of its type and value parameters.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct TypeRef {
-    /// The class, typedef or type parameter named, or no name for a built-in
-    /// or inline type. An explicit unnamed type still overrides a default.
-    pub named: Option<SymbolId>,
-    /// Type arguments and the enclosing class arguments of a nested type.
-    pub arguments: Vec<(SymbolId, TypeRef)>,
+    pub name: TypeName,
+    /// Actual parameters, including those of an enclosing class.
+    pub arguments: ClassBindings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum TypeName {
+    Symbol(SymbolId),
+    Inline { scope: ScopeId, node: SyntaxNode },
+    Unknown,
+}
+
+impl TypeRef {
+    pub(super) fn symbol(&self) -> Option<SymbolId> {
+        match self.name {
+            TypeName::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }
+    }
+}
+
+pub(super) type ClassBindings = Vec<(SymbolId, ClassArgument)>;
+
+/// The actual for one formal of a parameterized class (§8.25).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ClassArgument {
+    Type(TypeRef),
+    Value { scope: ScopeId, expr: SyntaxNode },
+    Constant(crate::typing::Binding),
+}
+
+impl ClassArgument {
+    pub(super) fn as_type(&self) -> Option<&TypeRef> {
+        match self {
+            Self::Type(ty) => Some(ty),
+            _ => None,
+        }
+    }
 }
 
 /// The external name and local declaration at one position in an element header.
@@ -187,6 +219,10 @@ pub(crate) struct Builder {
     /// a value whose type is a type parameter is read in the specialization
     /// of the parameterized class (IEEE 1800 §8.25).
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
+    /// Class specializations used directly as scope qualifiers.
+    pub(super) class_qualifiers: BTreeMap<resolve::Use, TypeRef>,
+    /// Qualified instance-member reads that depend on the receiver's specialization.
+    pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
@@ -288,7 +324,8 @@ fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 impl Builder {
-    pub(crate) fn run(sources: Vec<SourceFile>) -> Design {
+    /// Collect the declarations and index their scopes before name resolution.
+    fn collect(sources: Vec<SourceFile>) -> Self {
         let files: Vec<File> = sources
             .into_iter()
             .map(|source| File {
@@ -321,6 +358,8 @@ impl Builder {
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
             named_types: BTreeMap::new(),
+            scoped_members: BTreeMap::new(),
+            class_qualifiers: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
             typed: Vec::new(),
@@ -367,6 +406,11 @@ impl Builder {
         }
         builder.resolve_out_of_block();
         builder.index_scopes();
+        builder
+    }
+
+    pub(crate) fn run(sources: Vec<SourceFile>) -> Design {
+        let mut builder = Self::collect(sources);
         builder.resolve();
         builder.diagnostics.sort_by(|a, b| {
             (a.file, a.range.start, a.range.end).cmp(&(b.file, b.range.start, b.range.end))
@@ -1610,21 +1654,37 @@ impl Builder {
         ) else {
             return;
         };
-        let Some(data_type) = typedef.data_type() else {
-            return;
-        };
-        if let Some(named) = data_type.type_name() {
+        let data_type = typedef.data_type();
+        if let Some(named) = data_type.as_ref().and_then(DataType::type_name) {
             self.types[scope].push(PendingType {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: data_type.class_type().map(|class| class.syntax().clone()),
+                class_type: data_type
+                    .as_ref()
+                    .and_then(DataType::class_type)
+                    .map(|class| class.syntax().clone()),
             });
-        } else if let Some(members) = self.inline_members(scope, file, symbol, &data_type) {
-            self.symbols[symbol].members = Some(members);
-            self.symbols[symbol].kind = SymbolKind::Typedef {
-                members: Some(members),
-            };
+        } else if !typedef.is_forward() {
+            self.named_types.insert(
+                symbol,
+                TypeRef {
+                    name: TypeName::Inline {
+                        scope,
+                        node: typedef.syntax().clone(),
+                    },
+                    arguments: Vec::new(),
+                },
+            );
+            if let Some(members) = data_type
+                .as_ref()
+                .and_then(|data_type| self.inline_members(scope, file, symbol, data_type))
+            {
+                self.symbols[symbol].members = Some(members);
+                self.symbols[symbol].kind = SymbolKind::Typedef {
+                    members: Some(members),
+                };
+            }
         }
     }
 
@@ -2325,5 +2385,34 @@ impl Instance {
             scope,
             array,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_member_access_terminates_on_a_cyclic_base_chain() {
+        let source = concat!(
+            "class Owner; int x; endclass\n",
+            "class Reader; function int read(); return Owner::x; endfunction endclass",
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
+        // Exercise member lookup even if base binding rejects cycles at declaration time.
+        let reader = resolve::element_named(&builder, "Reader").unwrap();
+        builder.elements[reader].base = Some(reader);
+        builder.resolve();
+
+        let [diagnostic] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        assert_eq!(builder.elements[reader].base, Some(reader));
+        let member = source.rfind("x;").unwrap();
+        assert_eq!(diagnostic.range.as_usize(), (member, member + 1));
+        assert_eq!(
+            diagnostic.message,
+            "`x` is a property of the class `Owner` that is not static, so it is read through an object, not after `::` outside the class (Owner::x)"
+        );
     }
 }

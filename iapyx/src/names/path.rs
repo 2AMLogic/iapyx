@@ -1,5 +1,7 @@
 //! A hierarchical name as the tree lays it out, read into its parts.
 
+use std::fmt;
+
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::SyntaxKind::*;
 
@@ -112,6 +114,10 @@ pub(crate) fn parse(node: &SyntaxNode) -> Path {
 impl Path {
     /// The name as written, without white space.
     pub(crate) fn text(&self) -> String {
+        self.rendered(false)
+    }
+
+    fn rendered(&self, assignments: bool) -> String {
         let mut text = String::new();
         for (index, segment) in self.segments.iter().enumerate() {
             if index > 0 {
@@ -121,6 +127,11 @@ impl Path {
                 });
             }
             text.push_str(&segment.text);
+            if assignments {
+                if let Some(assignment) = &segment.assignment {
+                    text.push_str(&assignment.text().replace(char::is_whitespace, ""));
+                }
+            }
             for select in &segment.selects {
                 text.push_str(
                     &select
@@ -135,5 +146,13 @@ impl Path {
             }
         }
         text
+    }
+}
+
+/// Diagnostics quote the path with the parameter assignment of each class
+/// name, such as `C#(3)::p`.
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.rendered(true))
     }
 }
