@@ -62,6 +62,9 @@
 //! alone reads, a string arm, a string arm beside an integral one, a net in
 //! the arm a known condition leaves and two array arms, each disagreement
 //! recorded in `elaboration-coverage.md`.
+//! An eighteenth holds the string methods beyond `len` in a parameter
+//! initializer. Verilator reads the methods, and elaboration matches its
+//! results. Icarus Verilog 13.0 refuses the program.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -1129,9 +1132,12 @@ endmodule"#,
   wire [7:0] w = 8'h77;
   localparam T = P ? 1 : w, U = !P ? w : 1;
   localparam [7:0] V = P ? 8'h5A : w[3:0];
-  initial $display("%m %0d %0d %0d", T, U, V);
+  localparam string S = "abc";
+  int signal;
+  localparam G = P ? 42 : S.getc(signal), H = P ? 42 : S[signal];
+  initial $display("%m %0d %0d %0d %0d %0d", T, U, V, G, H);
 endmodule"#,
-        "Icarus Verilog 13.0 rejects a reference to a net in a constant expression, in the arm a known condition leaves too; Verilator 5.054 evaluates the selected arm alone (IEEE 1800 §11.4.11).",
+        "Icarus Verilog 13.0 rejects a reference to a net or variable in a constant expression even in the untaken arm and does not implement `getc`. Verilator 5.054 evaluates only the selected arm, including when the untaken arm contains a string method or subscript (IEEE 1800 §11.4.11).",
     ),
     (
         "a conditional of two array arms",
@@ -2427,6 +2433,48 @@ endmodule"#;
                     expected
                 );
             }
+        }
+    }
+}
+
+/// The methods of a string parameter in a parameter initializer that `len`
+/// leaves: `getc`, `toupper`, `tolower`, `compare`, `icompare` and `substr`
+/// (IEEE 1800-2017 §6.16.3 to §6.16.8). Verilator reads each as the standard
+/// gives it, and elaboration, which reads them through the typing evaluator,
+/// prints the same line. Icarus Verilog 13.0 reads `len` alone of the
+/// methods of a string and refuses the program.
+#[test]
+fn string_methods_in_parameter_initializers_match_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-methods");
+    let source = work.path().join("top.sv");
+    let program = r#"module top;
+  localparam string ms = "Hello, World", mt = "hello, world", mp = "Hello", me = "";
+  localparam string mu = ms.toupper(), ml = ms.tolower(), mx = ms.substr(7, 11);
+  localparam mul = mu.len(), mll = ml.len(), mxl = mx.len(), mug = mu.getc(1);
+  localparam g0 = ms.getc(0), g11 = ms.getc(11), g12 = ms.getc(12), gn = ms.getc(-1), ge = me.getc(0);
+  localparam c1 = ms.compare(mp), c2 = ms.compare(mt), c3 = mt.compare(ms), i1 = ms.icompare(mt), i2 = ms.icompare(mp);
+  initial $display("%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", mul, mll, mxl, mug, g0, g11, g12, gn, ge, c1, c2, c3, i1, i2);
+endmodule"#;
+    let expected = ["top 12 12 5 69 72 100 0 0 0 44 -32 32 0 44"];
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        expected
+    );
+    for (tool, _, version) in &references {
+        fs::write(&source, program).unwrap();
+        if *tool == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(
+                error.contains("Unknown or unsupport string method"),
+                "{version}: {error}"
+            );
+        } else {
+            assert_eq!(
+                lines(&run_verilator(&source, work.path(), 0).unwrap()),
+                expected,
+                "{version}"
+            );
         }
     }
 }

@@ -11404,6 +11404,21 @@ fn method_errors_point_at_the_method_or_its_argument() {
         ("N.next(1,)", "takes 0 or 1 arguments, not 2", 0..10),
         ("N.prev(1,)", "takes 0 or 1 arguments, not 2", 0..10),
         ("N.next(.N(1))", "takes no named argument", 7..12),
+        (
+            "S.len() with (1)",
+            "`len` does not accept a `with` clause",
+            8..16,
+        ),
+        (
+            "S.compare(T) with (S)",
+            "`compare` does not accept a `with` clause",
+            13..21,
+        ),
+        (
+            "N.next() with (1)",
+            "`next` does not accept a `with` clause",
+            9..17,
+        ),
     ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
