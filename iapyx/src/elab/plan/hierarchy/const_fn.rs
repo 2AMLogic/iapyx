@@ -517,6 +517,12 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
+        let has_value_name = |name: &str| {
+            self.scopes
+                .declaration(self.id, name)
+                .is_some_and(|(_, declaration)| declaration.is_value_name())
+        };
+        evaluator.has_value_name = Some(&has_value_name);
         evaluator.on_undefined_escape = Some(&report);
         evaluate(&mut evaluator)
     }

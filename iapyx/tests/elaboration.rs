@@ -13335,6 +13335,54 @@ fn bit_query_probe_reads_a_block_variables_width() {
     assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
 }
 
+/// A bit query cannot read through the hierarchy (§6.20.2, §11.2.1).
+/// Report the whole path, including its selects, at either entry point.
+#[test]
+fn bit_queries_report_hierarchical_operands_and_controls() {
+    let modules = "module leaf; localparam logic [7:0] L = 7;
+        function automatic int bits_set(); return L; endfunction
+        localparam N = bits_set();
+        endmodule\nmodule top; leaf l();";
+    for (query, path) in [
+        ("$countones(l.L)", "l.L"),
+        ("$onehot(l.L[3:0])", "l.L[3:0]"),
+        ("$onehot0(top.l.L)", "top.l.L"),
+        ("$countones(top.l.bits_set())", "top.l.bits_set"),
+        ("1 ? 7 : $isunknown(l.L)", "l.L"),
+        ("$countbits(8'hff, l.L[0])", "l.L[0]"),
+    ] {
+        let expected = format!(
+            "`{path}` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        );
+        let found = systemverilog(&format!("{modules} localparam Q = {query}; endmodule"));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{query}: {}", found.render())
+        };
+        assert_eq!(error.code, Code::Parameter, "{query}");
+        assert_eq!(error.message, expected, "{query}");
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(path));
+
+        let probe = format!(r#"{modules} initial $display("%m %0d", {query}); endmodule"#);
+        assert_eq!(block_probe(&probe).unwrap_err(), expected, "{query}");
+    }
+    // The same spelling selects a struct member inside a function whose
+    // local shadows the instance. A dot in an escaped identifier is literal.
+    let source = format!(
+        r#"{modules}
+        localparam \l.L = 7;
+        localparam string S = "abc";
+        function automatic int f();
+            struct packed {{ logic [3:0] L; }} l;
+            l = 7;
+            return l.L;
+        endfunction
+        initial $display("%m %0d %0d %0d", $countones(f()), $countones(\l.L ), $countones(S.len()));
+        endmodule"#
+    );
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 3 2"]);
+}
+
 /// Both arms of a constant conditional must be legal constant expressions
 /// (§11.2.1, §11.4.11), even when a §20.9 query only needs their types.
 #[test]
@@ -13551,6 +13599,21 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         );
         assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
     }
+    let tree = Language::SystemVerilog
+        .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
+        .syntax();
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &tree.descendant(SyntaxKind::CALL).unwrap()),
+        Value::Error
+    );
+    assert_eq!(
+        scope.0,
+        [
+            "`leaf.L[0]` is a hierarchical name: a constant expression reads none \
+                          (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        ]
+    );
 }
 
 /// The probe reads `$bits` of the bare name of a block variable alone: a

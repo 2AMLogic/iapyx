@@ -1006,11 +1006,6 @@ fn based(
     Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
-/// The rule a hierarchical name breaks in a constant expression (IEEE
-/// 1800-2017 §6.20.2, §11.2.1).
-const HIERARCHICAL_NAME: &str =
-    "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
-
 /// The methods of a string a constant expression reads through the typing
 /// layer (IEEE 1800-2017 §6.16.1, §6.16.3 to §6.16.8).
 const STRING_METHODS: [&str; 7] = [
@@ -1034,11 +1029,12 @@ fn joined_name(
     names: &[SyntaxNode],
     call: Option<&iapyx_syntax::ast::Call>,
 ) -> (Value, State) {
-    let receiver = names
-        .first()
-        .and_then(SyntaxNode::first_token_text)
-        .filter(|name| cx.scope.has_value_name(&super::simple_name(name)));
-    if let (Some(_), [_, name]) = (&receiver, names) {
+    if let Some(message) =
+        crate::typing::scope::hierarchical_name_error(node, |name| cx.scope.has_value_name(name))
+    {
+        return (invalid(cx.scope, node, &message), State::FOUR_STATE);
+    }
+    if let [_, name] = names {
         let method = name
             .first_token_text()
             .map(crate::typing::scope::identifier_key)
@@ -1100,15 +1096,17 @@ fn joined_name(
     }
 
     let text: String = node.text().split_whitespace().collect();
-    let value = if receiver.is_some() {
+    let value = if names
+        .first()
+        .and_then(SyntaxNode::first_token_text)
+        .is_some_and(|name| cx.scope.has_value_name(&super::simple_name(name)))
+    {
         let member = if call.is_some() {
             "a method call"
         } else {
             "a member select of a constant"
         };
         unsupported(cx.scope, node, &format!("{member} (`{text}`)"))
-    } else if node.children_with_tokens().any(|child| child.kind() == DOT) {
-        invalid(cx.scope, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
     } else {
         unsupported(
             cx.scope,
@@ -2491,6 +2489,8 @@ fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> 
             expression: node,
         };
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        let has_value_name = |name: &str| resolver.scope.borrow().has_value_name(name);
+        evaluator.has_value_name = Some(&has_value_name);
         if want {
             let value = evaluator.evaluate(node, None);
             value.filter(|_| evaluator.check_constant_expression(node, false))
