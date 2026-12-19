@@ -4155,7 +4155,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; endspecify\n",
+        "  specify specparam t = 1; (x => y) = t; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -5604,9 +5604,528 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
     assert_eq!(refers(&found, *value), "rise");
 }
 
-/// A specparam is declared in the body of a module or in a specify block
-/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
-/// block is one. A specparam inside a conditional, a case or a loop
+/// A specparam declared in a specify block is a specparam of the instance,
+/// as one of the module body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5):
+/// it is declared with its value in each instance, takes the type of its
+/// expression or of the range its declaration writes, reads the parameters,
+/// the localparams and the specparams of the instance, and a delay reads it.
+/// A specify block that declares specparams and nothing else is read whole,
+/// in the body of a module and written directly in a generate region, in
+/// either language. Icarus Verilog 13.0 reads the region too, where Verilator
+/// 5.054 refuses it (`elaboration_differential.rs`).
+#[test]
+fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 4)(input a, output wire b);\n",
+        "  specparam body = W + 1;\n",
+        "  localparam L = 3;\n",
+        "  specify\n",
+        "    specparam rise = body * 2, fall = 1.5;\n",
+        "    specparam [W - 1:0] k = L;\n",
+        "  endspecify\n",
+        "  assign #rise b = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf one(.a(1'b0), .b());\n",
+        "  leaf #(.W(6)) two(.a(1'b0), .b());\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let specparam = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        kind => panic!("`{path}` is {kind:?}, not a specparam"),
+    };
+    for (name, rise) in [("top.one", 10), ("top.two", 14)] {
+        assert_eq!(
+            specparam(&format!("{name}.rise")).0,
+            Some(Const::int(rise, 32, true)),
+            "{name}"
+        );
+        let (fall, ty) = specparam(&format!("{name}.fall"));
+        assert_eq!(fall, Some(Const::Real(1.5)), "{name}");
+        assert_eq!(design.r#type(ty).element, Element::Real, "{name}");
+        // The names are those of the instance, after the constants of its body.
+        let declared: Vec<String> = names(&found, name)
+            .into_iter()
+            .filter(|declared| ["body", "L", "rise", "fall", "k"].contains(&declared.as_str()))
+            .collect();
+        assert_eq!(declared, ["body", "L", "rise", "fall", "k"], "{name}");
+        // The delay of the continuous assignment reads the specparam.
+        let delays: Vec<iapyx::design::Delay> = design
+            .processes_of(instance(&found, name))
+            .filter_map(|process| match &design.process(process).kind {
+                ProcessKind::Continuous {
+                    delay: Some(delay), ..
+                } => Some(delay.clone()),
+                _ => None,
+            })
+            .collect();
+        let [delay] = delays.as_slice() else {
+            panic!(
+                "one continuous assignment with a delay:\n{}",
+                found.render()
+            )
+        };
+        assert_eq!(refers(&found, delay.values[0]), "rise", "{name}");
+    }
+    let (k, ty) = specparam("top.one.k");
+    assert_eq!(k, Some(Const::int(3, 4, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [3:0]");
+    let (k, ty) = specparam("top.two.k");
+    assert_eq!(k, Some(Const::int(3, 6, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [5:0]");
+    // Verilog-2005 declares them the same way (IEEE 1364-2005 §3.12), and a
+    // specify block written directly in a generate region belongs to the
+    // module, as a specparam of one does.
+    for program in [
+        "module top; wire w; specify specparam d = 5; endspecify assign #d w = 1; endmodule\n",
+        "module top; wire w; generate specify specparam d = 5; endspecify endgenerate assign #d w = 1; endmodule\n",
+    ] {
+        let found = plain(program);
+        assert!(found.diagnostics.is_empty(), "{program}\n{}", found.render());
+        assert!(found.design.is_complete(), "{program}");
+        match &found.design.object(object(&found, "top.d")).kind {
+            ObjKind::Specparam { value } => {
+                assert_eq!(value, &Some(Const::int(5, 32, true)), "{program}")
+            }
+            kind => panic!("`d` is {kind:?}, not a specparam"),
+        }
+    }
+}
+
+/// A specify block declares more than specparams. A path, a system timing
+/// check and a pulse style declaration are not read yet, and each is
+/// reported where it stands, as a `PATHPULSE$` specparam is, with the section
+/// of the specify blocks; the rest of the block and of the design is read.
+#[test]
+fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
+    let found = systemverilog(concat!(
+        "module top(input a, b, output wire y);\n",
+        "  specify\n",
+        "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+        "    (a => y) = t;\n",
+        "    if (b) (a => y) = t;\n",
+        "    (b *> y) = (1, 2);\n",
+        "    $setup(a, posedge b, t);\n",
+        "    $hold(posedge b, a, t);\n",
+        "    pulsestyle_onevent y;\n",
+        "    showcancelled y;\n",
+        "  endspecify\n",
+        "  assign y = a & b;\n",
+        "endmodule\n",
+    ));
+    let section =
+        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+    let unread: Vec<String> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+        .map(|diagnostic| {
+            let position = found
+                .design
+                .position(diagnostic.loc.expect("a location"))
+                .expect("a position in the file");
+            assert_eq!(diagnostic.section, Some(Section::Specify));
+            format!("{position}: {}", diagnostic.message.replace(section, ""))
+        })
+        .collect();
+    assert_eq!(
+        unread,
+        [
+            "top.sv:3:22: a `PATHPULSE$` specparam",
+            "top.sv:4:5: a path declaration",
+            "top.sv:5:5: a path declaration",
+            "top.sv:6:5: a path declaration",
+            "top.sv:7:5: a system timing check",
+            "top.sv:8:5: a system timing check",
+            "top.sv:9:5: a pulse style declaration",
+            "top.sv:10:5: a pulse style declaration",
+        ]
+        .map(str::to_owned),
+        "{}",
+        found.render()
+    );
+    // Every error is one of these.
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        unread.len(),
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+    match &found.design.object(object(&found, "top.t")).kind {
+        ObjKind::Specparam { value } => assert_eq!(value, &Some(Const::int(1, 32, true))),
+        kind => panic!("`t` is {kind:?}, not a specparam"),
+    }
+}
+
+/// A specparam of a specify block shares the namespace of the module with
+/// the specparams of its body, and gives a parameter, a range bound and a
+/// generate condition no value, as one of the body does: a second
+/// declaration of its name is an error at the later one, and a constant
+/// expression that reads it is an error at the read, as Verilator 5.054
+/// refuses it where Icarus Verilog 13.0 warns
+/// (`elaboration_differential.rs`).
+#[test]
+fn a_specparam_of_a_specify_block_shares_the_namespace_and_gives_no_constant_a_value() {
+    const READ: &str = "is a specparam: its value is unavailable in this constant expression";
+    let found = systemverilog(concat!(
+        "module top(input a, output wire y);\n",
+        "  specify\n",
+        "    specparam t = 1;\n",
+        "    (a => y) = t;\n",
+        "  endspecify\n",
+        "  localparam K = t;\n",
+        "  wire [t - 1:0] w;\n",
+        "  if (t) begin : g wire v; end\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+    ));
+    let mut reads: Vec<String> = problems(&found, Severity::Error)
+        .into_iter()
+        .filter(|error| error.contains(READ))
+        .collect();
+    reads.sort();
+    assert_eq!(
+        reads,
+        [
+            format!("top.sv:6:18: `t` {READ}"),
+            format!("top.sv:7:9: `t` {READ}"),
+            format!("top.sv:8:7: `t` {READ}"),
+        ],
+        "{}",
+        found.render()
+    );
+    // The name is the module's: declared twice, in the body and in a specify
+    // block, or as a net and in a specify block, the later one is the error,
+    // at the name `@` marks.
+    for marked in [
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  specparam t = 1;\n",
+            "  specify specparam @t = 2; endspecify\n",
+            "  assign y = a;\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  wire t;\n",
+            "  specify specparam @t = 2; endspecify\n",
+            "  assign y = a & ~t;\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top(input a, output wire y);\n",
+            "  specify specparam t = 2; endspecify\n",
+            "  wire @t;\n",
+            "  assign y = a & ~t;\n",
+            "endmodule\n",
+        ),
+    ] {
+        let at = marked.find('@').unwrap();
+        let program = marked.replace('@', "");
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let found = systemverilog(&program);
+        let twice: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|error| error.contains("is declared twice"))
+            .collect();
+        assert_eq!(
+            twice,
+            [format!(
+                "top.sv:{line}:{column}: `t` is declared twice in one scope"
+            )],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// A specify block is an item of a module (IEEE 1364-2005 A.1.4; IEEE 1800
+/// A.1.4), and no item of a generate block is one: the items of a block are
+/// `module_or_generate_item`s. A specify block inside a conditional, a case
+/// or a loop generate block, a loop nested in a conditional included, is an
+/// error at its keyword in both languages, reported once with its
+/// definition, in a branch no instance takes and in a module no instance
+/// reaches too, as Icarus Verilog 13.0 and Verilator 5.054 refuse it. The
+/// specparam it holds adds no report, and the specify block of the module
+/// body in the same design is read.
+#[test]
+fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specify block may not be declared inside a generate block: a specify block \
+                        is an item of a module (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.4.2)";
+    // A program without its `@`, and the `line:column` where the `@` stood.
+    fn unmark(program: &str) -> (String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        (program.replace('@', ""), format!("{line}:{column}"))
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+        ),
+        ("top.sv", systemverilog, ("", "")),
+    ] {
+        for block in [
+            "    if (1) begin : g @specify specparam d = 7; (a => b) = d; endspecify wire w; end\n",
+            "    case (1) 1: begin : c @specify specparam d = 7; endspecify end default: begin wire v; end endcase\n",
+            "    genvar i; for (i = 0; i < 2; i = i + 1) begin : l @specify specparam d = 7; endspecify end\n",
+            "    genvar i; if (1) begin : g for (i = 0; i < 1; i = i + 1) begin : l @specify specparam d = 7; endspecify end end\n",
+        ] {
+            let (program, at) = unmark(&format!(
+                concat!(
+                    "module top(input a, output wire b);\n",
+                    "  specparam rise = 1;\n",
+                    "  specify specparam inner = 2; endspecify\n",
+                    "{}{}    if (1) begin : h wire v; end\n{}",
+                    "  wire w;\n",
+                    "  assign #rise w = 1;\n",
+                    "  assign b = ~a;\n",
+                    "endmodule\n",
+                ),
+                region.0,
+                block,
+                region.1,
+            ));
+            let found = read(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{at}: {RULE}")],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+            let diagnostic = &found.diagnostics[0];
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            // The error stands at the keyword.
+            assert_eq!(
+                found
+                    .design
+                    .sources()
+                    .text(diagnostic.loc.expect("a location"))
+                    .unwrap_or_default(),
+                "specify",
+                "{program}"
+            );
+            assert!(found.unsupported().next().is_none(), "{program}\n{}", found.render());
+            assert!(found.has_errors(), "{program}");
+            // The control: the specparams of the module body and of its
+            // specify block are declared with their values, and the delay of
+            // the assignment reads one.
+            for (path, value) in [("top.rise", 1), ("top.inner", 2)] {
+                match &found.design.object(object(&found, path)).kind {
+                    ObjKind::Specparam { value: found } => {
+                        assert_eq!(found, &Some(Const::int(value, 32, true)), "{program}")
+                    }
+                    kind => panic!("`{path}` is {kind:?}, not a specparam"),
+                }
+            }
+            let delays: Vec<iapyx::design::Delay> = found
+                .design
+                .processes_of(instance(&found, "top"))
+                .filter_map(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous {
+                        delay: Some(delay),
+                        ..
+                    } => Some(delay.clone()),
+                    _ => None,
+                })
+                .collect();
+            let [delay] = delays.as_slice() else {
+                panic!("one continuous assignment with a delay:\n{}", found.render())
+            };
+            assert_eq!(refers(&found, delay.values[0]), "rise", "{program}");
+        }
+    }
+    // The rule is about where the block is written, whichever instance
+    // reaches its definition: one in a branch no instance takes, and one in
+    // a module no instance reaches, are refused as well.
+    for marked in [
+        concat!(
+            "module top;\n",
+            "  if (0) begin : h @specify specparam d = 7; endspecify end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module leaf; if (1) begin : g @specify specparam d = 7; endspecify end endmodule\n",
+            "module top; if (0) begin : h leaf u(); end endmodule\n",
+        ),
+    ] {
+        let (program, at) = unmark(marked);
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{at}: {RULE}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Parameter));
+    }
+}
+
+/// A specify block is an item of a module (IEEE 1364-2005 A.1.4; IEEE 1800
+/// A.1.4), and no item of an interface or of a program is one (IEEE 1800
+/// A.1.6 and A.1.7). One declared there is an error of the design at its
+/// keyword, reported once with its definition, in a definition no instance
+/// reaches too, directly in a generate region of either, and a program that
+/// follows its extern declaration or is nested in a module or an interface.
+/// Verilator 5.054 refuses it in each; Icarus Verilog 13.0 refuses it in an
+/// interface and reads it in a program, where the standard is with Verilator
+/// (`elaboration_differential.rs`). The specparam it holds adds no report.
+#[test]
+fn a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
+    const RULE: &str =
+        "a specify block may not be declared in {}: a specify block is an item of a \
+                        module (IEEE 1800 A.1.4, A.1.6, A.1.7)";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood: the keyword of a specify block.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = program.to_owned();
+        let mut marks = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find('@') {
+            let at = from + at;
+            let before = &text[..at];
+            marks.push(format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                at - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            ));
+            text.remove(at);
+            from = at;
+        }
+        (text, marks)
+    }
+    let rule = |kind: &str| RULE.replace("{}", kind);
+    // Each program with an `@` before the keyword of each specify block, and
+    // the kind of definition it is declared in.
+    for (marked, kind) in [
+        (
+            concat!(
+                "interface itf; logic a, b; @specify specparam d = 5; (a => b) = d; endspecify endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg(input logic a, output logic b); @specify specparam d = 5; (a => b) = d; endspecify endprogram\n",
+                "module top; logic a, b; pg p(.a(a), .b(b)); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "extern program p();\n",
+                "program p(); @specify specparam d = 1; endspecify endprogram\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "module top; specparam legal = 1;\n",
+                "  program p; @specify specparam d = 1; endspecify endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  program p; generate @specify specparam d = 1; endspecify endgenerate endprogram\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; @specify specparam d = 5; endspecify @specify specparam e = 6; endspecify endinterface\n",
+                "module top; wire w; endmodule\n",
+            ),
+            "an interface",
+        ),
+    ] {
+        let (program, marks) = unmark(marked);
+        let found = systemverilog(&program);
+        let expected: Vec<String> = marks.iter().map(|at| format!("top.sv:{at}: {}", rule(kind))).collect();
+        let mine: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|error| error.contains("a specify block may not be declared"))
+            .collect();
+        assert_eq!(mine, expected, "{program}\n{}", found.render());
+        // Not a gap: one error of the design per block, at its keyword, and
+        // nothing of the block is reported as a construct not elaborated yet.
+        let reported: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("a specify block may not be declared"))
+            .collect();
+        assert_eq!(reported.len(), marks.len(), "{program}\n{}", found.render());
+        for (diagnostic, at) in reported.iter().zip(&marks) {
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            let text = found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("a location"))
+                .unwrap_or_default();
+            assert!(text.starts_with("specify"), "{program} at {at}: the error is at `{text}`");
+        }
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+                .all(|diagnostic| !diagnostic.message.contains("specify")
+                    && !diagnostic.message.contains("specparam")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{program}");
+    }
+    // The control: a module with a specify block, an interface and a program
+    // without one report nothing of the kind.
+    let found = systemverilog(concat!(
+        "interface itf; logic [7:0] bus; endinterface\n",
+        "program pg; initial $display(\"pg\"); endprogram\n",
+        "module top;\n",
+        "  specify specparam rise = 1; endspecify\n",
+        "  itf i();\n",
+        "  pg p();\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.ends_with("is not elaborated yet")),
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.rise")).kind {
+        ObjKind::Specparam { value } => {
+            assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`rise` is {kind:?}, not a specparam"),
+    }
+}
 /// generate block, a loop nested in a conditional included, is an error at
 /// its declaration in both languages, as Icarus Verilog 13.0 and Verilator
 /// 5.054 refuse it, and so is one in a branch or a module no instance

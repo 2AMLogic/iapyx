@@ -53,9 +53,10 @@ pub struct Definition {
     /// header's first, in the order they are declared. A parameter declared
     /// inside a generate block belongs to the block's scopes instead.
     pub params: Vec<Declared>,
-    /// The specparams of the body of a module, in the order they are
-    /// declared (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). No instantiation
-    /// overrides them. A specparam anywhere else is an error of the design,
+    /// The specparams of the body of a module and of its specify blocks, in
+    /// the order they are declared (IEEE 1364-2005 §3.12; IEEE 1800
+    /// §6.20.5). No instantiation overrides them. A specparam anywhere else
+    /// is an error of the design,
     /// which the definitions report: a generate block, an interface and a
     /// program are no place to declare one.
     pub specparams: Vec<Declared>,
@@ -438,6 +439,23 @@ impl Plan {
                             definition
                                 .specparams
                                 .extend(param::collect_specparam(&decl));
+                        }
+                        // The specparams a specify block declares are the
+                        // module's too, where the standard places them.
+                        ast::GenerateKind::Item(Item::Specify(block))
+                            if kind == DefinitionKind::Module =>
+                        {
+                            definition.specparams.extend(
+                                block
+                                    .items()
+                                    .filter_map(|item| match item.kind() {
+                                        ast::SpecifyKind::Specparam(decl) => {
+                                            Some(param::collect_specparam(&decl))
+                                        }
+                                        _ => None,
+                                    })
+                                    .flatten(),
+                            );
                         }
                         _ => {}
                     }
