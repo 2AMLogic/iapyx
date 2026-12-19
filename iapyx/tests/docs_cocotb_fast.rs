@@ -1,8 +1,6 @@
 mod common;
 
-use common::{tables, Table};
-use std::fs;
-use std::path::PathBuf;
+use common::{read, tables, Table};
 
 const MECHANISMS: [(&str, &str); 4] = [
     ("4.1", "Clock generation inside the simulator"),
@@ -14,11 +12,6 @@ const MECHANISMS: [(&str, &str); 4] = [
 const CLASSES: [&str; 2] = ["No cocotb change", "Upstream proposal"];
 
 const COUNT_COLUMNS: [&str; 3] = ["VPI calls in", "Callbacks out", "Into Python"];
-
-fn note() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/cocotb-fast.md");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
-}
 
 fn heading_level(line: &str) -> Option<usize> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
@@ -49,7 +42,7 @@ fn section<'a>(lines: &'a [&'a str], level: usize, starts_with: &str) -> &'a [&'
 
 #[test]
 fn each_mechanism_lists_preserved_behaviour_and_test() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
     for (number, name) in MECHANISMS {
         let heading = format!("{number} {name}");
@@ -71,7 +64,7 @@ fn each_mechanism_lists_preserved_behaviour_and_test() {
 
 #[test]
 fn classification_table_classifies_every_mechanism() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
     let table = tables(&section(&lines, 2, "5.").join("\n"))
         .into_iter()
@@ -103,7 +96,7 @@ fn classification_table_classifies_every_mechanism() {
 
 #[test]
 fn crossing_count_tables_add_up() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
     let section = section(&lines, 2, "3.");
     let count_tables: Vec<Table> = tables(&section.join("\n"))

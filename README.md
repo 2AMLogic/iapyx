@@ -4,9 +4,16 @@ A from-scratch, MIT-licensed Rust simulator for Verilog and SystemVerilog:
 four-state, event-accurate, compiled, and built to run a whole regression
 as one job. Named for the brother of Icarus who kept flying.
 
-**Status: nothing runs yet.** This repository holds the plan and the rules.
-No performance claim is made until one is measured and committed with its
-method.
+**Status: nothing simulates yet.** This repository holds the plan, the
+rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
+(`iapyx-preproc`), the first parsing stage, `iapyx-syntax` (the
+Verilog-2005 lexer and parser with a lossless syntax tree, which also
+reads SystemVerilog, its synthesizable half and its verification
+half), and the elaborator in `iapyx`. The crate types expressions,
+evaluates constants, resolves instance hierarchies, parameters, `defparam`
+and generate constructs, and lowers ports, objects and processes into the
+design tables. No performance claim is made until one is measured and
+committed with its method.
 
 ## Why another simulator
 
@@ -73,19 +80,45 @@ differential tests against them and with the relevant conformance tests.
 Where the two references disagree, the standard decides and the
 disagreement is recorded. The reference versions are pinned in
 [`tools/oracle/pins.toml`](tools/oracle/pins.toml), and [`tools/oracle`](tools/oracle/README.md)
-builds and verifies them for local runs and CI.
+builds and verifies them for local runs and CI. The public SystemVerilog
+conformance suite is run by [`tools/conformance`](tools/conformance/README.md),
+which records an outcome per test by IEEE clause against any simulator and
+keeps both references' baselines.
 
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
+- [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
+  read and extended to SystemVerilog.
+- [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
+  of the grammar of IEEE 1800 the parser reads, as done, partial or not
+  started.
+- [`docs/typing.md`](docs/typing.md) covers the type system, expression
+  typing and constant evaluation. [`docs/typing-coverage.md`](docs/typing-coverage.md)
+  lists the rules implemented and where the reference simulators disagree.
+- [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
+  and source locations the kernel can read directly.
+- [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
+  sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
+  builds, and where the two references disagree.
+- [`docs/elaboration-conformance.md`](docs/elaboration-conformance.md): the
+  conformance suite's elaboration tests through iapyx and both references,
+  with the outcome of each recorded per test and per tool.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
-  performance number follows.
+  performance number follows, the three benchmarks and the reference
+  baselines, run by [`tools/bench`](tools/bench/README.md).
 - [`docs/kernel.md`](docs/kernel.md): the simulation kernel's values,
   strengths, event regions and execution strategy, with the measured
   prototype behind it.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
+- [`corpus/README.md`](corpus/README.md): the design corpus of open designs
+  with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
+  and how it is fetched and run under the references.
+- [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
+  compared, waveforms, output text and exit status, and the rule for the
+  ordering differences the standard leaves open.
 
 ## Licence
 

@@ -17,10 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,6 +50,12 @@ EXIT_PINS = 3
 EXIT_FETCH = 4
 EXIT_BUILD = 5
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class OracleError(Exception):
     def __init__(self, code, message):
@@ -65,27 +68,31 @@ def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
 
 
+def pinned_module():
+    """tools/pinned.py, loaded as a module: the pin-file line reader, and the
+    pinned-archive fetch and extract, that the fetching tools share."""
+    return load_module("pinned", HERE.parent / "pinned.py")
+
+
+PINNED = pinned_module()
+
+
 def load_pins(text):
     pins = {}
     section = None
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        header = re.fullmatch(r"\[([A-Za-z0-9_-]+)\]", line)
-        if header:
-            section = header.group(1)
+    for lineno, line, header, entry in PINNED.pin_lines(text):
+        if header is not None:
+            section = header
             if section in pins:
                 raise OracleError(EXIT_PINS, f"line {lineno}: duplicate [{section}]")
             pins[section] = {}
             continue
-        entry = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
-        if not entry or section is None:
+        if entry is None or section is None:
             raise OracleError(
                 EXIT_PINS,
                 f'line {lineno}: expected `[name]` or `key = "value"`, got {line!r}',
             )
-        key, value = entry.group(1), entry.group(2)
+        key, value = entry
         if key in pins[section]:
             raise OracleError(
                 EXIT_PINS, f"line {lineno}: duplicate {key} in [{section}]"
@@ -190,61 +197,20 @@ def binary_path(home, tool, block, binary=None):
     return prefix_path(home, tool, block) / "bin" / (binary or tool)
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def fetch(dist, block):
-    dist.mkdir(parents=True, exist_ok=True)
-    name = block["url"].rstrip("/").rsplit("/", 1)[-1]
-    target = dist / name
-    if target.is_file() and sha256_file(target) == block["sha256"]:
-        return target
-    note(f"downloading {block['url']}")
-    partial = target.with_name(target.name + ".part")
     try:
-        response = urllib.request.urlopen(block["url"], timeout=60)
-        with response, open(partial, "wb") as out:
-            shutil.copyfileobj(response, out)
-    except (urllib.error.URLError, OSError) as err:
-        raise OracleError(EXIT_FETCH, f"cannot download {block['url']}: {err}") from err
-    digest = sha256_file(partial)
-    if digest != block["sha256"]:
-        partial.unlink()
-        raise OracleError(
-            EXIT_FETCH,
-            f"{block['url']} has sha256 {digest}; pins.toml says {block['sha256']}",
+        return PINNED.fetch(
+            dist, block["url"], block["sha256"], note=note, pin_file="pins.toml"
         )
-    os.replace(partial, target)
-    return target
+    except PINNED.ArchiveError as err:
+        raise OracleError(EXIT_FETCH, str(err)) from err
 
 
 def extract(archive, into):
-    with tarfile.open(archive) as tar:
-        members = tar.getmembers()
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(into, members=members, filter="data")
-        else:
-            unsafe = [
-                m.name
-                for m in members
-                if Path(m.name).is_absolute() or ".." in Path(m.name).parts
-            ]
-            if unsafe:
-                raise OracleError(
-                    EXIT_FETCH, f"{archive}: unsafe archive members {unsafe[:3]}"
-                )
-            tar.extractall(into, members=members)
-    roots = list(into.iterdir())
-    if len(roots) != 1 or not roots[0].is_dir():
-        raise OracleError(
-            EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
-        )
-    return roots[0]
+    try:
+        return PINNED.extract(archive, into)
+    except PINNED.ArchiveError as err:
+        raise OracleError(EXIT_FETCH, str(err)) from err
 
 
 def run_logged(cmd, cwd, log, verbose):
@@ -306,6 +272,7 @@ def build_tool(home, tool, block, prefix, jobs, verbose):
                         f"last lines of {log_path}:\n{tail(log_path)}",
                     )
         staged = stage / str(prefix).lstrip("/")
+        check_version(tool, staged / "bin" / tool, block["version"])
         if prefix.exists():
             shutil.rmtree(prefix)
         os.rename(staged, prefix)
@@ -352,6 +319,15 @@ def reported_version(tool, binary):
     return match.group(1)
 
 
+def check_version(tool, binary, pinned):
+    version = reported_version(tool, binary)
+    if version != pinned:
+        raise OracleError(
+            EXIT_MISMATCH,
+            f"{binary} reports {tool} version {version}; pins.toml pins {pinned}",
+        )
+
+
 def ensure_tool(home, tool, block, jobs, verbose):
     prefix = prefix_path(home, tool, block)
     binary = binary_path(home, tool, block)
@@ -363,12 +339,7 @@ def ensure_tool(home, tool, block, jobs, verbose):
     )
     if not fresh:
         build_tool(home, tool, block, prefix, jobs, verbose)
-    version = reported_version(tool, binary)
-    if version != block["version"]:
-        raise OracleError(
-            EXIT_MISMATCH,
-            f"{binary} reports {tool} version {version}; pins.toml pins {block['version']}",
-        )
+    check_version(tool, binary, block["version"])
     return binary
 
 

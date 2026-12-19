@@ -1,0 +1,502 @@
+//! The evaluator: the typing of an expression and the evaluation of a
+//! constant one, in one walk over the syntax tree.
+//!
+//! An expression has a type by the rules of IEEE 1364-2005 §5.4.1 (Table
+//! 5-22) and §5.5.1, and of IEEE 1800-2017 §11.6.1 (Table 11-21), §11.6.2
+//! and §11.6.3: an integral type of a bit length and a signedness, or a
+//! real, or a string. An operator's operands are of two kinds:
+//!
+//! * *context-determined* operands take the width of the expression they are
+//!   in, which comes from the other operands and, at the top of an
+//!   assignment, from the target: in `c = a + b` with a 16-bit `c`, `a` and
+//!   `b` are extended to 16 bits before the operator runs;
+//! * *self-determined* operands keep their own width: a shift's amount, a
+//!   power's exponent, a conditional's condition, a comparison's operands and
+//!   every operand of a concatenation.
+//!
+//! The signedness of an expression is the signedness of its context
+//! determined operands together: signed when every one is signed, unsigned
+//! when any one is unsigned (§5.5.1, §11.6.3). It is determined inside the
+//! expression, by its own operands; an assignment's target takes no part in
+//! it. The target gives its width, and the value is extended to that width
+//! by the sign of the expression alone, then truncated (§5.4.1, §11.6.2):
+//! measured on the pinned pair, a signed 8-bit `-1` assigned to a 16-bit
+//! unsigned target is `16'hffff`.
+//!
+//! [`Evaluator::type_of`] gives the self-determined type of any expression;
+//! [`Evaluator::evaluate`] gives the value of a constant one, converted to
+//! its target's type. Names come from a [`Resolver`]; a construct iapyx does
+//! not read yet is reported as unsupported with its source range.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::string::Undefined;
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use iapyx_value::Sign;
+
+use crate::typing::data_type::{DataType, Range};
+use crate::typing::diagnostics::Diagnostics;
+use crate::typing::literal::MAX_WIDTH;
+use crate::typing::scope::{FunctionReturnTypes, Resolver};
+use crate::typing::time::TimeScale;
+use crate::typing::value::Value;
+
+/// What an evaluation may spend before it stops and reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// How deeply an expression may nest. Each level is a recursive step
+    /// with a frame of its own, so a deeper expression is reported rather
+    /// than allowed to overflow the stack. The default is the parser's own
+    /// limit of nested expressions, 200; a long chain of operators builds a
+    /// tree as deep as it is long, past what that limit sees, and a driver
+    /// on a thread with a larger stack may raise this.
+    pub max_depth: u32,
+    /// The scale of time of a scope that declares none; a [`Resolver`] that
+    /// names one is obeyed instead.
+    pub time_scale: TimeScale,
+    /// How many statements the bodies of constant functions may run in all.
+    pub max_steps: u64,
+    /// How deep constant functions may call constant functions.
+    pub max_call_depth: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_depth: 200,
+            time_scale: TimeScale::DEFAULT,
+            max_steps: 1_000_000,
+            max_call_depth: 64,
+        }
+    }
+}
+
+/// What one evaluation has spent, shared by the evaluators nested in it.
+#[derive(Debug, Default)]
+pub(crate) struct Spendings {
+    pub(crate) depth: Cell<u32>,
+    /// Whether this evaluation reported the depth limit already.
+    pub(crate) depth_reported: Cell<bool>,
+    pub(crate) steps: Cell<u64>,
+    pub(crate) calls: Cell<u32>,
+}
+
+/// The width and the signedness an expression takes from its context.
+/// `None` is a self-determined operand: it keeps what it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Context {
+    pub width: Option<u32>,
+    pub sign: Option<Sign>,
+    /// Whether a replication with a count of zero is allowed: inside a
+    /// concatenation with another operand (IEEE 1800-2017 §11.4.12).
+    pub zero_replication: bool,
+}
+
+/// The context of a self-determined operand.
+pub(crate) const SELF: Context = Context {
+    width: None,
+    sign: None,
+    zero_replication: false,
+};
+
+impl Context {
+    /// The context an assignment to a target of `ty` gives its right-hand
+    /// side: the target's width when the target is integral, and nothing
+    /// otherwise, since a real, a string or an aggregate has no width.
+    pub(crate) fn of_target(ty: &DataType) -> Context {
+        Context {
+            width: ty.bit_width(),
+            sign: None,
+            zero_replication: false,
+        }
+    }
+}
+
+/// How the state of an expression's type reads where the expression stands
+/// as an operand of another expression (IEEE 1800-2017 §6.11.2, §11.3.4,
+/// §11.4.12). It decides whether an operator gives its result a two-state
+/// type and whether a concatenation of such operands reads `0` or `x`
+/// where a select leaves its vector (§11.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandState {
+    /// The element of the type: two-state for `bit`, `byte`, `shortint`,
+    /// `int` and `longint`, four-state for the other integral types, and
+    /// none for a real or a string.
+    Typed,
+    /// A number literal, which is of a four-state type whatever its digits
+    /// (§5.7): two-state inside an operator when its value holds no unknown
+    /// bit, and four-state standing as an operand of a concatenation.
+    Literal,
+    /// The state carried forward from operands by an operator or a signing
+    /// cast.
+    Computed(bool),
+}
+
+/// What an expression is: its self-determined type, and its value when it
+/// is constant and a value was asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Evaluated {
+    pub ty: DataType,
+    pub value: Option<Value>,
+    /// Whether the expression is a type used where the standard takes one,
+    /// as the argument of `$bits`.
+    pub is_type: bool,
+    /// How the state of the type reads where the expression stands as an
+    /// operand.
+    pub state: OperandState,
+}
+
+impl Evaluated {
+    pub(crate) fn new(ty: DataType, value: Option<Value>) -> Self {
+        Self {
+            ty,
+            value,
+            is_type: false,
+            state: OperandState::Typed,
+        }
+    }
+
+    /// Records the state carried forward from the operands.
+    pub(crate) fn computed(mut self, two_state: bool) -> Self {
+        self.state = OperandState::Computed(two_state);
+        self
+    }
+
+    /// Whether the expression gives a two-state type to the result of the
+    /// operator it stands in: by its state and its type, and by its value,
+    /// since an unknown bit produced under an operator stays seen under the
+    /// ones above it even when one of them masks it.
+    pub(crate) fn operand_two_state(&self) -> bool {
+        let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
+        match self.state {
+            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Literal => known,
+            OperandState::Computed(two_state) => two_state && known,
+        }
+    }
+
+    /// [`Self::operand_two_state`] where the expression stands as an operand
+    /// of a concatenation or of a replication: a number literal is there of
+    /// a four-state type whatever its digits (§5.7, §11.4.12).
+    pub(crate) fn concatenated_two_state(&self) -> bool {
+        self.state != OperandState::Literal && self.operand_two_state()
+    }
+
+    /// Check assignment compatibility before conversion erases the source
+    /// type (IEEE 1800-2017 §6.16, §6.19.3, §6.22). An aggregate value from
+    /// the resolver must also fit the destination when evaluating.
+    pub(crate) fn incompatible_assignment(&self, target: &DataType, want: bool) -> bool {
+        if self.ty == DataType::Error {
+            return false;
+        }
+        if (matches!(target, DataType::Enum(_)) && !target.matches_type(&self.ty))
+            || (*target == DataType::String && self.ty.is_real())
+            || (self.ty == DataType::String && (target.is_integral() || target.is_real()))
+        {
+            return true;
+        }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14), and a value of type
+        // `void`, the call of a function declared `void` or a cast to
+        // `void`, gives no other type a value (§13.4).
+        if (matches!(target, DataType::Chandle | DataType::Event | DataType::Void)
+            || self.ty == DataType::Void)
+            && !matches!(self.ty, DataType::Named(_))
+            && self.ty != *target
+        {
+            return true;
+        }
+        if (target.is_aggregate() || self.ty.is_aggregate())
+            && !target.accepts_aggregate_assignment(&self.ty)
+        {
+            return true;
+        }
+        want && self.value.as_ref().is_some_and(|value| {
+            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
+        })
+    }
+
+    pub(crate) fn error() -> Self {
+        Self::new(DataType::Error, None)
+    }
+}
+
+/// A read of a syntax node within the two contexts of one mixed `inside`
+/// selector. Keep the context and the kind of scope/read in the key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SelectorRead {
+    pub range: TextRange,
+    pub context: Context,
+    pub want: bool,
+    pub declaration_scope: bool,
+    pub probing_constant: bool,
+    pub in_type_reference: bool,
+}
+
+pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
+
+/// Types and evaluates expressions in a scope.
+pub struct Evaluator<'a> {
+    pub(crate) scope: &'a dyn Resolver,
+    /// The same lexical scope with only declaration-time values visible.
+    pub(crate) constant_scope: &'a dyn Resolver,
+    /// An optional constant fold may encounter a runtime system call.
+    /// Expressions that require constants are checked with this flag clear.
+    pub(super) probing_constant: bool,
+    /// Inside the operand of a type reference (§6.23), hierarchical names
+    /// and selections from dynamic objects are illegal even in a type query.
+    pub(super) in_type_reference: bool,
+    pub(crate) diags: &'a mut Diagnostics,
+    /// Elaboration reports these escapes and still uses the literal's value.
+    pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    pub(crate) spendings: Rc<Spendings>,
+    /// Shared only while reading a mixed `inside` selector. A new function
+    /// frame has its own values and must never reuse these reads.
+    pub(super) selector_reads: Option<SelectorReads>,
+    pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
+    pub(crate) options: Options,
+}
+
+impl<'a> Evaluator<'a> {
+    /// An evaluator over `scope` with the default [`Options`].
+    pub fn new(scope: &'a dyn Resolver, diags: &'a mut Diagnostics) -> Self {
+        Self::with_options(scope, diags, Options::default())
+    }
+
+    /// An evaluator over `scope` with `options`.
+    pub fn with_options(
+        scope: &'a dyn Resolver,
+        diags: &'a mut Diagnostics,
+        options: Options,
+    ) -> Self {
+        Self {
+            scope,
+            constant_scope: scope,
+            probing_constant: false,
+            in_type_reference: false,
+            diags,
+            on_undefined_escape: None,
+            spendings: Rc::new(Spendings::default()),
+            selector_reads: None,
+            function_returns: scope
+                .declaring_scope()
+                .unwrap_or(scope)
+                .function_return_types()
+                .map(Cow::Borrowed)
+                .unwrap_or_default(),
+            options,
+        }
+    }
+
+    /// The self-determined type of `expr`: its bit length and signedness,
+    /// or `real`, or `string` (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE
+    /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
+    /// [`DataType::Error`] when it reports a diagnostic.
+    pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
+        self.eval(expr, SELF, false).ty
+    }
+
+    /// The value of the constant expression `expr`. With a `target`, the
+    /// expression is evaluated in the width of the target and its value is
+    /// converted to the target's type, as an assignment does (§5.4.1); with
+    /// none, on its own. An assignment pattern at the top of `expr` takes
+    /// `target` for its type (IEEE 1800-2017 §10.9). `None` when the
+    /// expression is not constant, reports a diagnostic or is a value that
+    /// cannot be assigned to the target.
+    pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
+        if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
+            return evaluated.value;
+        }
+        let context = target.map_or(SELF, Context::of_target);
+        let result = self.eval(expr, context, true);
+        let Some(target) = target else {
+            return result.value;
+        };
+        if result.incompatible_assignment(target, true) {
+            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+            return None;
+        }
+        result.value.map(|value| value.convert_to(target))
+    }
+
+    /// Types `expr` as the right-hand side of an assignment to `target`
+    /// without asking for a value: an initializer of a variable or a net is
+    /// not a constant expression, so only its type is checked. An assignment
+    /// pattern at its top has its elements typed one by one, in the types
+    /// the target declares for them.
+    pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
+        if self.assignment_pattern(expr, Some(target), false).is_some() {
+            return;
+        }
+        let result = self.eval(expr, Context::of_target(target), false);
+        if result.incompatible_assignment(target, false) {
+            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+        }
+    }
+
+    /// Report an incompatible assignment at its right-hand side.
+    pub(crate) fn cannot_take(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        from: &DataType,
+        target: &DataType,
+    ) {
+        self.diags.error(
+            range,
+            format!("`{text}` is a value of type `{from}`, and the target has type `{target}`"),
+        );
+    }
+
+    /// An assignment pattern at the top of `expr`, through any grouping
+    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9): at the top
+    /// of an initializer, or as the value of an entry of another pattern.
+    /// `None` when `expr` is no pattern.
+    pub(crate) fn assignment_pattern(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Option<Evaluated> {
+        let mut expr = expr.clone();
+        let start_depth = self.spendings.depth.get();
+        for depth in start_depth..self.options.max_depth {
+            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
+                return None;
+            };
+            if node.kind() == SyntaxKind::PAREN_EXPR {
+                expr = ast::ParenExpr::from_syntax(node).inner()?;
+                continue;
+            }
+            let pattern = ast::AssignPattern::cast(node)?;
+            self.spendings.depth.set(depth + 1);
+            let evaluated = self.assign_pattern(&pattern, target, want);
+            self.spendings.depth.set(start_depth);
+            return Some(evaluated);
+        }
+        // Let ordinary evaluation report the depth limit.
+        None
+    }
+
+    /// The scale of time of the scope.
+    pub(crate) fn time_scale(&self) -> TimeScale {
+        let declared = self.scope.time_scale();
+        if declared == TimeScale::DEFAULT {
+            self.options.time_scale
+        } else {
+            declared
+        }
+    }
+
+    /// An evaluator over another scope for the rest of this one: the locals
+    /// of a constant function, above the scope the function was called in.
+    pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
+        Evaluator {
+            scope,
+            constant_scope: scope,
+            probing_constant: false,
+            in_type_reference: false,
+            diags: self.diags,
+            on_undefined_escape: self.on_undefined_escape,
+            spendings: Rc::clone(&self.spendings),
+            selector_reads: None,
+            function_returns: Cow::Borrowed(
+                scope
+                    .declaring_scope()
+                    .unwrap_or(scope)
+                    .function_return_types()
+                    .unwrap_or(&self.function_returns),
+            ),
+            options: self.options,
+        }
+    }
+
+    /// Read a declaration-time constant in the current type-reference context.
+    pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
+        let in_type_reference = self.in_type_reference;
+        let selector_reads = self.selector_reads.clone();
+        let mut inner = self.in_scope(self.constant_scope);
+        inner.selector_reads = selector_reads;
+        inner.in_type_reference = in_type_reference;
+        inner
+    }
+
+    pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {
+        self.diags.error(range, message);
+        Evaluated::error()
+    }
+
+    /// Reports a construct of `range` that iapyx does not read yet.
+    pub(crate) fn unsupported(
+        &mut self,
+        range: TextRange,
+        construct: impl Into<String>,
+    ) -> Evaluated {
+        self.diags.unsupported(range, construct);
+        Evaluated::error()
+    }
+
+    /// The `EXPR` wrapper of an expression opened: the node or the token it
+    /// holds. A lone token is a string literal or a keyword literal.
+    pub(crate) fn unwrap(node: &SyntaxNode) -> Unwrapped {
+        if node.kind() != SyntaxKind::EXPR {
+            return match node.first_token() {
+                Some(_) => Unwrapped::Node(node.clone()),
+                None => Unwrapped::Empty(node.text_range()),
+            };
+        }
+        match node
+            .children_with_tokens()
+            .find(|element| !element.is_trivia())
+        {
+            Some(SyntaxElement::Node(inner)) => Unwrapped::Node(inner),
+            Some(SyntaxElement::Token(token)) => Unwrapped::Token(token),
+            None => Unwrapped::Empty(node.text_range()),
+        }
+    }
+}
+
+/// What an expression node holds at its top.
+pub(crate) enum Unwrapped {
+    Node(SyntaxNode),
+    Token(SyntaxToken),
+    Empty(TextRange),
+}
+
+/// A width the standards let an expression have, or an error saying why not.
+pub(crate) fn checked_width(width: u32, what: &str) -> Result<u32, String> {
+    if width > MAX_WIDTH {
+        Err(format!(
+            "{what} would be {width} bits wide: the widest a value may be is {MAX_WIDTH}"
+        ))
+    } else {
+        Ok(width)
+    }
+}
+
+/// [`checked_total`] for the bits of a type of `bits` repeated by the
+/// packed dimensions `dims`, counted exactly before any of it is narrowed:
+/// the total, or `None` when no value may hold it.
+pub(crate) fn checked_repeat(bits: u32, dims: &[Range]) -> Option<u32> {
+    let total = dims.iter().try_fold(u128::from(bits), |bits, dim| {
+        bits.checked_mul(dim.checked_len()?)
+    })?;
+    checked_total(total, "the type").ok()?;
+    u32::try_from(total).ok()
+}
+
+/// [`checked_width`] for the bits of an aggregate, which may not fit in 32.
+pub(crate) fn checked_total(bits: u128, what: &str) -> Result<(), String> {
+    if bits > u128::from(MAX_WIDTH) {
+        Err(format!(
+            "{what} would be {bits} bits wide: the widest a value may be is {MAX_WIDTH}"
+        ))
+    } else {
+        Ok(())
+    }
+}

@@ -1,0 +1,1841 @@
+//! Elaboration: from a syntax tree to a [`Design`](crate::design::Design)
+//! (IEEE 1364-2005 clause 12; IEEE 1800 clause 23).
+//!
+//! What elaboration reads is tracked by language section in
+//! `docs/elaboration-coverage.md`. A construct it does not read is
+//! reported where it stands, under its section, and the design it is in
+//! is not complete ([`Design::is_complete`](crate::design::Design::is_complete));
+//! nothing is dropped silently.
+//!
+//! The hierarchy pass resolves instances, parameter values and generate
+//! scopes. For each resulting scope, the lowering pass records declared
+//! objects before reading connections and processes. Locations refer back
+//! to the parsed units through [`Loc`](crate::design::Loc).
+
+pub mod decl;
+pub mod expr;
+pub mod items;
+pub mod stmt;
+
+pub(crate) mod plan;
+
+pub use crate::design::ParameterOrigin as Origin;
+pub use plan::param::{Declared, ParamType};
+pub use plan::value::Value;
+pub use plan::{eval, param, value};
+
+use std::collections::HashMap;
+
+use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl};
+use iapyx_syntax::{
+    Parse,
+    SyntaxKind::{self, *},
+    SyntaxNode, SyntaxToken, TextRange,
+};
+
+use crate::design::{
+    Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
+    ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
+    TypeId,
+};
+
+/// One parsed compilation unit and the information needed to locate its text.
+#[derive(Clone)]
+pub struct SourceFile {
+    pub name: String,
+    pub parse: Parse,
+    source: Option<SourceUnit>,
+}
+
+impl SourceFile {
+    pub fn new(name: impl Into<String>, parse: Parse) -> Self {
+        Self {
+            name: name.into(),
+            parse,
+            source: None,
+        }
+    }
+
+    /// Retains the preprocessor's source map when the parse used expanded text.
+    pub fn with_source(parse: Parse, source: SourceUnit) -> Self {
+        Self {
+            name: source.name().to_owned(),
+            parse,
+            source: Some(source),
+        }
+    }
+
+    fn source(&self) -> SourceUnit {
+        self.source
+            .clone()
+            .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
+    }
+}
+
+/// A design and everything elaboration found about it.
+#[derive(Debug)]
+pub struct Elaborated {
+    pub design: crate::design::Design,
+    /// Every diagnostic, in the order found.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Elaborated {
+    /// Whether elaboration found an error. A design with an error is not
+    /// run.
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+    }
+
+    /// The sections with a construct elaboration did not read.
+    pub fn unsupported(&self) -> impl Iterator<Item = Section> + '_ {
+        self.diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+            .filter_map(|diagnostic| diagnostic.section)
+    }
+
+    /// Every diagnostic rendered, sorted by position.
+    pub fn render(&self) -> String {
+        crate::design::render_all(&self.diagnostics, &self.design.sources)
+    }
+}
+
+/// A scope names are resolved in: an instance's own, or a named block's
+/// inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ctx {
+    pub instance: InstanceId,
+    pub scope: ScopeId,
+    plan_scope: plan::ScopeId,
+    /// Resolve variable references at their source position throughout a process.
+    in_process: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LexicalDeclaration {
+    Object(ObjectId),
+    NonValue(NonValueName),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonValueName {
+    Block(Loc),
+    GenerateBlock,
+    Instance,
+    Genvar,
+}
+
+impl NonValueName {
+    fn value_error(self, name: &str) -> String {
+        let kind = match self {
+            Self::Block(_) => return block_value_error(name),
+            Self::GenerateBlock => "a generate block",
+            Self::Instance => "an instance",
+            Self::Genvar => "a genvar outside its generate loop",
+        };
+        format!("`{name}` names {kind} and cannot be used as a value")
+    }
+}
+
+fn block_value_error(name: &str) -> String {
+    format!("`{name}` names a block and cannot be used as a value")
+}
+
+/// The state of the directives that apply where a construct stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Directives {
+    /// What an implicit net is declared as; `None` after
+    /// `` `default_nettype none ``.
+    default_nettype: Option<NetType>,
+}
+
+impl Default for Directives {
+    /// Before any directive: an implicit net is a `wire`.
+    fn default() -> Self {
+        Directives {
+            default_nettype: Some(NetType::Wire),
+        }
+    }
+}
+
+#[derive(Default)]
+struct UnitDirectives {
+    changes: Vec<(u32, Directives)>,
+}
+
+pub(crate) struct Elaborator<'a> {
+    hierarchy: &'a plan::Plan,
+    builder: Builder,
+    /// The unit every location of this text is in.
+    unit: u32,
+    diagnostics: Vec<Diagnostic>,
+    /// Every definition, by name.
+    defs: HashMap<String, DefId>,
+    /// The module declaration of each definition, by definition index.
+    modules: Vec<Option<ModuleDecl>>,
+    unit_directives: UnitDirectives,
+    units: Vec<UnitDirectives>,
+    /// What an `input`, `output` or `inout` declaration of a body says
+    /// about a port, by instance and name.
+    port_views: HashMap<(InstanceId, String), decl::View>,
+    /// What a net or variable declaration of a body says about a port, by
+    /// instance and name.
+    port_data: HashMap<(InstanceId, String), decl::View>,
+    /// The named blocks a statement is in, innermost last.
+    blocks: Vec<(Loc, StmtId)>,
+    /// Block labels and hierarchy declarations indexed in their declaring scope.
+    non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
+    /// The scopes a block or a `for` header opens: what a declaration range
+    /// reads before it reads the scopes of the plan.
+    block_scopes: std::collections::HashSet<ScopeId>,
+    procedural_blocks: ProceduralBlocks,
+    /// The diagnostics already reported, by severity, code, position and
+    /// message.
+    reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// The declarations whose bodies were checked as constant functions.
+    constant_functions: std::collections::HashSet<Loc>,
+    function_declarations: Vec<Loc>,
+}
+
+/// Elaborates parsed compilation units into a syntax-free design.
+/// With no named top, starts from the modules that no other module instantiates.
+pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
+    lower(&plan::build(files, top)).0
+}
+
+#[derive(Default)]
+struct ProceduralBlock {
+    /// Absent inside a statement visited only by syntax-based probes.
+    scope: Option<ScopeId>,
+    /// The anonymous path segment for this block or its objects, if needed.
+    segment: Option<usize>,
+}
+
+type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
+
+fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
+    let mut sources = Sources::new();
+    for file in &hierarchy.files {
+        sources.add(file.source());
+    }
+    let constant_functions = hierarchy.constant_functions.clone();
+    let mut elaborator = Elaborator {
+        hierarchy,
+        builder: Builder::new(sources),
+        unit: 0,
+        diagnostics: Vec::new(),
+        defs: HashMap::new(),
+        modules: Vec::new(),
+        unit_directives: UnitDirectives::default(),
+        units: Vec::new(),
+        port_views: HashMap::new(),
+        port_data: HashMap::new(),
+        blocks: Vec::new(),
+        non_value_names: HashMap::new(),
+        block_scopes: std::collections::HashSet::new(),
+        procedural_blocks: HashMap::new(),
+        reported: std::collections::HashSet::new(),
+        constant_functions,
+        function_declarations: Vec::new(),
+    };
+    elaborator.run();
+    (
+        Elaborated {
+            design: elaborator.builder.finish(),
+            diagnostics: elaborator.diagnostics,
+        },
+        elaborator.procedural_blocks,
+    )
+}
+
+/// Renders the hierarchy differential tests' display probes.
+pub mod probe {
+    use super::{plan, SourceFile};
+
+    pub fn lines(files: Vec<SourceFile>, top: Option<&str>) -> Result<Vec<String>, String> {
+        let hierarchy = plan::build(files, top);
+        if hierarchy.diagnostics.is_empty() {
+            hierarchy.probe_lines()
+        } else {
+            Err(hierarchy.render_diagnostics())
+        }
+    }
+}
+
+impl Elaborator<'_> {
+    fn run(&mut self) {
+        let hierarchy = self.hierarchy;
+        self.add_gates();
+        for (unit, file) in hierarchy.files.iter().enumerate() {
+            self.unit = unit as u32;
+            let root = file.parse.syntax();
+            for found in file.parse.diagnostics() {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Syntax, self.range(found.range), found.message.clone());
+                diagnostic.severity = match found.severity {
+                    iapyx_syntax::Severity::Error => Severity::Error,
+                    iapyx_syntax::Severity::Warning => Severity::Warning,
+                };
+                self.report(diagnostic);
+            }
+            self.collect_directives(&root);
+            self.check_specparam_placement(&root);
+            self.collect_definitions(&root);
+            self.units.push(std::mem::take(&mut self.unit_directives));
+        }
+        for diagnostic in &hierarchy.diagnostics {
+            self.hierarchy_diagnostic(diagnostic);
+        }
+        if hierarchy.roots.is_empty()
+            && !self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::Definition)
+        {
+            let message = if self.modules.iter().any(Option::is_some) {
+                "every module is instantiated, so the design has no top-level module"
+            } else {
+                "the design declares no module"
+            };
+            self.report(Diagnostic::error(
+                Code::Definition,
+                None,
+                message.to_owned(),
+            ));
+        }
+        for &root in &hierarchy.roots {
+            self.lower_scope(hierarchy, root, None);
+        }
+        // A later instance can be the first to use a function in a bound.
+        for loc in std::mem::take(&mut self.function_declarations) {
+            if !self.constant_functions.contains(&loc) {
+                self.unsupported(Section::TasksFunctions, loc, "a function declaration");
+            }
+        }
+    }
+
+    fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
+        if diagnostic.code == Code::Duplicate {
+            // Lowering reports duplicate definitions and block labels with
+            // a note at the earlier declaration.
+            return;
+        }
+        match (diagnostic.code, diagnostic.section, diagnostic.loc) {
+            // The syntax lowering pass reports these items.
+            (
+                Code::Unsupported,
+                Some(Section::Config | Section::Bind | Section::Clocking | Section::Specify),
+                _,
+            ) => {}
+            (Code::Unsupported, Some(section), Some(loc)) => {
+                let what = diagnostic
+                    .message
+                    .split_once(": ")
+                    .map_or(diagnostic.message.as_str(), |(_, what)| what);
+                self.unsupported(section, loc, what);
+            }
+            (Code::Definition, _, Some(loc)) if loc.is_empty() => {
+                let mut diagnostic = diagnostic.clone();
+                diagnostic.loc = None;
+                self.report(diagnostic);
+            }
+            _ => self.report(diagnostic.clone()),
+        }
+    }
+
+    // ---- positions and diagnostics --------------------------------------
+
+    /// Where a node was written.
+    pub(crate) fn loc(&self, node: &SyntaxNode) -> Loc {
+        self.range(node.text_range())
+    }
+
+    /// Where a token was written.
+    pub(crate) fn token_loc(&self, token: &SyntaxToken) -> Loc {
+        self.range(token.text_range())
+    }
+
+    /// The location of the first `NAME` a node holds, or of the node.
+    pub(crate) fn name_loc(&self, node: &SyntaxNode) -> Loc {
+        node.child_node(NAME)
+            .map_or_else(|| self.loc(node), |name| self.loc(&name))
+    }
+
+    pub(crate) fn range(&self, range: TextRange) -> Loc {
+        Loc::new(self.unit, range.start.as_usize(), range.end.as_usize())
+    }
+
+    /// The first `name` token of a node as its own location.
+    pub(crate) fn word_loc(&self, node: &SyntaxNode) -> Loc {
+        node.first_token()
+            .map_or_else(|| self.loc(node), |token| self.token_loc(&token))
+    }
+
+    pub(crate) fn error(&mut self, code: Code, loc: Loc, message: String) {
+        self.report(Diagnostic::error(code, loc, message));
+    }
+
+    /// A construct elaboration does not read yet.
+    pub(crate) fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
+        self.report(Diagnostic::unsupported(section, loc, what));
+    }
+
+    /// Reports a diagnostic. A module elaborated for several instances
+    /// reports each of its constructs once.
+    pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
+        let key = (
+            diagnostic.severity,
+            diagnostic.code,
+            diagnostic.loc,
+            diagnostic.message.clone(),
+        );
+        if !self.reported.insert(key) {
+            return;
+        }
+        if let (Code::Unsupported, Some(loc)) = (diagnostic.code, diagnostic.loc) {
+            self.builder.add_unread(loc);
+        }
+        self.diagnostics.push(diagnostic);
+    }
+
+    fn design(&self) -> &crate::design::Design {
+        self.builder.design()
+    }
+
+    // ---- the directives -------------------------------------------------
+
+    /// Records the `` `default_nettype `` directive by position (IEEE 1364-2005 clause 19).
+    fn collect_directives(&mut self, root: &SyntaxNode) {
+        let mut state = Directives::default();
+        for token in root.descendant_tokens() {
+            if token.kind() != DIRECTIVE {
+                continue;
+            }
+            // A comment after the operands is not part of the directive.
+            let text = strip_comments(token.text());
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let loc = self.token_loc(&token);
+            match words.first().copied() {
+                Some("`resetall") => state = Directives::default(),
+                Some("`default_nettype") => match words.get(1).copied() {
+                    Some("none") => state.default_nettype = None,
+                    Some(name) => match net_type(name) {
+                        Some(kind) => state.default_nettype = Some(kind),
+                        None => self.error(
+                            Code::TimeScale,
+                            loc,
+                            format!("`default_nettype {name}` names no net type"),
+                        ),
+                    },
+                    None => {
+                        self.error(
+                            Code::TimeScale,
+                            loc,
+                            "`default_nettype` names no net type".to_owned(),
+                        );
+                    }
+                },
+                _ => {}
+            }
+            self.unit_directives
+                .changes
+                .push((token.text_range().start.as_u32(), state));
+        }
+    }
+
+    /// The directives in force at an offset.
+    fn directives_at(&self, offset: u32) -> Directives {
+        let directives = &self.units[self.unit as usize].changes;
+        let index = directives.partition_point(|(at, _)| *at <= offset);
+        index
+            .checked_sub(1)
+            .map_or(Directives::default(), |index| directives[index].1)
+    }
+
+    // ---- definitions ----------------------------------------------------
+
+    /// Lists what the text defines: its modules, and every other
+    /// description and compilation-unit item, which it reports.
+    fn add_gates(&mut self) {
+        for kind in GATES {
+            let name = kind.name().to_owned();
+            let def = self.builder.add_def(Def {
+                name: name.clone(),
+                kind: DefKind::Gate(kind),
+                loc: None,
+                ports: Vec::new(),
+                params: Vec::new(),
+            });
+            self.defs.insert(name, def);
+            self.modules.push(None);
+        }
+    }
+
+    fn collect_definitions(&mut self, root: &SyntaxNode) {
+        for node in root.children() {
+            match node.kind() {
+                MODULE_DECL => self.add_module(node),
+                UDP_DECL => self.add_primitive(node),
+                CONFIG_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(Section::Config, loc, "a configuration");
+                }
+                INTERFACE_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(
+                        Section::Interfaces,
+                        loc,
+                        "the full semantics of an interface declaration",
+                    );
+                    self.add_module(node);
+                }
+                PACKAGE_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(Section::Packages, loc, "a package declaration");
+                }
+                PROGRAM_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(Section::Programs, loc, "the scheduling of a program block");
+                    self.add_module(node);
+                }
+                CLASS_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(Section::Classes, loc, "a class declaration");
+                }
+                CHECKER_DECL => {
+                    let loc = self.loc(&node);
+                    self.unsupported(Section::Checkers, loc, "a checker declaration");
+                }
+                MODULE_ITEM => self.unit_item(Item::from_node(node)),
+                _ => {}
+            }
+        }
+    }
+
+    /// A module: a definition with the ports and the parameters its header
+    /// lists.
+    fn add_module(&mut self, node: SyntaxNode) {
+        let module = ModuleDecl::from_syntax(node.clone());
+        let Some(name) = module.name() else {
+            return;
+        };
+        let name = plan::simple_name(name);
+        let name_loc = self.name_loc(&node);
+        if self.defs.contains_key(&name) {
+            let previous = self
+                .defs
+                .get(&name)
+                .and_then(|def| self.design().def(*def).loc);
+            let mut diagnostic = Diagnostic::error(
+                Code::Definition,
+                name_loc,
+                format!("the module `{name}` is defined twice"),
+            );
+            if let Some(previous) = previous {
+                diagnostic = diagnostic.with_note(previous, "it was defined here".to_owned());
+            }
+            self.report(diagnostic);
+            return;
+        }
+        let ports = self.header_ports(&module);
+        let params = self.header_params(&module);
+        let kind = match node.kind() {
+            INTERFACE_DECL => DefKind::Interface,
+            PROGRAM_DECL => DefKind::Program,
+            _ if module.keyword() == Some("macromodule") => DefKind::Macromodule,
+            _ => DefKind::Module,
+        };
+        let def = self.builder.add_def(Def {
+            name: name.to_owned(),
+            kind,
+            loc: Some(self.loc(&node)),
+            ports,
+            params,
+        });
+        self.defs.insert(name.to_owned(), def);
+        self.modules.push(Some(module));
+    }
+
+    /// Check each written body, including nested declarations and bodies
+    /// whose name was already registered by an extern declaration.
+    fn check_specparam_placement(&mut self, root: &SyntaxNode) {
+        for node in root.descendants() {
+            let outside = match node.kind() {
+                MODULE_DECL => None,
+                INTERFACE_DECL => Some("an interface"),
+                PROGRAM_DECL => Some("a program"),
+                _ => continue,
+            };
+            let definition = ModuleDecl::from_syntax(node);
+            self.specparams_in_generate_blocks(&definition);
+            if let Some(outside) = outside {
+                self.specparams_in_interface_or_program(&definition, outside);
+            }
+        }
+    }
+
+    /// A specparam is declared in the body of a module or in a specify
+    /// block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and both references
+    /// refuse one inside a generate block wherever it stands. So the
+    /// construct is reported with its definition, once: in a branch no
+    /// instance takes and in a module no instance reaches too, not only
+    /// where the block is elaborated. The items of a generate region are
+    /// the module's own, so the walk starts inside a construct.
+    fn specparams_in_generate_blocks(&mut self, definition: &ModuleDecl) {
+        let mut found = Vec::new();
+        for item in definition.items() {
+            match item {
+                Item::Generate(region) => {
+                    for item in region.items() {
+                        specparams_in(item.syntax(), false, &mut found);
+                    }
+                }
+                Item::GenerateConstruct(node) => specparams_in(&node, true, &mut found),
+                _ => {}
+            }
+        }
+        for assign in found.iter().flat_map(|decl| decl.assignments()) {
+            self.specparam_in_generate_block(self.loc(assign.syntax()));
+        }
+    }
+
+    /// A specparam inside a generate block, where its assignment stands.
+    fn specparam_in_generate_block(&mut self, loc: Loc) {
+        self.report(
+            Diagnostic::error(Code::Parameter, loc, SPECPARAM_IN_GENERATE_BLOCK.to_owned())
+                .in_section(Section::Specify),
+        );
+    }
+
+    /// The specparams an interface or a program declares in its body, or
+    /// directly in a generate region of it, whose items are the body's own.
+    /// Only a module is a root, so a definition no instance reaches is never
+    /// lowered: its specparams are reported with the definition instead, at
+    /// each assignment, once. One inside a generate block is
+    /// [`Self::specparams_in_generate_blocks`]'s.
+    fn specparams_in_interface_or_program(&mut self, definition: &ModuleDecl, outside: &str) {
+        let items = definition.items().flat_map(|item| match item {
+            Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
+            item => vec![ast::GenerateKind::Item(item)],
+        });
+        for item in items {
+            if let ast::GenerateKind::Item(Item::Specparam(decl)) = item {
+                for assign in decl.assignments() {
+                    self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
+                }
+            }
+        }
+    }
+
+    /// A specparam declared in an interface or in a program, where its
+    /// assignment stands.
+    fn specparam_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
+        self.report(
+            Diagnostic::error(
+                Code::Parameter,
+                loc,
+                specparam_outside_a_module_message(outside),
+            )
+            .in_section(Section::Specify),
+        );
+    }
+
+    /// Whether the scope an instance's items are lowered in is that of an
+    /// interface or of a program: what a specparam may not be declared in.
+    fn specparam_outside_module(&self, ctx: Ctx) -> Option<&'static str> {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let definition = match &scope.kind {
+            plan::ScopeKind::Instance { definition } => *definition,
+            plan::ScopeKind::Top => self.hierarchy.definition(&scope.name)?,
+            _ => return None,
+        };
+        match self.hierarchy.definitions[definition].kind {
+            plan::DefinitionKind::Interface => Some("an interface"),
+            plan::DefinitionKind::Program => Some("a program"),
+            _ => None,
+        }
+    }
+
+    /// A user-defined primitive: a definition to instantiate, whose body
+    /// is reported (IEEE 1364-2005 clause 8).
+    fn add_primitive(&mut self, node: SyntaxNode) {
+        let loc = self.loc(&node);
+        let primitive = ast::UdpDecl::from_syntax(node.clone());
+        let name = primitive.name().unwrap_or_default();
+        let def = self.builder.add_def(Def {
+            name: name.to_owned(),
+            kind: DefKind::Udp,
+            loc: Some(loc),
+            ports: Vec::new(),
+            params: Vec::new(),
+        });
+        self.defs.insert(name.to_owned(), def);
+        self.modules.push(None);
+        self.unsupported(
+            Section::Udps,
+            loc,
+            &format!("the user-defined primitive `{name}`"),
+        );
+    }
+
+    /// The ports a module's header lists, in order. A port of a list of
+    /// port declarations has its direction there; a port of a list of
+    /// names has the direction its declaration in the body gives it.
+    fn header_ports(&mut self, module: &ModuleDecl) -> Vec<Port> {
+        let mut ports: Vec<Port> = Vec::new();
+        let Some(list) = module.header().and_then(|header| header.ports()) else {
+            return ports;
+        };
+        let nodes: Vec<SyntaxNode> = list.ports().collect();
+        // A header of port declarations may list several names for one
+        // declaration, `input a, b`. Read as Verilog-2005, the parser
+        // gives the second a node of its own, which takes the direction of
+        // the declaration before it.
+        let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
+        let mut direction = Some(Direction::Inout);
+        for node in nodes {
+            match node.kind() {
+                PORT_DECL => {
+                    let decl = ast::PortDecl::from_syntax(node.clone());
+                    // An interface port has no direction; elaboration
+                    // reports it (IEEE 1800 clause 25).
+                    if interface_port(&decl) {
+                        continue;
+                    }
+                    direction = decl.direction().and_then(direction_of).or(direction);
+                    for item in decl.names() {
+                        let Some(name) = item.name() else {
+                            continue;
+                        };
+                        ports.push(Port {
+                            name: name.to_owned(),
+                            direction,
+                            loc: self.name_loc(item.syntax()),
+                        });
+                    }
+                }
+                PORT if ansi => {
+                    let path = node.child_node(PATH_EXPR);
+                    let name = path
+                        .as_ref()
+                        .and_then(|path| path.child_text(PATH_NAME))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let loc = path.map_or_else(|| self.loc(&node), |path| self.loc(&path));
+                    ports.push(Port {
+                        name,
+                        direction,
+                        loc,
+                    });
+                }
+                PORT if node.children_with_tokens().any(|part| part.kind() == DOT) => {
+                    // `.external(internal)` names the port apart from the
+                    // object it binds; the binding is not kept, so the
+                    // design is incomplete (IEEE 1364-2005 §12.3.2).
+                    let loc = self.loc(&node);
+                    let name = node
+                        .descendant_tokens()
+                        .find(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+                        .map(|token| token.text().to_owned())
+                        .unwrap_or_default();
+                    self.unsupported(
+                        Section::Ports,
+                        loc,
+                        &format!("the port `.{name}( ... )` with a name apart from its object"),
+                    );
+                    ports.push(Port {
+                        name,
+                        direction: None,
+                        loc,
+                    });
+                }
+                PORT if node.first_token().is_none() => {
+                    ports.push(Port {
+                        name: String::new(),
+                        direction: None,
+                        loc: self.loc(&node),
+                    });
+                }
+                PORT => {
+                    // A name, or a concatenation of names that are ports of
+                    // their own; elaboration reports the concatenation.
+                    // `bus[1]` binds one bit of `bus`; the design keeps only
+                    // the name, so the select is reported (IEEE 1364-2005
+                    // §12.3.2).
+                    if node
+                        .descendant_tokens()
+                        .any(|token| token.kind() == LBRACKET)
+                    {
+                        let loc = self.loc(&node);
+                        self.unsupported(
+                            Section::Ports,
+                            loc,
+                            "a bit or part select in a port of the header",
+                        );
+                    }
+                    for name in node.descendants().filter(|found| found.kind() == PATH_NAME) {
+                        let name = name.first_token_text().unwrap_or_default().to_owned();
+                        ports.push(Port {
+                            name,
+                            direction: None,
+                            loc: self.loc(&node),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for item in module.items() {
+            let Item::Port(decl) = item else {
+                continue;
+            };
+            let Some(found) = decl.direction().and_then(direction_of) else {
+                continue;
+            };
+            for item in decl.names() {
+                let Some(name) = item.name() else {
+                    continue;
+                };
+                if let Some(port) = ports.iter_mut().find(|port| port.name == name) {
+                    port.direction = Some(found);
+                }
+            }
+        }
+        ports
+    }
+
+    /// The parameters a module header's `#( ... )` lists, in order.
+    fn header_params(&self, module: &ModuleDecl) -> Vec<Param> {
+        let Some(decl) = module.header().and_then(|header| header.params()) else {
+            return Vec::new();
+        };
+        decl.assignments()
+            .filter_map(|assign| {
+                let name = assign.name()?.to_owned();
+                let loc = self.name_loc(assign.syntax());
+                Some(Param { name, loc })
+            })
+            .collect()
+    }
+
+    /// An item of the compilation unit, outside every description.
+    fn unit_item(&mut self, item: Item) {
+        let loc = self.loc(item.syntax());
+        match item {
+            Item::Timeunit(_) | Item::Error(_) => {}
+            _ => self.unread_item(item, loc),
+        }
+    }
+
+    // ---- the instance tree ----------------------------------------------
+
+    /// Lowers one resolved hierarchy scope, then its children. Declarations
+    /// precede processes and port connections so they can reference any object.
+    fn lower_scope(&mut self, hierarchy: &plan::Plan, id: plan::ScopeId, parent: Option<Ctx>) {
+        let scope = &hierarchy.scopes[id];
+        let site = scope.node.as_ref();
+        let (ctx, def) = match &scope.kind {
+            plan::ScopeKind::Generate { .. } => {
+                let parent = parent.expect("generate scope has a parent");
+                self.unit = scope.file as u32;
+                let loc = self.loc(site.expect("generate scope has a source node"));
+                let block = self.builder.add_scope(Scope {
+                    name: scope.name.clone(),
+                    parent: Some(parent.scope),
+                    instance: parent.instance,
+                    objects: Vec::new(),
+                    loc,
+                });
+                (
+                    Ctx {
+                        instance: parent.instance,
+                        scope: block,
+                        plan_scope: id,
+                        in_process: false,
+                    },
+                    None,
+                )
+            }
+            plan::ScopeKind::Gate { kind } => {
+                let parent = parent.expect("gate has an enclosing scope");
+                let instantiation = scope.instantiation.as_ref().expect("gate instantiation");
+                if let Some(kind) = GateKind::from_name(kind) {
+                    self.lower_gate(
+                        parent,
+                        instantiation,
+                        site.expect("gate instance"),
+                        &scope.name,
+                        kind,
+                    );
+                }
+                return;
+            }
+            kind => {
+                let definition = match kind {
+                    plan::ScopeKind::Top => {
+                        &hierarchy.definitions
+                            [hierarchy.definition(&scope.name).expect("root definition")]
+                    }
+                    plan::ScopeKind::Instance { definition } => &hierarchy.definitions[*definition],
+                    _ => unreachable!(),
+                };
+                let Some(def) = self.defs.get(&definition.name).copied() else {
+                    return;
+                };
+                let module = self.modules[def.index()].clone();
+                let loc = match site {
+                    Some(node) => self.name_loc(node),
+                    None => {
+                        self.unit = scope.file as u32;
+                        if let Some(header) = module.as_ref().and_then(ModuleDecl::header) {
+                            self.name_loc(header.syntax())
+                        } else {
+                            self.design().def(def).loc.expect("definition location")
+                        }
+                    }
+                };
+                let (connections, params) = match (parent, site, &scope.instantiation) {
+                    (Some(parent), Some(node), Some(instantiation)) => {
+                        self.instance_inputs(parent, def, node, instantiation)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                let instance = self.builder.add_instance(Instance {
+                    def,
+                    name: scope.name.clone(),
+                    parent: parent.map(|parent| parent.instance),
+                    parent_scope: parent.map(|parent| parent.scope),
+                    children: Vec::new(),
+                    scope: None,
+                    processes: Vec::new(),
+                    connections,
+                    params,
+                    time_scale: None,
+                    loc,
+                });
+                if parent.is_none() {
+                    self.builder.add_root(instance);
+                }
+                let Some(module) = module else { return };
+                self.unit = scope.file as u32;
+                let own_scope = self.builder.add_scope(Scope {
+                    name: scope.name.clone(),
+                    parent: None,
+                    instance,
+                    objects: Vec::new(),
+                    loc: self.loc(module.syntax()),
+                });
+                let ctx = Ctx {
+                    instance,
+                    scope: own_scope,
+                    plan_scope: id,
+                    in_process: false,
+                };
+                self.builder.set_scope(instance, own_scope);
+                self.builder.set_time_scale(instance, definition.time_scale);
+                for diagnostic in &definition.time_diagnostics {
+                    self.report(diagnostic.clone());
+                }
+                (ctx, Some(def))
+            }
+        };
+        let unit = self.unit;
+        self.non_value_names
+            .insert(ctx.scope, hierarchy.hierarchy_names(id));
+        for process in &scope.processes {
+            self.declare_block_names(ctx.scope, process);
+        }
+        if let plan::ScopeKind::Generate {
+            genvar: Some((name, value)),
+            ..
+        } = &scope.kind
+        {
+            let loc = self.design().scope(ctx.scope).loc;
+            self.declare_parameter(
+                Object {
+                    name: name.clone(),
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: true,
+                        default: None,
+                        value: None,
+                        origin: ParameterOrigin::Default,
+                        value_loc: None,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                },
+                &plan::Value::integer(*value),
+                &plan::param::ResolvedType::Inferred { two_state: false },
+            );
+        }
+        // The parameters and the specparams are declared as they are written,
+        // so a name the scope declares twice is reported at its second
+        // declaration.
+        let mut constants: Vec<(Loc, usize, bool)> = scope
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| (self.name_loc(&param.declared.decl), index, false))
+            .chain(
+                scope
+                    .specparams
+                    .iter()
+                    .enumerate()
+                    .map(|(index, specparam)| {
+                        (self.name_loc(&specparam.declared.decl), index, true)
+                    }),
+            )
+            .collect();
+        constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        for (_, index, is_specparam) in constants {
+            if is_specparam {
+                let specparam = &scope.specparams[index];
+                let loc = self.name_loc(&specparam.declared.decl);
+                let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
+                self.declare(Object {
+                    name: specparam.name.clone(),
+                    scope: ctx.scope,
+                    ty,
+                    kind: ObjKind::Specparam { value },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                });
+                continue;
+            }
+            let param = &scope.params[index];
+            let loc = self.name_loc(&param.declared.decl);
+            let default = param.declared.default.as_ref().map(|node| self.loc(node));
+            self.declare_parameter(
+                Object {
+                    name: param.name.clone(),
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: param.local,
+                        default,
+                        value: None,
+                        origin: param.origin,
+                        value_loc: param.value_loc,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                },
+                &param.value,
+                &param.ty,
+            );
+        }
+        if let Some(def) = def {
+            if let Some(module) = self.modules[def.index()].clone() {
+                self.declare_header(ctx, &module);
+            }
+        }
+        for item in &scope.items {
+            if let ast::GenerateKind::Item(item) = item {
+                self.declare_item(ctx, def, item.clone());
+            }
+        }
+        if let Some(def) = def {
+            self.finish_ports(ctx, def);
+        } else {
+            self.builder.sort_scope(ctx.scope);
+        }
+        // Connections can declare implicit nets. Lower children in source order
+        // with the enclosing items so later expressions can see those nets.
+        let mut children = scope.children.iter().copied().peekable();
+        for item in &scope.items {
+            if let ast::GenerateKind::Item(item) = item {
+                let start = item.syntax().text_range().start;
+                while let Some(child) = children.next_if(|&child| {
+                    hierarchy.scopes[child]
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.text_range().start < start)
+                }) {
+                    self.lower_scope(hierarchy, child, Some(ctx));
+                    self.unit = unit;
+                }
+                self.elaborate_item(ctx, item.clone());
+            }
+        }
+        for child in children {
+            self.lower_scope(hierarchy, child, Some(ctx));
+            self.unit = unit;
+        }
+        if !scope.processes.is_empty() {
+            // Port connections and continuous assignments can have introduced
+            // implicit nets. Reserve their names along with explicit declarations.
+            let design = self.design();
+            let objects = design
+                .scope(ctx.scope)
+                .objects
+                .iter()
+                .map(|&id| design.object(id).name.as_str());
+            let segments = hierarchy.block_segments(id, objects);
+            for (range, n) in segments {
+                let block = self.procedural_blocks.entry((id, range)).or_default();
+                block.segment = Some(n);
+                if let Some(scope) = block.scope {
+                    self.builder.set_block_segment(scope, n);
+                }
+            }
+        }
+    }
+
+    /// Declares a parameter with its value. The object's type is the type
+    /// the parameter took: a type parameter's object names the type it
+    /// stands for, an array parameter's its dimensions. The value and the
+    /// type come from [`Self::constant_object`], which a specparam shares.
+    fn declare_parameter(
+        &mut self,
+        mut object: Object,
+        value: &plan::Value,
+        ty: &plan::param::ResolvedType,
+    ) {
+        let loc = object.loc;
+        let (value, ty) = self.constant_object(value, ty, loc);
+        object.ty = ty;
+        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
+            *slot = value;
+        }
+        self.declare(object);
+    }
+
+    /// The value a parameter or a specparam takes as the design holds it,
+    /// and the type it took: a type parameter's object names the type it
+    /// stands for, an array parameter's its dimensions.
+    fn constant_object(
+        &mut self,
+        value: &plan::Value,
+        ty: &plan::param::ResolvedType,
+        loc: Loc,
+    ) -> (Option<Const>, TypeId) {
+        use iapyx_value::Sign;
+        use plan::param::ResolvedType;
+        let (value, ty) = match value {
+            plan::Value::Int(bits, sign) => {
+                let signed = *sign == Sign::Signed;
+                // A value that takes its type from its expression is a
+                // vector as wide as the value, and keeps the state the
+                // expression's type had, so a select past its end reads
+                // as the parameter evaluator read it (IEEE 1800 §11.5.1).
+                let ty = match ty {
+                    ResolvedType::Integral { .. } => ty.clone(),
+                    _ => {
+                        let two_state = ty.two_state();
+                        ResolvedType::Integral {
+                            width: bits.width(),
+                            sign: *sign,
+                            range: None,
+                            two_state,
+                            element: if two_state {
+                                Element::Bit
+                            } else {
+                                Element::Logic
+                            },
+                        }
+                    }
+                };
+                let mut ty = self.parameter_type(&ty, loc);
+                ty.signed = signed;
+                (
+                    Some(Const::Int {
+                        value: bits.clone(),
+                        signed,
+                    }),
+                    self.builder.add_type(ty),
+                )
+            }
+            plan::Value::Real(real) => (
+                Some(Const::Real(*real)),
+                self.builder.add_type(Type::of(Element::Real)),
+            ),
+            plan::Value::Str(bytes) => (
+                Some(Const::Str(bytes.clone())),
+                self.builder.add_type(Type::of(Element::String)),
+            ),
+            plan::Value::Type(ty) => {
+                // The parameter's object is of the type it names.
+                let id = self.builder.add_type(ty.clone());
+                (Some(Const::Type(id)), id)
+            }
+            plan::Value::Array { .. } => {
+                let ty = self.parameter_type(ty, loc);
+                (constant(value), self.builder.add_type(ty))
+            }
+            plan::Value::Error => (None, self.builder.add_type(Type::ERROR)),
+        };
+        (value, ty)
+    }
+
+    /// The type of a design object that has a parameter's type: its
+    /// element, its packed range, and for an array a dimension per
+    /// unpacked one, the first written outermost.
+    fn parameter_type(&mut self, ty: &plan::param::ResolvedType, loc: Loc) -> Type {
+        use iapyx_value::Sign;
+        use plan::param::ResolvedType;
+        let dimension = |left: i128, right: i128| match (i64::try_from(left), i64::try_from(right))
+        {
+            (Ok(left), Ok(right)) => Some(Dim::new(left, right)),
+            _ => None,
+        };
+        match ty {
+            ResolvedType::Array {
+                left,
+                right,
+                element,
+            } => {
+                let Some(dim) = dimension(*left, *right) else {
+                    self.unsupported(
+                        Section::Parameters,
+                        loc,
+                        "an array parameter index outside 64 bits",
+                    );
+                    return Type::ERROR;
+                };
+                let mut ty = self.parameter_type(element, loc);
+                ty.unpacked.insert(0, dim);
+                ty
+            }
+            ResolvedType::Integral {
+                width,
+                sign,
+                range,
+                element,
+                ..
+            } => {
+                let (element, width) = (*element, *width);
+                let packed = match *range {
+                    Some((left, right)) => match dimension(left, right) {
+                        Some(dim) => vec![dim],
+                        None => {
+                            self.unsupported(
+                                Section::Parameters,
+                                loc,
+                                "a packed parameter index outside 64 bits",
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None if element.bits() != Some(width) => {
+                        vec![Dim::new(i64::from(width) - 1, 0)]
+                    }
+                    None => Vec::new(),
+                };
+                Type {
+                    element,
+                    packed,
+                    unpacked: Vec::new(),
+                    signed: *sign == Sign::Signed,
+                }
+            }
+            ResolvedType::Real => Type::of(Element::Real),
+            ResolvedType::String => Type::of(Element::String),
+            ResolvedType::Type
+            | ResolvedType::Error
+            | ResolvedType::Inferred { .. }
+            | ResolvedType::Signing(_) => Type::ERROR,
+        }
+    }
+
+    // ---- names ----------------------------------------------------------
+
+    /// Objects, block labels and hierarchy names share a namespace. Resolve
+    /// the nearest declaration before checking its use.
+    fn declarations_named<'s>(
+        &'s self,
+        ctx: Ctx,
+        name: &'s str,
+    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
+        let design = self.design();
+        let key = crate::typing::scope::identifier_key(name);
+        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
+            move |scope| {
+                design
+                    .lookup(scope, name)
+                    .map(LexicalDeclaration::Object)
+                    .or_else(|| {
+                        self.non_value_names
+                            .get(&scope)?
+                            .get(key)
+                            .copied()
+                            .map(LexicalDeclaration::NonValue)
+                    })
+            },
+        )
+    }
+
+    pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
+        match self.declarations_named(ctx, name).next()? {
+            LexicalDeclaration::Object(id) => Some(id),
+            LexicalDeclaration::NonValue(_) => None,
+        }
+    }
+
+    fn referenced_object(
+        &mut self,
+        declaration: LexicalDeclaration,
+        name: &str,
+        loc: Loc,
+    ) -> Option<ObjectId> {
+        match declaration {
+            LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
+            LexicalDeclaration::NonValue(kind) => {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Undeclared, loc, kind.value_error(name));
+                if let NonValueName::Block(declared) = kind {
+                    diagnostic = diagnostic.with_note(declared, "block declared here");
+                }
+                self.report(diagnostic);
+                None
+            }
+        }
+    }
+
+    /// A later variable cannot hide an earlier, enclosing declaration at
+    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    fn visible_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
+        let mut later = None;
+        let visible = self.declarations_named(ctx, name).find(|&declaration| {
+            let LexicalDeclaration::Object(id) = declaration else {
+                return true;
+            };
+            let object = self.design().object(id);
+            if ctx.in_process
+                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && object.loc.unit == loc.unit
+                && loc.start < object.loc.start
+            {
+                later.get_or_insert(object.loc);
+                return false;
+            }
+            true
+        });
+        (visible, later)
+    }
+
+    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let (visible, later) = self.visible_declaration(ctx, name, loc);
+        if let Some(declaration) = visible {
+            return self.referenced_object(declaration, name, loc);
+        }
+        if let Some(declaration) = later {
+            self.report(
+                Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` is used before its declaration"),
+                )
+                .with_note(declaration, "declared here"),
+            );
+        } else if self.is_module_scope(ctx, name) {
+            self.unsupported(Section::Names, loc, "a reference to a module scope");
+        } else {
+            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        }
+        None
+    }
+
+    /// Whether a bare name denotes a module scope in the instance hierarchy.
+    fn is_module_scope(&self, ctx: Ctx, name: &str) -> bool {
+        let mut scope = Some(ctx.scope);
+        while let Some(id) = scope {
+            let found = self.design().scope(id);
+            let instance = self.design().instance(found.instance);
+            if instance.name == name
+                || self.design().def(instance.def).name == name
+                || self
+                    .non_value_names
+                    .get(&id)
+                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    == Some(&NonValueName::Instance)
+            {
+                return true;
+            }
+            scope = found.parent.or(instance.parent_scope);
+        }
+        false
+    }
+
+    /// Resolves a name, or reports that nothing declares it.
+    pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let declaration = self.declarations_named(ctx, name).next();
+        if let Some(declaration) = declaration {
+            return self.referenced_object(declaration, name, loc);
+        }
+        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        None
+    }
+
+    fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
+        let object = self.design().object(id);
+        if matches!(object.kind, ObjKind::Specparam { .. }) {
+            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+                self.error(Code::Parameter, loc, message);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Declares an object, or reports a name declared twice and keeps the
+    /// first.
+    pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
+        let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
+        if let Some(previous) = self.design().lookup(scope, &name) {
+            let previous = self.design().object(previous);
+            // Constants are lowered before other objects, even if they appear later.
+            let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
+                && previous.loc.start > loc.start
+            {
+                (previous.loc, loc)
+            } else {
+                (loc, previous.loc)
+            };
+            self.duplicate_object(&name, loc, first);
+            return None;
+        }
+        Some(self.builder.add_object(object))
+    }
+
+    fn duplicate_object(&mut self, name: &str, loc: Loc, first: Loc) {
+        self.report(
+            Diagnostic::error(
+                Code::Duplicate,
+                loc,
+                format!("`{name}` is declared twice in one scope"),
+            )
+            .with_note(first, "it was declared here".to_owned()),
+        );
+    }
+
+    /// The object an undeclared name stands for in a port connection or
+    /// on the left of a continuous assignment: an implicit net (IEEE
+    /// 1364-2005 clause 3; IEEE 1800 §6.10).
+    fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let Some(net) = self.directives_at(loc.start).default_nettype else {
+            self.error(
+                Code::Undeclared,
+                loc,
+                format!(
+                    "`{name}` is not declared, and `default_nettype none` forbids an implicit net"
+                ),
+            );
+            return None;
+        };
+        let ty = self.builder.add_type(Type::logic(Vec::new(), false));
+        self.declare(Object {
+            name: name.to_owned(),
+            scope: ctx.scope,
+            kind: ObjKind::Net(net),
+            ty,
+            port: None,
+            implicit: true,
+            net: None,
+            loc,
+        })
+    }
+
+    /// A scalar of an element.
+    pub(crate) fn scalar(&mut self, element: Element) -> TypeId {
+        self.builder.add_type(Type::of(element))
+    }
+
+    /// The expression on the left of an assignment or in a port
+    /// connection. A simple name nothing declares there is an implicit
+    /// net.
+    pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
+        let loc = self.loc(node);
+        let simple = expr::simple_name(node);
+        if implicit
+            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+        {
+            let name = simple.unwrap_or_default();
+            return match self.implicit_net(ctx, name, loc) {
+                Some(object) => self.builder.add_expr(crate::design::Expr {
+                    kind: ExprKind::Ref(object),
+                    loc,
+                }),
+                None => self.unread_expr(loc),
+            };
+        }
+        self.lower_expr(ctx, node)
+    }
+
+    pub(crate) fn assignment_target(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        implicit: bool,
+    ) -> ExprId {
+        let expr = self.lvalue(ctx, node, implicit);
+        self.check_writable_target(expr);
+        expr
+    }
+
+    /// Checks the written objects of a target. Select operands may still read constants.
+    fn check_writable_target(&mut self, expr: ExprId) -> bool {
+        let mut pending = vec![expr];
+        let mut writable = true;
+        while let Some(id) = pending.pop() {
+            let expr = self.design().expr(id);
+            match &expr.kind {
+                ExprKind::Ref(id) => {
+                    let object = self.design().object(*id);
+                    let kind = match object.kind {
+                        ObjKind::Param { local: true, .. } => "localparam",
+                        ObjKind::Param { .. } => "parameter",
+                        ObjKind::Specparam { .. } => "specparam",
+                        _ => continue,
+                    };
+                    let message = format!("`{}` is a {kind} and cannot be written", object.name);
+                    self.error(Code::Assignment, expr.loc, message);
+                    writable = false;
+                }
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {}
+            }
+        }
+        writable
+    }
+
+    /// Whether an expression can take a value: a name, a select of one,
+    /// or a concatenation of those.
+    pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(_) => true,
+            ExprKind::Select { base, .. } => {
+                matches!(self.design().expr(*base).kind, ExprKind::Ref(_))
+            }
+            ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
+            _ => false,
+        }
+    }
+
+    // ---- items ----------------------------------------------------------
+
+    /// The first pass over an instance's body: what it declares.
+    fn declare_item(&mut self, ctx: Ctx, def: Option<DefId>, item: Item) {
+        match item {
+            Item::Net(node) => self.declare_net(ctx, def, node.syntax()),
+            Item::Var(node) => self.declare_var(ctx, def, node.syntax()),
+            Item::Event(node) => self.declare_event(ctx, def, &node),
+            Item::Port(node) => {
+                if let Some(def) = def {
+                    self.record_port(ctx, def, node.syntax());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The second pass over an instance's body: its processes and its
+    /// child instances.
+    fn elaborate_item(&mut self, ctx: Ctx, item: Item) {
+        let loc = self.loc(item.syntax());
+        match item {
+            Item::Assign(node) => self.continuous_assign(ctx, node.syntax()),
+            Item::Process(node) => self.process(ctx, node),
+            Item::Net(node) => self.declaration_assignments(ctx, node.syntax(), false),
+            Item::Var(node) => self.declaration_assignments(ctx, node.syntax(), true),
+            Item::Param(_)
+            | Item::Defparam(_)
+            | Item::Instantiation(_)
+            | Item::Port(_)
+            | Item::Event(_)
+            | Item::Timeunit(_)
+            | Item::Generate(_)
+            | Item::GenerateConstruct(_)
+            | Item::Genvar(_) => {}
+            Item::Function(_) => self.function_declarations.push(loc),
+            Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
+            Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
+            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+            Item::Macro(_) => {
+                self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
+            }
+            Item::Error(_) => {}
+            _ => self.unread_item(item, loc),
+        }
+    }
+
+    /// A specparam declaration. An assignment the hierarchy pass read is
+    /// declared with its value before the body is lowered. One it did not
+    /// read is reported where it stands: inside a generate block, or in an
+    /// interface or a program, it is an error of the design, not a gap. A
+    /// specparam is declared in the body of a module or in a specify block.
+    /// Icarus also accepts one in a program, where we follow Verilator.
+    /// The definition reported each already, so the same report here leaves one
+    /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
+    /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+    fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let unread: Vec<(SyntaxNode, bool)> = decl
+            .assignments()
+            .filter(|assign| {
+                !scope
+                    .specparams
+                    .iter()
+                    .any(|specparam| specparam.declared.decl == *assign.syntax())
+            })
+            .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
+            .collect();
+        let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
+        let outside = if in_generate {
+            None
+        } else {
+            self.specparam_outside_module(ctx)
+        };
+        for (assign, pulse) in unread {
+            let loc = self.loc(&assign);
+            if in_generate {
+                self.specparam_in_generate_block(loc);
+            } else if let Some(outside) = outside {
+                self.specparam_in_interface_or_program(loc, outside);
+            } else if pulse {
+                self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
+            }
+        }
+    }
+
+    /// An item elaboration does not read, under its section.
+    fn unread_item(&mut self, item: Item, loc: Loc) {
+        let (section, what) = match item {
+            Item::Typedef(_) => (Section::AggregateTypes, "a typedef"),
+            Item::Import(_) => (Section::Packages, "an import declaration"),
+            Item::Export(_) => (Section::Packages, "an export declaration"),
+            Item::Nettype(_) => (Section::Nets, "a nettype declaration"),
+            Item::Let(_) => (Section::SvExpressions, "a let declaration"),
+            Item::Bind(_) => (Section::Bind, "a bind directive"),
+            Item::Class(_) => (Section::Classes, "a class declaration"),
+            Item::Clocking(_) => (Section::Clocking, "a clocking declaration"),
+            Item::DefaultDisable(_) => (Section::Assertions, "a default disable iff declaration"),
+            Item::Property(_) => (Section::Assertions, "a property declaration"),
+            Item::Sequence(_) => (Section::Assertions, "a sequence declaration"),
+            Item::Constraint(_) => (Section::Constraints, "a constraint declaration"),
+            Item::Covergroup(_) => (Section::Coverage, "a covergroup declaration"),
+            Item::Checker(_) => (Section::Checkers, "a checker declaration"),
+            Item::Assertion(_) => (Section::Assertions, "an assertion"),
+            Item::Dpi(_) => (Section::Dpi, "a direct programming interface declaration"),
+            Item::Modport(_) => (Section::Interfaces, "a modport declaration"),
+            _ => (Section::SvExpressions, "an item of IEEE 1800"),
+        };
+        self.unsupported(section, loc, what);
+    }
+}
+
+/// A parameter's value as the design holds it; `None` for one elaboration
+/// could not evaluate.
+fn constant(value: &plan::Value) -> Option<Const> {
+    match value {
+        plan::Value::Int(bits, sign) => Some(Const::Int {
+            value: bits.clone(),
+            signed: *sign == iapyx_value::Sign::Signed,
+        }),
+        plan::Value::Real(real) => Some(Const::Real(*real)),
+        plan::Value::Str(bytes) => Some(Const::Str(bytes.clone())),
+        plan::Value::Array { elements, .. } => Some(Const::Array(
+            elements.iter().map(constant).collect::<Option<_>>()?,
+        )),
+        plan::Value::Type(_) | plan::Value::Error => None,
+    }
+}
+
+const SPECPARAM_IN_GENERATE_BLOCK: &str =
+    "a specparam may not be declared inside a generate block: \
+                                           a specparam is declared in the body of a module or in a \
+                                           specify block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+
+/// The rule a specparam declared in an interface or in a program breaks:
+/// IEEE 1800 §6.20.5 and its Table 6-11 declare a specparam in the body of
+/// a module or in a specify block, and Annex A.1.6 and A.1.7 give no item of
+/// an interface or of a program a specparam declaration.
+fn specparam_outside_a_module_message(outside: &str) -> String {
+    format!(
+        "a specparam may not be declared in {outside}: a specparam is declared in the body of \
+         a module or in a specify block (IEEE 1800 §6.20.5)"
+    )
+}
+
+/// The specparam declarations inside the generate blocks a node holds:
+/// each branch of a conditional, each arm of a case, the body of a loop and
+/// each item of a block, the ones an instance takes and the ones it does
+/// not. A specparam is inside a generate block once a construct or a block
+/// is entered; an item a generate region holds directly belongs to the
+/// body around it, where a specparam is declared.
+fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::SpecparamDecl>) {
+    match node.kind() {
+        GENERATE_IF => {
+            let generate = ast::GenerateIf::from_syntax(node.clone());
+            for item in [generate.then_item(), generate.else_item()]
+                .into_iter()
+                .flatten()
+            {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_CASE => {
+            let generate = ast::GenerateCase::from_syntax(node.clone());
+            for item in generate
+                .arms()
+                .filter_map(|arm| arm.child_node(GENERATE_ITEM))
+            {
+                specparams_in(&item, true, found);
+            }
+        }
+        GENERATE_FOR => {
+            let generate = ast::GenerateFor::from_syntax(node.clone());
+            if let Some(body) = generate.body() {
+                specparams_in(&body, true, found);
+            }
+        }
+        GENERATE_BLOCK => {
+            for item in ast::GenerateBlock::from_syntax(node.clone()).items() {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_ITEM => match ast::GenerateItem::from_syntax(node.clone()).kind() {
+            ast::GenerateKind::If(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Case(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::For(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Block(block) => specparams_in(block.syntax(), true, found),
+            ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
+                specparams_in(&inner, true, found)
+            }
+            ast::GenerateKind::Item(Item::Specparam(decl)) if in_block => found.push(decl),
+            ast::GenerateKind::Item(_) | ast::GenerateKind::CheckerItem(_) => {}
+        },
+        _ => {}
+    }
+}
+
+/// Every gate and switch type of the language.
+const GATES: [GateKind; 26] = [
+    GateKind::And,
+    GateKind::Nand,
+    GateKind::Or,
+    GateKind::Nor,
+    GateKind::Xor,
+    GateKind::Xnor,
+    GateKind::Buf,
+    GateKind::Not,
+    GateKind::Bufif0,
+    GateKind::Bufif1,
+    GateKind::Notif0,
+    GateKind::Notif1,
+    GateKind::Nmos,
+    GateKind::Pmos,
+    GateKind::Cmos,
+    GateKind::Rnmos,
+    GateKind::Rpmos,
+    GateKind::Rcmos,
+    GateKind::Tran,
+    GateKind::Tranif0,
+    GateKind::Tranif1,
+    GateKind::Rtran,
+    GateKind::Rtranif0,
+    GateKind::Rtranif1,
+    GateKind::Pullup,
+    GateKind::Pulldown,
+];
+
+/// Interface ports name an interface or modport before the declaration item.
+fn interface_port(decl: &ast::PortDecl) -> bool {
+    let node = decl.syntax();
+    decl.direction().is_none()
+        && (node.first_token_text() == Some("interface")
+            || node.child_node(NAME).is_some()
+            || node
+                .child_node(DATA_TYPE)
+                .is_some_and(|ty| ty.child_node(PATH_EXPR).is_some()))
+}
+
+/// A direction keyword.
+pub(crate) fn direction_of(word: &str) -> Option<Direction> {
+    match word {
+        "input" => Some(Direction::Input),
+        "output" => Some(Direction::Output),
+        "inout" => Some(Direction::Inout),
+        "ref" => Some(Direction::Ref),
+        _ => None,
+    }
+}
+
+/// A net type keyword.
+pub(crate) fn net_type(word: &str) -> Option<NetType> {
+    Some(match word {
+        "wire" => NetType::Wire,
+        "tri" => NetType::Tri,
+        "tri0" => NetType::Tri0,
+        "tri1" => NetType::Tri1,
+        "wand" => NetType::Wand,
+        "wor" => NetType::Wor,
+        "triand" => NetType::Triand,
+        "trior" => NetType::Trior,
+        "supply0" => NetType::Supply0,
+        "supply1" => NetType::Supply1,
+        "trireg" => NetType::Trireg,
+        "uwire" => NetType::Uwire,
+        "interconnect" => NetType::Interconnect,
+        _ => return None,
+    })
+}
+
+/// An element its keyword names.
+pub(crate) fn element_of(kind: SyntaxKind) -> Option<Element> {
+    Some(match kind {
+        KW_reg | KW_logic => Element::Logic,
+        KW_bit => Element::Bit,
+        KW_integer => Element::Integer,
+        KW_time => Element::Time,
+        KW_byte => Element::Byte,
+        KW_shortint => Element::ShortInt,
+        KW_int => Element::Int,
+        KW_longint => Element::LongInt,
+        KW_real => Element::Real,
+        KW_shortreal => Element::ShortReal,
+        KW_realtime => Element::RealTime,
+        KW_string => Element::String,
+        _ => return None,
+    })
+}
+
+/// The directive text without its `//` and `/* */` comments, each of which
+/// reads as a space (IEEE 1364-2005 §3.2).
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('/') {
+        let after = &rest[at + 1..];
+        if after.starts_with('/') {
+            out.push_str(&rest[..at]);
+            rest = after.find('\n').map_or("", |end| &after[end..]);
+        } else if let Some(body) = after.strip_prefix('*') {
+            out.push_str(&rest[..at]);
+            out.push(' ');
+            rest = body.find("*/").map_or("", |end| &body[end + 2..]);
+        } else {
+            out.push_str(&rest[..=at]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}

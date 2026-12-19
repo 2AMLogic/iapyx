@@ -1,0 +1,24 @@
+[package]
+name = "iapyx-preproc"
+description = "The Verilog and SystemVerilog preprocessor: macros, includes, conditional directives and a source map back to the original text."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog", "systemverilog", "preprocessor", "simulation", "eda"]
+categories = ["science", "simulation"]
+
+[[bin]]
+name = "iapyx-preproc"
+path = "src/bin/iapyx-preproc.rs"
+
+[dependencies]
+iapyx-syntax = { path = "../iapyx-syntax" }
+
+[dev-dependencies]
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

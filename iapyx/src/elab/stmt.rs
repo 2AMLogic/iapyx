@@ -1,0 +1,966 @@
+//! Statements: from the syntax tree to the design's trees.
+//!
+//! A statement becomes a node over its expressions and the statements it
+//! holds. A named block opens a scope (IEEE 1364-2005 §9.8.1), so a
+//! `disable` finds it by name among the blocks that enclose it.
+
+use iapyx_syntax::ast::{self, AstNode, Stmt as Written, StmtKind as WrittenKind};
+use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
+use iapyx_value::Vec4;
+
+use super::expr::binary_op;
+use super::{Ctx, Elaborator};
+use crate::design::{
+    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
+    ExprKind, Join, Loc, ProcdAssignKind, Scope, ScopeId, Section, Sensitivity, Stmt, StmtId,
+    StmtKind, TimingControl,
+};
+
+impl Elaborator<'_> {
+    /// Lowers a statement node to a statement of the design.
+    pub(crate) fn lower_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        let loc = self.loc(node);
+        // A null statement is a node of its own where a construct holds
+        // it directly: `if (c) ;`.
+        if node.kind() == NULL_STMT {
+            return self.builder.add_stmt(Stmt {
+                kind: StmtKind::Null,
+                loc,
+            });
+        }
+        if node.kind() != STMT {
+            self.unsupported(Section::Statements, loc, "a statement");
+            return self.unread_stmt(loc);
+        }
+        let written = ast::Stmt::from_syntax(node.clone());
+        if let Some((block, label)) = written.block_scope() {
+            return self.block(ctx, block, label, written.kind());
+        }
+        self.lower_statement_kind(ctx, written.kind(), loc)
+    }
+
+    fn lower_statement_kind(&mut self, ctx: Ctx, written: &WrittenKind, loc: Loc) -> StmtId {
+        let kind = match written {
+            WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
+            WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
+            WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
+            WrittenKind::While(statement) => StmtKind::While {
+                cond: self.condition(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Repeat(statement) => StmtKind::Repeat {
+                count: self.condition(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Forever(statement) => StmtKind::Forever {
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Delay(control, body) => StmtKind::Delay {
+                delay: self.delay(ctx, control.syntax()),
+                body: self.optional(ctx, body.as_deref()),
+            },
+            WrittenKind::Event(control, body) => StmtKind::Event {
+                control: self.event_control(ctx, control.syntax()),
+                body: self.optional(ctx, body.as_deref()),
+            },
+            WrittenKind::Wait(statement) => StmtKind::Wait {
+                cond: self.condition(ctx, statement.syntax()),
+                body: Some(self.body(ctx, statement.syntax())),
+            },
+            WrittenKind::Disable(statement) => self.disable(ctx, statement.syntax()),
+            WrittenKind::Trigger(statement) => StmtKind::Trigger {
+                event: self.trigger(ctx, statement.syntax()),
+            },
+            WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
+            WrittenKind::Blocking(statement) => {
+                return self.assignment(ctx, statement.syntax(), true);
+            }
+            WrittenKind::Nonblocking(statement) => {
+                return self.assignment(ctx, statement.syntax(), false);
+            }
+            WrittenKind::IncDec(statement) => {
+                return self.increment(ctx, statement.syntax());
+            }
+            WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
+            WrittenKind::Null => StmtKind::Null,
+            WrittenKind::Macro(_) => {
+                self.unsupported(Section::Macros, loc, "a text macro left unexpanded");
+                return self.unread_stmt(loc);
+            }
+            other => {
+                let (section, what) = unread_statement(other);
+                self.unsupported(section, loc, what);
+                return self.unread_stmt(loc);
+            }
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// A statement elaboration could not read; the caller reports it.
+    pub(crate) fn unread_stmt(&mut self, loc: Loc) -> StmtId {
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::Unsupported,
+            loc,
+        })
+    }
+
+    /// Block labels are visible throughout their declaring scope, including
+    /// in statements preceding the labeled block.
+    pub(super) fn declare_block_names(&mut self, scope: ScopeId, container: &SyntaxNode) {
+        for label in super::plan::block_names(container) {
+            if let Some(name) = label.first_token_text() {
+                let loc = self.loc(&label);
+                let block = super::NonValueName::Block(loc);
+                let declaration = self
+                    .non_value_names
+                    .entry(scope)
+                    .or_default()
+                    .entry(super::plan::simple_name(name))
+                    .or_insert(block);
+                match *declaration {
+                    super::NonValueName::Block(first) if first != loc => {
+                        self.duplicate_object(name, loc, first)
+                    }
+                    _ => *declaration = block,
+                }
+            }
+        }
+    }
+
+    fn open_block_scope(&mut self, ctx: &mut Ctx, name: String, node: &SyntaxNode, loc: Loc) {
+        ctx.scope = self.builder.add_scope(Scope {
+            name,
+            parent: Some(ctx.scope),
+            instance: ctx.instance,
+            objects: Vec::new(),
+            loc,
+        });
+        self.block_scopes.insert(ctx.scope);
+        self.declare_block_names(ctx.scope, node);
+        self.procedural_blocks
+            .entry((ctx.plan_scope, node.text_range()))
+            .or_default()
+            .scope = Some(ctx.scope);
+    }
+
+    /// An explicit block or the implicit block of a statement label. A named
+    /// block opens a scope, and so does a block without a name that declares something:
+    /// the declarations at its start declare in that scope, and a name of
+    /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
+    /// A block without a name that declares is of IEEE 1800; read as
+    /// Verilog-2005 it is an error, as Icarus Verilog reports it.
+    fn block(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        label: Option<SyntaxNode>,
+        body: &WrittenKind,
+    ) -> StmtId {
+        let loc = self.loc(node);
+        let name = label.as_ref().and_then(SyntaxNode::first_token_text);
+        let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
+        let mut ctx = ctx;
+        let id = self.builder.reserve_stmt();
+        if let Some((label, name)) = label.as_ref().zip(name) {
+            let name_loc = self.loc(label);
+            // The label shares its parent's namespace, regardless of the
+            // order in which hierarchy objects and processes are lowered.
+            let previous = self
+                .design()
+                .lookup(ctx.scope, name)
+                .map(|object| self.design().object(object).loc)
+                .or_else(|| {
+                    if self.block_scopes.contains(&ctx.scope) {
+                        return None;
+                    }
+                    self.hierarchy.scopes[ctx.plan_scope]
+                        .other_declaration(name)
+                        .map(|node| self.loc(&node))
+                });
+            if let Some(previous) = previous {
+                let (later, first) = if previous.start < name_loc.start {
+                    (name_loc, previous)
+                } else {
+                    (previous, name_loc)
+                };
+                self.duplicate_object(name, later, first);
+            }
+            self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
+            self.blocks.push((name_loc, id));
+        } else if let Some(first) = items.first() {
+            if !node.language().is_systemverilog() {
+                self.error(
+                    Code::Syntax,
+                    self.loc(first),
+                    "a declaration in a block without a name requires SystemVerilog".to_owned(),
+                );
+            }
+            self.open_block_scope(&mut ctx, String::new(), node, loc);
+        }
+        for item in &items {
+            self.block_item(ctx, item);
+        }
+        let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
+            self.branches(node)
+                .into_iter()
+                .map(|statement| self.lower_stmt(ctx, &statement))
+                .collect()
+        } else {
+            vec![self.lower_statement_kind(ctx, body, loc)]
+        };
+        if name.is_some() {
+            self.blocks.pop();
+        }
+        let name = name.map(str::to_owned);
+        let stmts = stmts.into_boxed_slice();
+        let kind = if let WrittenKind::Par(block) = body {
+            let join = match block.join_kind() {
+                Some("join_any") => Join::Any,
+                Some("join_none") => Join::None,
+                _ => Join::All,
+            };
+            StmtKind::Parallel { name, join, stmts }
+        } else {
+            StmtKind::Block { name, stmts }
+        };
+        self.builder.set_stmt(id, Stmt { kind, loc });
+        id
+    }
+
+    /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
+    /// 1800 §9.8.1). A variable, an event, a parameter and a localparam
+    /// declare in the scope of the block; a typedef, an import and a `let`
+    /// are reported where they stand.
+    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
+        let Some(decl) = item.children().next() else {
+            return;
+        };
+        let loc = self.loc(item);
+        match decl.kind() {
+            VAR_DECL => {
+                self.declare_var(ctx, None, &decl);
+                let def = self.design().instance(ctx.instance).def;
+                let automatic = self.modules[def.index()]
+                    .as_ref()
+                    .and_then(ast::ModuleDecl::header)
+                    .is_some_and(|header| {
+                        header
+                            .syntax()
+                            .children_with_tokens()
+                            .any(|part| part.kind() == KW_automatic)
+                    });
+                let explicit_static = decl
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_static);
+                if automatic && !explicit_static {
+                    self.unsupported(
+                        Section::LocalDeclarations,
+                        loc,
+                        "a block variable inheriting an automatic module lifetime",
+                    );
+                } else {
+                    self.block_initializers(ctx, &decl);
+                }
+            }
+            EVENT_DECL => self.declare_event(ctx, None, &decl),
+            PARAM_DECL => self.declare_block_parameters(ctx, &decl),
+            TYPEDEF_DECL => {
+                self.unsupported(Section::AggregateTypes, loc, "a typedef in a block");
+            }
+            IMPORT_DECL => {
+                self.unsupported(Section::Packages, loc, "an import in a block");
+            }
+            LET_DECL => self.unsupported(Section::SvExpressions, loc, "a `let` in a block"),
+            _ => self.unsupported(
+                Section::LocalDeclarations,
+                loc,
+                "a declaration inside a block",
+            ),
+        }
+    }
+
+    /// What a static variable declaration of a block initializes. Its
+    /// declaration assignment initializes it
+    /// before the processes start, as one at the module level does
+    /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
+    /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
+    /// it (IEEE 1364-2005 §9.8.1).
+    fn block_initializers(&mut self, ctx: Ctx, decl: &SyntaxNode) {
+        if decl.language().is_systemverilog() {
+            self.declaration_assignments(ctx, decl, true);
+            return;
+        }
+        for item in decl.child_nodes(DECL_ITEM) {
+            for token in item
+                .children_with_tokens()
+                .filter_map(SyntaxElement::into_token)
+                .filter(|token| token.kind() == EQ)
+            {
+                self.error(
+                    Code::Syntax,
+                    self.token_loc(&token),
+                    "a variable declaration assignment inside a block requires SystemVerilog"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
+    /// `priority` before it is of IEEE 1800 (§12.4.2) and is reported.
+    fn if_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::IfStmt::from_syntax(node.clone());
+        if statement.qualifier().is_some() {
+            self.unsupported(
+                Section::SvStatements,
+                self.loc(node),
+                "a `unique`, `unique0` or `priority` qualifier",
+            );
+        }
+        let cond = self.condition(ctx, node);
+        let then = self.statement(ctx, node, 0);
+        let otherwise = self
+            .branches(node)
+            .get(1)
+            .map(|branch| self.lower_stmt(ctx, branch));
+        StmtKind::If {
+            qualifier: None,
+            cond,
+            then,
+            otherwise,
+        }
+    }
+
+    /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5).
+    fn case_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::CaseStmt::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let kind = match statement.keyword() {
+            Some("casez") => CaseKind::CaseZ,
+            Some("casex") => CaseKind::CaseX,
+            _ => CaseKind::Case,
+        };
+        if statement.is_inside() || statement.is_matches() || statement.qualifier().is_some() {
+            self.unsupported(
+                Section::SvStatements,
+                loc,
+                "a `case` statement of IEEE 1800",
+            );
+        }
+        let selector = self.condition(ctx, node);
+        let mut arms = Vec::new();
+        let mut default = None;
+        for arm in node
+            .children()
+            .filter(|child| matches!(child.kind(), CASE_ITEM | CASE_DEFAULT))
+        {
+            if arm.kind() == CASE_DEFAULT {
+                default = default.or_else(|| {
+                    self.branches(&arm)
+                        .first()
+                        .map(|statement| self.lower_stmt(ctx, statement))
+                });
+                continue;
+            }
+            let item = ast::CaseItem::from_syntax(arm.clone());
+            let mut patterns = Vec::new();
+            for pattern in item.patterns() {
+                patterns.push(self.lower_expr(ctx, &pattern));
+            }
+            for range in arm.child_nodes(VALUE_RANGE) {
+                let loc = self.loc(&range);
+                self.unsupported(Section::SvExpressions, loc, "a value range pattern");
+                patterns.push(self.unread_expr(loc));
+            }
+            if let Some(guard) = arm.child_node(PATTERN_GUARD) {
+                self.unsupported(Section::SvExpressions, self.loc(&guard), "a pattern guard");
+            }
+            let body = self
+                .branches(&arm)
+                .first()
+                .map(|statement| self.lower_stmt(ctx, statement));
+            arms.push(CaseArm {
+                patterns: patterns.into_boxed_slice(),
+                body,
+            });
+        }
+        StmtKind::Case {
+            kind,
+            qualifier: None,
+            selector,
+            arms: arms.into_boxed_slice(),
+            default,
+        }
+    }
+
+    /// A `for` statement: the assignments of its header, its condition and
+    /// its body (IEEE 1364-2005 §9.6). A header that declares opens a scope
+    /// for the loop, its declarations declare there, and each initializer is
+    /// the blocking assignment it stands for, the first assignment of the
+    /// loop (IEEE 1800 §12.7.1). The loop's variables are not names after
+    /// the loop. Another clause of the header that is not an assignment is
+    /// of IEEE 1800 and is reported.
+    fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::ForStmt::from_syntax(node.clone());
+        let mut ctx = ctx;
+        let (mut init, mut cond, mut step) = (None, None, None);
+        if let Some(spec) = statement.spec() {
+            let declarations: Vec<SyntaxNode> = spec.child_nodes(VAR_DECL).collect();
+            if let Some(first) = declarations.first() {
+                let loc = self.loc(first);
+                self.open_block_scope(&mut ctx, String::new(), node, loc);
+                for decl in &declarations {
+                    self.declare_var(ctx, None, decl);
+                }
+                let initializers: Vec<StmtId> = declarations
+                    .iter()
+                    .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+                    .filter_map(|item| {
+                        if ast::exprs(&item).next().is_none() {
+                            self.error(
+                                Code::Syntax,
+                                self.loc(&item),
+                                "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)"
+                                    .to_owned(),
+                            );
+                            return None;
+                        }
+                        self.header_initializer(ctx, &item)
+                    })
+                    .collect();
+                init = match initializers.len() {
+                    0 => None,
+                    1 => initializers.into_iter().next(),
+                    _ => Some(self.builder.add_stmt(Stmt {
+                        kind: StmtKind::Block {
+                            name: None,
+                            stmts: initializers.into_boxed_slice(),
+                        },
+                        loc,
+                    })),
+                };
+            }
+            let mut clause = 0;
+            for child in spec.children_with_tokens() {
+                match child {
+                    SyntaxElement::Token(token) if token.kind() == SEMI => clause += 1,
+                    SyntaxElement::Node(child) if child.kind() == VAR_DECL && clause == 0 => {}
+                    SyntaxElement::Node(child) => {
+                        if clause == 1 && cond.is_none() && ast::is_expr(&child) {
+                            cond = Some(self.lower_expr(ctx, &child));
+                        } else if child.kind() == BLOCKING_ASSIGN && clause == 0 && init.is_none() {
+                            init = Some(self.assignment(ctx, &child, true));
+                        } else if child.kind() == BLOCKING_ASSIGN && clause == 2 && step.is_none() {
+                            step = Some(self.assignment(ctx, &child, true));
+                        } else {
+                            let section = if clause == 0 {
+                                Section::LocalDeclarations
+                            } else {
+                                Section::SvAssignments
+                            };
+                            self.unsupported(
+                                section,
+                                self.loc(&child),
+                                "a clause of the `for` header",
+                            );
+                        }
+                    }
+                    SyntaxElement::Token(_) => {}
+                }
+            }
+        }
+        let body = self.body(ctx, node);
+        StmtKind::For {
+            init,
+            cond,
+            step,
+            body,
+        }
+    }
+
+    /// A `disable` statement: the named block it disables, when that block
+    /// encloses the statement (IEEE 1364-2005 clause 11).
+    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::DisableStmt::from_syntax(node.clone());
+        let loc = self.loc(node);
+        if node
+            .descendant_tokens()
+            .any(|token| token.kind() == KW_fork)
+        {
+            self.unsupported(Section::SvStatements, loc, "`disable fork`");
+            return StmtKind::Unsupported;
+        }
+        let Some(target) = statement.target() else {
+            return StmtKind::Unsupported;
+        };
+        let segments: Vec<String> = target.segments().collect();
+        if segments.len() != 1 {
+            self.unsupported(Section::Names, loc, "a hierarchical reference in a disable");
+            return StmtKind::Unsupported;
+        }
+        let name = segments[0].clone();
+        let (declaration, _) = self.visible_declaration(ctx, &name, loc);
+        let target = match declaration {
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Block(declared))) => self
+                .blocks
+                .iter()
+                .rev()
+                .find(|(block, _)| *block == declared)
+                .map(|(_, id)| *id),
+            Some(super::LexicalDeclaration::Object(id)) => {
+                self.report(
+                    crate::design::Diagnostic::error(
+                        Code::Undeclared,
+                        loc,
+                        format!("`{name}` does not name a block or a task for `disable`"),
+                    )
+                    .with_note(self.design().object(id).loc, "declared here"),
+                );
+                return StmtKind::Disable { name, target: None };
+            }
+            Some(super::LexicalDeclaration::NonValue(_)) | None => None,
+        };
+        if target.is_none() {
+            self.unsupported(
+                Section::Names,
+                loc,
+                "a disable of a block or a task that does not enclose it",
+            );
+        }
+        StmtKind::Disable { name, target }
+    }
+
+    /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2).
+    fn trigger(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let statement = ast::EventTrigger::from_syntax(node.clone());
+        if statement.is_nonblocking() {
+            self.unsupported(
+                Section::SvStatements,
+                self.loc(node),
+                "a nonblocking event trigger",
+            );
+        }
+        match statement.event() {
+            Some(event) => self.lower_expr(ctx, event.syntax()),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// `assign`, `deassign`, `force` or `release` in a process (IEEE
+    /// 1364-2005 §6.3).
+    fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::ProcdAssign::from_syntax(node.clone());
+        let kind = match statement.keyword() {
+            Some("deassign") => ProcdAssignKind::Deassign,
+            Some("force") => ProcdAssignKind::Force,
+            Some("release") => ProcdAssignKind::Release,
+            _ => ProcdAssignKind::Assign,
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        let rhs = statement.value().map(|value| self.lower_expr(ctx, &value));
+        StmtKind::ProceduralAssign { kind, lhs, rhs }
+    }
+
+    /// A blocking or a nonblocking assignment, with the timing control
+    /// after its operator when it has one (IEEE 1364-2005 §6.2). An
+    /// operator assignment `a op= b` stands for `a = a op b`, and an
+    /// increment or a decrement in the header of a `for`, `i++` and `--i`,
+    /// for `i = i + 1` and `i = i - 1` (IEEE 1800 §11.4.1).
+    fn assignment(&mut self, ctx: Ctx, node: &SyntaxNode, blocking: bool) -> StmtId {
+        let loc = self.loc(node);
+        let value = if blocking {
+            ast::BlockingAssign::from_syntax(node.clone()).value()
+        } else {
+            ast::NonblockingAssign::from_syntax(node.clone()).value()
+        };
+        // The operator after the left-hand side, or the `++` or `--` a
+        // clause of a `for` header may put before it.
+        let operator = node
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| !token.is_trivia())
+            .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
+            .or_else(|| {
+                let mut after_lvalue = false;
+                node.children_with_tokens()
+                    .find_map(|element| match element {
+                        SyntaxElement::Node(node) => {
+                            after_lvalue |= node.kind() == LVALUE;
+                            None
+                        }
+                        SyntaxElement::Token(token) => {
+                            (after_lvalue && !token.is_trivia()).then(|| token.clone())
+                        }
+                    })
+            });
+        let Some(operator) = operator else {
+            self.unsupported(Section::SvAssignments, loc, "an operator assignment");
+            return self.unread_stmt(loc);
+        };
+        // Whether the assignment blocks, and the operator its right-hand
+        // side applies to the left-hand side as it was.
+        let (blocking, stands_for) = match (operator.kind(), blocking, value.is_some()) {
+            (EQ, true, _) | (LE, false, _) => (blocking, None),
+            (kind, true, true) if kind.compound_assignment_operator().is_some() => (
+                true,
+                kind.compound_assignment_operator().and_then(binary_op),
+            ),
+            (PLUS2, true, false) => (true, Some(BinaryOp::Add)),
+            (DASH2, true, false) => (true, Some(BinaryOp::Sub)),
+            _ => {
+                self.unsupported(Section::SvAssignments, loc, "an operator assignment");
+                return self.unread_stmt(loc);
+            }
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        let rhs = match (stands_for, value) {
+            (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
+            (None, Some(value)) => self.lower_expr(ctx, &value),
+            (None, None) => {
+                self.unsupported(Section::Statements, loc, "an assignment without a value");
+                self.unread_expr(loc)
+            }
+        };
+        let control = self.timing_control(ctx, node);
+        let kind = StmtKind::Assign {
+            blocking,
+            lhs,
+            rhs,
+            control,
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// `++lvalue;` or `lvalue--;`: the left-hand side takes its value plus
+    /// or minus one, as `lvalue = lvalue + 1` and `lvalue = lvalue - 1` do
+    /// (IEEE 1800 §11.4.1).
+    fn increment(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        let loc = self.loc(node);
+        let operator = node
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| matches!(token.kind(), PLUS2 | DASH2));
+        // A left-hand side the parser could not read has no token.
+        let (Some(operator), Some(_)) = (
+            operator,
+            ast::IncDecStmt::from_syntax(node.clone())
+                .lvalue()
+                .filter(|lvalue| lvalue.syntax().first_token().is_some()),
+        ) else {
+            self.unsupported(
+                Section::SvAssignments,
+                loc,
+                "an increment or a decrement without a left-hand side",
+            );
+            return self.unread_stmt(loc);
+        };
+        let op = if operator.kind() == PLUS2 {
+            BinaryOp::Add
+        } else {
+            BinaryOp::Sub
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        self.stands_for(ctx, node, lhs, &operator, op, None)
+    }
+
+    /// The blocking assignment an operator assignment or an increment
+    /// stands for (IEEE 1800 §11.4.1): the left-hand side `lhs` takes its
+    /// own value with `op` applied to `value`, or to one when there is no
+    /// value. The operation stands where the `operator` was written. Neither
+    /// is of Verilog-2005, where the operator is an error.
+    fn stands_for(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        lhs: ExprId,
+        operator: &SyntaxToken,
+        op: BinaryOp,
+        value: Option<SyntaxNode>,
+    ) -> StmtId {
+        let loc = self.loc(node);
+        if !node.language().is_systemverilog() {
+            self.error(
+                Code::Syntax,
+                self.token_loc(operator),
+                format!("`{}` requires SystemVerilog", operator.text()),
+            );
+            return self.unread_stmt(loc);
+        }
+        let current = self.lvalue_value(ctx, node);
+        let rhs = match value {
+            Some(value) => self.lower_expr(ctx, &value),
+            None => self.one(operator),
+        };
+        let rhs = self.builder.add_expr(Expr {
+            kind: ExprKind::Binary {
+                op,
+                lhs: current,
+                rhs,
+            },
+            loc: self.token_loc(operator),
+        });
+        let kind = StmtKind::Assign {
+            blocking: true,
+            lhs,
+            rhs,
+            control: self.timing_control(ctx, node),
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// The one an increment adds to the left-hand side or subtracts from
+    /// it: the unsized literal `1`, standing where the operator was written.
+    fn one(&mut self, operator: &SyntaxToken) -> ExprId {
+        let loc = self.token_loc(operator);
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Const(Const::Int {
+                value: Vec4::from_u64(32, 1),
+                signed: true,
+            }),
+            loc,
+        })
+    }
+
+    /// A task call as a statement: a system task by name; a task of the
+    /// design is reported until tasks are elaborated.
+    fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let loc = self.loc(node);
+        let statement = ast::TaskEnable::from_syntax(node.clone());
+        let Some(call) = statement.call() else {
+            return match node.descendant_text(PATH_NAME) {
+                Some(name) if name.starts_with('$') => StmtKind::Call {
+                    call: self.builder.add_expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Callee::System(name.trim_start_matches('$').to_owned()),
+                            args: Box::from([]),
+                        },
+                        loc,
+                    }),
+                },
+                _ => {
+                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
+                    StmtKind::Unsupported
+                }
+            };
+        };
+        if call.callee().is_some_and(|path| path.is_system()) {
+            return StmtKind::Call {
+                call: self.lower_expr(ctx, call.syntax()),
+            };
+        }
+        let name = call
+            .callee()
+            .and_then(|path| path.name().map(str::to_owned))
+            .unwrap_or_default();
+        self.unsupported(
+            Section::TasksFunctions,
+            loc,
+            &format!("a call of a task `{name}`"),
+        );
+        StmtKind::Unsupported
+    }
+
+    // ---- parts of statements --------------------------------------------
+
+    /// The single expression a statement is about: its condition, its
+    /// count or its selector.
+    fn condition(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match ast::exprs(node).next() {
+            Some(condition) => self.lower_expr(ctx, &condition),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The statements a construct holds directly: its statements, and a
+    /// null statement where it holds one.
+    fn branches(&self, node: &SyntaxNode) -> Vec<SyntaxNode> {
+        node.children()
+            .filter(|child| matches!(child.kind(), STMT | NULL_STMT))
+            .collect()
+    }
+
+    /// The statement a construct holds.
+    fn body(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        self.statement(ctx, node, 0)
+    }
+
+    /// The `index`th statement a construct holds, or an unread statement
+    /// when it holds none.
+    fn statement(&mut self, ctx: Ctx, node: &SyntaxNode, index: usize) -> StmtId {
+        match self.branches(node).into_iter().nth(index) {
+            Some(statement) => self.lower_stmt(ctx, &statement),
+            None => {
+                let loc = self.loc(node);
+                self.unsupported(Section::Statements, loc, "a statement without a body");
+                self.unread_stmt(loc)
+            }
+        }
+    }
+
+    /// The statement after a timing control, when there is one.
+    fn optional(&mut self, ctx: Ctx, statement: Option<&Written>) -> Option<StmtId> {
+        statement.map(|statement| self.lower_stmt(ctx, statement.syntax()))
+    }
+
+    /// The expression on the left of an assignment.
+    fn lvalue_node(&self, node: &SyntaxNode) -> Option<SyntaxNode> {
+        node.child_node(LVALUE)
+            .and_then(|lvalue| lvalue.children().next())
+    }
+
+    /// The left side of an assignment.
+    fn lvalue_of(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match self.lvalue_node(node) {
+            Some(target) => self.assignment_target(ctx, &target, false),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The left side of an assignment, read for its value.
+    fn lvalue_value(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match self.lvalue_node(node) {
+            Some(target) => self.lvalue(ctx, &target, false),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The delay or event control inside an assignment, after its
+    /// operator.
+    fn timing_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<TimingControl> {
+        let control = node
+            .children()
+            .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))?;
+        match control.kind() {
+            DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
+            EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
+            _ => {
+                self.unsupported(
+                    Section::SvStatements,
+                    self.loc(&control),
+                    "a cycle delay in an assignment",
+                );
+                None
+            }
+        }
+    }
+
+    /// A delay: one value, or the rise, fall and turn-off values, each
+    /// possibly a `min:typ:max` (Annex A A.2.2.4).
+    pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
+        let values: Vec<ExprId> = node
+            .children()
+            .filter(|child| matches!(child.kind(), EXPR | MIN_TYP_MAX))
+            .map(|value| self.lower_expr(ctx, &value))
+            .collect();
+        if values.is_empty() || values.len() > 3 {
+            self.unsupported(Section::ContinuousAssign, self.loc(node), "a delay");
+        }
+        Delay {
+            values: values.into_boxed_slice(),
+        }
+    }
+
+    /// An event control: what it is sensitive to, or `@*`, which is
+    /// sensitive to everything the statement reads (IEEE 1364-2005 §9.7).
+    pub(crate) fn event_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> EventControl {
+        // The parser wraps the count and the actual @ control in an outer
+        // EVENT_CONTROL for an intra-assignment repeat (IEEE 1364-2005 §9.7).
+        if let Some(inner) = node.child_node(EVENT_CONTROL) {
+            let count = self.condition(ctx, node);
+            let mut control = self.event_control(ctx, &inner);
+            control.repeat = Some(count);
+            return control;
+        }
+        let implicit = ast::EventControl::from_syntax(node.clone()).is_implicit();
+        if implicit {
+            return EventControl {
+                repeat: None,
+                items: Box::from([]),
+                implicit: true,
+            };
+        }
+        let mut items = Vec::new();
+        if let Some(event) = node.child_node(EVENT_EXPR).and_then(ast::EventExpr::cast) {
+            if event
+                .syntax()
+                .descendant_tokens()
+                .any(|token| matches!(token.kind(), KW_iff | KW_edge))
+            {
+                self.unsupported(
+                    Section::SvStatements,
+                    self.loc(event.syntax()),
+                    "an `iff` qualifier or an `edge` keyword",
+                );
+                return EventControl {
+                    repeat: None,
+                    items: items.into_boxed_slice(),
+                    implicit: false,
+                };
+            }
+            let expressions: Vec<SyntaxNode> = event.expressions().collect();
+            let edges: Vec<Option<&str>> = event.edges().collect();
+            for (expression, edge) in expressions.iter().zip(edges) {
+                let edge = match edge {
+                    Some("posedge") => Some(Edge::Posedge),
+                    Some("negedge") => Some(Edge::Negedge),
+                    _ => None,
+                };
+                items.push(Sensitivity {
+                    edge,
+                    expr: self.lower_expr(ctx, expression),
+                });
+            }
+        }
+        EventControl {
+            repeat: None,
+            items: items.into_boxed_slice(),
+            implicit: false,
+        }
+    }
+
+    /// A delay or event control and the statement after it, as one
+    /// statement: the body of an `always` that opens with a control.
+    pub(crate) fn control_statement(
+        &mut self,
+        ctx: Ctx,
+        control: &SyntaxNode,
+        body: Option<StmtId>,
+    ) -> StmtId {
+        let loc = self.loc(control);
+        let kind = match control.kind() {
+            DELAY_CONTROL => StmtKind::Delay {
+                delay: self.delay(ctx, control),
+                body,
+            },
+            EVENT_CONTROL => StmtKind::Event {
+                control: self.event_control(ctx, control),
+                body,
+            },
+            _ => return self.unread_stmt(loc),
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+}
+
+/// The section an unread statement belongs to, and how to name it.
+fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
+    match kind {
+        WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
+        WrittenKind::DoWhile(_) => (Section::SvStatements, "a `do` statement"),
+        WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
+        WrittenKind::Break => (Section::SvStatements, "a `break` statement"),
+        WrittenKind::Continue => (Section::SvStatements, "a `continue` statement"),
+        WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
+        WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
+        WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
+        WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
+        WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
+        WrittenKind::Assertion(_) | WrittenKind::Immediate(_) => {
+            (Section::Assertions, "an assertion")
+        }
+        WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
+        WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
+        _ => (Section::SvStatements, "a statement of IEEE 1800"),
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "iapyx-value"
+description = "Four-state logic vectors as two bit-planes: IEEE 1364/1800 expression operators, net strength resolution and a two-state fast path."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog", "systemverilog", "four-state", "simulation", "eda"]
+categories = ["science", "simulation", "no-std"]
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.12"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[[bench]]
+name = "throughput"
+harness = false

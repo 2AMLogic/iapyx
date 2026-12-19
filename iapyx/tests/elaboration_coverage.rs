@@ -1,0 +1,752 @@
+//! `docs/elaboration-coverage.md` lists every section of the language
+//! elaboration reads as done, partial or not started. The table is
+//! written by hand, so this test keeps it honest: its rows are the
+//! sections the code reports, each with the label and the clauses the code
+//! gives it; a status is one of the three, and says whether anything is
+//! left unread; every row names tests that exist; the totals under the
+//! table agree with its rows; and a probe of each section elaborates the
+//! way its status says.
+
+mod common;
+
+use common::{code_tables, coverage_table, crate_dir, defines_function, read};
+use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
+use iapyx_syntax::Language;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const DOC: &str = "docs/elaboration-coverage.md";
+const STATUSES: [&str; 3] = ["done", "partial", "not started"];
+const COLUMNS: [&str; 5] = [
+    "Section",
+    "Clauses",
+    "Status",
+    "What is not elaborated",
+    "Tests",
+];
+const HERE: &str = "tests/elaboration_coverage.rs";
+
+/// What a probe of a section shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// The whole probe elaborates without a diagnostic.
+    Clean,
+    /// The probe reports a gap under its own section or the given section.
+    Reported(Option<Section>),
+}
+
+/// A probe of one section: a text, read as one language.
+struct Probe {
+    language: Language,
+    text: &'static str,
+    shown: Shown,
+}
+
+const VERILOG: fn(&'static str) -> Probe = |text| Probe {
+    language: Language::Verilog2005,
+    text,
+    shown: Shown::Clean,
+};
+const SV: fn(&'static str) -> Probe = |text| Probe {
+    language: Language::SystemVerilog,
+    text,
+    shown: Shown::Clean,
+};
+const UNREAD: fn(&'static str) -> Probe = |text| Probe {
+    language: Language::Verilog2005,
+    text,
+    shown: Shown::Reported(None),
+};
+const SV_UNREAD: fn(&'static str) -> Probe = |text| Probe {
+    language: Language::SystemVerilog,
+    text,
+    shown: Shown::Reported(None),
+};
+
+/// The probe of every section, by the key the table names it by.
+fn probes() -> BTreeMap<&'static str, Probe> {
+    BTreeMap::from([
+        (
+            "literals",
+            SV(concat!(
+                "module top; integer i; real r; string s;\n",
+                "  initial begin\n",
+                "    i = 8'hFF; i = 'sd3; i = 12'o17; i = 4'bx1; i = 2147483648;\n",
+                "    r = 1.5; r = 2.5e-2; s = \"a\\nb\\101\\x41\"; #1ns; i = '0;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "expressions",
+            VERILOG(concat!(
+                "module top; reg [7:0] a, b, c; integer i;\n",
+                "  wire [7:0] w;\n",
+                "  initial begin\n",
+                "    a = ~&b; a = +b; a = -b; a = !b; a = ~b; a = |b; a = ^b; a = ~^b;\n",
+                "    a = (b + c) * 2 - 1 / 1 % 1 ** 2;\n",
+                "    a = b << 1 >> 2 <<< 3 >>> 4;\n",
+                "    i = (b < c) + (b <= c) + (b > c) + (b >= c);\n",
+                "    i = (b == c) + (b != c) + (b === c) + (b !== c);\n",
+                "    a = b & c | 1 ^ 1 ~^ 1; a = !b && c || 1;\n",
+                "    a = b ? c : 1; a = {b, c[3:0], {2{b[0]}}};\n",
+                "    a = b[i]; a = b[c +: 2]; a = b[c -: 2]; a = $clog2(b);\n",
+                "  end\n",
+                "  assign #(1:2:3) w = b;\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "typing",
+            SV(concat!(
+                "module top;\n",
+                "  localparam [7:0] V = 8'hA5;\n",
+                "  localparam N = $countones(V), C = $countbits(V, '1, 'x);\n",
+                "  localparam S = $signed(4'(V)), U = $unsigned(V);\n",
+                "  localparam real L = $ln($size(V)), R = $rtoi(L), B = $left(V), D = $dimensions(V);\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "system_calls",
+            Probe {
+                shown: Shown::Reported(Some(Section::Names)),
+                ..UNREAD(concat!(
+                    "module top; reg [7:0] x;\n",
+                    "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
+                    "  initial $dumpvars(0, top);\n",
+                    "endmodule\n",
+                ))
+            },
+        ),
+        (
+            "nets",
+            UNREAD(concat!(
+                "module top; wire clk;\n",
+                "  wire w; tri t; tri0 z0; tri1 z1; wand d; wor o; triand ta; trior to;\n",
+                "  supply0 gnd; supply1 vdd; trireg (small) c; uwire u;\n",
+                "  wire (strong0, weak1) s; wire #(1) d1; wire #(1, 2) d2; wire #(1, 2, 3) d3;\n",
+                "  wire wi = clk; wire vectored [3:0] v1; wire scalared [3:0] v2;\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "variables",
+            SV_UNREAD(concat!(
+                "module top; reg r; reg [3:0] v; integer i; real x; time t; realtime rt;\n",
+                "  logic l; bit b; byte by; shortint si; int n; longint li; shortreal sr; string s;\n",
+                "  reg [3:0] init = 4'd3; integer count = 0; event src, e = src;\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "arrays",
+            SV(concat!(
+                "module top; reg mem [0:255]; reg [7:0] m2 [255:0]; reg [-1:-8] m3;\n",
+                "  logic [3:0][7:0] pk [0:3]; integer atoms [1:0];\n",
+                "  initial begin mem[3] = 1; m2[254] = 8'hff; end\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "dynamic_arrays",
+            SV_UNREAD("module top; int q[$]; int d[]; int a[string]; int w[*]; endmodule\n"),
+        ),
+        (
+            "aggregate_types",
+            SV_UNREAD(concat!(
+                "module top;\n",
+                "  struct packed {logic x; logic y;} st; union packed {logic a; logic b;} un;\n",
+                "  enum {A, B} e; typedef int t; t x; const int c = 0; chandle h;\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "implicit_nets",
+            VERILOG(concat!(
+                "module top; sub u (o, x); assign x = 1; and g (z, x); endmodule\n",
+                "module sub(input a, output b); endmodule\n",
+            )),
+        ),
+        (
+            "hierarchy",
+            VERILOG(concat!(
+                "module top; wire w; mid u1 (.a(w)); mid u2 (.a(w)); endmodule\n",
+                "module mid(input a); leaf l (); endmodule\n",
+                "module leaf; wire w; endmodule\n",
+            )),
+        ),
+        (
+            "instance_arrays",
+            UNREAD(concat!(
+                "module top; wire y, a; buf b[3:0] (y, a); m u[1:0] (); endmodule\n",
+                "module m; wire w; endmodule\n",
+            )),
+        ),
+        (
+            "ports",
+            UNREAD("module m({a, b}); output a; output b; endmodule\n"),
+        ),
+        (
+            "parameters",
+            SV_UNREAD("module top; parameter struct packed { logic a; } P = 1; endmodule\n"),
+        ),
+        (
+            "generate",
+            VERILOG(concat!(
+                "module top; genvar i; wire [3:0] w;\n",
+                "  localparam real R = 2.5;\n",
+                "  generate\n",
+                "    for (i = 0; i < 4; i = i + 1) begin : g assign w[i] = 1; end\n",
+                "    if (1) begin : h wire x; end else begin : k wire y; end\n",
+                "    case (1) 1: begin : c wire z; end endcase\n",
+                "    case (R) 2: begin : s wire v; end 2.5: begin : r wire q; end default: begin : t wire u; end endcase\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "names",
+            UNREAD("module top; wire y; sub u1 (); assign y = u1.x; endmodule\nmodule sub; wire x; endmodule\n"),
+        ),
+        (
+            "continuous_assign",
+            VERILOG(concat!(
+                "module top; wire [3:0] a, b; wire y, z; wire (weak0, strong1) s;\n",
+                "  assign y = a[0] & b[1];\n",
+                "  assign #5 z = a, z = b;\n",
+                "  assign #(1, 2, 3) s = a;\n",
+                "  wire w = a;\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "procedural_assign",
+            VERILOG(concat!(
+                "module top; reg [3:0] r, s; wire clk;\n",
+                "  initial begin\n",
+                "    r = s; r <= s; r = #2 s; r <= @(posedge clk) s;\n",
+                "    assign r = s; deassign r; force r = 0; release r;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "sv_assignments",
+            Probe {
+                shown: Shown::Reported(Some(Section::SvExpressions)),
+                ..SV(concat!(
+                    "module top; int x, y;\n",
+                    "  initial begin\n",
+                    "    x += 1; x++; --x; x <<= 2;\n",
+                    "    for (x = 0; x < 4; x++) y = x++;\n",
+                    "  end\n",
+                    "endmodule\n",
+                ))
+            },
+        ),
+        (
+            "processes",
+            SV(concat!(
+                "module top; logic [3:0] q; logic clk;\n",
+                "  initial q = 0;\n",
+                "  always #5 clk = ~clk;\n",
+                "  always_comb q = 1;\n",
+                "  always_ff @(posedge clk) q <= 2;\n",
+                "  always_latch if (clk) q <= 3;\n",
+                "  final $display(\"done\");\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "statements",
+            VERILOG(concat!(
+                "module top; reg [3:0] r; integer i; event ev; wire w;\n",
+                "  initial begin : blk\n",
+                "    r = 1; r <= 2; if (r) r = 3; else r = 4;\n",
+                "    case (r) 1: r = 5; default: r = 6; endcase\n",
+                "    casez (r) 4'b1???: r = 7; endcase casex (r) 4'bx???: r = 8; endcase\n",
+                "    for (i = 0; i < 4; i = i + 1) r = r + 1;\n",
+                "    while (i) i = i - 1; repeat (3) #1 r = 1; forever @w r = ~r;\n",
+                "    wait (w) -> ev; #5 r = 1; @(posedge w or negedge r[0]) r = 1; @* r = w;\n",
+                "    begin : inner disable inner; end fork r = 1; r = 2; join\n",
+                "    ; disable blk;\n",
+                "  end\n",
+                "  initial $display(\"r=%0d\", r);\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "local_declarations",
+            SV_UNREAD(concat!(
+                "module automatic top;\n",
+                "  initial begin : b\n",
+                "    localparam p = 1;\n",
+                "    int i;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "sv_statements",
+            SV_UNREAD(concat!(
+                "module top; int x; int a[4]; logic clk;\n",
+                "  initial begin\n",
+                "    do x++; while (x); foreach (a[i]) ; break; continue; return;\n",
+                "    wait_order(x, y); randcase 1: ; endcase\n",
+                "    randsequence(main) main : { x = 1; }; endsequence\n",
+                "    cb; ##2 ; unique if (x) ;\n",
+                "  end\n",
+                "  always_ff @(posedge clk iff x) ;\n",
+                "  clocking cb @(posedge clk); endclocking\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "tasks_functions",
+            UNREAD(concat!(
+                "module top; reg r;\n",
+                "  function f; input a; f = a; endfunction\n",
+                "  task t; input a; $display(a); endtask\n",
+                "  initial begin r = f(1); t(2); end\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "gates",
+            VERILOG(concat!(
+                "module top; wire y, a, b, c, d, o1, o2;\n",
+                "  and g1 (y, a, b); nand (y, a, b); or (y, a, b); nor (y, a, b);\n",
+                "  xor (y, a, b); xnor (y, a, b); buf (o1, o2, a); not (o1, o2, a);\n",
+                "  bufif0 (y, a, b); bufif1 (y, a, b); notif0 (y, a, b); notif1 (y, a, b);\n",
+                "  nmos (y, a, b); pmos (y, a, b); cmos (y, a, b, c); rnmos (y, a, b);\n",
+                "  rpmos (y, a, b); rcmos (y, a, b, c);\n",
+                "  tran (y, a); tranif0 (y, a, b); tranif1 (y, a, b); rtran (y, a);\n",
+                "  rtranif0 (y, a, b); rtranif1 (y, a, b); pullup (y); pulldown (y);\n",
+                "  and (strong0, pull1) #5 g2 (d, a, b);\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "udps",
+            UNREAD(concat!(
+                "module top; wire y, a; udp1 u (y, a); endmodule\n",
+                "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
+            )),
+        ),
+        (
+            "specify",
+            UNREAD(concat!(
+                "module top(input a, b, output y); assign y = a & b;\n",
+                "  specparam t = 1;\n",
+                "  specify specparam u = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "time_scales",
+            SV(concat!(
+                "`timescale 1ns / 10ps\n",
+                "module a; wire w; endmodule\n",
+                "module b; timeunit 1ps; timeprecision 1fs; wire w; endmodule\n",
+                "`timescale 100ns\n",
+                "module c; wire w; endmodule\n",
+            )),
+        ),
+        (
+            "packages",
+            SV_UNREAD("package pk; export pk::*; endpackage\nmodule top; import pk::*; wire w; endmodule\n"),
+        ),
+        (
+            "interfaces",
+            SV_UNREAD(concat!(
+                "interface itf; logic x; modport m(input x); endinterface\n",
+                "module top(itf.m p, output logic y); assign y = p.x; endmodule\n",
+            )),
+        ),
+        ("programs", SV_UNREAD("program pg; initial ; endprogram\nmodule top; wire w; endmodule\n")),
+        ("classes", SV_UNREAD("class c; int x; endclass\nmodule top; wire w; endmodule\n")),
+        (
+            "checkers",
+            SV_UNREAD("checker chk; endchecker\nmodule top; wire w; endmodule\n"),
+        ),
+        (
+            "assertions",
+            SV_UNREAD(concat!(
+                "module top; logic x;\n",
+                "  default disable iff x;\n",
+                "  property pr; x |-> x; endproperty sequence sq; x ##1 x; endsequence\n",
+                "  initial assert (x) else $error(\"e\");\n",
+                "  assert property (@(posedge x) x |=> x);\n",
+                "endmodule\n",
+            )),
+        ),
+        (
+            "clocking",
+            SV_UNREAD("module top; logic x; clocking cb @(posedge x); endclocking endmodule\n"),
+        ),
+        ("coverage", SV_UNREAD("module top; logic x; covergroup cg; endgroup endmodule\n")),
+        (
+            "constraints",
+            SV_UNREAD("module top; int x; constraint other::c { x > 0; } endmodule\n"),
+        ),
+        (
+            "config",
+            UNREAD("module top; wire w; endmodule\nconfig cfg; design top; endconfig\n"),
+        ),
+        ("bind", SV_UNREAD("module top; wire w; endmodule\nmodule other; endmodule\nbind top other u ();\n")),
+        (
+            "dpi",
+            SV_UNREAD("module top; import \"DPI-C\" function void f(); endmodule\n"),
+        ),
+        (
+            "sv_expressions",
+            SV_UNREAD(concat!(
+                "module top; int x, y; int a[4];\n",
+                "  let max2(a, b) = (a > b) ? a : b;\n",
+                "  initial begin\n",
+                "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
+                "    x = {a, 1};\n",
+                "  end\n",
+                "endmodule\n",
+            )),
+        ),
+        ("macros", UNREAD("`define W 1\nmodule top; `W wire w; endmodule\n")),
+        (
+            "attributes",
+            VERILOG(concat!(
+                "module top; (* keep *) wire w; (* full_case *) assign w = 1;\n",
+                "  reg b, c, d; reg [3:0] r;\n",
+                "  initial begin\n",
+                "    (* k *) r = b + (* k *) c;\n",
+                "    r = !(* k *) b; r = b ? (* k *) c : d;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
+        ),
+    ])
+}
+
+fn elaborate_probe(probe: &Probe) -> Elaborated {
+    let unit = SourceUnit::file("probe.v", Arc::from(probe.text));
+    elaborate(
+        vec![SourceFile::with_source(
+            probe.language.parse(probe.text),
+            unit,
+        )],
+        None,
+    )
+}
+
+/// Elaborates the probe of a section and checks what it shows against the
+/// status of the section's row.
+fn probe_section(id: &str, status: &str) {
+    let probe = probes()
+        .remove(id)
+        .unwrap_or_else(|| panic!("no probe for `{id}`"));
+    let found = elaborate_probe(&probe);
+    let section = Section::from_id(id).expect("a section of the code");
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    match (status, probe.shown) {
+        ("done", Shown::Clean) => {
+            assert!(
+                found.diagnostics.is_empty(),
+                "`{id}` is done, but its probe reports:\n{}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "`{id}` is read whole");
+        }
+        ("not started" | "partial", Shown::Reported(reported_under)) => {
+            let expected = reported_under.unwrap_or(section);
+            assert!(
+                errors.iter().any(|diagnostic| {
+                    diagnostic.code == Code::Unsupported && diagnostic.section == Some(expected)
+                }),
+                "`{id}` is {status}, but its probe reports no gap under {expected:?}:\n{}",
+                found.render()
+            );
+            assert!(
+                !found.design.is_complete(),
+                "`{id}` is {status}, so the design is not complete"
+            );
+            for diagnostic in &errors {
+                assert!(
+                    matches!(diagnostic.code, Code::Unsupported | Code::Undeclared),
+                    "`{id}` is {status}, and its probe reports more than unread constructs:\n{}",
+                    diagnostic.render(&found.design.sources)
+                );
+            }
+        }
+        ("partial", Shown::Clean) => {
+            // The part of the section the row reads is read whole: a probe
+            // of it reports nothing.
+            assert!(
+                found.diagnostics.is_empty(),
+                "`{id}` is {status}, and its probe of what is read reports:\n{}",
+                found.render()
+            );
+        }
+        (status, shown) => panic!("`{id}` is {status} in the table, and its probe is {shown:?}"),
+    }
+}
+
+macro_rules! section_test {
+    ($($id:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $id() {
+                let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
+                let id = stringify!($id);
+                let row = row_of(&table.rows, id);
+                probe_section(id, &row[2]);
+            }
+        )*
+    };
+}
+
+fn row_of<'a>(table: &'a [Vec<String>], id: &str) -> &'a [String] {
+    let section = Section::from_id(id).expect("a section of the code");
+    table
+        .iter()
+        .find(|row| row[0] == section.label())
+        .unwrap_or_else(|| panic!("no row for `{id}`"))
+}
+
+section_test!(
+    literals,
+    expressions,
+    typing,
+    system_calls,
+    nets,
+    variables,
+    arrays,
+    dynamic_arrays,
+    aggregate_types,
+    implicit_nets,
+    hierarchy,
+    instance_arrays,
+    ports,
+    parameters,
+    generate,
+    names,
+    continuous_assign,
+    procedural_assign,
+    sv_assignments,
+    processes,
+    statements,
+    local_declarations,
+    sv_statements,
+    tasks_functions,
+    gates,
+    udps,
+    specify,
+    time_scales,
+    packages,
+    interfaces,
+    programs,
+    classes,
+    checkers,
+    assertions,
+    clocking,
+    coverage,
+    constraints,
+    config,
+    bind,
+    dpi,
+    sv_expressions,
+    macros,
+    attributes,
+);
+
+#[test]
+fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
+    assert_eq!(table.rows.len(), Section::ALL.len());
+    let mut seen = Vec::new();
+    for row in &table.rows {
+        assert_eq!(row.len(), COLUMNS.len(), "{row:?}");
+        let section = Section::ALL
+            .iter()
+            .copied()
+            .find(|section| section.label() == row[0])
+            .unwrap_or_else(|| panic!("no section is labelled {}", row[0]));
+        assert!(!seen.contains(&section), "{} is listed twice", section.id());
+        seen.push(section);
+        assert_eq!(
+            row[1],
+            section.citation(),
+            "the clauses of {}",
+            section.id()
+        );
+        assert!(
+            STATUSES.contains(&row[2].as_str()),
+            "the status of {}",
+            section.id()
+        );
+        assert_eq!(
+            row[3].is_empty(),
+            row[2] == "done",
+            "{} is {}, so its cell of what is not elaborated is {}",
+            section.id(),
+            row[2],
+            if row[3].is_empty() {
+                "empty"
+            } else {
+                "not empty"
+            }
+        );
+    }
+    for section in Section::ALL {
+        assert!(seen.contains(section), "{} has no row", section.id());
+    }
+}
+
+fn check_tests_cell(section: &str, cell: &str) {
+    let mut here = false;
+    for test in cell.replace('`', "").split(',').map(str::trim) {
+        let (file, name) = test
+            .split_once("::")
+            .filter(|(file, _)| file.starts_with("tests/"))
+            .unwrap_or_else(|| panic!("{test:?} does not name a test of this crate"));
+        let generated = file == HERE && probes().contains_key(name);
+        assert!(
+            generated || defines_function(&crate_dir().join(file), name),
+            "{section} does not define `{name}`"
+        );
+        here |= file == HERE;
+    }
+    assert!(here, "{section} names no test of {HERE}");
+}
+
+#[test]
+fn every_row_names_tests_that_exist() {
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
+    for row in &table.rows {
+        check_tests_cell(&row[0], &row[4]);
+    }
+}
+
+#[test]
+fn a_repeated_separator_keeps_the_test_path_relative_to_the_crate() {
+    check_tests_cell(
+        "literals",
+        "tests/elaboration_coverage.rs::literals, \
+         tests//elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give",
+    );
+}
+
+#[test]
+fn the_totals_agree_with_the_table() {
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
+    let mut counts = BTreeMap::new();
+    for row in &table.rows {
+        *counts.entry(row[2].as_str()).or_insert(0) += 1;
+    }
+    let total = format!(
+        "{} rows: {} done, {} partial, {} not started.",
+        table.rows.len(),
+        counts.get("done").copied().unwrap_or(0),
+        counts.get("partial").copied().unwrap_or(0),
+        counts.get("not started").copied().unwrap_or(0)
+    );
+    assert!(
+        document.contains(&total),
+        "the document does not say `{total}`"
+    );
+}
+
+#[test]
+fn a_probe_that_elaborates_whole_is_not_reported_under_its_section() {
+    // The other side of every row's check: a clean probe reports nothing.
+    let found = elaborate_probe(&probes().remove("literals").unwrap());
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// The text of the statement of every procedural process of a design.
+fn bodies(found: &Elaborated) -> Vec<String> {
+    let design = &found.design;
+    design
+        .roots()
+        .iter()
+        .flat_map(|root| design.processes_of(*root))
+        .filter_map(|id| match &design.process(id).kind {
+            ProcessKind::Procedural { body, .. } => Some(design.stmt_text(*body)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_attribute_instance_is_read_after_an_operator_and_rejected_before_an_operand() {
+    // What the row says of attribute instances. After an operator the
+    // instance is read and dropped, and the operand is intact; before a bare
+    // operand it is a syntax error, and the operand is intact too. Icarus
+    // Verilog 13.0 rejects the second kind and Verilator 5.054 accepts it.
+    const MESSAGE: &str = "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let probe = probes().remove("attributes").unwrap();
+        let found = elaborate_probe(&Probe { language, ..probe });
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}:\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{language:?}");
+        assert_eq!(
+            bodies(&found),
+            ["begin r = b + c; r = !b; r = b ? c : d; end"],
+            "{language:?}"
+        );
+        for (text, kept) in [
+            (
+                "module top; reg b, c; reg [3:0] r; initial r = {(* k *) b, c}; endmodule\n",
+                "r = {b, c};",
+            ),
+            (
+                "module top; reg b; reg [3:0] r; initial r = {2{(* k *) b}}; endmodule\n",
+                "r = {2{b}};",
+            ),
+        ] {
+            let probe = Probe {
+                language,
+                text,
+                shown: Shown::Clean,
+            };
+            let found = elaborate_probe(&probe);
+            let errors: Vec<_> = found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .collect();
+            let [error] = errors.as_slice() else {
+                panic!("{language:?}: one error for {text}:\n{}", found.render())
+            };
+            assert_eq!(
+                error.code,
+                Code::Syntax,
+                "{language:?}:\n{}",
+                found.render()
+            );
+            assert_eq!(error.message, MESSAGE, "{language:?}");
+            assert_eq!(
+                found.design.sources().text(error.loc.expect("a location")),
+                Some("("),
+                "{language:?}"
+            );
+            assert!(
+                found.design.is_complete(),
+                "{language:?}:\n{}",
+                found.render()
+            );
+            assert_eq!(bodies(&found), [kept], "{language:?}:\n{}", found.render());
+        }
+    }
+}

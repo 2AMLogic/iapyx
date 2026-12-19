@@ -7,12 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T08:34:45Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T09:43:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#74**: chore: add release workflow, changelog and version agreement check *(held: champion critical-file hold)*
+- **#136**: feat(status): add the pass-rate report and regenerate it on main *(held: champion critical-file hold)*
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -24,7 +26,8 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites *(building)*
+- **#11**: [Epic #7] Pass-rate report published on every merge
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 
 ## Ready
 
@@ -42,47 +45,47 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites
-- **#9**: [Epic #7] Design corpus with a pinned manifest
+- **#11**: [Epic #7] Pass-rate report published on every merge
 - **#18**: [Epic #17] Architecture note: the kernel
-- **#19**: [Epic #17] Four-state value library with portable SIMD
-- **#20**: Spec: event scheduling and same-time ordering in the reference simulators
-- **#27**: [Epic #25] SDF and gate-level semantics from the standards
-- **#35**: CONTRIBUTING.md overstates the vendored-tree exclusion: CodeQL's Analyze (python) scans only those trees
-- **#41**: CLAUDE.md points at the licence table CONTRIBUTING.md no longer has
-- **#51**: Licence gate: the copyleft scan rejects the spec header the spec route requires
-- **#52**: Share one markdown-table reader between the docs test files
+- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054
+- **#499**: Use the shared oracle version flags for differential test banner logging
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#37**: docs: add gate-level timing and SDF design note with construct census
-- **#43**: feat: add four-state value library with two-plane vectors
-- **#54**: docs: point the licence boundary at the sources register
+- **#466**: feat(elab): declare block and for-header variables in their own scopes
+- **#493**: feat(names): check class member access and static method reads
+- **#498**: docs(typing): record the foreach divergence over a resized queue
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
+- **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
+- **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-_None._
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
+- **#497**: Record the foreach-over-a-growing-queue divergence from Verilator 5.054 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#10**: [Epic #7] Result comparator: waveforms, output text and exit status *(architect)* *(held)*
-- **#11**: [Epic #7] Pass-rate report published on every merge *(architect)* *(held)*
-- **#13**: [Epic #12] Preprocessor: macros, includes, conditionals and source maps *(architect)* *(held)*
-- **#14**: [Epic #12] Lexer and parser for IEEE 1364-2005 Verilog with a lossless syntax tree *(architect)* *(held)*
-- **#15**: [Epic #12] SystemVerilog grammar: declarations, types and the synthesizable constructs *(architect)* *(held)*
-- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs *(architect)* *(held)*
-- **#23**: [Epic #21] Profile: where cocotb benches spend their time *(architect)* *(held)*
-- **#26**: [Epic #25] Benchmark protocol and reference baselines *(architect)* *(held)*
+- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
+- **#481**: Retire the elaborator's second constant-expression evaluator in favour of the typing Evaluator *(hermit)* *(held)*
+- **#499**: Use the shared oracle version flags for differential test banner logging *(hermit)*
 
 ## Epics
 
@@ -97,15 +100,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 3 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 0 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 0 |
-| Architect / Hermit proposals | 8 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 4 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

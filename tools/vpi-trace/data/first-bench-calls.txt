@@ -1,5 +1,5 @@
 # Call kinds of the first bench (tools/vpi-trace/first-bench), traced with tools/vpi-trace/trace.sh
-# on 2026-12-15: Linux x86_64, cocotb 2.1.0 (PyPI wheel), Icarus Verilog 13.0 (stable) and Verilator 5.050.
+# on 2026-12-15: Linux x86_64, cocotb 2.1.0 (PyPI wheel), Icarus Verilog 13.0 (stable) and Verilator 5.054 (tools/oracle/pins.toml), single thread.
 # Format: <count under Icarus>  <count under Verilator>  <routine> <argument constants...> (-: never called);
 # an `objtype <type>` line counts the object types the simulator reported through vpi_get(vpiType).
 # Checked against docs/vpi.md by iapyx/tests/vpi_doc.rs: the union of the kinds is the tier-0 checklist.

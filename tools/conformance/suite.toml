@@ -1,0 +1,9 @@
+# The one place the conformance suite's revision is recorded. Every local run
+# and every CI job fetches exactly this archive. To move the pin, change the
+# revision, the url and the sha256 together, then regenerate the baselines;
+# tools/conformance/README.md says how.
+[sv-tests]
+revision = "ba02493469aec57e6706c736c126a892e319b785"
+url = "https://github.com/chipsalliance/sv-tests/archive/ba02493469aec57e6706c736c126a892e319b785.tar.gz"
+sha256 = "18d904cd9173a142cde872824b470511a3c1bb253a4c0f3fe686aa7c0ad5e38a"
+licence = "ISC"

@@ -1,0 +1,631 @@
+//! Expressions: from the syntax tree to the design's trees.
+//!
+//! A literal becomes its value, a name becomes the object it resolves to,
+//! and an operator becomes a node over its operands. A form elaboration
+//! does not read becomes an unread expression, reported where it stands.
+
+use iapyx_syntax::ast::{self, AstNode, Expr as Written};
+use iapyx_syntax::SyntaxElement::{Node, Token};
+use iapyx_syntax::SyntaxKind::{self, *};
+use iapyx_syntax::{SyntaxNode, SyntaxToken};
+use iapyx_value::Bit;
+
+use super::{Ctx, Elaborator};
+use crate::design::{
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
+    Type, UnaryOp,
+};
+use crate::typing::literal::{digits, MAX_WIDTH};
+use crate::typing::system::{string_operand, BitQuery};
+
+impl Elaborator<'_> {
+    /// Lowers an expression node to an expression of the design.
+    pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let loc = self.loc(node);
+        match node.kind() {
+            EXPR => {
+                let Some(inner) = node
+                    .children_with_tokens()
+                    .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
+                else {
+                    return self.unread_expr(loc);
+                };
+                match inner {
+                    Node(inner) => self.lower_expr(ctx, &inner),
+                    Token(token) => match token.kind() {
+                        STRING => self.string_const(&token),
+                        _ => {
+                            self.unsupported(Section::SvExpressions, loc, "a keyword literal");
+                            self.unread_expr(loc)
+                        }
+                    },
+                }
+            }
+            NUMBER => {
+                let value = self.number(node);
+                self.builder.add_expr(Expr {
+                    kind: ExprKind::Const(value),
+                    loc,
+                })
+            }
+            PATH_EXPR => self.path(ctx, node),
+            PAREN_EXPR => match node.children().next() {
+                Some(inner) => self.lower_expr(ctx, &inner),
+                None => {
+                    self.unsupported(Section::Expressions, loc, "an empty parenthesis");
+                    self.unread_expr(loc)
+                }
+            },
+            UNARY_EXPR => {
+                let unary = ast::UnaryExpr::from_syntax(node.clone());
+                let (Some(text), Some(operand)) = (unary.op(), unary.operand()) else {
+                    self.unsupported(Section::SvExpressions, loc, "a unary operator");
+                    return self.unread_expr(loc);
+                };
+                let Some(op) = unary_op(text) else {
+                    self.unsupported(Section::SvExpressions, loc, "a unary operator");
+                    return self.unread_expr(loc);
+                };
+                let operand = self.lower_expr(ctx, &operand);
+                self.builder.add_expr(Expr {
+                    kind: ExprKind::Unary { op, operand },
+                    loc,
+                })
+            }
+            BINARY_EXPR => {
+                let operands = self.operands(ctx, node, 2);
+                let binary = ast::BinaryExpr::from_syntax(node.clone());
+                let Some(op) = binary.op_token().and_then(|token| binary_op(token.kind())) else {
+                    self.unsupported(Section::SvExpressions, loc, "a binary operator");
+                    return self.unread_expr(loc);
+                };
+                let kind = ExprKind::Binary {
+                    op,
+                    lhs: operands[0],
+                    rhs: operands[1],
+                };
+                self.builder.add_expr(Expr { kind, loc })
+            }
+            CONDITIONAL_EXPR => {
+                let operands = self.operands(ctx, node, 3);
+                let kind = ExprKind::Conditional {
+                    cond: operands[0],
+                    then: operands[1],
+                    otherwise: operands[2],
+                };
+                self.builder.add_expr(Expr { kind, loc })
+            }
+            CONCAT => {
+                let mut parts = Vec::new();
+                for written in ast::all_exprs(node.clone()) {
+                    parts.push(self.written(ctx, &written));
+                }
+                let kind = ExprKind::Concat(parts.into_boxed_slice());
+                let concat = self.builder.add_expr(Expr { kind, loc });
+                self.selects(ctx, node, concat, loc)
+            }
+            REPLICATION => self.replication(ctx, node),
+            CALL => {
+                let kind = self.call(ctx, node);
+                self.builder.add_expr(Expr { kind, loc })
+            }
+            MIN_TYP_MAX => {
+                let operands = self.operands(ctx, node, 3);
+                let kind = ExprKind::MinTypMax {
+                    min: operands[0],
+                    typ: operands[1],
+                    max: operands[2],
+                };
+                self.builder.add_expr(Expr { kind, loc })
+            }
+            kind => {
+                let (section, what) = unread_expression(kind);
+                self.unsupported(section, loc, what);
+                self.unread_expr(loc)
+            }
+        }
+    }
+
+    /// Lowers an expression as the typed view gives it: a node, a string
+    /// literal or a keyword literal.
+    pub(crate) fn written(&mut self, ctx: Ctx, written: &Written) -> ExprId {
+        match written {
+            Written::Node(kind) => self.lower_expr(ctx, kind.syntax()),
+            Written::Str(token) => self.string_const(token),
+            Written::Token(token) => {
+                let loc = self.token_loc(token);
+                self.unsupported(Section::SvExpressions, loc, "a keyword literal");
+                self.unread_expr(loc)
+            }
+        }
+    }
+
+    /// An expression elaboration could not read; the caller reports it.
+    pub(crate) fn unread_expr(&mut self, loc: Loc) -> ExprId {
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Unsupported,
+            loc,
+        })
+    }
+
+    /// The `count` operands of a node, each lowered; a missing operand is
+    /// reported.
+    fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
+        let written: Vec<Written> = ast::all_exprs(node.clone()).collect();
+        if written.len() != count {
+            let loc = self.loc(node);
+            self.unsupported(
+                Section::Expressions,
+                loc,
+                "an expression with a missing operand",
+            );
+        }
+        let mut operands: Vec<ExprId> =
+            written.iter().map(|expr| self.written(ctx, expr)).collect();
+        while operands.len() < count {
+            operands.push(self.unread_expr(self.loc(node)));
+        }
+        operands
+    }
+
+    // A replication count is a constant expression. Its primary can be a
+    // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
+    fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let loc = self.loc(node);
+        let replication = ast::Replication::from_syntax(node.clone());
+        let (count, operand) = match (replication.count(), replication.operand()) {
+            (Some(count), Some(operand)) => (self.lower_expr(ctx, &count), operand),
+            _ => {
+                self.unsupported(Section::Expressions, loc, "a replication");
+                return self.unread_expr(loc);
+            }
+        };
+        let mut parts = Vec::new();
+        for written in ast::all_exprs(operand.syntax().clone()) {
+            parts.push(self.written(ctx, &written));
+        }
+        let replication = self.builder.add_expr(Expr {
+            kind: ExprKind::Replicate {
+                count,
+                parts: parts.into_boxed_slice(),
+            },
+            loc,
+        });
+        self.selects(ctx, node, replication, loc)
+    }
+
+    // ---- names ----------------------------------------------------------
+
+    /// A name with its selects: the object it resolves to, then a select
+    /// per `[ ... ]` after it (IEEE 1364-2005 §5.2.1).
+    fn path(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let path = ast::PathExpr::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let segments: Vec<String> = path.segments().collect();
+        if path.is_system() {
+            let name = segments.first().map_or_else(String::new, |name| {
+                name.strip_prefix('$').unwrap_or(name).to_owned()
+            });
+            if path.selects().next().is_some() {
+                self.unsupported(Section::SystemCalls, loc, "a select of a system name");
+                return self.unread_expr(loc);
+            }
+            return self.builder.add_expr(Expr {
+                kind: ExprKind::Call {
+                    callee: Callee::System(name),
+                    args: Box::from([]),
+                },
+                loc,
+            });
+        }
+        if segments.len() != 1 {
+            self.unsupported(Section::Names, loc, "a hierarchical reference");
+            return self.unread_expr(loc);
+        }
+        let name = segments[0].as_str();
+        let Some(object) = self.expression_object(ctx, name, loc) else {
+            return self.unread_expr(loc);
+        };
+        let base = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc,
+        });
+        self.selects(ctx, node, base, loc)
+    }
+
+    /// The `[ ... ]` after a name, a concatenation or a replication, each a
+    /// select of what precedes it. The operands of a concatenation or of a
+    /// replication are one unsigned vector (IEEE 1800-2017 Annex A.8.1,
+    /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
+    fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
+        let mut id = base;
+        for select in node.child_nodes(SELECT) {
+            let select_loc = self.loc(&select);
+            let kind = match self.select(ctx, &select, id) {
+                Some(select) => ExprKind::Select { base: id, select },
+                None => ExprKind::Unsupported,
+            };
+            id = self.builder.add_expr(Expr {
+                kind,
+                loc: Loc {
+                    end: select_loc.end,
+                    ..loc
+                },
+            });
+        }
+        id
+    }
+
+    /// What one `[ ... ]` after a name selects. In a process expression a
+    /// specparam can supply a constant part-select operand or width, or the
+    /// index or base (IEEE 1800 §11.5.1 and A.8.4).
+    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
+        let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
+        let mut operands = Vec::new();
+        for bound in &bounds {
+            operands.push(self.lower_expr(ctx, bound));
+        }
+        match operands.as_slice() {
+            [index] => Some(Select::Bit(*index)),
+            [first, second] => {
+                let token = node
+                    .children_with_tokens()
+                    .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
+                    .map(|token| token.kind());
+                Some(match token {
+                    Some(PLUS_COLON) => Select::Up {
+                        base: *first,
+                        width: *second,
+                    },
+                    Some(DASH_COLON) => Select::Down {
+                        base: *first,
+                        width: *second,
+                    },
+                    _ => Select::Part {
+                        left: *first,
+                        right: *second,
+                    },
+                })
+            }
+            _ => {
+                let loc = self.loc(node);
+                self.unsupported(Section::Expressions, loc, "a select");
+                None
+            }
+        }
+    }
+
+    // ---- calls ----------------------------------------------------------
+
+    /// A call: a system task or function by name; a function of the
+    /// design is reported until tasks and functions are elaborated.
+    fn call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprKind {
+        let call = ast::Call::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let Some(callee) = call.callee() else {
+            self.unsupported(Section::Expressions, loc, "a call");
+            return ExprKind::Unsupported;
+        };
+        let path: String = callee.segments().collect::<Vec<String>>().join(".");
+        let callee = if callee.is_system() {
+            Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
+        } else {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                &format!("a call of a function `{path}`"),
+            );
+            Callee::Function(path)
+        };
+        let mut args = Vec::new();
+        for arg in call.args().into_iter().flat_map(|list| list.args()) {
+            let arg_loc = self.loc(arg.syntax());
+            if arg.is_empty() {
+                self.unsupported(Section::SvExpressions, arg_loc, "an empty argument");
+                args.push(self.unread_expr(arg_loc));
+                continue;
+            }
+            if arg.name().is_some() {
+                self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
+            }
+            match arg.expr() {
+                Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
+                None => {
+                    self.unsupported(Section::SvExpressions, arg_loc, "an argument");
+                    args.push(self.unread_expr(arg_loc));
+                }
+            }
+        }
+        if let Callee::System(name) = &callee {
+            self.check_bit_query_operand(name, &args);
+        }
+        ExprKind::Call {
+            callee,
+            args: args.into_boxed_slice(),
+        }
+    }
+
+    fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {
+        // System tasks can take an instance scope directly, as in `$dumpvars(0, u)`.
+        if let (Callee::System(_), Some(name)) = (callee, written.node().and_then(simple_name)) {
+            let loc = self.range(written.text_range());
+            if matches!(
+                self.visible_declaration(ctx, name, loc).0,
+                Some(super::LexicalDeclaration::NonValue(
+                    super::NonValueName::Instance
+                ))
+            ) {
+                self.unsupported(Section::Names, loc, "a reference to a module scope");
+                return self.unread_expr(loc);
+            }
+        }
+        self.written(ctx, written)
+    }
+
+    /// The value operand of a bit-vector query shall be of a fixed-size
+    /// bit-stream type, which `string` is not (IEEE 1800-2017 §20.9). A
+    /// process expression is not typed beyond that: a name of the string
+    /// type standing as the operand is reported as the constant evaluators
+    /// report it, at the operand, instead of elaborating silently.
+    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+        if BitQuery::from_name(name).is_none() && name != "countbits" {
+            return;
+        }
+        let Some(operand) = args.first() else {
+            return;
+        };
+        let expr = self.design().expr(*operand);
+        let ExprKind::Ref(object) = expr.kind else {
+            return;
+        };
+        let string =
+            *self.design().r#type(self.design().object(object).ty) == Type::of(Element::String);
+        if string {
+            let loc = expr.loc;
+            self.error(Code::Parameter, loc, string_operand(name));
+        }
+    }
+
+    // ---- literals -------------------------------------------------------
+
+    /// A string literal, read by the one reader of its escape sequences
+    /// (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2). An escape the standard
+    /// does not define is reported at its backslash and holds the character
+    /// after it.
+    fn string_const(&mut self, token: &SyntaxToken) -> ExprId {
+        let loc = self.token_loc(token);
+        let read = iapyx_syntax::string::unescape(token.text());
+        for undefined in &read.undefined {
+            self.error(
+                Code::Literal,
+                // The backslash.
+                Loc {
+                    start: loc.start + undefined.offset,
+                    ..loc
+                },
+                undefined.message(),
+            );
+        }
+        if read.null {
+            self.error(
+                Code::Literal,
+                loc,
+                "a string holds a null character".to_owned(),
+            );
+        }
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Const(Const::Str(read.bytes)),
+            loc,
+        })
+    }
+
+    /// The value of a number literal (IEEE 1364-2005 §2.5). A literal
+    /// that cannot be read as written is reported and reads as zero.
+    pub(super) fn number(&mut self, node: &SyntaxNode) -> Const {
+        let loc = self.loc(node);
+        let tokens: Vec<SyntaxToken> = node
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .collect();
+        let real = tokens.iter().find(|token| token.kind() == REAL_NUMBER);
+        let unit = tokens.iter().find(|token| token.kind() == TIME_UNIT);
+        let unbased = tokens.iter().find(|token| token.kind() == UNBASED);
+        let base = tokens.iter().find(|token| token.kind() == BASE);
+        if let Some(unit) = unit {
+            // A time literal, `1ns` or `2.1ms` (IEEE 1800 §5.8).
+            let number = tokens
+                .iter()
+                .find(|token| matches!(token.kind(), INT_NUMBER | REAL_NUMBER));
+            let value =
+                number.and_then(|number| number.text().replace('_', "").parse::<f64>().ok());
+            return match (value, TimeUnit::parse(unit.text())) {
+                (Some(value), Some(unit)) => Const::Time { value, unit },
+                _ => {
+                    self.error(
+                        Code::Literal,
+                        loc,
+                        "a time literal that cannot be read".to_owned(),
+                    );
+                    Const::Time {
+                        value: 0.0,
+                        unit: TimeUnit::S,
+                    }
+                }
+            };
+        }
+        if let Some(real) = real {
+            let value: f64 = real.text().replace('_', "").parse().unwrap_or_else(|_| {
+                self.error(
+                    Code::Literal,
+                    loc,
+                    format!("`{}` is not a real number", real.text()),
+                );
+                0.0
+            });
+            return Const::Real(value);
+        }
+        if let Some(unbased) = unbased {
+            let bit = match unbased
+                .text()
+                .trim_start_matches('\'')
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "1" => Bit::One,
+                "x" => Bit::X,
+                "z" => Bit::Z,
+                _ => Bit::Zero,
+            };
+            return Const::Fill(bit);
+        }
+        let Some(base) = base else {
+            let text = tokens
+                .iter()
+                .find(|token| token.kind() == INT_NUMBER)
+                .map_or("0", |token| token.text());
+            let bits = digits::decimal(text, MAX_WIDTH).unwrap_or_else(|ch| {
+                self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
+                vec![Bit::Zero]
+            });
+            // Keep a clear sign bit on an unsized decimal's magnitude.
+            let width = (bits.len() as u32 + 1).max(32);
+            return Const::Int {
+                value: digits::fit(&bits, width),
+                signed: true,
+            };
+        };
+        let text = base.text();
+        let signed = text.contains(['s', 'S']);
+        let radix = match text.as_bytes().last() {
+            Some(b'b' | b'B') => 2,
+            Some(b'o' | b'O') => 8,
+            Some(b'd' | b'D') => 10,
+            _ => 16,
+        };
+        let size = node
+            .child_text(NUMBER_SIZE)
+            .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX));
+        let text = node.child_text(NUMBER_VALUE).unwrap_or_default();
+        if matches!(size, Some(0)) {
+            self.error(
+                Code::Literal,
+                loc,
+                "an integer literal has size zero".to_owned(),
+            );
+        }
+        if matches!(size, Some(size) if size > MAX_WIDTH) {
+            self.error(
+                Code::Literal,
+                loc,
+                format!("an integer literal of more than {MAX_WIDTH} bits"),
+            );
+        }
+        let limit = size.unwrap_or(MAX_WIDTH).min(MAX_WIDTH);
+        let bits = digits::based(text, radix, limit, |ch| {
+            let message = if radix == 10 {
+                format!("`{ch}` is not a decimal digit")
+            } else if ch.is_ascii_hexdigit() {
+                format!("`{ch}` is not a digit of the literal's base")
+            } else {
+                format!("`{ch}` is not a digit of the literal")
+            };
+            self.error(Code::Literal, loc, message);
+        });
+        let needed = bits.len() as u32;
+        let width = size.unwrap_or(needed.max(32)).min(MAX_WIDTH);
+        if size.is_some_and(|size| size < needed) {
+            let mut warning = crate::design::Diagnostic::error(
+                Code::Literal,
+                loc,
+                "the literal has more digits than its size keeps".to_owned(),
+            );
+            warning.severity = crate::design::Severity::Warning;
+            self.report(warning);
+        }
+        Const::Int {
+            value: digits::fit(&bits, width),
+            signed,
+        }
+    }
+}
+
+/// The simple identifier a node is, when it is one: a name with no select.
+pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
+    (node.kind() == PATH_EXPR
+        && node.child_node(SELECT).is_none()
+        && node.child_nodes(PATH_NAME).count() == 1)
+        .then(|| node.child_text(PATH_NAME))
+        .flatten()
+}
+
+/// A unary operator's keyword.
+fn unary_op(text: &str) -> Option<UnaryOp> {
+    Some(match text {
+        "+" => UnaryOp::Plus,
+        "-" => UnaryOp::Minus,
+        "!" => UnaryOp::LogicalNot,
+        "~" => UnaryOp::BitNot,
+        "&" => UnaryOp::ReduceAnd,
+        "~&" => UnaryOp::ReduceNand,
+        "|" => UnaryOp::ReduceOr,
+        "~|" => UnaryOp::ReduceNor,
+        "^" => UnaryOp::ReduceXor,
+        "~^" | "^~" => UnaryOp::ReduceXnor,
+        _ => return None,
+    })
+}
+
+/// A binary operator's token.
+pub(super) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
+    Some(match kind {
+        PLUS => BinaryOp::Add,
+        DASH => BinaryOp::Sub,
+        STAR => BinaryOp::Mul,
+        SLASH => BinaryOp::Div,
+        PERCENT => BinaryOp::Rem,
+        POW => BinaryOp::Pow,
+        AND2 => BinaryOp::LogicalAnd,
+        OR2 => BinaryOp::LogicalOr,
+        LT => BinaryOp::Less,
+        LE => BinaryOp::LessEq,
+        GT => BinaryOp::Greater,
+        GE => BinaryOp::GreaterEq,
+        EQ2 => BinaryOp::Eq,
+        NE => BinaryOp::Ne,
+        EQ3 => BinaryOp::CaseEq,
+        NE3 => BinaryOp::CaseNe,
+        EQ_QUESTION => BinaryOp::WildcardEq,
+        NE_QUESTION => BinaryOp::WildcardNe,
+        AMP => BinaryOp::BitAnd,
+        PIPE => BinaryOp::BitOr,
+        CARET => BinaryOp::BitXor,
+        TILDE_CARET | CARET_TILDE => BinaryOp::BitXnor,
+        SHL => BinaryOp::ShiftLeft,
+        SHR => BinaryOp::ShiftRight,
+        ASHL => BinaryOp::ArithShiftLeft,
+        ASHR => BinaryOp::ArithShiftRight,
+        ARROW => BinaryOp::Implies,
+        EQUIV => BinaryOp::Equiv,
+        _ => return None,
+    })
+}
+
+/// The section an unread expression belongs to, and how to name it.
+fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
+    match kind {
+        MACRO_ITEM => (Section::Macros, "a text macro left unexpanded"),
+        INSIDE_EXPR => (Section::SvExpressions, "an `inside` expression"),
+        MATCHES_EXPR => (Section::SvExpressions, "a `matches` expression"),
+        ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
+        STREAM_CONCAT => (Section::SvExpressions, "a streaming concatenation"),
+        CAST_EXPR => (Section::SvExpressions, "a cast"),
+        TYPE_EXPR => (Section::SvExpressions, "a `type` expression"),
+        NEW_EXPR => (Section::SvExpressions, "a `new` expression"),
+        TAGGED_EXPR => (Section::SvExpressions, "a tagged union expression"),
+        POSTFIX_EXPR => (Section::SvExpressions, "an increment or a decrement"),
+        DIST_EXPR => (Section::Constraints, "a `dist` expression"),
+        CYCLE_DELAY | FIRST_MATCH_EXPR | SEQUENCE_EXPR | PROPERTY_EXPR | PROPERTY_IF
+        | PROPERTY_CASE | COND_PREDICATE => (Section::Assertions, "a property or a sequence"),
+        _ => (Section::SvExpressions, "an expression of IEEE 1800"),
+    }
+}

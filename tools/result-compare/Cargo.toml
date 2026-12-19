@@ -1,0 +1,17 @@
+[package]
+name = "result-compare"
+description = "Compares two simulation runs: VCD signal by signal at each time with four-state values, $display output as text, and exit status and $finish time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog", "systemverilog", "vcd", "simulation", "eda"]
+categories = ["science", "simulation"]
+publish = false
+
+[dependencies]
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

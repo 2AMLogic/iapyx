@@ -1,0 +1,322 @@
+# Typing and constant evaluation
+
+The design note for the first part of elaboration, the module `iapyx::typing`
+under [`iapyx/src/typing`](../iapyx/src/typing): the type system, the typing
+of an expression and the evaluation of a constant one. Which rules of the
+standards are read is in [`typing-coverage.md`](typing-coverage.md); this
+note holds the design.
+
+## What elaboration needs from it, first
+
+A parameter's value, a range's bounds, a generate condition, a case
+selector, the width of a port: each is a constant expression, and each has
+a type before it has a value. The rest of elaboration (hierarchy,
+parameters under override, generate blocks, name resolution) consumes three
+things from here:
+
+- a [`DataType`](../iapyx/src/typing/data_type.rs): the bits and the
+  signedness of an integral type, a real, a string, an aggregate, with the
+  members and dimensions that a select reads;
+- the self-determined type of any expression, by
+  [`Evaluator::type_of`](../iapyx/src/typing/evaluator.rs);
+- the value of a constant expression in the type of its target, by
+  [`Evaluator::evaluate`](../iapyx/src/typing/evaluator.rs).
+
+## Layers
+
+| Layer | Module | What it does |
+|---|---|---|
+| Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; packed arrays with their element types and dimensions; enums; unpacked arrays with their dimensions. |
+| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct); and the conversion an assignment makes to a target's type. |
+| Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
+| The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
+| Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, and the methods that write one. |
+| Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
+| Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
+
+## The walk
+
+An expression node is evaluated in a *context*: the width and the
+signedness the expression around it gives it, or nothing for a
+self-determined operand. Each operator computes its own type from its
+operands' self-determined types, then evaluates its operands in the
+context it gives them (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE 1800-2017
+§11.6.1, Table 11-21):
+
+- `+ - * / % & | ^ ~^` and `?:` take the width of the widest operand and
+  the context's, and the signedness of all their operands together;
+- `~ - +` and the shifts take the context and keep their operand's type;
+- the right operand of a shift, the exponent, the condition of `?:`, the
+  operands of a comparison, of a logical operator, of a reduction, of a
+  concatenation and of `inside` are self-determined;
+- a comparison, a reduction and a logical operator give one unsigned bit
+  whatever the context.
+
+A concatenation with an operand of the string type is a string (IEEE
+1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
+assignment converts it, and the characters are joined in order; a
+replication repeats them, and the characters are bounded as the bits of a
+value are. A single index reads a byte from the result, the signed `byte`
+that `getc` returns (IEEE 1800-2017 §6.16.3, Table 6-9, §6.11.1), with zero
+for an index outside the string. An index of a named string, `S[i]` of a
+string parameter or `v[i]` of a string variable, reads the same byte
+through the same reading (Table 6-9). The result initializes a string and
+compares as a string. An integral target requires an explicit conversion.
+A string literal alone is the unsigned constant it
+stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
+a vector. Two strings, or a string and an integral value, compare by
+their characters with `==` and `!=`. Ordering with `<`, `<=`, `>` and
+`>=` takes two strings, or a string and a string literal (IEEE 1800-2017
+§6.16, Table 6-9), and returns a two-state `bit`. At the first byte that
+differs the smaller byte is less, and a string that is a prefix of the
+other is less. Numeric operands require conversion to string before
+ordering.
+
+All integral comparisons in an `inside` set share a width and signedness
+(IEEE 1800-2017 §11.4.13), including when another member is a string.
+Each integral singleton is the right operand of wildcard equality, and a
+range includes both bounds. Comparisons with a string use the character
+equality and ordering rules above, with the selector evaluated at its own
+width and signedness. A mixed set shares the selector's self-determined
+reads across both contexts, including the result of a constant function
+call. An invalid bound is diagnosed where it appears.
+The operand and the members are read as elements, nodes or string-literal
+tokens, since the parser wraps a literal operand in no node. `$bits` of a
+value of the string type reads the value, 8 for each of its characters
+(§20.6); the type alone has no size.
+
+Three things the differential run settled, and the code follows:
+
+1. **The signedness of the whole expression reaches every operand.** In
+   `c + a` with a signed `a` and an unsigned `c`, `a` is converted to
+   unsigned, so it is extended with zeros: the context's sign flows down
+   with its width. It is determined inside the expression, by its own
+   operands: an assignment's target gives its width and takes no part in
+   the signedness (IEEE 1364-2005 §5.5.1; IEEE 1800-2017 §11.6.2 and
+   §11.6.3). Measured on the pinned pair, a signed 8-bit `-1` assigned to a
+   16-bit unsigned target is `16'hffff`.
+2. **An operator runs at the width of its evaluation.** The operands are
+   taken to that width before the operator runs, whichever gave them their
+   own: `~x` in a 12-bit target inverts the 12 bits `x` was extended to.
+3. **A type is computed once per operand.** An operator reads each
+   operand's self-determined type, then evaluates it once for its value.
+
+The depth of the walk is bounded (200 levels, the parser's own limit of
+nested expressions): a longer chain of operators is reported rather than
+allowed to overflow the stack. The bound is an [`Options`] field.
+
+[`Options`]: ../iapyx/src/typing/evaluator.rs
+
+## Aggregates
+
+A constant of an unpacked array type is a `Value::Array` of its elements, in
+the order of the outermost range from its left bound on; an element that
+has a range of its own is an array of its own. A constant of an unpacked
+struct type is a `Value::Struct` of its members, in the order of the
+declaration. A packed struct or union is an integral value as before. A
+constant of a dynamic array or a queue type is a `Value::Array` of the
+elements it holds, none until a pattern or an assignment gives it some
+(IEEE 1800-2017 §7.5.1, §7.10.1).
+
+An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
+so it is read where a target is known: at the top of an initializer, in
+[`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
+pattern gives a fixed-size unpacked array or an unpacked struct one value
+per element or member, with a replication `N { value, ... }` giving the
+values of its list `N` times over where it is written. A packed struct
+takes the same patterns for its members, and a packed array, a vector and an
+integer atom type one value for each element of the first packed dimension
+or each bit of the atom, the parts assembled into one packed value. A keyed
+pattern gives a fixed-size unpacked array
+the value of each `index: value` entry to the element its index names in
+the declared range, and the value of a `default` entry to every element no
+entry names. For a dynamic array or a queue a positional pattern gives as
+many elements as the pattern has values, and the empty pattern `'{}`
+none; a keyed pattern for one of the two is not read. The declared element type applies to every entry, including
+an unused `default`. The evaluator reads the default's value only when it
+needs to fill an element. Each value takes the conversion of an assignment
+(§10.8). A key must be a known constant within the declared range. An
+invalid index is diagnosed at its key, a repeated index at the second key,
+and a repeated `default` at the second `default` entry. A positional
+pattern with the wrong number of values or a keyed pattern with a missing
+element is diagnosed at the whole pattern. The count of a replication is a
+constant, known, nonnegative integer, read before any value as the count of
+a replicated concatenation is (§11.4.12), and a count of zero gives no value
+where another entry gives one. A value of its list is read once for each
+type its copies give a value to, and each copy is charged. The other forms of pattern, and
+a pattern for a value of another type, are reported as unsupported at the
+element that has the form.
+
+In a keyed pattern for an unpacked struct, an explicit member name wins.
+Each remaining member takes the value of the last matching type key, or
+the `default` when there is no match (IEEE 1800-2017 §10.9.2). A bare name
+that could name both a member and a typedef selects the member. An unknown
+name and a second explicit entry for the same member are diagnosed at the key.
+
+The value of an entry may be a pattern of its own (IEEE 1800-2017 §10.9.2).
+It has the type of the element or member the entry gives a value to, and
+gives it a value part by part, positionally or by key: a row of a
+multidimensional array, a struct that is an element of an array or a member
+of a struct. A `default` that is a pattern fills each element or member no
+other entry names, as a whole, as a default of exactly that type does. A
+wrong count, a wrong index or a missing value of a nested pattern is
+diagnosed as it is at the top of an initializer, inside the nested pattern.
+Each pattern of its own is one level of the depth bound above, and the
+parser's own limit on nested expressions keeps a pattern it reads well
+within the default one.
+
+Type matching follows §6.22.1. For example, `int` matches
+`bit signed [31:0]`, while `bit signed [0:31]` has different bounds.
+`real` and `realtime` match. A typedef preserves the identity of a struct
+or enum, and each separate declaration defines a distinct type. Use a
+typedef to key a signed or dimensioned type, such as
+`typedef logic [3:0] nibble_t;` followed by `'{nibble_t: 5, default: 0}`.
+The evaluator also accepts the bare `string` key used in the §10.9.2 example.
+
+A type reference, `type(expression)` in a declaration or a cast, takes the
+self-determined type of its operand without reading a value (§6.23). Two
+type references are compared by `==` and `!=` with the matching above: one
+`bit`, `1` when the two types match and `0` otherwise. A type reference is
+an operand of those two operators alone, and there the other operand is one
+too; anywhere else in an expression it is an error.
+
+Each selected value is evaluated in its destination type. Members of a
+matching type share the result, and an unused entry is skipped. A default
+of a matching aggregate type initializes the whole member. Where no type
+key matches an element or member of aggregate type as a whole and the
+`default` is not of its type, the keys reach into it (§10.9.2): each of
+its members or elements takes the last type key of its type, else the
+`default`, at every depth, and the parts of a packed value are assembled
+into it. For `typedef struct { int x; byte y; } inner_t;` and
+`'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
+member is `(7, 0)`.
+
+An index of an array constant picks the element at the position the index
+has in the declared range. For a dynamic array or a queue the index counts
+from 0, an index past the elements it holds gives the same default value
+of the element type (§7.5.1, §7.10.1), and a write through it in a constant
+function stores nothing, except at the next queue index of a queue with room,
+which appends an element, also through a select of its bits (§7.10.2).
+
+The methods that write a dynamic array or a queue are read in a constant
+function alone, where there is a variable to write (§7.10.2; the `delete`
+of a dynamic array, §7.5). `Frame::array_call` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) reads one: the path before
+the method's name names the array, a variable of the function, a member or
+an element of one, and the arguments are read as those of any method are,
+the item in the element's type. `array_written` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) gives the elements the
+method makes the array hold and the element a pop removes, and
+`Frame::write_array` stores them in place and charges what they add to the
+width of the constant, as an appended element is charged. `push_back`,
+`push_front`, `insert` and `delete` give no value, so a constant function
+calls them as statements. A pop gives the element it removes, and is read
+where the pop is the whole of what the function reads for a value: an
+assignment's right-hand side, plain or compound, an initializer, the value
+of a `return` and a condition. `Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop: a write
+at the index equal to the new length appends if there is room, and a write
+at a larger index is dropped. A pop as an operand of a larger expression
+is reported as unsupported at the method. A bounded queue keeps its first elements after an
+insertion (§7.10.3). An index that is negative or past the end changes
+nothing. A pop of a queue that holds no element gives the default value of
+the element type: the standard says nothing of it, and Verilator 5.054
+reads 0 for a four-state element. The
+index `$` of the last element is not read yet. `size` gives the number of elements a dynamic
+array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
+member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
+gives the default value of the element type (§11.5.1, Table 6-7), the same
+value a local of that type starts with in a constant function. An
+aggregate is bounded as a vector is: its values together may hold at most
+2^20 bits. A keyed pattern counts the string bytes in each element before
+copying a default into the array, and in each member before copying a
+default into the struct. An element or member assignment in a constant
+function checks the size of the resulting array or struct, including
+strings in nested rows, structs and members.
+
+A declared type is bounded as a value is. The bits of a type's element
+times every packed dimension written around it, a named type repeated by a
+dimension, and the members of a packed struct together may hold at most
+2^20 bits; the bits are counted exactly, so a range spanning 2^32 values
+or more is reported and never narrowed. A wider one is reported where it
+is declared and no type of it is built, so no value of it is allocated.
+
+## Names
+
+Nothing here resolves a name. A [`Resolver`](../iapyx/src/typing/scope.rs)
+answers, for a path of names, what the path names in the scope it stands
+for: a type, a value and its type (a parameter's value is a constant, a
+variable's is not), or a function. `MapScope` answers from a table of
+single names, which the tests use and which a flat scope is: a module's
+own parameters in order or a package's items. Elaboration answers it for a
+scope of the instance tree during hierarchy construction and declaration
+lowering. It resolves names from the nearest scope and provides each
+instance's parameter values and module time scale. The rest of the scope tree of a design, its
+packages and its named blocks, is name resolution's work and will
+implement the same trait.
+
+A constant function is run on a `Resolver` of its own: the arguments and
+the locals, above the scope where the function was declared. The
+arguments are evaluated where the call is written. The body cannot read
+hierarchical names (IEEE 1364-2005 §10.3.5), assigns only its own variables
+and its name (a whole array of theirs or an element of one at the index the
+declared range names, a whole struct or a member of one, a member of a
+packed struct as a part select of its bits), and costs a step of a budget
+per statement and per pass of a loop, so one that never ends is reported.
+The values it reads are evaluated with the same walk as any expression,
+including nested calls.
+An index outside the declared range, or one with an `x` or a `z`, gives no
+element a value (IEEE 1800-2017 §11.5.1).
+A `foreach` gives each loop variable, in nested loops, the indices of one
+dimension of an array the function names, from the left bound of its range
+to its right bound (§12.7.3): the unpacked dimensions first, then the packed
+dimensions of the element, an integer atom type having the implicit range of
+its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
+value at the end of a pass gives the next index. An empty loop variable skips
+its dimension, and a header that names none runs the body not at all.
+A `case` whose selector, or one of the expressions of an arm, is of the
+string type compares the selector with each of them in order by `==`, by
+their characters as `strings_equal` reads them, and runs the first arm
+that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
+`case`, a string having no don't-care bit.
+A statement that calls a method of a string that writes it, `s.putc(i, c);`
+or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
+gives the string it names, a variable of the function, an argument it
+received, or an element or a member of one, the text the method writes.
+Such a method gives no value: read where a value is needed, it is an
+error, and its type is `void`, as the cast `void'(expression)` is.
+A constant function can also assign to a character with `s[i] = c`
+(§6.16.2). Compound assignments and increments read the selected byte
+before writing it back.
+
+## What is not read yet
+
+A construct iapyx does not read is reported as *unsupported*, apart from
+the errors of the language, with the range of the construct; the
+[coverage table](typing-coverage.md) lists each with a test that proves
+it is reported where it is written. Today those are the assignment
+patterns that are neither positional nor keyed by an index, a member's
+name or a type (a pattern that mixes values with keys and
+values without, a type key written with a select, a keyed pattern for a
+dynamic array or a queue), the values of associative arrays, `new` and
+`delete` of a dynamic array, the methods that write a queue, a `foreach`
+over an associative array or over a dynamic array or a queue nested in
+another dimension, a `case ... matches` statement in a constant function,
+classes, interfaces, tagged unions, randomize, and any name or type
+in another scope.
+
+## Tests
+
+- One test per rule, in [`tests/typing.rs`](../iapyx/tests/typing.rs) for
+  IEEE 1364-2005 and [`tests/typing_sv.rs`](../iapyx/tests/typing_sv.rs)
+  for what IEEE 1800 adds.
+- The coverage table, kept honest by
+  [`tests/typing_coverage.rs`](../iapyx/tests/typing_coverage.rs).
+- The differential test, [`tests/typing_differential.rs`](../iapyx/tests/typing_differential.rs):
+  generated constant expressions, each written three times into a module
+  (as an untyped parameter, in a 12-bit unsigned and in a 20-bit signed
+  assignment context), run through the pinned Icarus Verilog and Verilator
+  and compared with this crate. The coverage report gives the
+  [case and comparison counts](typing-coverage.md#how-the-table-is-kept-true)
+  and records [reference disagreements](typing-coverage.md#reference-disagreements).
