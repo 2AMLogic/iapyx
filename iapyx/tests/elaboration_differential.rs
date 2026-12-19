@@ -65,6 +65,10 @@
 //! string that `len` leaves in a parameter initializer: Verilator reads
 //! each as the standard gives it, Icarus Verilog 13.0 refuses the program,
 //! and elaboration reads them as Verilator does.
+//! An eighteenth pins the default of an input port: both references read
+//! it, Verilator 5.054 as the standard does, and the forms in which Icarus
+//! Verilog 13.0 leaves the port at `z` are pinned beside the assignments
+//! elaboration lowers.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -5774,4 +5778,224 @@ fn hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_referenc
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The default of an input port is the value the port takes in an instance
+/// that leaves it unconnected (IEEE 1800-2017 §23.2.2.4): omitted from the
+/// connection list, left out of a positional list or written empty, `.a()`.
+/// Verilator 5.054 reads it so, for a default that names a parameter of the
+/// instance, overridden or not, and for a default wider than the port,
+/// which is cut to the port; elaboration lowers the same assignment in each
+/// such instance and none where the port is connected. Icarus Verilog 13.0
+/// agrees where the port is assigned as a whole, `y = a`, and leaves the
+/// port at `z` where the port is an operand of an operator, `v | b`, where
+/// a parameter makes the port narrower, `W = 3`, and where the default is
+/// wider than the port, `32'd7`. What each prints is pinned beside the
+/// elaborated assignments.
+#[test]
+fn input_port_defaults_drive_the_unconnected_ports_as_verilator_drives_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-default");
+    let program = r#"module leaf #(parameter W = 4, parameter logic [W-1:0] D = '1)
+             (input logic [W-1:0] a = D, input logic [3:0] b, output logic [W-1:0] y);
+  assign y = a;
+endmodule
+module vleaf (input logic [3:0] v = 4'h6, input logic [3:0] b, output logic [3:0] y);
+  assign y = v | b;
+endmodule
+module wide (input logic [3:0] a = 32'd7, output logic [3:0] y); assign y = a; endmodule
+module top;
+  logic [3:0] y0, y1, y2, y3, z0, z1, z2, q;
+  leaf u0 (.b(4'h0), .y(y0));
+  leaf #(.D(4'h5)) u1 (.b(4'h0), .y(y1));
+  leaf u2 (.a(), .b(4'h0), .y(y2));
+  leaf #(.W(3), .D(3'd3)) u3 (.y(y3), .b(4'h0));
+  vleaf w0 (.b(4'h1), .y(z0));
+  vleaf w1 (.v(), .b(4'h1), .y(z1));
+  wide w2 (.y(z2));
+  wide w3 (.a(4'h9), .y(q));
+  initial $display("%m y0=%b y1=%b y2=%b y3=%b z0=%b z1=%b z2=%b q=%b", y0, y1, y2, y3, z0, z1, z2, q);
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // The ports a continuous assignment drives in each instance: the
+    // default where the port is unconnected, and none where it is connected.
+    let driven = |path: &str| -> Vec<String> {
+        found
+            .design
+            .processes_of(match found.design.find(path) {
+                Some(Found::Instance(instance)) => instance,
+                other => panic!("`{path}` is {other:?}, not an instance"),
+            })
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Continuous { assigns, .. } => Some(assigns),
+                _ => None,
+            })
+            .flatten()
+            .filter(|assign| match &found.design.expr(assign.lhs).kind {
+                iapyx::design::ExprKind::Ref(object) => {
+                    found.design.object(*object).port == Some(iapyx::design::Direction::Input)
+                }
+                _ => false,
+            })
+            .map(|assign| found.design.expr_text(assign.lhs))
+            .collect()
+    };
+    for (path, port) in [
+        ("top.u0", "a"),
+        ("top.u1", "a"),
+        ("top.u2", "a"),
+        ("top.u3", "a"),
+        ("top.w0", "v"),
+        ("top.w1", "v"),
+        ("top.w2", "a"),
+    ] {
+        assert_eq!(driven(path), [port.to_owned()], "{path}");
+    }
+    assert!(driven("top.w3").is_empty(), "top.w3");
+    // `a = D` names the parameter of its own instance: 15, 5 and 3.
+    for (path, value, width) in [("top.u0", 15, 4), ("top.u1", 5, 4), ("top.u3", 3, 3)] {
+        let parameter = match found.design.find(&format!("{path}.D")) {
+            Some(Found::Object(object)) => found.design.object(object),
+            other => panic!("`{path}.D` is {other:?}, not an object"),
+        };
+        let iapyx::design::ObjKind::Param { value: taken, .. } = &parameter.kind else {
+            panic!("`{path}.D` is not a parameter");
+        };
+        assert_eq!(
+            taken.as_ref(),
+            Some(&iapyx::design::Const::int(value, width, false)),
+            "{path}.D"
+        );
+    }
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let changed = format!(
+            "{simulator} {version} reads the default of an input port otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+        let printed = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        }
+        .unwrap_or_else(|error| panic!("{changed}: {error}"));
+        let wanted = if *simulator == "iverilog" {
+            ["top y0=1111 y1=0101 y2=1111 y3=zzzz z0=zzzz z1=zzzz z2=zzzz q=1001"]
+        } else {
+            ["top y0=1111 y1=0101 y2=1111 y3=0011 z0=0111 z1=0111 z2=0111 q=1001"]
+        };
+        assert_eq!(lines(&printed), wanted, "{changed}: {:?}", lines(&printed));
+    }
+}
+
+#[test]
+fn input_port_defaults_drive_a_root_input_as_in_verilator() {
+    let program = r#"module top(input logic [1:0] p = 2'b11);
+  initial #1 $display("p=%b", p);
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    assert!(design.is_complete());
+    let assigns = design
+        .processes()
+        .iter()
+        .find_map(|process| match &process.kind {
+            ProcessKind::Continuous { assigns, .. } => Some(assigns.as_ref()),
+            _ => None,
+        });
+    let Some([assign]) = assigns else {
+        panic!("expected a continuous assignment for the root input");
+    };
+    assert_eq!(design.expr_text(assign.lhs), "p");
+    assert_eq!(
+        design.expr(assign.rhs).kind,
+        iapyx::design::ExprKind::Const(iapyx::design::Const::int(3, 2, false))
+    );
+
+    let work = Scratch::new("iapyx-elab", "root-port-default");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let (expected, output) = if simulator == "iverilog" {
+            ("p=zz", run_iverilog(&source, work.path(), 0))
+        } else {
+            ("p=11", run_verilator(&source, work.path(), 0))
+        };
+        let printed = output.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+    }
+}
+
+#[test]
+fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-default-binding");
+    for (inputs, actuals, error, icarus, verilator) in [
+        (
+            "input logic a = MISSING",
+            ".a(1'b0), .y(y)",
+            "`MISSING` is not a name this scope knows",
+            Reading::Prints(&["0"]),
+            Reading::Refuses("Can't find definition of variable: 'MISSING'"),
+        ),
+        (
+            "input wire signal, input wire a = signal",
+            ".signal(1'b1), .y(y)",
+            "`signal` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["1"]),
+        ),
+        (
+            "input logic a = 1'b1",
+            ".*",
+            "nothing declares `a`",
+            Reading::Prints(&["1"]),
+            Reading::Refuses("Can't find definition of variable: 'a'"),
+        ),
+    ] {
+        let program = format!(
+            "module leaf({inputs}, output wire y); assign y = a; endmodule\n\
+             module top; wire y; leaf u({actuals}); initial #1 $display(\"%b\", y); endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics for {program}: {}", found.render());
+        };
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.message, error);
+        let Some(Found::Instance(child)) = found.design.find("top.u") else {
+            panic!("missing instance top.u");
+        };
+        let drives_a = found.design.processes_of(child).any(|process| {
+            matches!(&found.design.process(process).kind, ProcessKind::Continuous { assigns, .. }
+                if assigns.iter().any(|assign| found.design.expr_text(assign.lhs) == "a"))
+        });
+        assert_eq!(drives_a, actuals == ".*", "{program}");
+
+        let source = work.path().join("top.sv");
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (expected, result) = if *simulator == "iverilog" {
+                (icarus, run_iverilog(&source, work.path(), 0))
+            } else {
+                (verilator, run_verilator(&source, work.path(), 0))
+            };
+            let agrees = match (expected, &result) {
+                (Reading::Prints(wanted), Ok(output)) => lines(output) == wanted,
+                (Reading::Refuses(message), Err(error)) => error.contains(message),
+                _ => false,
+            };
+            assert!(agrees, "{simulator} {version}: {program} gave {result:?}");
+        }
+    }
 }

@@ -2733,6 +2733,7 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
            localparam W = Y ? A : {{tally(2){{A}}}};
            function automatic int inner(input int n); return tally(n); endfunction
            localparam S = Y ? -8'sd1 : tally(inner(64));
+           localparam Count = Y ? 7 : $countones(tally(64)), Flag = Y ? 1'b1 : $onehot0(tally(64));
            wire [(Y ? 3 : tally(64)):0] data;
          endmodule"
     ));
@@ -2759,11 +2760,25 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
         top_parameter(&found, "S"),
         Some(Const::int(u32::MAX.into(), 32, true))
     );
+    // A bit-vector query is checked there too, and its operand not run (#522).
+    assert_eq!(
+        top_parameter(&found, "Count"),
+        Some(Const::int(7, 32, true))
+    );
+    assert_eq!(top_parameter(&found, "Flag"), Some(Const::int(1, 1, false)));
 
     for (expr, message) in [
         ("Y ? A : tally(1, 2)", "takes at most 1 argument"),
         ("Y ? A : tally(missing)", "`missing` is not a name"),
         ("Y ? A : $sqrt(tally(1, 2))", "takes at most 1 argument"),
+        (
+            "Y ? A : $countones(tally(1, 2))",
+            "takes at most 1 argument",
+        ),
+        (
+            "Y ? A : $countbits(tally(64))",
+            "takes a value and one or more control bits",
+        ),
         (
             "Y ? A : $size(A, $itor(1))",
             "the dimension shall be a positive constant",
@@ -8245,6 +8260,83 @@ fn declaration_initialization_is_distinct_from_an_initial_block() {
     assert_eq!(found.design.stmt_text(user), "n = 7;");
 }
 
+/// The default of an input port (IEEE 1800 §23.2.2.4) is the value the port
+/// takes in an instance that leaves it unconnected: a continuous assignment
+/// drives a net port, as a net declaration assignment does, and a variable
+/// port takes its initializer. A connection, by order or by name, leaves no
+/// default assignment, and the top-level instance reads like any other.
+#[test]
+fn an_input_port_default_applies_where_the_port_is_left_unconnected() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 2, parameter logic [W-1:0] D = '1)\n",
+        "             (input logic [W-1:0] a = D, input var logic [W-1:0] v = 2'b01,\n",
+        "              input logic [W-1:0] c = '0, output logic [W-1:0] y);\n",
+        "  assign y = a & v;\n",
+        "endmodule\n",
+        "module top(input logic [1:0] p = 2'b11);\n",
+        "  logic [1:0] s, t, u;\n",
+        "  leaf omitted ();\n",
+        "  leaf #(.D(2'b10)) empty (.a(), .v());\n",
+        "  leaf named (.a(s), .v(t), .c(u), .y());\n",
+        "  leaf positional (s, t, u);\n",
+        "  if (1) begin : g leaf generated (); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let continuous = |path: &str| -> Vec<(String, ExprId)> {
+        assigns(&found, path)
+            .into_iter()
+            .map(|(lhs, rhs)| (refers(&found, lhs), rhs))
+            .collect()
+    };
+    let initializers = |path: &str| -> Vec<StmtId> {
+        found
+            .design
+            .processes_of(instance(&found, path))
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                } => Some(*body),
+                _ => None,
+            })
+            .collect()
+    };
+    let defaults =
+        |path: &str| -> Vec<String> { continuous(path).into_iter().map(|(lhs, _)| lhs).collect() };
+    for path in ["top.omitted", "top.empty", "top.g.generated"] {
+        assert_eq!(defaults(path), ["a", "c", "y"].map(str::to_owned), "{path}");
+        let initialized = initializers(path);
+        let [init] = initialized.as_slice() else {
+            panic!("`{path}` does not hold one initializer: {initialized:?}")
+        };
+        let StmtKind::Assign { lhs, rhs, .. } = found.design.stmt(*init).kind else {
+            panic!("`{path}` holds a statement that is no assignment");
+        };
+        assert_eq!(refers(&found, lhs), "v", "{path}");
+        assert_eq!(integer(&found, rhs), (2, "01".to_owned(), false), "{path}");
+    }
+    for path in ["top.named", "top.positional"] {
+        assert_eq!(defaults(path), ["y"].map(str::to_owned), "{path}");
+        assert!(initializers(path).is_empty(), "{path}");
+    }
+    assert_eq!(defaults("top"), ["p"].map(str::to_owned));
+    assert!(initializers("top").is_empty());
+    // The default is read in each instance: `a = D` names the parameter of
+    // that instance, which the override gave `2'b10`.
+    for (path, value) in [("top.omitted", 3), ("top.empty", 2)] {
+        let Ref(parameter) = expr(&found, continuous(path)[0].1).kind else {
+            panic!("`{path}.a` is not driven by a name");
+        };
+        let object = found.design.object(parameter);
+        assert_eq!(object.name, "D", "{path}");
+        let ObjKind::Param { value: taken, .. } = &object.kind else {
+            panic!("`{path}.D` is not a parameter");
+        };
+        assert_eq!(taken.as_ref(), Some(&Const::int(value, 2, false)), "{path}");
+    }
+}
+
 #[test]
 fn combined_time_declarations_and_resetall_restore_the_right_defaults() {
     let found = systemverilog(concat!(
@@ -8386,21 +8478,17 @@ fn a_wide_plain_decimal_keeps_its_magnitude() {
 }
 
 #[test]
-fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
-    let found = plain(concat!(
+fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
+    let found = systemverilog(concat!(
         "module child(input logic a = 1'b1, output wire q); assign q = a; endmodule\n",
         "module top; wire connected, openport;\n",
         "  child u(1'b0, connected), v(, openport);\n",
         "endmodule\n",
     ));
-    assert!(!found.design.is_complete());
-    assert!(
-        found.render().contains("default value"),
-        "{}",
-        found.render()
-    );
-    for path in ["top.u", "top.v"] {
-        let drives_a =
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (path, drives_a) in [("top.u", false), ("top.v", true)] {
+        let found_one =
             found
                 .design
                 .processes_of(instance(&found, path))
@@ -8411,7 +8499,41 @@ fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
                     }),
                     _ => false,
                 });
-        assert!(!drives_a, "{path} drives its input with the default");
+        assert_eq!(found_one, drives_a, "{path}");
+    }
+    // IEEE 1364-2005 A.2.1.2 gives an initializer to an output variable
+    // alone.
+    let verilog = plain("module m(input a = 1'b1); endmodule");
+    assert!(problems(&verilog, Severity::Error)
+        .iter()
+        .any(|problem| problem.contains("only an output variable may have a port initializer")));
+}
+
+#[test]
+fn input_port_defaults_require_a_constant_even_when_connected() {
+    for (default, error) in [
+        (
+            "MISSING",
+            "`MISSING` is not a name this scope knows",
+        ),
+        ("signal", "`signal` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        ("T", "an input port default requires a value expression"),
+    ] {
+        for actual in [".a(1'b0)", ".a()", ""] {
+            let program = format!(
+                "module leaf #(parameter type T = logic)\n\
+                 (input wire signal, input wire a = {default}); endmodule\n\
+                 module top; leaf u({actual}); endmodule"
+            );
+            let found = systemverilog(&program);
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors, [format!("top.sv:2:36: {error}")], "{program}");
+            assert_eq!(
+                found.design.processes_of(instance(&found, "top.u")).count(),
+                0,
+                "{program}"
+            );
+        }
     }
 }
 
@@ -8711,45 +8833,6 @@ fn top_parameter(found: &Elaborated, name: &str) -> Option<Const> {
 }
 
 #[test]
-fn bit_vector_queries_preserve_their_result_width_and_inspect_all_bits() {
-    let found = systemverilog(
-        r#"module leaf; endmodule
-module top;
-  localparam [129:0] V = {1'b1, 125'b0, 4'bxz01};
-  localparam N = $countones(V), CHAR = $countones(("A")), BYTE = $countones("A");
-  localparam ONE = $onehot(V), ONE_X = $onehot(4'b0xz1);
-  localparam NONE = $onehot(4'b0xxz), ZERO_OK = $onehot0(4'b0xxz);
-  localparam MANY = $onehot0(V), XZ = $isunknown(V), KNOWN = $isunknown(-1);
-  if ($onehot(N)) begin : selected leaf child(); end
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for name in ["N", "CHAR", "BYTE"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(2, 32, true)),
-            "{name}"
-        );
-    }
-    for (name, expected) in [
-        ("ONE", 0),
-        ("ONE_X", 1),
-        ("NONE", 0),
-        ("ZERO_OK", 1),
-        ("MANY", 0),
-        ("XZ", 1),
-        ("KNOWN", 0),
-    ] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(expected, 1, false)),
-            "{name}"
-        );
-    }
-    instance(&found, "top.selected.child");
-}
-
-#[test]
 fn bit_vector_queries_require_systemverilog() {
     for (name, expected, width, signed) in [
         ("$countones", 2, 32, true),
@@ -8776,120 +8859,6 @@ fn bit_vector_queries_require_systemverilog() {
             Some(Const::int(expected, width, signed)),
             "{name}"
         );
-    }
-}
-
-#[test]
-fn bit_vector_queries_report_invalid_calls_at_the_source() {
-    for (call, at, reason) in [
-        ("$countones(0.5)", "0.5", "requires a bit-stream expression"),
-        ("$countones(int)", "int", "requires a bit-stream expression"),
-        ("$isunknown()", "$isunknown()", "takes one argument"),
-        ("$onehot(1, 2)", "$onehot(1, 2)", "takes one argument"),
-        ("$onehot0(,1)", "$onehot0(,1)", "takes one argument"),
-        ("$onehot0(1,)", "$onehot0(1,)", "takes one argument"),
-        (
-            "$countones.foo(3)",
-            "$countones.foo",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countones[0](3)",
-            "$countones[0]",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countones(3) with (item == 1)",
-            "with (item == 1)",
-            "does not accept a `with` clause",
-        ),
-    ] {
-        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{call}: {}", found.render());
-        };
-        assert_eq!(
-            diagnostic.code,
-            Code::Parameter,
-            "{call}: {}",
-            found.render()
-        );
-        assert!(diagnostic.message.contains(reason), "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(at)
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  localparam int A[2] = '{1, 2};
-  localparam N = $countones(A);
-endmodule"#,
-    );
-    let unsupported: Vec<_> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-            found
-                .design
-                .sources()
-                .text(diagnostic.loc.unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(unsupported, ["A"]);
-}
-
-/// `$countbits` counts the bits of a value that have one of the values its
-/// control bits name, `'0`, `'1`, `'x` and `'z`; a control bit written
-/// wider is read by its least significant bit (IEEE 1800-2017 §20.9).
-#[test]
-fn countbits_counts_the_bits_its_control_bits_name() {
-    let found = systemverilog(
-        r#"module leaf #(parameter [129:0] V = 0);
-  localparam ONE = 1;
-  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z);
-  localparam KNOWN = $countbits(V, '0, '1), ALL = $countbits(V, '0, '1, 'x, 'z), TWICE = $countbits(V, '1, '1, '1);
-  localparam SIZED = $countbits(V, 1'b1), WIDE = $countbits(V, 32'd1), BY_NAME = $countbits(V, ONE);
-  localparam MIXED = $countbits(V, ONE - 1, 'x), UPPER = $countbits(V, 4'bxxx1), TEXT = $countbits("A", '1);
-endmodule
-module top;
-  leaf #({1'b1, 125'b0, 4'b1001}) ones();
-  leaf #({129'b0, 1'bx}) unknown();
-  leaf #({129'b0, 1'bz}) high_impedance();
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let parameter = |path: &str| match &found.design.object(object(&found, path)).kind {
-        ObjKind::Param { value, .. } => value.clone(),
-        _ => panic!("{path} is not a parameter"),
-    };
-    for (instance, expected) in [
-        // Three ones, 127 zeros and no unknown bit.
-        ("ones", [3, 127, 0, 0, 130, 130, 3, 3, 3, 3, 127, 3, 2]),
-        // One `x`, 129 zeros and no one.
-        ("unknown", [0, 129, 1, 0, 129, 130, 0, 0, 0, 0, 130, 0, 2]),
-        // One `z`, 129 zeros and no one.
-        (
-            "high_impedance",
-            [0, 129, 0, 1, 129, 130, 0, 0, 0, 0, 129, 0, 2],
-        ),
-    ] {
-        for (name, value) in [
-            "N", "O", "X", "Z", "KNOWN", "ALL", "TWICE", "SIZED", "WIDE", "BY_NAME", "MIXED",
-            "UPPER", "TEXT",
-        ]
-        .into_iter()
-        .zip(expected)
-        {
-            assert_eq!(
-                parameter(&format!("top.{instance}.{name}")),
-                Some(Const::int(value, 32, true)),
-                "top.{instance}.{name}"
-            );
-        }
     }
 }
 
@@ -8970,113 +8939,6 @@ fn countbits_requires_systemverilog() {
     assert_eq!(top_parameter(&sv, "Q"), Some(Const::int(2, 32, true)));
 }
 
-#[test]
-fn countbits_reports_invalid_calls_at_the_source() {
-    for (call, at, reason) in [
-        (
-            "$countbits(3)",
-            "$countbits(3)",
-            "takes a value and one or more control bits",
-        ),
-        (
-            "$countbits()",
-            "$countbits()",
-            "takes a value and one or more control bits",
-        ),
-        (
-            "$countbits(3, '1,)",
-            "$countbits(3, '1,)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(, '1)",
-            "$countbits(, '1)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(3, , '1)",
-            "$countbits(3, , '1)",
-            "takes no empty argument",
-        ),
-        (
-            "$countbits(0.5, '1)",
-            "0.5",
-            "requires a bit-stream expression",
-        ),
-        (
-            "$countbits(int, '1)",
-            "int",
-            "requires a bit-stream expression",
-        ),
-        (
-            "$countbits(null, '1)",
-            "null",
-            "requires a bit-stream expression",
-        ),
-        ("$countbits(3, 0.5)", "0.5", "requires a control bit"),
-        ("$countbits(3, int)", "int", "requires a control bit"),
-        ("$countbits(3, null)", "null", "requires a control bit"),
-        (
-            "$countbits.member(3, '1)",
-            "$countbits.member",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countbits[0](3, '1)",
-            "$countbits[0]",
-            "requires a bare system function identifier",
-        ),
-        (
-            "$countbits(3, '1) with (item == 1)",
-            "with (item == 1)",
-            "does not accept a `with` clause",
-        ),
-    ] {
-        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{call}: {}", found.render());
-        };
-        assert_eq!(
-            diagnostic.code,
-            Code::Parameter,
-            "{call}: {}",
-            found.render()
-        );
-        assert!(diagnostic.message.contains(reason), "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(at),
-            "{call}"
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  localparam int A[2] = '{1, 2};
-  localparam N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
-endmodule"#,
-    );
-    let unsupported: Vec<_> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-            assert_eq!(
-                diagnostic.section,
-                Some(Section::Typing),
-                "{}",
-                found.render()
-            );
-            found
-                .design
-                .sources()
-                .text(diagnostic.loc.unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(unsupported, ["A", ".mode('1)"]);
-}
-
 /// A constant function reads `$countbits` with the arguments of the call
 /// (IEEE 1800-2017 §13.4, §20.9), and reports a call of it without a
 /// control bit where the call stands.
@@ -9120,202 +8982,6 @@ endmodule"#,
         found.design.sources().text(diagnostic.loc.unwrap()),
         Some("$countbits(v)")
     );
-}
-
-/// A string literal control of `$countbits` reads by its low bit, with or
-/// without parentheses, directly and in a constant function, and the name
-/// is case-sensitive (IEEE 1800-2017 §5.6.3, §5.9, §20.9).
-#[test]
-fn countbits_reads_a_string_control_both_ways_and_matches_its_name_as_written() {
-    let found = systemverilog(
-        r#"module top;
-  function automatic int bare(input [3:0] v);
-    return $countbits(v, "A");
-  endfunction
-  function automatic int wrapped(input [3:0] v);
-    return $countbits(v, ("A"));
-  endfunction
-  localparam A = $countbits(4'b1011, "A"), B = $countbits(4'b1011, ("A"));
-  localparam C = bare(4'b1011), D = wrapped(4'b1011);
-endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for name in ["A", "B", "C", "D"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(3, 32, true)),
-            "top.{name}"
-        );
-    }
-
-    let found = systemverilog(
-        r#"module top;
-  function automatic int upper(input [7:0] v);
-    return $COUNTBITS(v, '1);
-  endfunction
-  localparam U = upper(8'h42);
-endmodule"#,
-    );
-    assert!(!found.diagnostics.is_empty(), "{}", found.render());
-}
-
-/// An unpacked operand of a bit-vector query is a form elaboration has yet
-/// to read, reported as such at the operand for each of the five queries
-/// alike, directly and in a constant function, and not as an error of the
-/// design.
-#[test]
-fn bit_vector_queries_report_an_unpacked_operand_as_unread_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(A, '1)", "countbits"),
-        ("$countones(A)", "countones"),
-        ("$onehot(A)", "onehot"),
-        ("$onehot0(A)", "onehot0"),
-        ("$isunknown(A)", "isunknown"),
-    ] {
-        for source in [
-            format!(
-                "module top;\n  localparam int A[2] = '{{1, 2}};\n  localparam N = {call};\nendmodule"
-            ),
-            format!(
-                "module top;\n  localparam int A[2] = '{{1, 2}};\n  function automatic int f(input int x);\n    return {call};\n  endfunction\n  localparam N = f(0);\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(
-                diagnostic.code,
-                Code::Unsupported,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.section,
-                Some(Section::Typing),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.message,
-                format!(
-                    "`${name}` of an unpacked value (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-                ),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("A"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
-}
-
-/// An unpacked array containing reals or strings cannot be a fixed-size
-/// bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9). Both evaluators report
-/// the error at the operand, including for arrays nested in other arrays.
-#[test]
-fn bit_vector_queries_report_invalid_array_operands_at_the_operand_both_ways() {
-    for declaration in [
-        "localparam real A[2] = '{1.5, 3.0};",
-        r#"localparam string A[2] = '{"a", "bc"};"#,
-        "localparam real A[2][2] = '{'{1.5, 3.0}, '{4.0, 5.0}};",
-        r#"localparam string A[2][2] = '{'{"a", "b"}, '{"c", "d"}};"#,
-    ] {
-        for (call, name) in [
-            ("$countbits(A, '1)", "countbits"),
-            ("$countones(A)", "countones"),
-            ("$onehot(A)", "onehot"),
-            ("$onehot0(A)", "onehot0"),
-            ("$isunknown(A)", "isunknown"),
-        ] {
-            for source in [
-                format!("module top;\n  {declaration}\n  localparam N = {call};\nendmodule"),
-                format!(
-                    "module top;\n  {declaration}\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-                ),
-            ] {
-                let found = systemverilog(&source);
-                let [diagnostic] = found.diagnostics.as_slice() else {
-                    panic!("{source}: {}", found.render());
-                };
-                assert_eq!(
-                    diagnostic.code,
-                    Code::Parameter,
-                    "{source}: {}",
-                    found.render()
-                );
-                assert_eq!(diagnostic.section, None, "{source}: {}", found.render());
-                assert_eq!(
-                    diagnostic.message,
-                    format!("`${name}` requires a bit-stream expression"),
-                    "{source}: {}",
-                    found.render()
-                );
-                assert_eq!(
-                    found.design.sources().text(diagnostic.loc.unwrap()),
-                    Some("A"),
-                    "{source}: {}",
-                    found.render()
-                );
-            }
-        }
-    }
-}
-
-/// A real operand of a bit-vector query is an error of the design at the
-/// operand: the operand shall be of a bit-stream type, and `real` is not
-/// one (IEEE 1800-2017 §20.9, §6.24.3). Elaboration and the evaluator of a
-/// constant function report each query the same. Icarus Verilog 13.0 refuses
-/// the call, and Verilator 5.054 converts the real and warns.
-#[test]
-fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(1.5, '1)", "countbits"),
-        ("$countones(1.5)", "countones"),
-        ("$onehot(1.5)", "onehot"),
-        ("$onehot0(1.5)", "onehot0"),
-        ("$isunknown(1.5)", "isunknown"),
-    ] {
-        for source in [
-            format!("module top;\n  localparam N = {call};\nendmodule"),
-            format!(
-                "module top;\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(
-                diagnostic.code,
-                Code::Parameter,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.section,
-                None,
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                diagnostic.message,
-                format!("`${name}` requires a bit-stream expression"),
-                "{call}: {}",
-                found.render()
-            );
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("1.5"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
 }
 
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
@@ -9457,56 +9123,6 @@ endmodule"#,
             Some(Const::int(value, 32, true)),
             "top.{name}"
         );
-    }
-}
-
-/// A parameter of the string type given to a bit-vector query is an error of
-/// the design at the operand: the operand shall be a fixed-size bit-stream
-/// type, which `string` is not (IEEE 1800-2017 §20.9, §11.4.14). Elaboration
-/// and the evaluator of a constant function report each query the same, and
-/// neither reports it as a construct not read yet. A string literal is the
-/// unsigned constant it stands for (IEEE 1800-2017 §5.9) and is still read.
-#[test]
-fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_both_ways() {
-    for (call, name) in [
-        ("$countbits(S, '1)", "countbits"),
-        ("$countones(S)", "countones"),
-        ("$onehot(S)", "onehot"),
-        ("$onehot0(S)", "onehot0"),
-        ("$isunknown(S)", "isunknown"),
-    ] {
-        let expected = format!(
-            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
-        );
-        for source in [
-            format!("module top;\n  localparam string S = \"ab\";\n  localparam N = {call};\nendmodule"),
-            format!(
-                "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
-            ),
-        ] {
-            let found = systemverilog(&source);
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{call}: {}", found.render());
-            };
-            assert_eq!(diagnostic.code, Code::Parameter, "{call}: {}", found.render());
-            assert_eq!(diagnostic.section, None, "{call}: {}", found.render());
-            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
-            assert_eq!(
-                found.design.sources().text(diagnostic.loc.unwrap()),
-                Some("S"),
-                "{call}: {}",
-                found.render()
-            );
-        }
-    }
-
-    for source in [
-        "module top;\n  localparam N = $countones(\"ab\");\nendmodule",
-        "module top;\n  function automatic int f();\n    return $countones(\"ab\");\n  endfunction\n  localparam N = f();\nendmodule",
-    ] {
-        let found = systemverilog(source);
-        assert!(found.diagnostics.is_empty(), "{}", found.render());
-        assert_eq!(top_parameter(&found, "N"), Some(Const::int(6, 32, true)));
     }
 }
 
@@ -13764,6 +13380,366 @@ fn a_display_probe_reads_a_specparam_inside_a_mathematical_function_or_a_convers
     }
 }
 
+/// A `$display` probe reads the bit-vector queries and `$countbits` through
+/// the typing layer's evaluator, as a parameter initializer does (IEEE
+/// 1800-2017 §20.9): of a parameter of the instance, and of a parameter a
+/// block around the call declares, which hides it (§6.20).
+#[test]
+fn a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it() {
+    let program = concat!(
+        "module top;\n",
+        "  localparam [7:0] V = 8'b1xz0_1010;\n",
+        "  initial begin : b\n",
+        "    localparam [3:0] V = 4'b1010;\n",
+        "    $display(\"%m %0d %0d %0d\", $countones(V), $countbits(V, '1, 'x), $isunknown(V));\n",
+        "  end\n",
+        "  initial $display(\"%m %0d %0d %0d\", $countones(V), $countbits(V, '1, 'x), $isunknown(V));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    lines.sort();
+    // Three ones, one `x` and one `z` in the parameter of the instance;
+    // two ones and nothing unknown in the parameter of the block.
+    assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
+    let mixed = program.replace("$countones(V)", "$rtoi($itor($countones(V)))");
+    let mut lines = block_probe(&mixed).unwrap();
+    lines.sort();
+    assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
+}
+
+/// A process can read a specparam after its declaration (IEEE 1364-2005
+/// §3.12), including as the value or a control bit of a §20.9 query.
+#[test]
+fn bit_query_probe_reads_visible_specparams() {
+    let display = r#"initial $display("%m %0d %0d", $countones(S), $countbits(3, S));"#;
+    let declaration = "specparam [3:0] S = 7;";
+    let source = format!("module top; {declaration} {display} endmodule");
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 2"]);
+
+    let source = format!("module top; {display} {declaration} endmodule");
+    assert_eq!(
+        block_probe(&source).unwrap_err(),
+        "`S` is used before its specparam declaration"
+    );
+}
+
+/// A nested `$bits` reads the declared type of the nearest variable,
+/// including a variable that shadows a module parameter (§20.6.2).
+#[test]
+fn bit_query_probe_reads_a_block_variables_width() {
+    let source = r#"module top;
+        parameter int v = 0;
+        initial begin : b
+            logic [6:0] x;
+            logic [$bits(x)-1:0] v;
+            begin : inner_b
+                logic [1:0] x;
+                $display("%m %0d", $countones($bits(v)));
+            end
+        end
+    endmodule"#;
+    assert_eq!(block_probe(source).unwrap(), ["top.b.inner_b 3"]);
+    // A hierarchy probe also visits blocks inside statements that the full
+    // design does not lower. The bounds still belong to the declaring block.
+    let partial = source.replace("initial begin", "int a[1]; initial foreach (a[i]) begin");
+    assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
+}
+
+/// A bit query cannot read through the hierarchy (§6.20.2, §11.2.1).
+/// Report the whole path, including its selects, at either entry point.
+#[test]
+fn bit_queries_report_hierarchical_operands_and_controls() {
+    let modules = "module leaf; localparam logic [7:0] L = 7;
+        function automatic int bits_set(); return L; endfunction
+        localparam N = bits_set();
+        endmodule\nmodule top; leaf l();";
+    for (query, path) in [
+        ("$countones(l.L)", "l.L"),
+        ("$onehot(l.L[3:0])", "l.L[3:0]"),
+        ("$onehot0(top.l.L)", "top.l.L"),
+        ("$countones(top.l.bits_set())", "top.l.bits_set"),
+        ("1 ? 7 : $isunknown(l.L)", "l.L"),
+        ("$countbits(8'hff, l.L[0])", "l.L[0]"),
+    ] {
+        let expected = format!(
+            "`{path}` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        );
+        let found = systemverilog(&format!("{modules} localparam Q = {query}; endmodule"));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{query}: {}", found.render())
+        };
+        assert_eq!(error.code, Code::Parameter, "{query}");
+        assert_eq!(error.message, expected, "{query}");
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(path));
+
+        let probe = format!(r#"{modules} initial $display("%m %0d", {query}); endmodule"#);
+        assert_eq!(block_probe(&probe).unwrap_err(), expected, "{query}");
+    }
+    // The same spelling selects a struct member inside a function whose
+    // local shadows the instance. A dot in an escaped identifier is literal.
+    let source = format!(
+        r#"{modules}
+        localparam \l.L = 7;
+        localparam string S = "abc";
+        function automatic int f();
+            struct packed {{ logic [3:0] L; }} l;
+            l = 7;
+            return l.L;
+        endfunction
+        initial $display("%m %0d %0d %0d", $countones(f()), $countones(\l.L ), $countones(S.len()));
+        endmodule"#
+    );
+    assert_eq!(block_probe(&source).unwrap(), ["top 3 3 2"]);
+}
+
+/// Both arms of a constant conditional must be legal constant expressions
+/// (§11.2.1, §11.4.11), even when a §20.9 query only needs their types.
+#[test]
+fn bit_query_checks_variable_reads_in_untaken_arms() {
+    for expression in [
+        "1 ? 7 : $countones(v)",
+        "$onehot(1 ? 1 : v)",
+        "1 ? 7 : $countbits(3, v)",
+        "$countbits(3, 1 ? 1 : v)",
+        "1 ? 7 : $isunknown(P[v])",
+        "{1 ? 7 : $countones(v), 1'b0}",
+    ] {
+        let source = format!(
+            "module top; logic v; localparam P = 3; localparam X = {expression}; endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains("`v` is a variable")),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top; logic [6:0] v; localparam X = 1 ? 7 : $onehot0($bits(v)); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A type parameter is not a value or a control bit (§20.9). Report its
+/// use at the argument whether or not the call is evaluated.
+#[test]
+fn bit_query_rejects_a_type_parameter_at_the_argument() {
+    for (call, reason) in [
+        ("$countones(T)", "requires a bit-stream expression"),
+        ("$countbits(T, 1)", "requires a bit-stream expression"),
+        ("$countbits(3, T)", "requires a control bit"),
+    ] {
+        for expression in [call.to_owned(), format!("1 ? 7 : {call}")] {
+            let source = format!(
+                "module top; localparam type T = int; localparam X = {expression}; endmodule"
+            );
+            let found = systemverilog(&source);
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{source}: {}", found.render())
+            };
+            assert_eq!(error.severity, Severity::Error);
+            assert!(error.message.contains(reason), "{}", found.render());
+            assert_eq!(
+                found.design.sources().text(error.loc.unwrap()),
+                Some("T"),
+                "{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// Inlining the operand of a bit query preserves the value it had as a
+/// parameter, including casts with expression sizes and numeric conversions.
+#[test]
+fn bit_query_inline_operands_agree_with_parameters() {
+    for (operand, expected) in [
+        ("(W)'(3)", 2),
+        ("W'(3)", 2),
+        ("(W+1)'(7)", 3),
+        ("$rtoi($itor(4'bx011))", 2),
+        ("$rtoi($itor(4'bz011))", 2),
+        ("$rtoi($itor(4))", 1),
+        ("$realtobits(4'bx011)", 2),
+    ] {
+        let source = format!(
+            r#"module top;
+            localparam W = 4;
+            localparam V = {operand};
+            localparam A = $countones(V), B = $countones({operand});
+            initial $display("%m %0d %0d", A, B);
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operand}: {}",
+            found.render()
+        );
+        for name in ["A", "B"] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(expected, 32, true)),
+                "{operand}: {name}"
+            );
+        }
+        let probe = source.replace(
+            r#"$display("%m %0d %0d", A, B)"#,
+            &format!(r#"$display("%m %0d %0d", $countones(V), $countones({operand}))"#),
+        );
+        assert_eq!(
+            block_probe(&probe).unwrap(),
+            [format!("top {expected} {expected}")]
+        );
+    }
+    let source = "module top; localparam Q = $countones($rtoi($itor(3.7))); endmodule";
+    let found = systemverilog(source);
+    assert!(problems(&found, Severity::Error)
+        .iter()
+        .any(|error| error.contains("`$itor` needs an integral argument, and this is a real")));
+    let probe =
+        r#"module top; initial $display("%m %0d", $countones($rtoi($itor(3.7)))); endmodule"#;
+    assert!(block_probe(probe)
+        .unwrap_err()
+        .contains("`$itor` needs an integral argument, and this is a real"));
+}
+
+#[test]
+fn bit_query_does_not_evaluate_an_untaken_array_query_dimension() {
+    let declarations = r#"localparam logic [7:0] V = 8'h5a;
+        function automatic int dim(input int n);
+            if (n == 0) return 1;
+            return dim(n-1);
+        endfunction"#;
+    let source = format!(
+        r#"module top; {declarations}
+        localparam Q = 1 ? 7 : $countones($size(V, dim(70)));
+        initial $display("%m %0d", Q);
+    endmodule"#
+    );
+    let found = systemverilog(&source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let probe = source.replace(
+        r#"$display("%m %0d", Q)"#,
+        r#"$display("%m %0d", 1 ? 7 : $countones($size(V, dim(70))))"#,
+    );
+    assert_eq!(block_probe(&probe).unwrap(), ["top 7"]);
+    for argument in ["dim(1, 2)", "v", "1.5", "0"] {
+        let source = format!("module top; {declarations} logic v; localparam Q = 1 ? 7 : $countones($size(V, {argument})); endmodule");
+        let found = systemverilog(&source);
+        assert!(found.has_errors(), "{argument}: {}", found.render());
+    }
+    let taken = format!(
+        "module top; {declarations} localparam Q = $countones($size(V, dim(70))); endmodule"
+    );
+    assert!(systemverilog(&taken).has_errors());
+}
+
+#[test]
+fn bit_query_rejects_an_atom_type_with_a_packed_range() {
+    for query in ["$bits(int [3:0])", "$size(int [3:0])"] {
+        for expression in [
+            format!("$countones({query})"),
+            format!("1 ? 7 : $countones({query})"),
+        ] {
+            let source = format!("module top; localparam Q = {expression}; endmodule");
+            let found = systemverilog(&source);
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains("`int` takes no range")),
+                "{expression}: {}",
+                found.render()
+            );
+            let probe =
+                format!(r#"module top; initial $display("%m %0d", {expression}); endmodule"#);
+            assert!(block_probe(&probe)
+                .unwrap_err()
+                .contains("`int` takes no range"));
+        }
+    }
+}
+
+#[test]
+fn bit_query_preserves_the_public_elaboration_evaluator() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
+    use iapyx::elab::value::Value;
+    use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+    impl Constants for Scope {
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            (name == "P").then(|| Constant {
+                value: Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned),
+                range: Some((3, 0)),
+                two_state: false,
+                dimensions: Dimensions {
+                    ranges: vec![(3, 0)],
+                    unpacked: 0,
+                },
+            })
+        }
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "P"
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+    for (expression, expected, width) in [
+        ("$countones(7)", 3, 32),
+        ("$countbits(7,1)", 3, 32),
+        ("$onehot(2)", 1, 1),
+        ("$onehot0(0)", 1, 1),
+        ("$isunknown(1'bx)", 1, 1),
+        ("$countones(P)", 3, 32),
+        ("$countones(P[2:1])", 2, 32),
+    ] {
+        let source = format!("module top; localparam Q = {expression}; endmodule");
+        let tree = Language::SystemVerilog.parse(&source).syntax();
+        let call = tree.descendant(SyntaxKind::CALL).unwrap();
+        let mut scope = Scope::default();
+        let value = eval(&mut scope, &call);
+        assert_eq!(
+            value,
+            Value::Int(
+                Vec4::from_u128(width, expected),
+                if width == 32 {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                }
+            ),
+            "{expression}"
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+    let tree = Language::SystemVerilog
+        .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
+        .syntax();
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &tree.descendant(SyntaxKind::CALL).unwrap()),
+        Value::Error
+    );
+    assert_eq!(
+        scope.0,
+        [
+            "`leaf.L[0]` is a hierarchical name: a constant expression reads none \
+                          (IEEE 1800-2017 §6.20.2, §11.2.1)"
+        ]
+    );
+}
+
 /// The probe reads `$bits` of the bare name of a block variable alone: a
 /// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
 /// is refused, not reported with the width of the declaration.
@@ -14813,7 +14789,7 @@ fn read_on_its_own(
 /// reads one: the function's body runs with the parameters of the instance,
 /// and its call gives the value the typing layer gives the same call. A
 /// concatenation, a replication and the select after them (#519) are read
-/// the same way, and the family is held to one value in a parameter and in
+/// the same way, as are the bit-vector queries (#522) and string methods (#525), and each family is held to one value in a parameter and in
 /// a constant function. The families where the evaluators differ, with the
 /// clause each difference turns on, are the table of
 /// `docs/constant-evaluators.md`.
@@ -14830,7 +14806,7 @@ fn read_on_its_own(
 /// the parameter alone.
 #[test]
 fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
-    use iapyx::typing::{Sign, Value};
+    use iapyx::typing::{Binding, Sign, Value};
 
     let probes: &[(&str, &[&str])] = &[
         (
@@ -14924,15 +14900,6 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
         (
             "$signed and $unsigned",
             &["$signed(4'(V))", "$unsigned(N)", "$signed(\"A\")"],
-        ),
-        (
-            "bit-vector queries",
-            &[
-                "$countbits(X, 'x, 'z)",
-                "$onehot(4'bx010)",
-                "$isunknown(f(1))",
-                "$countbits(\"A\", '1, '0)",
-            ],
         ),
         (
             "$bits and $clog2",
@@ -15061,6 +15028,83 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     let byte = found.design.object(object(&found, "top.BYTE"));
     assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
     assert!(found.design.r#type(byte.ty).signed);
+
+    // The bit-vector queries and `$countbits` (IEEE 1800-2017 §20.9) are
+    // read by the typing layer's evaluator (#522). A parameter initializer
+    // and a constant function give one value, in elaboration and in the
+    // typing layer alike, at the width and signedness of the result: an
+    // `int` for a count, a `logic` bit for a flag (§20.9).
+    for (expression, returns, expected) in [
+        ("$countones(V)", "int", Const::int(4, 32, true)),
+        ("$countones(X)", "int", Const::int(1, 32, true)),
+        ("$countones(B)", "int", Const::int(2, 32, true)),
+        ("$countones(\"A\")", "int", Const::int(2, 32, true)),
+        (
+            "$countones({1'b1, 125'b0, 4'bxz01})",
+            "int",
+            Const::int(2, 32, true),
+        ),
+        ("$onehot(V)", "logic", Const::int(0, 1, false)),
+        ("$onehot(X)", "logic", Const::int(1, 1, false)),
+        ("$onehot(4'b0xxz)", "logic", Const::int(0, 1, false)),
+        ("$onehot0(4'b0xxz)", "logic", Const::int(1, 1, false)),
+        ("$isunknown(X)", "logic", Const::int(1, 1, false)),
+        ("$isunknown(B)", "logic", Const::int(0, 1, false)),
+        ("$isunknown(f(1))", "logic", Const::int(0, 1, false)),
+        ("$countbits(X, 'x, 'z)", "int", Const::int(1, 32, true)),
+        (
+            "$countbits(V, '0, '1, 'x, 'z)",
+            "int",
+            Const::int(8, 32, true),
+        ),
+        ("$countbits(V, P - 7, 'x)", "int", Const::int(4, 32, true)),
+        ("$countbits(\"A\", '1, '0)", "int", Const::int(8, 32, true)),
+        ("$countbits(4'bzzzz, 'z)", "int", Const::int(4, 32, true)),
+    ] {
+        let declarations = format!(
+            "{EVALUATOR_PROBE_DECLARATIONS}{}",
+            called_functions(expression)
+        );
+        for (body, place) in [
+            (
+                format!("localparam PROBE = {expression};"),
+                "in a parameter",
+            ),
+            (
+                format!(
+                    "function automatic {returns} probe(); return {expression}; endfunction\n  \
+                     localparam PROBE = probe();"
+                ),
+                "in a constant function",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}\n  {body}\nendmodule\n"
+            ));
+            let reported = problems(&found, Severity::Error);
+            assert!(reported.is_empty(), "`{expression}` {place}: {reported:?}");
+            assert_eq!(
+                top_parameter(&found, "PROBE"),
+                Some(expected.clone()),
+                "`{expression}` {place}, elaborated"
+            );
+
+            let scope = typing::scope_of_sv(&format!("{declarations}\n{body}\n"));
+            let Binding::Value {
+                value: Some(typed), ..
+            } = scope.get("PROBE").unwrap_or_else(|| {
+                panic!("`{expression}` {place} names nothing in the typing layer")
+            })
+            else {
+                panic!("`{expression}` {place} has no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&expected),
+                *typed,
+                "`{expression}` {place}, typed"
+            );
+        }
+    }
 }
 
 /// Every scope of elaboration that evaluates a constant has the typing

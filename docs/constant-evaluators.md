@@ -40,14 +40,16 @@ that both reject still differs in its words unless the table says
 otherwise. In the original measurement, 35 of the 206 probes that both
 evaluators reject carry the same message.
 
-1381 probes in 19 families were read on 2026-12-19. Each of the 112 probes that
-differed was then run as a parameter through Icarus Verilog 13.0
+1381 probes in 19 families were read on 2026-12-19; a family leaves the
+table, with its probes, once the typing evaluator reads it for elaboration,
+as the bit-vector queries and `$countbits` have (#522). Every probe that
+differs was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
 `tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
-alone. The table now counts 1064 probes in the 13 remaining families.
+alone. The table now counts 994 probes in the 12 remaining families.
 
 The harness reaches the private resolver of the plan, so it is not
 committed. What is committed holds every agreeing probe through the public
@@ -69,7 +71,7 @@ cargo test -p iapyx --test elaboration elaboration_and_typing_give_one_parameter
 | `compound_assignment(cx, node, op, lhs, rhs)` | `pub(super)` | a loop generate step, `i += 1` | `plan/hierarchy.rs` | none |
 | `real_of(value)` | `pub(super)` | the real a value reads as | a real operator and a real conditional, a cast to `real` (all in `eval.rs`); a real generate-case comparison (`plan/hierarchy.rs`); a real parameter (`plan/param.rs`) | none since #524 settled the integral-to-real conversion in the typing evaluator; a string still reads as its constant here and not there (the cast rows of the [differences](#differences)) |
 | `unwrapped`, `implicit_range`, `Dimensions::of_type`, `Dimensions::of_value`, `State::of_two_state_type` | `pub`, `pub(crate)` or `pub(super)` | node and type helpers | `plan/param.rs`, `plan/hierarchy/const_fn.rs`, `elab/decl.rs` | none of their own |
-| `Constant`, `Dimensions`, `Called`, `Concatenated` and the `Constants` trait | `pub` | the interface the three scopes implement | `Context` (the hierarchy being built), `ScopeConstants` and `Probe` (a finished plan), `RangeConstants` (lowering, `elab/decl.rs`) | the diagnostic words; a name is read through `Constants::name` by the typing evaluator |
+| `Constant`, `Dimensions`, `Called`, `TypedExpression` (also exposed as `Concatenated`) and the `Constants` trait | `pub` | the interface the three scopes implement | `Context` (the hierarchy being built), `ScopeConstants` and `Probe` (a finished plan), `RangeConstants` (lowering, `elab/decl.rs`) | the diagnostic words; a name is read through `Constants::name` by the typing evaluator |
 
 ## The table
 
@@ -91,15 +93,14 @@ issue deletes the row once the family has moved.
 | Casts: size, signing, integer type, named type, `real`, `string` | `cast`, `cast_size`, `cast_width`, `size_cast` | 155 | 109 | 22 | 24 | t 15, e 2 | differ (#520): most differences of the table | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | `$signed` and `$unsigned` | `sign_function`, `sign_value`, `string_literal` | 37 | 24 | 11 | 2 | t 2 | differ (#520): a named argument and a scoped system name | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
-| Bit-vector queries and `$countbits` | `bit_query`, `count_bits`, `is_fixed_bit_stream` | 70 | 58 | 11 | 1 | t 1 | differ (#522): a named argument | [#522](https://github.com/2AMLogic/iapyx/issues/522) |
 | `$bits` and `$clog2` | `system_call`, `bits_of_type`, `cast_size` for the `$bits` operand | 102 | 77 | 18 | 7 | t 6 | differ (#523): an array, a string, a net or a variable as the operand; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Array query functions | `array_query`, `queried_dimensions`, `declared_dimensions`, `call_dimensions`, `cast_dimensions`, `string_leaf` | 118 | 96 | 13 | 9 | t 7 | differ (#523): a net or a variable as the argument; a string parameter; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **13 families** | | **1064** | **834** | **146** | **84** | t 57, e 6 | 2 families agree, 11 differ | |
+| **12 families** | | **994** | **776** | **135** | **83** | t 56, e 6 | 2 families agree, 10 differ | |
 
-Six families have moved to the typing evaluator. The table excludes
-their probes from its totals.
+Seven families have left the table after moving to the typing evaluator.
+Their counts are excluded from the totals.
 The names, [#514](https://github.com/2AMLogic/iapyx/issues/514), were 23
 probes: 14 agree and 9 both reject. A rejected name now takes the typing
 layer's words, and a hierarchical name remains an error of the design
@@ -121,7 +122,10 @@ whole index through the typing evaluator with the resolver a constant
 function uses. The shared test checks the byte in a parameter initializer
 and in a constant function.
 
-Of the 84 probes that differ, 57 are read by the typing evaluator
+[#522](https://github.com/2AMLogic/iapyx/issues/522) moved bit-vector queries
+and `$countbits`: 70 probes, 58 agree, 11 both reject and 1 differs (t 1).
+
+Of the 83 probes that differ, 56 are read by the typing evaluator
 alone, 6 by elaboration alone, and 21 give two values.
 
 The evidence of an agreeing row is the probe test named under "How it was
@@ -135,7 +139,6 @@ each layer already pins against its reference:
 | Unary and binary operators, the conditional expression | `elab::plan::tests::an_unknown_bit_propagates_through_a_constant_expression`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::implication_and_equivalence`, `tests/typing_sv.rs::signed_wide_values_convert_to_real_before_mixed_arithmetic`, `tests/typing_sv.rs::ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values` |
 | Casts, `$signed` and `$unsigned` | `tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`, `tests/elaboration.rs::a_size_cast_reads_its_operand_as_an_assignment_to_its_size`, `tests/elaboration.rs::sign_functions_keep_the_bits_and_set_the_signedness`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function` |
 | Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
-| Bit-vector queries and `$countbits` | `tests/elaboration.rs::bit_vector_queries_preserve_their_result_width_and_inspect_all_bits`, `tests/elaboration.rs::countbits_counts_the_bits_its_control_bits_name`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names` |
 | `$bits`, `$clog2` and the array query functions | `tests/elaboration.rs::array_queries_give_the_dimensions_of_a_constant`, `tests/elaboration.rs::array_queries_keep_declared_bounds_through_grouping_and_selects`, `tests/elaboration.rs::fixed_size_queries_use_the_declared_types_of_nets_and_variables`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters` |
 | What only the typing evaluator reads | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
 
@@ -209,7 +212,7 @@ loses those constructs.
 Two typings-side readings are silent, with no diagnostic: `NAN ? 1 : 2`
 returns no value and reports nothing (elaboration and Verilator give 1);
 and a named argument to a system function (`$signed(.x(1))`,
-`$countones(.x(V))`, `$clog2(.x(1))`, `$bits(.x(1))`, `$size(.x(A))`) and a
+`$clog2(.x(1))`, `$bits(.x(1))`, `$size(.x(A))`) and a
 scoped system name (`$signed.with(1)`) are accepted, where elaboration and
 Verilator reject them (IEEE 1800-2017 Annex A.8.2). The mathematical
 functions and the conversions no longer take a named, an empty or a type

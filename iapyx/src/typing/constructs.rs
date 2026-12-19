@@ -49,7 +49,7 @@ impl Evaluator<'_> {
         if callee.is_system() {
             return self.system_function(&callee, Some(call), want);
         }
-        if let Some(error) = self.check_path(&callee) {
+        if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
             return error;
         }
         let segments: Vec<String> = callee.segments().collect();

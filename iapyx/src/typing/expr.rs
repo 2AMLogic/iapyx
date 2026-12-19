@@ -884,17 +884,22 @@ impl Evaluator<'_> {
         })
     }
 
-    pub(super) fn check_path(&mut self, path: &ast::PathExpr) -> Option<Evaluated> {
-        let message = self.path_error?(path)?;
-        Some(self.error(path.syntax().text_range(), message))
+    /// Elaboration checks the whole value or callee path before resolving its
+    /// first segment. A type reference has its own rule (§6.23).
+    pub(super) fn hierarchical_constant_reference(
+        &mut self,
+        path: &SyntaxNode,
+    ) -> Option<Evaluated> {
+        if self.in_type_reference {
+            return None;
+        }
+        let message = crate::typing::scope::hierarchical_name_error(path, self.has_value_name?)?;
+        Some(self.error(path.text_range(), message))
     }
 
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
-        if let Some(error) = self.check_path(path) {
-            return error;
-        }
         if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
             return result;
         }
@@ -953,6 +958,9 @@ impl Evaluator<'_> {
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
         let node = path.syntax();
+        if let Some(error) = self.hierarchical_constant_reference(node) {
+            return error;
+        }
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
         let names: Vec<_> = node

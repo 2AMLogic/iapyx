@@ -205,6 +205,9 @@ pub(crate) fn bitstoreal(bits: &Vec4) -> f64 {
 pub(crate) const COUNTBITS_ARGUMENTS: &str =
     "`$countbits` takes a value and one or more control bits";
 
+/// What a control argument of `$countbits` shall be (IEEE 1800-2017 §20.9).
+const CONTROL_BIT: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
+
 /// What a bit-vector query reports of an operand of the string type: an
 /// error of the design at the operand, because the operand shall be a
 /// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
@@ -659,7 +662,7 @@ impl Evaluator<'_> {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
-            self.bit_query(query, name, &args, range, want)
+            self.bit_query(call, query, name, &args, range, want)
         } else if name == "countbits" {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
@@ -801,7 +804,25 @@ impl Evaluator<'_> {
     /// else is read as an expression, self-determined and without a value.
     fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
         match Self::written_type(arg) {
-            Some(node) => Evaluated::new(self.data_type(&node), None),
+            Some(node) => {
+                // An integer atom type written directly cannot declare packed
+                // dimensions (IEEE 1800-2017 Annex A.2.2.1). A named type can
+                // be the element type of a packed array.
+                if node.child_node(SyntaxKind::DIMENSION).is_some() {
+                    if let Some(atom) = node
+                        .children_with_tokens()
+                        .filter_map(|element| element.into_token())
+                        .find(|token| token.kind().is_integer_atom_type())
+                    {
+                        return self.error(
+                            node.text_range(),
+                            format!("`{}` takes no range", atom.text()),
+                        );
+                    }
+                }
+                let ty = self.data_type(&node);
+                Evaluated::new(ty, None)
+            }
             None => match arg.expr() {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
                     Evaluated::new(self.type_reference(reference.syntax()), None)
@@ -971,27 +992,38 @@ impl Evaluator<'_> {
         }
         let number = match rest {
             [] => None,
-            [arg] => match self
-                .argument(arg, SELF, true)
-                .value
-                .and_then(|value| value.to_i128())
-            {
-                Some(number) if number >= 1 => match usize::try_from(number) {
-                    Ok(number) => Some(number),
-                    Err(_) => {
+            [arg] => {
+                let evaluated = self.argument(arg, SELF, want);
+                if evaluated.ty == DataType::Error {
+                    return Self::poison();
+                }
+                if !evaluated.ty.is_integral() || evaluated.is_type {
+                    return self.error(
+                        arg.syntax().text_range(),
+                        "the dimension shall be a positive constant",
+                    );
+                }
+                if !want && evaluated.value.is_none() {
+                    // The result is int independently of which dimension
+                    // is selected. In a skipped arm, do not execute a
+                    // function to obtain the dimension number.
+                    return Evaluated::new(DataType::int(), None);
+                }
+                match evaluated
+                    .value
+                    .and_then(|value| value.to_i128())
+                    .and_then(|number| usize::try_from(number).ok())
+                {
+                    Some(number) if number > 0 => Some(number),
+                    _ => {
                         return self.error(
                             arg.syntax().text_range(),
                             "the dimension shall be a positive constant",
                         )
                     }
-                },
-                _ => {
-                    return self.error(
-                        arg.syntax().text_range(),
-                        "the dimension shall be a positive constant",
-                    )
                 }
-            },
+            }
+
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
         // A query on an expression may select a dynamic array or queue
@@ -1118,16 +1150,18 @@ impl Evaluator<'_> {
                 format!("`${name}` {need}, and this is {other}"),
             ));
         }
-        let real = |value: &Option<Value>| value.as_ref().and_then(real_of).unwrap_or(f64::NAN);
+        let real = |value: &Option<Value>| value.as_ref().and_then(real_of);
         Ok(match values.as_slice() {
             [value] if is_conversion(name) => Self::conversion_function(name, value.as_ref()),
             [value] => Evaluated::new(
                 DataType::real(),
-                Some(Value::Real(math_value(name, real(value), 0.0))),
+                real(value).map(|value| Value::Real(math_value(name, value, 0.0))),
             ),
             [first, second] => Evaluated::new(
                 DataType::real(),
-                Some(Value::Real(math_value(name, real(first), real(second)))),
+                real(first)
+                    .zip(real(second))
+                    .map(|(first, second)| Value::Real(math_value(name, first, second))),
             ),
             _ => unreachable!("number_function_call checked the argument count"),
         })
@@ -1136,19 +1170,18 @@ impl Evaluator<'_> {
     fn conversion_function(name: &str, value: Option<&Value>) -> Evaluated {
         let real = value.and_then(real_of);
         match name {
-            "itor" => Evaluated::new(
-                DataType::real(),
-                Some(Value::Real(real.unwrap_or(f64::NAN))),
-            ),
+            "itor" => Evaluated::new(DataType::real(), real.map(Value::Real)),
             "rtoi" => Evaluated::new(
                 DataType::integer(),
-                Some(Value::Int(
-                    match value {
-                        Some(Value::Int(bits, sign)) => rtoi_integral(bits, *sign),
-                        value => rtoi(value.and_then(real_of).unwrap_or(f64::NAN)),
-                    },
-                    Sign::Signed,
-                )),
+                value.map(|value| {
+                    Value::Int(
+                        match value {
+                            Value::Int(bits, sign) => rtoi_integral(bits, *sign),
+                            value => rtoi(real_of(value).unwrap_or(f64::NAN)),
+                        },
+                        Sign::Signed,
+                    )
+                }),
             ),
             "bitstoreal" | "bitstoshortreal" => {
                 let short = name == "bitstoshortreal";
@@ -1171,21 +1204,17 @@ impl Evaluator<'_> {
             }
             "realtobits" => Evaluated::new(
                 DataType::time(),
-                Some(match real {
-                    Some(real) => {
-                        Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
-                    }
-                    None => Value::unknown(64, Sign::Unsigned),
+                real.map(|real| {
+                    Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
                 }),
             ),
             "shortrealtobits" => Evaluated::new(
                 DataType::vector(32, Sign::Unsigned),
-                Some(match real {
-                    Some(real) => Value::Int(
+                real.map(|real| {
+                    Value::Int(
                         Vec4::from_u128(32, (real as f32).to_bits() as u128),
                         Sign::Unsigned,
-                    ),
-                    None => Value::unknown(32, Sign::Unsigned),
+                    )
                 }),
             ),
             _ => unreachable!("a conversion of a number"),
@@ -1205,6 +1234,13 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return false;
         }
+        if evaluated.is_type {
+            self.error(
+                operand.syntax().text_range(),
+                format!("`${name}` requires a bit-stream expression"),
+            );
+            return false;
+        }
         if evaluated.ty.is_integral() {
             return true;
         }
@@ -1222,12 +1258,37 @@ impl Evaluator<'_> {
     /// A bit-vector query takes a self-determined integral argument.
     fn bit_query(
         &mut self,
+        call: Option<&ast::Call>,
         query: BitQuery,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if let [arg] = args {
+            // A system function has no argument of a name (IEEE 1800-2017
+            // Annex A.8.2): a named argument is not read; Icarus Verilog
+            // 13.0 and Verilator refuse the call.
+            if arg.name().is_some() {
+                return self.unsupported(
+                    arg.syntax().text_range(),
+                    format!("a named argument to `${name}`"),
+                );
+            }
+            // The comma of `(v,)` is an omitted argument beside `v` (IEEE
+            // 1800-2017 Annex A.8.2), and the query takes one: Icarus
+            // Verilog 13.0 and Verilator refuse the call.
+            if call
+                .and_then(ast::Call::args)
+                .is_some_and(|list| list.has_trailing_comma())
+            {
+                return self.error(range, format!("`${name}` takes one argument"));
+            }
+            if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression"))
+            {
+                return Evaluated::error();
+            }
+        }
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
@@ -1281,6 +1342,9 @@ impl Evaluator<'_> {
                 );
             }
         }
+        if !self.written_expression(value, "`$countbits` requires a bit-stream expression") {
+            return Evaluated::error();
+        }
         let evaluated = self.argument(value, SELF, want);
         if !self.bit_stream_operand("countbits", value, &evaluated) {
             return Evaluated::error();
@@ -1293,19 +1357,17 @@ impl Evaluator<'_> {
         // the remaining controls are still checked.
         let mut known = true;
         for control in controls {
+            if !self.written_expression(control, CONTROL_BIT) {
+                return Evaluated::error();
+            }
             let evaluated = self.argument(control, SELF, want);
-            let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+            let Some(bits) = self.control_argument(control, &evaluated) else {
                 return Evaluated::error();
             };
             match bits {
                 Some(bits) => match control_bit(&bits) {
                     Some(bit) => wanted.push(bit),
-                    None => {
-                        return self.error(
-                            control.syntax().text_range(),
-                            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
-                        );
-                    }
+                    None => return self.error(control.syntax().text_range(), CONTROL_BIT),
                 },
                 None => known = false,
             }
@@ -1320,5 +1382,79 @@ impl Evaluator<'_> {
                 )
             }),
         )
+    }
+
+    /// The bits of a control argument of `$countbits`: an integral value,
+    /// `None` after a diagnostic. A control is one of `'0`, `'1`, `'x` and
+    /// `'z` (IEEE 1800-2017 §20.9), and a real or a string is none of them,
+    /// an error at the control bit as Icarus Verilog 13.0 refuses the call.
+    fn control_argument(
+        &mut self,
+        control: &ast::Arg,
+        evaluated: &Evaluated,
+    ) -> Option<Option<Vec4>> {
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if evaluated.is_type || !evaluated.ty.is_integral() {
+            self.error(control.syntax().text_range(), CONTROL_BIT);
+            return None;
+        }
+        Some(evaluated.value.as_ref().and_then(integral_bits))
+    }
+
+    /// Whether an argument of a bit-vector query or of `$countbits` writes
+    /// an expression of a kind the function reads. One that writes none, a
+    /// data type keyword, or a lone keyword literal such as `null`, of the
+    /// `chandle` type (IEEE 1800-2017 §6.14; Annex A.8.2), is an error of
+    /// the design at the argument with `message`, the words the function
+    /// gives an operand of another kind; each reference refuses
+    /// `$countones(int)`.
+    fn written_expression(&mut self, argument: &ast::Arg, message: &str) -> bool {
+        if matches!(
+            argument.expr(),
+            Some(ast::Expr::Node(_)) | Some(ast::Expr::Str(_))
+        ) {
+            return true;
+        }
+        self.error(argument.syntax().text_range(), message.to_owned());
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iapyx_syntax::{Language, SyntaxKind};
+
+    // The operand can have a numeric type without having a constant value.
+    // Such an operand must not manufacture a NaN or an unknown bit vector.
+    #[test]
+    fn number_functions_preserve_absent_operand_values() {
+        for (name, operand_type, result_type) in [
+            ("itor", DataType::int(), DataType::real()),
+            ("rtoi", DataType::real(), DataType::integer()),
+            ("realtobits", DataType::real(), DataType::time()),
+            ("bitstoreal", DataType::time(), DataType::real()),
+            (
+                "shortrealtobits",
+                DataType::shortreal(),
+                DataType::vector(32, Sign::Unsigned),
+            ),
+            ("bitstoshortreal", DataType::int(), DataType::shortreal()),
+            ("sqrt", DataType::real(), DataType::real()),
+        ] {
+            let source = format!("module m; localparam X = ${name}(operand); endmodule");
+            let tree = Language::SystemVerilog.parse(&source).syntax();
+            let call = ast::Call::from_syntax(tree.descendant(SyntaxKind::CALL).unwrap());
+            let callee = call.callee().unwrap();
+            let args = Evaluator::arguments(&call);
+            let result = Evaluator::number_function(&callee, Some(&call), name, &args, |_| {
+                Ok(Evaluated::new(operand_type.clone(), None))
+            })
+            .unwrap();
+            assert_eq!(result.ty, result_type, "${name}");
+            assert_eq!(result.value, None, "${name}");
+        }
     }
 }

@@ -11,11 +11,31 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
-use iapyx_syntax::TextRange;
+use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 use crate::typing::data_type::DataType;
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
+
+/// A dot after a name with no value binding crosses a scope boundary
+/// (§23.7). Keep the complete path, including selects, in the diagnostic.
+pub(crate) fn hierarchical_name_error(
+    path: &SyntaxNode,
+    has_value_name: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if !path
+        .children_with_tokens()
+        .any(|child| child.kind() == SyntaxKind::DOT)
+        || has_value_name(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
+    {
+        return None;
+    }
+    let name: String = path.text().split_whitespace().collect();
+    Some(format!(
+        "`{name}` is a hierarchical name: a constant expression reads none \
+         (IEEE 1800-2017 §6.20.2, §11.2.1)"
+    ))
+}
 
 /// The name an identifier is compared by. An escaped identifier whose
 /// characters are those of a simple identifier is that identifier (IEEE

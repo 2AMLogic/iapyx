@@ -517,6 +517,12 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
+        let has_value_name = |name: &str| {
+            self.scopes
+                .declaration(self.id, name)
+                .is_some_and(|(_, declaration)| declaration.is_value_name())
+        };
+        evaluator.has_value_name = Some(&has_value_name);
         evaluator.on_undefined_escape = Some(&report);
         evaluate(&mut evaluator)
     }
@@ -551,6 +557,36 @@ impl ScopeView<'_, '_> {
         self.evaluation.typing_declarations.borrow_mut().pop();
         ty
     }
+}
+
+/// A probe can visit a block that statement lowering skipped. Resolve the
+/// variable's type at its declaration in that block.
+pub(in crate::elab::plan) fn probe_variable_type(
+    plan: &Plan,
+    scope: ScopeId,
+    decl: &SyntaxNode,
+    item: &ast::DeclItem,
+    site_declaration: &dyn Fn(&str, usize) -> Option<Declaration>,
+) -> DataType {
+    let at = std::cell::Cell::new(decl.text_range().start.as_usize());
+    let scopes = Scopes {
+        plan,
+        building: None,
+        site_declaration: &|name| site_declaration(name, at.get()),
+        reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
+        allow_specparam_values: false,
+        read_at: None,
+    };
+    scopes.with_evaluator(
+        scope,
+        &Evaluation::default(),
+        &mut Diagnostics::new(),
+        |evaluator| {
+            let ty = evaluator.type_in(decl).unwrap_or_else(DataType::logic);
+            at.set(item.syntax().text_range().start.as_usize());
+            evaluator.with_dimensions(&ty, item)
+        },
+    )
 }
 
 impl Resolver for ScopeView<'_, '_> {
@@ -776,7 +812,7 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
 }
 
 /// A value of elaboration as typing holds it.
-fn typed_value(value: &Value) -> Option<Typed> {
+pub(in crate::elab::plan) fn typed_value(value: &Value) -> Option<Typed> {
     match value {
         Value::Int(bits, sign) => Some(Typed::Int(bits.clone(), *sign)),
         Value::Real(real) => Some(Typed::Real(*real)),
@@ -1378,15 +1414,13 @@ pub(in crate::elab) struct ExpressionResult {
     pub ran: HashSet<Loc>,
 }
 
-/// A concatenation, a replication or the select after one, read in the
-/// scopes being built through the typing layer: what the constant evaluator
-/// asks of the scope (`Constants::concatenated`).
+/// A delegated constant expression in the scope being built.
 pub(super) fn expression(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-) -> super::Concatenated {
+) -> super::TypedExpression {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -1400,7 +1434,7 @@ pub(super) fn expression(
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    super::Concatenated {
+    super::TypedExpression {
         value: result.value,
         two_state: result.two_state,
     }
@@ -1436,10 +1470,9 @@ pub(in crate::elab) fn expression_resolved(
     )
 }
 
-/// A concatenation, a replication or the select after one (IEEE 1800-2017
-/// §11.4.12, Annex A.8.1), evaluated by the typing layer's evaluator over
-/// the scope `id`. With a `target`, the type of the parameter the
-/// expression initializes, the value is converted to it as an assignment
+/// A delegated constant expression evaluated by the typing layer over the scope `id`.
+/// With a `target`, the type of the parameter the expression initializes,
+/// the value is converted to it as an assignment
 /// converts it (§6.20.2), and a string it cannot take is an error there.
 /// Without one, the type of the expression is read first, without its
 /// value: a parameter with no written type takes that type from the
@@ -1462,7 +1495,14 @@ fn read(
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
-            evaluator.evaluate(node, target)
+            let value = match target {
+                Some(_) => evaluator.evaluate(node, target),
+                None => evaluator.evaluate_with_type(node, true).value,
+            };
+            if value.is_some() && !evaluator.check_constant_expression(node, false) {
+                return None;
+            }
+            value
         })
     };
     let mut diagnostics = Diagnostics::new();
@@ -1471,7 +1511,7 @@ fn read(
         Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
         None if !want_value => {
             let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-                evaluator.type_of_untaken(node)
+                evaluator.evaluate_with_type(node, false).ty
             });
             let value = Typed::initial(&ty);
             (ty, value)
@@ -1788,107 +1828,5 @@ pub(in crate::elab) fn string_method_resolved(
         want_value,
         &subject(node),
         |evaluator| evaluator.eval(node, SELF, want_value),
-    )
-}
-
-/// [`read_system_function`] in the scopes being built: the value of the
-/// call, with its diagnostics and the declarations it checked recorded in
-/// the builder.
-pub(super) fn system_function(
-    cx: &mut Context<'_>,
-    call: &ast::Call,
-    name: &str,
-    want_value: bool,
-) -> super::Called {
-    let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
-    let result = read_system_function(scopes, cx.scope, call, name, want_value);
-    let builder = builder.into_inner();
-    builder.diagnostics.extend(result.diagnostics);
-    builder.ran.extend(result.ran);
-    super::Called {
-        value: result.value,
-        two_state: result.two_state,
-        dimensions: result.dimensions,
-    }
-}
-
-/// [`read_system_function`] in a finished plan. A specparam gives its value
-/// where `allow_specparam_values` is set.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::elab) fn system_function_resolved(
-    plan: &Plan,
-    scope: ScopeId,
-    call: &ast::Call,
-    name: &str,
-    want_value: bool,
-    reference: Option<Loc>,
-    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
-    allow_specparam_values: bool,
-) -> CallResult {
-    read_system_function(
-        Scopes {
-            plan,
-            building: None,
-            site_declaration,
-            reference,
-            allow_specparam_values,
-            read_at: None,
-        },
-        scope,
-        call,
-        name,
-        want_value,
-    )
-}
-
-/// A constant system function the typing layer's evaluator reads alone
-/// (IEEE 1364-2005 §17.4, §17.11; IEEE 1800-2017 §20.4, §20.8): a
-/// mathematical function, or `$itor`, `$rtoi`, `$bitstoreal` and
-/// `$realtobits`. The call is read in the scope `id` with the evaluator a
-/// constant function runs with; where `want_value` is false, as in an
-/// untaken arm, only its type is read.
-fn read_system_function(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    call: &ast::Call,
-    name: &str,
-    want_value: bool,
-) -> CallResult {
-    let name = simple_name(name);
-    let node = call.syntax();
-    let path_error = |path: &ast::PathExpr| {
-        let node = path.syntax();
-        if !node
-            .children_with_tokens()
-            .any(|part| part.kind() == SyntaxKind::DOT)
-            || path.is_system()
-            || scopes
-                .declaration(id, &simple_name(path.name()?))
-                .is_some_and(|(_, decl)| decl.is_value_name())
-        {
-            return None;
-        }
-        let text: String = node.text().split_whitespace().collect();
-        Some(super::eval::hierarchical_name_error(&text))
-    };
-    read_call(
-        scopes,
-        id,
-        node,
-        want_value,
-        &format!("the call of `{name}`"),
-        |evaluator| {
-            let mut evaluator = evaluator.in_scope(evaluator.scope);
-            evaluator.path_error = Some(&path_error);
-            evaluator.evaluate_with_type(node, want_value)
-        },
     )
 }
