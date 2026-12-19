@@ -1723,6 +1723,28 @@ fn lint(name: &str, source: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn reference_stderr(
+    simulator: &str,
+    flags: &[&str],
+    source: &Path,
+    model: &Path,
+) -> (bool, String) {
+    let mut command = Command::new(simulator);
+    command.args(flags);
+    if simulator == "iverilog" {
+        command.arg("-o").arg(model);
+    }
+    let ran = command
+        .arg(source)
+        .output()
+        .map_err(|error| format!("{simulator}: {error}"))
+        .expect("run the reference");
+    (
+        ran.status.success(),
+        String::from_utf8_lossy(&ran.stderr).into_owned(),
+    )
+}
+
 /// A program of the comparison: its name, its text, its language, and the
 /// reference it is not compared with, when the references disagree on it,
 /// with why.
@@ -2005,6 +2027,7 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         "endmodule\n",
     );
     let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a program that reads a specparam in a parameter");
@@ -2035,19 +2058,9 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
                 "Expecting expression to be constant",
             ),
         };
-        let mut command = Command::new(*simulator);
-        command.args(flags);
-        if *simulator == "iverilog" {
-            command.arg("-o").arg(work.path().join("case0.vvp"));
-        }
-        let ran = command
-            .arg(&source)
-            .output()
-            .map_err(|error| format!("{simulator}: {error}"))
-            .expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == (*simulator == "iverilog") && printed.contains(expected),
+            accepted == (*simulator == "iverilog") && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -2074,6 +2087,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     // bit each of them selects; iapyx stops at the control bit before.
     let reference_program = program.replace("endmodule", "  $info(\"N=%0d\", n);\nendmodule");
     let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a real control bit of `$countbits`");
@@ -2106,19 +2120,9 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
                 "N=7",
             ),
         };
-        let mut command = Command::new(*simulator);
-        command.args(flags);
-        if *simulator == "iverilog" {
-            command.arg("-o").arg(work.path().join("case0.vvp"));
-        }
-        let ran = command
-            .arg(&source)
-            .output()
-            .map_err(|error| format!("{simulator}: {error}"))
-            .expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == accepts && printed.contains(expected),
+            accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -2213,18 +2217,8 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
                         format!("Unsupported or unknown PLI call: '{written}'"),
                     )
                 };
-                let mut command = Command::new(*simulator);
-                command.args(flags);
-                if *simulator == "iverilog" {
-                    command.arg("-o").arg(&model);
-                }
-                let ran = command
-                    .arg(&source)
-                    .output()
-                    .map_err(|error| format!("{simulator}: {error}"))
-                    .expect("run the reference");
-                let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
-                if ran.status.success() || !printed.contains(&expected) {
+                let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+                if accepted || !printed.contains(&expected) {
                     failures.push(format!(
                         "{call} in {form} against {simulator} {version}: expected a rejection \
                          with `{expected}`: {printed}"
@@ -2359,6 +2353,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         "endmodule\n",
     );
     let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted an indexed part select whose width is negative");
@@ -2373,7 +2368,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         // Whether each reference accepts the program, and the text a
         // rejection prints, so that a moved pin which changes either reading
         // makes the record be written again.
-        let (flags, accepted, expected): (&[&str], bool, Option<&str>) = match *simulator {
+        let (flags, accepts, expected): (&[&str], bool, Option<&str>) = match *simulator {
             "iverilog" => (["-g2012", "-s", "top"].as_slice(), true, None),
             _ => (
                 [
@@ -2388,19 +2383,9 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
                 Some("Width of bit extract must be positive"),
             ),
         };
-        let mut command = Command::new(*simulator);
-        command.args(flags);
-        if *simulator == "iverilog" {
-            command.arg("-o").arg(work.path().join("case0.vvp"));
-        }
-        let ran = command
-            .arg(&source)
-            .output()
-            .map_err(|error| format!("{simulator}: {error}"))
-            .expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == accepted && expected.is_none_or(|text| printed.contains(text)),
+            accepted == accepts && expected.is_none_or(|text| printed.contains(text)),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -2563,20 +2548,9 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
                     "syntax error, unexpected specparam",
                 ),
             };
-            let mut command = Command::new(*simulator);
-            command.args(flags);
-            if *simulator == "iverilog" {
-                command
-                    .arg("-o")
-                    .arg(work.path().join(format!("case{index}.vvp")));
-            }
-            let ran = command
-                .arg(&source)
-                .output()
-                .map_err(|error| format!("{simulator}: {error}"))
-                .expect("run the reference");
-            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
-            if ran.status.success() || !printed.contains(expected) {
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted || !printed.contains(expected) {
                 failures.push(format!(
                     "generate-block specparam case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
@@ -2728,22 +2702,9 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
                     Some("syntax error, unexpected specparam"),
                 ),
             };
-            let mut command = Command::new(*simulator);
-            command.args(flags);
-            if *simulator == "iverilog" {
-                command
-                    .arg("-o")
-                    .arg(work.path().join(format!("case{index}.vvp")));
-            }
-            let ran = command
-                .arg(&source)
-                .output()
-                .map_err(|error| format!("{simulator}: {error}"))
-                .expect("run the reference");
-            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
-            if ran.status.success() == expected.is_some()
-                || !printed.contains(expected.unwrap_or(""))
-            {
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted == expected.is_some() || !printed.contains(expected.unwrap_or("")) {
                 failures.push(format!(
                     "interface or program specparam case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
@@ -2807,6 +2768,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
         "  $info(\"A=%0d B=%0d C=%0d\", A, B, C);\nendmodule",
     );
     let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, &reference_program).expect("the source");
     assert_eq!(
         ours(program, Language::SystemVerilog, false).unwrap(),
@@ -2835,19 +2797,9 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
                 "A=2 B=3 C=-3",
             ),
         };
-        let mut command = Command::new(*simulator);
-        command.args(flags);
-        if *simulator == "iverilog" {
-            command.arg("-o").arg(work.path().join("case0.vvp"));
-        }
-        let ran = command
-            .arg(&source)
-            .output()
-            .map_err(|error| format!("{simulator}: {error}"))
-            .expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == accepts && printed.contains(expected),
+            accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -2874,6 +2826,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
     // at the call, as iapyx does.
     let reference_program = program.replace("endmodule", "  $info(\"X=%0d\", X);\nendmodule");
     let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, &reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a `string` parameter given to `$signed`");
@@ -2907,19 +2860,9 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
                 "X=0",
             ),
         };
-        let mut command = Command::new(*simulator);
-        command.args(flags);
-        if *simulator == "iverilog" {
-            command.arg("-o").arg(work.path().join("case0.vvp"));
-        }
-        let ran = command
-            .arg(&source)
-            .output()
-            .map_err(|error| format!("{simulator}: {error}"))
-            .expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == accepts && printed.contains(expected),
+            accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -3384,32 +3327,28 @@ fn an_operator_assignment_requires_systemverilog() {
         Some("+=")
     );
     let source = work.path().join("case0.v");
+    let model = work.path().join("case0.vvp");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
-        let mut command = Command::new(*simulator);
-        let (accepts, expected) = match *simulator {
-            "iverilog" => {
-                command
-                    .args(["-g2005", "-s", "top", "-o"])
-                    .arg(work.path().join("case0.vvp"));
-                (true, "")
-            }
-            _ => {
-                command.args([
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (["-g2005", "-s", "top"].as_slice(), true, ""),
+            _ => (
+                [
                     "--lint-only",
                     "--default-language",
                     "1364-2005",
                     "-Wno-fatal",
                     "--top-module",
                     "top",
-                ]);
-                (false, "syntax error, unexpected '='")
-            }
+                ]
+                .as_slice(),
+                false,
+                "syntax error, unexpected '='",
+            ),
         };
-        let ran = command.arg(&source).output().expect("run the reference");
-        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
         assert!(
-            ran.status.success() == accepts && printed.contains(expected),
+            accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads `x += 1` as Verilog-2005 otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
@@ -3508,17 +3447,17 @@ fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
     }
 }
 
-/// Check a generate syntax fixture in its declared language on either reference.
-fn generate_syntax_check(simulator: &str, language: Language, model: &Path) -> Command {
+/// The flags either reference reads a generate syntax fixture with in its
+/// declared language.
+fn generate_syntax_flags(simulator: &str, language: Language) -> Vec<&'static str> {
     let (icarus, verilator) = match language {
         Language::Verilog2005 => ("-g2005", "1364-2005"),
         Language::SystemVerilog => ("-g2012", "1800-2017"),
     };
-    let mut command = Command::new(simulator);
     if simulator == "iverilog" {
-        command.args([icarus, "-s", "top", "-o"]).arg(model);
+        vec![icarus, "-s", "top"]
     } else {
-        command.args([
+        vec![
             "--language",
             verilator,
             "--lint-only",
@@ -3526,9 +3465,8 @@ fn generate_syntax_check(simulator: &str, language: Language, model: &Path) -> C
             "-Wno-fatal",
             "--top-module",
             "top",
-        ]);
+        ]
     }
-    command
 }
 
 /// A loop generate construct takes one assignment in its initialization
@@ -3650,13 +3588,9 @@ fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_refere
                 "syntax error, unexpected ',', expecting"
             };
             let model = work.path().join(format!("case{index}.vvp"));
-            let ran = generate_syntax_check(simulator, language, &model)
-                .arg(&source)
-                .output()
-                .map_err(|error| format!("{simulator}: {error}"))
-                .expect("run the reference");
-            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
-            if ran.status.success() || !printed.contains(expected) {
+            let flags = generate_syntax_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted || !printed.contains(expected) {
                 failures.push(format!(
                     "generate header case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects \
@@ -3751,13 +3685,9 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                 &format!("syntax error, unexpected {keyword}")
             };
             let model = work.path().join(format!("case{index}.vvp"));
-            let ran = generate_syntax_check(simulator, language, &model)
-                .arg(&source)
-                .output()
-                .map_err(|error| format!("{simulator}: {error}"))
-                .expect("run the reference");
-            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
-            if ran.status.success() || !printed.contains(expected) {
+            let flags = generate_syntax_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted || !printed.contains(expected) {
                 failures.push(format!(
                     "generate case keyword case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects \
