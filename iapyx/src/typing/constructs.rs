@@ -4,7 +4,7 @@
 
 use iapyx_syntax::ast::{self, all_exprs, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
@@ -13,6 +13,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::operators::{can_order_strings, compare_strings, operands_of, string_of};
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
@@ -181,84 +182,183 @@ impl Evaluator<'_> {
         Evaluated::new(cast_type, value)
     }
 
-    /// Integral set membership (IEEE 1800-2017 §11.4.13). Size the operands
-    /// before evaluating them, including expressions inside a range.
+    /// Set membership (IEEE 1800-2017 §11.4.13): the operand against every
+    /// member of the list, and against the two bounds of each range.
+    /// Integral comparisons share the width and signedness of the whole
+    /// set. Beside a string the comparison uses characters (§6.16).
     pub(crate) fn inside(&mut self, inside: &ast::InsideExpr, want: bool) -> Evaluated {
-        let Some(operand) = inside.operand() else {
-            return self.error(inside.syntax().text_range(), "`inside` has no operand");
+        let node = inside.syntax();
+        let mut elements = operands_of(node).into_iter();
+        let Some(operand) = elements.next() else {
+            return self.error(node.text_range(), "`inside` has no operand");
+        };
+        let Some(operand_type) = self.inside_type(&operand, false) else {
+            return Self::poison();
+        };
+        let string_operand = operand_type == DataType::String;
+        let mut saw_string = string_operand;
+        let mut width = operand_type.bit_width().unwrap_or(0);
+        let mut sign = operand_type.sign().unwrap_or(Sign::Signed);
+        let mut integral_comparison = false;
+        // Classify each comparison before evaluating the selector so even a
+        // later integral bound can set the width of its arithmetic.
+        let mut prepare = |member: SyntaxElement, bound: bool| {
+            let ty = self.inside_type(&member, saw_string)?;
+            let string_member = ty == DataType::String;
+            saw_string |= string_member;
+            let as_string = string_operand || string_member;
+            if !as_string {
+                integral_comparison = true;
+                width = width.max(ty.bit_width()?);
+                sign = signs_together(sign, ty.sign().unwrap_or_default());
+            } else if bound && !can_order_strings(&operand, &operand_type, &member, &ty) {
+                self.error(
+                    member.text_range(),
+                    format!(
+                        "`<=` needs integral or real operands, not `{operand_type}` and `{ty}`"
+                    ),
+                );
+                return None;
+            }
+            Some((member, as_string))
         };
         let mut items = Vec::new();
-        for item in inside.values() {
-            if let Some(range) = ast::ValueRange::cast(item.clone()) {
-                let mut bounds = range.bounds();
-                let (Some(low), Some(high)) = (bounds.next(), bounds.next()) else {
-                    return self.error(item.text_range(), "a range of `inside` is `[low:high]`");
-                };
-                items.push((low, Some(high)));
-            } else {
-                items.push((item, None));
-            }
-        }
-        let mut width = 0;
-        let mut sign = Sign::Signed;
-        let members = items
-            .iter()
-            .flat_map(|(low, high)| std::iter::once(low).chain(high));
-        for node in std::iter::once(&operand).chain(members) {
-            let ty = self.value_of_node(node, SELF, false).ty;
-            let Some(bits) = ty.bit_width() else {
-                if ty == DataType::Error {
-                    return Self::poison();
+        for member in elements {
+            match member {
+                SyntaxElement::Node(range) if range.kind() == SyntaxKind::VALUE_RANGE => {
+                    let mut bounds = operands_of(&range).into_iter();
+                    let (Some(low), Some(high), None) =
+                        (bounds.next(), bounds.next(), bounds.next())
+                    else {
+                        return self
+                            .error(range.text_range(), "a range of `inside` is `[low:high]`");
+                    };
+                    let Some(low) = prepare(low, true) else {
+                        return Self::poison();
+                    };
+                    let Some(high) = prepare(high, true) else {
+                        return Self::poison();
+                    };
+                    items.push((low, Some(high)));
                 }
-                return self.error(
-                    node.text_range(),
-                    format!("an operand of `inside` shall be integral, and this is a {ty}"),
-                );
-            };
-            width = width.max(bits);
-            sign = signs_together(sign, ty.sign().unwrap_or_default());
+                member => {
+                    let Some(member) = prepare(member, false) else {
+                        return Self::poison();
+                    };
+                    items.push((member, None));
+                }
+            }
         }
         if !want {
             return flag(None, false);
         }
         if let Err(message) = checked_width(width, "the comparison") {
-            return self.error(inside.syntax().text_range(), message);
+            return self.error(node.text_range(), message);
         }
         let at = Context {
             width: Some(width),
             sign: Some(sign),
             zero_replication: false,
         };
-        let mut bits = |node: &SyntaxNode| {
-            self.value_of_node(node, at, true)
-                .value
-                .as_ref()
-                .and_then(integral_bits)
-                .map(|bits| bits.resized(width, sign))
+        // The arithmetic of an integral selector must be read at its own
+        // width and sign beside a string (§6.16), and at the common width
+        // and sign beside an integral member (§11.4.13). Resizing the result
+        // of one computation cannot recover bits lost by the other. Reuse
+        // self-determined reads (including function calls) in both contexts.
+        let mixed = integral_comparison && saw_string;
+        let owns_reads = mixed && self.selector_reads.is_none();
+        if owns_reads {
+            self.selector_reads = Some(Default::default());
+        }
+        let selector_context = if integral_comparison { at } else { SELF };
+        let value = self.eval_element(&operand, selector_context, true).value;
+        let own_value = if mixed && value.is_some() {
+            self.eval_element(&operand, SELF, true).value
+        } else {
+            None
         };
-        let Some(value) = bits(&operand) else {
+        if owns_reads {
+            self.selector_reads = None;
+        }
+        let Some(value) = value else {
             return Self::poison();
+        };
+        let selector_bits = if integral_comparison {
+            integral_bits(&value).map(|bits| bits.resized(width, sign))
+        } else {
+            None
+        };
+        let selector_string = if mixed {
+            let Some(own_value) = own_value else {
+                return Self::poison();
+            };
+            string_of(&own_value)
+        } else if saw_string {
+            string_of(&value)
+        } else {
+            None
+        };
+        let mut compare = |(member, as_string): &(SyntaxElement, bool), kind| {
+            let ctx = if *as_string { SELF } else { at };
+            let value = self.eval_element(member, ctx, true).value?;
+            if *as_string {
+                return Some(compare_strings(
+                    kind,
+                    selector_string.as_ref()?,
+                    &string_of(&value)?,
+                ));
+            }
+            let selector = selector_bits.as_ref()?;
+            let bits = integral_bits(&value)?.resized(width, sign);
+            Some(match kind {
+                SyntaxKind::GE => selector.ge(&bits, sign),
+                SyntaxKind::LE => selector.le(&bits, sign),
+                SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
+                _ => unreachable!("an inside comparison"),
+            })
         };
         let mut result = Bit::Zero;
         for (low, high) in items {
-            let Some(low) = bits(&low) else {
-                return Self::poison();
-            };
             let matched = if let Some(high) = high {
-                let Some(high) = bits(&high) else {
+                let Some(lower) = compare(&low, SyntaxKind::GE) else {
                     return Self::poison();
                 };
-                match (value.ge(&low, sign), value.le(&high, sign)) {
+                let Some(upper) = compare(&high, SyntaxKind::LE) else {
+                    return Self::poison();
+                };
+                match (lower, upper) {
                     (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
                     (Bit::One, Bit::One) => Bit::One,
                     _ => Bit::X,
                 }
             } else {
-                wildcard_eq(&value, &low)
+                let Some(equal) = compare(&low, SyntaxKind::EQ2) else {
+                    return Self::poison();
+                };
+                equal
             };
             result = bit_or(result, matched);
         }
         flag(Some(result), false)
+    }
+
+    fn inside_type(&mut self, element: &SyntaxElement, beside_string: bool) -> Option<DataType> {
+        let ty = self.element_type(element);
+        if ty.is_integral() || ty == DataType::String {
+            return Some(ty);
+        }
+        if ty != DataType::Error {
+            let required = if beside_string {
+                "beside a string shall be a string or an integral value"
+            } else {
+                "shall be integral"
+            };
+            self.error(
+                element.text_range(),
+                format!("an operand of `inside` {required}, and this is a {ty}"),
+            );
+        }
+        None
     }
 
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
