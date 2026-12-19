@@ -156,6 +156,9 @@ pub(crate) struct Elaborator<'a> {
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(String, StmtId)>,
+    /// The scopes a block or a `for` header opens: what a declaration range
+    /// reads before it reads the scopes of the plan.
+    block_scopes: std::collections::HashSet<ScopeId>,
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
@@ -186,6 +189,7 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
+        block_scopes: std::collections::HashSet::new(),
         reported: std::collections::HashSet::new(),
         constant_functions,
         function_declarations: Vec::new(),

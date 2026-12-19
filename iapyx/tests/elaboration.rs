@@ -10945,3 +10945,99 @@ fn a_parameter_declared_in_a_block_is_reported_under_the_block_declarations() {
     );
     assert!(!found.design.is_complete());
 }
+
+/// A range in a block reads a name the block declares before one of the
+/// module with the same name (IEEE 1800 §20.6.2, §23.9): `$bits(x)` is the
+/// width of the `x` of the block.
+#[test]
+fn a_declaration_range_in_a_block_reads_the_names_of_the_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [15:0] x;\n",
+        "  initial begin : b\n",
+        "    logic [3:0] x;\n",
+        "    logic [$bits(x)-1:0] y;\n",
+        "    int z [3];\n",
+        "    logic [$bits(z)-1:0] w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (name, ty) in [
+        ("top.b.y", "logic [3:0]"),
+        ("top.b.w", "logic [95:0]"),
+        ("top.x", "logic [15:0]"),
+    ] {
+        let object = found.design.object(object(&found, name));
+        assert_eq!(found.design.r#type(object.ty).to_string(), ty, "{name}");
+    }
+}
+
+/// A variable declared in the header of a `for` takes its first value from
+/// its initializer (IEEE 1800 §12.7.1): one without it is an error, and an
+/// empty initial clause of a loop on a variable declared elsewhere is not.
+#[test]
+fn a_for_header_variable_requires_an_initializer() {
+    let found = systemverilog("module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:20: a variable declared in a `for` header requires an initializer \
+          (IEEE 1800 §12.7.1)"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog("module top;\n  int i;\n  initial for (; i < 2; i++) ;\nendmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// A block without a name that declares is no segment of a path, and the
+/// named block inside it is found by the path it is rendered with.
+#[test]
+fn a_named_block_inside_an_unnamed_block_that_declares_is_found_by_its_path() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : b\n",
+        "      int j;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let Some(Found::Scope(block)) = found.design.find("top.b") else {
+        panic!("no scope `top.b`: {}", found.render());
+    };
+    assert_eq!(found.design.scope_path(block), "top.b");
+    assert_eq!(declared(&found, block), ["j"]);
+    assert!(found.design.find("top.i").is_none());
+}
+
+/// A probe reads a name in the scope it is written in: a variable a block
+/// declares hides the parameter of the module with its name.
+#[test]
+fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
+    let program = concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  initial begin : b\n",
+        "    bit [7:0] P;\n",
+        "    $display(\"%m %0d\", $bits(P));\n",
+        "  end\n",
+        "  initial for (byte P = 0; P < 1; P++) $display(\"%m %0d\", $bits(P));\n",
+        "  initial $display(\"%m %0d\", $bits(P));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    lines.sort();
+    assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
+}

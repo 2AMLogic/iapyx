@@ -3817,6 +3817,10 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                 "  initial i = 2;\nendmodule\n"
             ),
         ),
+        (
+            "a variable of a `for` header without an initializer",
+            "module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n",
+        ),
     ];
     for (index, (name, program)) in refused.iter().enumerate() {
         let source = work.path().join(format!("refused{index}.sv"));
@@ -3987,6 +3991,79 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                     String::from_utf8_lossy(&linted.stderr)
                 );
             }
+        }
+    }
+}
+
+/// A name a block declares hides the one of the module with its name, in
+/// the arguments of a probe as in a declaration (IEEE 1800 §23.9): both
+/// references print `top.b 8` for the width of the block's `P`. A block
+/// without a name that declares is a scope the references name, Icarus
+/// Verilog 13.0 `top.$unm_blk_1` and Verilator 5.054 `top.unnamedblk1`;
+/// IEEE 1800 §9.3.5 gives it no name, so elaboration leaves it out of a
+/// path, so the named block inside it is `top.b`.
+#[test]
+fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segment() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-names");
+    let shadowing = concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  initial begin : b\n",
+        "    bit [7:0] P;\n",
+        "    $display(\"%m %0d\", $bits(P));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let unnamed = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    $display(\"%m\");\n",
+        "    begin : b\n",
+        "      int j;\n",
+        "      $display(\"%m\");\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(shadowing, Language::SystemVerilog, false).unwrap(),
+        ["top.b 8"]
+    );
+    assert_eq!(
+        ours(unnamed, Language::SystemVerilog, false).unwrap(),
+        ["top", "top.b"]
+    );
+    let parsed = Language::SystemVerilog.parse(unnamed);
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let Some(Found::Scope(block)) = elaborated.design.find("top.b") else {
+        panic!("no scope `top.b`: {}", elaborated.render());
+    };
+    assert_eq!(elaborated.design.scope_path(block), "top.b");
+    for (index, (program, expected)) in [
+        (shadowing, [&["top.b 8"][..], &["top.b 8"][..]]),
+        (
+            unnamed,
+            [
+                &["top.$unm_blk_1", "top.$unm_blk_1.b"][..],
+                &["top.unnamedblk1", "top.unnamedblk1.b"][..],
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("names{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}");
         }
     }
 }

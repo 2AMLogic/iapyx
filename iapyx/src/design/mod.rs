@@ -842,7 +842,10 @@ impl Design {
             {
                 found = Found::Instance(child);
             } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(_, candidate)| {
-                candidate.parent == Some(scope) && candidate.name == *segment
+                // A scope without a name is no segment of a path, so what
+                // it holds is named through the scope around it, as
+                // `scope_path` writes it.
+                candidate.name == *segment && self.named_parent(candidate.parent) == Some(scope)
             }) {
                 found = Found::Scope(ScopeId::from(id as u32));
             } else if index + 1 == rest.len() {
@@ -852,6 +855,18 @@ impl Design {
             }
         }
         Some(found)
+    }
+
+    /// The nearest scope with a name, from `scope` outward.
+    fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
+        while let Some(id) = scope {
+            let found = self.scope(id);
+            if !found.name.is_empty() {
+                return Some(id);
+            }
+            scope = found.parent;
+        }
+        None
     }
 
     fn write_path_name(path: &mut String, name: &str) {

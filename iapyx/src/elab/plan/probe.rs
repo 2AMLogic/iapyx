@@ -13,7 +13,10 @@
 //! gives it, per instance.
 
 use iapyx_syntax::ast::AstNode;
-use iapyx_syntax::SyntaxKind::{CALL, NAME, PAR_BLOCK, SEQ_BLOCK};
+use iapyx_syntax::SyntaxKind::{
+    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, PATH_EXPR,
+    PATH_NAME, SELECT, SEQ_BLOCK, UNPACKED_DIMENSION, VAR_DECL,
+};
 use iapyx_syntax::SyntaxNode;
 use iapyx_syntax::TextRange;
 
@@ -56,10 +59,35 @@ impl Plan {
                         .collect();
                     blocks.sort_by_key(|(range, _)| range.start);
                     let blocks: Vec<String> = blocks.into_iter().map(|(_, name)| name).collect();
+                    // What the blocks and the `for` headers around the call
+                    // declare, innermost first: a name they declare hides
+                    // the one of the module (IEEE 1800 §6.20, §23.9).
+                    let at = call.syntax().text_range();
+                    let mut around: Vec<SyntaxNode> = process
+                        .descendants()
+                        .filter(|node| matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | FOR_STMT))
+                        .filter(|node| node.text_range().cover(at) == node.text_range())
+                        .collect();
+                    around.sort_by_key(|node| std::cmp::Reverse(node.text_range().start));
+                    let locals: Vec<SyntaxNode> = around
+                        .into_iter()
+                        .flat_map(|node| match node.kind() {
+                            FOR_STMT => node
+                                .child_node(FOR_SPEC)
+                                .map(|spec| spec.child_nodes(VAR_DECL).collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                            _ => node
+                                .child_nodes(BLOCK_ITEM)
+                                .filter_map(|item| item.children().next())
+                                .collect(),
+                        })
+                        .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
+                        .collect();
                     let mut cx = Probe {
                         design: self,
                         scope,
                         blocks,
+                        locals,
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
@@ -131,10 +159,102 @@ struct Probe<'a> {
     scope: ScopeId,
     /// The named blocks that enclose the call, outermost first.
     blocks: Vec<String>,
+    /// The variable and event declarations of the blocks and `for` headers
+    /// that enclose the call, innermost first.
+    locals: Vec<SyntaxNode>,
     errors: Vec<String>,
 }
 
 impl Probe<'_> {
+    /// The declaration of `name` in the blocks around the call, when one
+    /// declares it.
+    fn local(&self, name: &str) -> Option<(SyntaxNode, SyntaxNode)> {
+        let name = super::simple_name(name);
+        self.locals.iter().find_map(|decl| {
+            decl.child_nodes(DECL_ITEM)
+                .find(|item| {
+                    item.child_text(NAME)
+                        .is_some_and(|declared| super::simple_name(declared) == name)
+                })
+                .map(|item| (decl.clone(), item))
+        })
+    }
+
+    /// The width of a `$bits` operand that names a variable of a block
+    /// around the call, from its declaration.
+    fn local_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        let path = std::iter::once(node.clone())
+            .chain(node.descendants())
+            .find(|path| path.kind() == PATH_EXPR)?;
+        let name = {
+            let mut names = path.child_nodes(PATH_NAME);
+            let name = names.next()?;
+            names
+                .next()
+                .is_none()
+                .then(|| name.first_token_text().map(str::to_owned))
+                .flatten()?
+        };
+        let (decl, item) = self.local(&name)?;
+        let fail = |what: &str| {
+            Err(iapyx_syntax::Diagnostic::error(
+                node.text_range(),
+                format!("`$bits` of the block variable `{name}`: {what}"),
+            ))
+        };
+        let element = match decl.kind() {
+            VAR_DECL => {
+                let declaration = iapyx_syntax::ast::VarDecl::from_syntax(decl.clone());
+                match declaration.type_keyword() {
+                    Some("reg" | "logic" | "bit") => Some(1u64),
+                    Some("integer" | "int") => Some(32),
+                    Some("byte") => Some(8),
+                    Some("shortint") => Some(16),
+                    Some("longint" | "time" | "real" | "realtime") => Some(64),
+                    _ => None,
+                }
+                .map(|bits| (bits, declaration.ranges().collect::<Vec<_>>()))
+            }
+            _ => None,
+        };
+        let Some((mut bits, packed)) = element else {
+            return Some(fail("the type is not read in a probe"));
+        };
+        let unpacked: Vec<SyntaxNode> = item
+            .children()
+            .filter(|child| matches!(child.kind(), UNPACKED_DIMENSION | SELECT))
+            .collect();
+        for dimension in packed.iter().chain(unpacked.iter()) {
+            let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(dimension).collect();
+            let size = match bounds.as_slice() {
+                [left, right] => {
+                    match (
+                        eval::eval(self, left).to_i128(),
+                        eval::eval(self, right).to_i128(),
+                    ) {
+                        (Some(left), Some(right)) => (left - right).unsigned_abs() + 1,
+                        _ => return Some(fail("a bound is not constant")),
+                    }
+                }
+                [count] => match eval::eval(self, count).to_i128() {
+                    Some(count) if count > 0 => count.unsigned_abs(),
+                    _ => return Some(fail("a size is not constant")),
+                },
+                _ => return Some(fail("a dimension is not read in a probe")),
+            };
+            bits = match u64::try_from(size)
+                .ok()
+                .and_then(|size| bits.checked_mul(size))
+            {
+                Some(bits) => bits,
+                None => return Some(fail("the width overflows")),
+            };
+        }
+        Some(u32::try_from(bits).map_err(|_| {
+            iapyx_syntax::Diagnostic::error(node.text_range(), "`$bits` overflows".to_owned())
+        }))
+    }
+
     fn display_path(&self) -> String {
         // The simulators omit the escape markers when printing %m.
         let path = render_path(
@@ -256,6 +376,9 @@ impl Probe<'_> {
     /// that enclose it: a loop index at its iteration, a parameter, or a
     /// specparam, which a process expression may read.
     fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
+        if self.local(name).is_some() {
+            return None;
+        }
         let name = super::simple_name(name);
         let (scope, declaration) = self.design.declaration(self.scope, &name)?;
         let scope = &self.design.scopes[scope];
@@ -312,7 +435,11 @@ impl Constants for Probe<'_> {
     }
 
     fn has_value_name(&self, name: &str) -> bool {
-        self.design.has_value_name(self.scope, name)
+        self.local(name).is_some() || self.design.has_value_name(self.scope, name)
+    }
+
+    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        self.local_bits(node)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

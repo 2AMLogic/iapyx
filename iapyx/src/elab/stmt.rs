@@ -127,6 +127,7 @@ impl Elaborator<'_> {
                 objects: Vec::new(),
                 loc,
             });
+            self.block_scopes.insert(scope);
             ctx.scope = scope;
             self.blocks.push((name.clone(), id));
         } else if let Some(first) = items.first() {
@@ -144,6 +145,7 @@ impl Elaborator<'_> {
                 objects: Vec::new(),
                 loc,
             });
+            self.block_scopes.insert(ctx.scope);
         }
         for item in &items {
             self.block_item(ctx, item);
@@ -342,6 +344,7 @@ impl Elaborator<'_> {
                     objects: Vec::new(),
                     loc,
                 });
+                self.block_scopes.insert(scope);
                 ctx.scope = scope;
                 for decl in &declarations {
                     self.declare_var(ctx, None, decl);
@@ -349,7 +352,18 @@ impl Elaborator<'_> {
                 let initializers: Vec<StmtId> = declarations
                     .iter()
                     .flat_map(|decl| decl.child_nodes(DECL_ITEM))
-                    .filter_map(|item| self.header_initializer(ctx, &item))
+                    .filter_map(|item| {
+                        if ast::exprs(&item).next().is_none() {
+                            self.error(
+                                Code::Syntax,
+                                self.loc(&item),
+                                "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)"
+                                    .to_owned(),
+                            );
+                            return None;
+                        }
+                        self.header_initializer(ctx, &item)
+                    })
                     .collect();
                 init = match initializers.len() {
                     0 => None,

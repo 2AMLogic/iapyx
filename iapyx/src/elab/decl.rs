@@ -966,6 +966,55 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
+    /// The width of a `$bits` operand that names a variable a block or a
+    /// `for` header declares. The plan knows the scopes of the hierarchy
+    /// only, so a name the block declares is read here, before the module's
+    /// of the same name (IEEE 1800 §20.6.2, §23.9).
+    fn block_operand_bits(
+        &mut self,
+        node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        let names: Vec<String> = std::iter::once(node.clone())
+            .chain(node.descendants())
+            .filter(|path| path.kind() == PATH_EXPR)
+            .filter_map(|path| {
+                let mut names = path.child_nodes(PATH_NAME);
+                let name = names.next()?;
+                names
+                    .next()
+                    .is_none()
+                    .then(|| name.first_token_text().map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        let local = names.iter().find_map(|name| {
+            let id = self.elaborator.lookup(self.ctx, name)?;
+            let object = self.elaborator.design().object(id);
+            self.elaborator
+                .block_scopes
+                .contains(&object.scope)
+                .then_some(id)
+        })?;
+        let alone = node.kind() == PATH_EXPR && names.len() == 1;
+        let design = self.elaborator.design();
+        let object = design.object(local);
+        let bits = alone
+            .then(|| {
+                let ty = design.r#type(object.ty);
+                u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
+            })
+            .flatten();
+        Some(bits.ok_or_else(|| {
+            iapyx_syntax::Diagnostic::error(
+                node.text_range(),
+                format!(
+                    "`$bits` of `{}`, a variable of a block, is read here only as the name of a variable of a fixed size",
+                    object.name
+                ),
+            )
+        }))
+    }
+
     fn read_function(
         &mut self,
         node: &SyntaxNode,
@@ -1072,6 +1121,9 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        if let Some(bits) = self.block_operand_bits(node) {
+            return Some(bits);
+        }
         super::plan::operand_bits_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
