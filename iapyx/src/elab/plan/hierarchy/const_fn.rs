@@ -1,9 +1,6 @@
-//! A constant expression the typing layer's evaluator reads over the
-//! elaboration scopes: a constant function called where a parameter, a range
-//! bound or a generate condition is evaluated (IEEE 1364-2005 §10.3.5; IEEE
-//! 1800 §13.4), and a cast, `$signed` and `$unsigned` (IEEE 1800 §6.24,
-//! §11.7), which the evaluator reads the same way in a parameter initializer
-//! and in a constant function.
+//! A constant function called where a parameter, a range bound or a
+//! generate condition is evaluated (IEEE 1364-2005 §10.3.5; IEEE 1800
+//! §13.4).
 //!
 //! The function runs through the typing layer's evaluator. Its arguments
 //! are read in the scope the call is written in, and the names of its body
@@ -960,107 +957,16 @@ fn bits(
     }))
 }
 
-/// The value of a constant expression the typing layer's evaluator read
-/// over the scopes: a call of a constant function, a cast, `$signed` or
-/// `$unsigned`. With any diagnostics and the declarations it checked,
-/// whether the type it read is two-state, and the fixed dimensions of that
-/// type.
+/// The value of a call, with any diagnostics and the declarations it checked,
+/// and whether the function's return type is two-state when the call read
+/// it.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of the type the expression has.
+    /// The fixed dimensions of the declared return type.
     pub dimensions: Option<super::super::eval::Dimensions>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
-}
-
-/// What the typing layer's evaluator read of an expression: its type, its
-/// value when one was asked for, and whether a two-state type gives it.
-type Read = (DataType, Option<Typed>, bool);
-
-/// What elaboration holds of a [`Read`]: the value, the two-state flag of
-/// its type, the dimensions the array query functions read of the type and
-/// its diagnostics. An untaken arm, which asked for no value, takes the
-/// initial value of the type in place of one, for its shape alone. `what`
-/// names the expression read, for the one error a read reports itself.
-fn concluded(
-    file: usize,
-    location: Loc,
-    evaluation: Evaluation,
-    diagnostics: &mut Diagnostics,
-    (ty, value, two_state): Read,
-    want_value: bool,
-    what: &str,
-) -> CallResult {
-    let mut reported: Vec<_> = diagnostics
-        .errors()
-        .iter()
-        .map(|diagnostic| {
-            Diagnostic::error(
-                Code::Parameter,
-                loc(file, diagnostic.range),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect();
-    reported.extend(evaluation.take_literal_diagnostics());
-    reported.extend(
-        diagnostics
-            .unsupported_constructs()
-            .iter()
-            .map(|diagnostic| {
-                let what = diagnostic
-                    .message
-                    .strip_suffix(" is not supported yet")
-                    .unwrap_or(&diagnostic.message);
-                Diagnostic::error(
-                    Code::Unsupported,
-                    loc(file, diagnostic.range),
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing)
-            }),
-    );
-    // Preparation needs the return shape for an untaken arm. Its default
-    // supplies that shape without executing the body or its arguments.
-    let value = if want_value || diagnostics.has_errors() {
-        value
-    } else {
-        Typed::initial(&ty)
-    };
-    let value = match value {
-        Some(value) => value_of(&ty, value).unwrap_or_else(|what| {
-            reported.push(
-                Diagnostic::error(
-                    Code::Unsupported,
-                    location,
-                    format!("not supported yet in a constant expression: {what}"),
-                )
-                .in_section(Section::Typing),
-            );
-            Value::Error
-        }),
-        None => {
-            if !diagnostics.has_errors() {
-                reported.push(Diagnostic::error(
-                    Code::Parameter,
-                    location,
-                    format!("{what} gave no value"),
-                ));
-            }
-            Value::Error
-        }
-    };
-    let dimensions = crate::typing::system::fixed_dimensions(&ty)
-        .filter(|_| !matches!(value, Value::Error))
-        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
-    CallResult {
-        dimensions,
-        two_state: (!matches!(value, Value::Error)).then_some(two_state),
-        value,
-        diagnostics: reported,
-        ran: evaluation.ran.into_inner(),
-    }
 }
 
 /// [`run`] in the scopes being built: the value of the call and whether the
@@ -1117,6 +1023,189 @@ pub(in crate::elab) fn call_resolved(
     )
 }
 
+/// The diagnostics of one read through the typing layer, as elaboration
+/// reports them: an error of the language under `Code::Parameter`, an
+/// escape a string literal writes that no standard defines under
+/// `Code::Literal`, and a construct iapyx does not read yet under
+/// `Code::Unsupported`.
+fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> Vec<Diagnostic> {
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    reported
+}
+
+/// An expression read through the typing layer over the elaboration scope:
+/// its value, whether a two-state type gives the expression, or the target
+/// it was read in, and its diagnostics and the declarations it checked.
+pub(in crate::elab) struct ExpressionResult {
+    pub value: Value,
+    pub two_state: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+/// A concatenation, a replication or the select after one, read in the
+/// scopes being built through the typing layer: what the constant evaluator
+/// asks of the scope (`Constants::concatenated`).
+pub(super) fn expression(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+) -> super::Concatenated {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        in_specparam: cx.in_specparam,
+    };
+    let result = read(scopes, cx.scope, node, target, want_value);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Concatenated {
+        value: result.value,
+        two_state: result.two_state,
+    }
+}
+
+/// [`expression`] in a finished plan. `site_declaration` names what the
+/// procedural declarations around the expression stand for, and a specparam
+/// gives its value only where `in_specparam` is set.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::elab) fn expression_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
+) -> ExpressionResult {
+    read(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam,
+        },
+        scope,
+        node,
+        target,
+        want_value,
+    )
+}
+
+/// A concatenation, a replication or the select after one (IEEE 1800-2017
+/// §11.4.12, Annex A.8.1), evaluated by the typing layer's evaluator over
+/// the scope `id`. With a `target`, the type of the parameter the
+/// expression initializes, the value is converted to it as an assignment
+/// converts it (§6.20.2), and a string it cannot take is an error there.
+/// Without one, the type of the expression is read first, without its
+/// value: a parameter with no written type takes that type from the
+/// expression (§6.20.2), where the state its evaluation gives it is
+/// another. Where `want_value` is clear, the expression stands in a branch
+/// a known condition leaves (§11.4.11): it is typed and not evaluated, the
+/// constant functions it calls are checked without running, it gives the
+/// initial value of its type, and that walk's reports are kept. Otherwise a
+/// second walk reads the value; it reports what the first did again, so the
+/// first walk's reports are not kept.
+fn read(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    want_value: bool,
+) -> ExpressionResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
+        scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
+            evaluator.evaluate(node, target)
+        })
+    };
+    let mut diagnostics = Diagnostics::new();
+    let (ty, value) = match target {
+        // The value stands in the type of the target.
+        Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
+        None if !want_value => {
+            let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+                evaluator.type_of_untaken(node)
+            });
+            let value = Typed::initial(&ty);
+            (ty, value)
+        }
+        None => {
+            let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
+                evaluator.type_of(node)
+            });
+            (ty, evaluate(&mut diagnostics, None))
+        }
+    };
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let value = match value {
+        Some(value) => value_of(&ty, value).unwrap_or_else(|what| {
+            reported.push(
+                Diagnostic::error(
+                    Code::Unsupported,
+                    location,
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing),
+            );
+            Value::Error
+        }),
+        None => {
+            if !diagnostics.has_errors() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    location,
+                    format!("`{}` gave no value", node.text()),
+                ));
+            }
+            Value::Error
+        }
+    };
+    ExpressionResult {
+        value,
+        two_state: ty.is_integral() && ty.is_two_state(),
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
 fn run(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1164,109 +1253,55 @@ fn run(
     };
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
-    let read = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        let evaluated = if want_value {
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        if want_value {
             evaluator.call_function(call, &function, true)
         } else {
             evaluator.constant_call_type(call, &function)
-        };
-        (
-            evaluated.ty.clone(),
-            evaluated.value.clone(),
-            evaluated.ty.is_integral() && evaluated.ty.is_two_state(),
-        )
+        }
     });
-    concluded(
-        file,
-        location,
-        evaluation,
-        &mut diagnostics,
-        read,
-        want_value,
-        &format!("the call of `{name}`"),
-    )
-}
-
-/// A cast, `$signed` or `$unsigned`, read by the typing layer's evaluator in
-/// the scopes being built: the value and whether the type it read is
-/// two-state, with its diagnostics and the declarations it checked recorded
-/// in the builder ([`expression_resolved`] says what is read).
-pub(super) fn expression(
-    cx: &mut Context<'_>,
-    node: &SyntaxNode,
-    want_value: bool,
-) -> super::Called {
-    let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        in_specparam: cx.in_specparam,
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    // Preparation needs the return shape for an untaken arm. Its default
+    // supplies that shape without executing the body or its arguments.
+    let value = if want_value || diagnostics.has_errors() {
+        evaluated.value
+    } else {
+        Typed::initial(&evaluated.ty)
     };
-    let result = read(scopes, cx.scope, node, want_value);
-    let builder = builder.into_inner();
-    builder.diagnostics.extend(result.diagnostics);
-    builder.ran.extend(result.ran);
-    super::Called {
-        value: result.value,
-        two_state: result.two_state,
-        dimensions: result.dimensions,
+    let two_state = value
+        .as_ref()
+        .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
+    let value = match value {
+        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+            reported.push(
+                Diagnostic::error(
+                    Code::Unsupported,
+                    location,
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing),
+            );
+            Value::Error
+        }),
+        None => {
+            if !diagnostics.has_errors() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    location,
+                    format!("the call of `{name}` gave no value"),
+                ));
+            }
+            Value::Error
+        }
+    };
+    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
+        .filter(|_| !matches!(value, Value::Error))
+        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
+    CallResult {
+        dimensions,
+        two_state: two_state.filter(|_| !matches!(value, Value::Error)),
+        value,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
     }
-}
-
-/// [`expression`] in a finished plan.
-pub(in crate::elab) fn expression_resolved(
-    plan: &Plan,
-    scope: ScopeId,
-    node: &SyntaxNode,
-    want_value: bool,
-    reference: Option<Loc>,
-    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
-) -> CallResult {
-    read(
-        Scopes {
-            plan,
-            building: None,
-            site_declaration,
-            reference,
-            in_specparam: false,
-        },
-        scope,
-        node,
-        want_value,
-    )
-}
-
-/// A whole expression `node` read by the typing layer's evaluator in the
-/// scope `id`, on its own and as a parameter initializer reads it: a cast
-/// (IEEE 1800-2017 §6.24) and `$signed` and `$unsigned` (§11.7). Its value
-/// is read when `want_value` is set; an untaken arm of a conditional reads
-/// its type alone.
-fn read(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode, want_value: bool) -> CallResult {
-    let file = scopes.with_scope(id, |scope| scope.file);
-    let location = loc(file, node.text_range());
-    let evaluation = Evaluation::default();
-    let mut diagnostics = Diagnostics::new();
-    let read = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        let evaluated = evaluator.read_constant(node, want_value);
-        (
-            evaluated.ty.clone(),
-            evaluated.value.clone(),
-            evaluated.ty.is_integral() && evaluated.of_two_state_type(),
-        )
-    });
-    let what = match read.0 {
-        DataType::Void => "a cast to `void`",
-        _ => "the expression",
-    };
-    concluded(
-        file,
-        location,
-        evaluation,
-        &mut diagnostics,
-        read,
-        want_value,
-        what,
-    )
 }

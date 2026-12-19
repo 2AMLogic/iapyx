@@ -21,10 +21,11 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Called, Constant, Constants, Dimensions};
-use super::hierarchy::const_fn::{expression_resolved, CallResult, Declaration};
+use super::eval::{self, Called, Concatenated, Constant, Constants, Dimensions};
+use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{expression_resolved, render_path, Parameter, Plan, ScopeId};
+use crate::typing::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -215,14 +216,17 @@ impl Probe<'_> {
         })
     }
 
-    /// The object `name` in the scope of the block `block` around the call,
-    /// from the elaborated design that lowered the block once per instance
-    /// (IEEE 1364-2005 §9.8.1). A design with an error reads none here.
-    fn lowered_object(
-        &self,
-        block: TextRange,
-        name: &str,
-    ) -> Option<(&Elaborated, crate::design::ObjectId)> {
+    /// The value of a parameter a block around the call declares, from the
+    /// elaborated design that lowered the block once per instance (IEEE
+    /// 1364-2005 §9.8.1). A design with an error reads none here.
+    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        self.lowered_parameter(block, name)
+            .map(|(_, constant)| constant)
+    }
+
+    /// [`Self::lowered_constant`] with the type the parameter took in the
+    /// instance, as the typing layer reads it.
+    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Constant)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -230,35 +234,33 @@ impl Probe<'_> {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
-        Some((elaborated, elaborated.design.lookup(scope, name)?))
+        let design = &elaborated.design;
+        let id = design.lookup(scope, name)?;
+        let ty = super::data_type(design.r#type(design.object(id).ty));
+        Some((ty, crate::elab::decl::constant_of(design, id)?))
     }
 
-    /// The value of a parameter a block around the call declares (IEEE
-    /// 1364-2005 §9.8.1).
-    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
-        let (lowered, id) = self.lowered_object(block, name)?;
-        crate::elab::decl::constant_of(&lowered.design, id)
-    }
-
-    /// What a name the blocks around the call declare is, as the typing
-    /// layer's resolver reads it: a parameter of a block gives the value the
-    /// block's instance gave it, and a variable or a block label hides the
-    /// name of the module without giving a constant.
+    /// What a name the blocks around the call declare stands for, where the
+    /// typing layer reads it, in a concatenation, a cast or `$signed`: a
+    /// parameter of a block with the value of the instance, which hides a
+    /// parameter of the module; a variable of a block, which hides the name
+    /// and gives no constant.
     fn site_declaration(&self, name: &str) -> Option<Declaration> {
-        match self.local(name)? {
-            Local::Block => Some(Declaration::Other),
-            Local::Object { block, decl, .. } => {
-                if decl.kind() != PARAM_DECL {
-                    return Some(Declaration::Other);
-                }
-                let (lowered, id) = self.lowered_object(block, name)?;
-                let object = lowered.design.object(id);
-                Some(Declaration::LoweredConstant {
-                    ty: super::data_type(lowered.design.r#type(object.ty)),
-                    value: crate::elab::decl::constant_of(&lowered.design, id)?.value,
-                })
-            }
+        let Local::Object { block, decl, .. } = self.local(name)? else {
+            return None;
+        };
+        if decl.kind() != PARAM_DECL {
+            return Some(Declaration::Other);
         }
+        Some(
+            self.lowered_parameter(block, &super::simple_name(name))
+                .map_or(Declaration::Other, |(ty, constant)| {
+                    Declaration::LoweredConstant {
+                        ty,
+                        value: constant.value,
+                    }
+                }),
+        )
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -505,16 +507,6 @@ impl Reader<'_> {
     }
 }
 
-/// A constant expression the typing layer's evaluator read in a finished
-/// plan, as the evaluator of a constant holds it.
-fn read(result: CallResult) -> Called {
-    Called {
-        value: result.value,
-        two_state: result.two_state,
-        dimensions: result.dimensions,
-    }
-}
-
 impl Constants for Reader<'_> {
     fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
         self.find(name)
@@ -528,15 +520,49 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
-    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        read(expression_resolved(
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does,
+        // which reads no specparam either.
+        let read = expression_resolved(
             self.design,
             self.scope,
             node,
+            target,
             want_value,
             None,
             &|_| None,
-        ))
+            false,
+        );
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
+    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does,
+        // which reads no specparam either.
+        let read = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            None,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Called::from(Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        })
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -635,22 +661,51 @@ impl Constants for Probe<'_> {
         self.local_bits(node)
     }
 
-    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        let result = expression_resolved(
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        let read = expression_resolved(
             self.design,
             self.scope,
             node,
+            target,
             want_value,
             Some(self.reference),
             &|name| self.site_declaration(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
         );
-        self.errors.extend(
-            result
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.clone()),
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
+    fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        let read = expression_resolved(
+            self.design,
+            self.scope,
+            node,
+            None,
+            want_value,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
         );
-        read(result)
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        Called::from(Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        })
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

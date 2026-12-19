@@ -135,6 +135,10 @@ pub(crate) enum OperandState {
     /// The state carried forward from operands by an operator or a signing
     /// cast.
     Computed(bool),
+    /// A replication with a count of zero inside a concatenation: it has no
+    /// bits, so the concatenation ignores it, its state as well as its
+    /// width (IEEE 1800-2017 §11.4.12.1).
+    Ignored,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -167,6 +171,14 @@ impl Evaluated {
         self
     }
 
+    /// Records that a concatenation ignores the expression: a replication
+    /// with a count of zero, which leaves the state type of the vector to
+    /// the operands that remain.
+    pub(crate) fn ignored(mut self) -> Self {
+        self.state = OperandState::Ignored;
+        self
+    }
+
     /// Whether the expression gives a two-state type to the result of the
     /// operator it stands in: by its state and its type, and by its value,
     /// since an unknown bit produced under an operator stays seen under the
@@ -177,6 +189,7 @@ impl Evaluated {
             OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
             OperandState::Literal => known,
             OperandState::Computed(two_state) => two_state && known,
+            OperandState::Ignored => true,
         }
     }
 
@@ -185,18 +198,6 @@ impl Evaluated {
     /// a four-state type whatever its digits (§5.7, §11.4.12).
     pub(crate) fn concatenated_two_state(&self) -> bool {
         self.state != OperandState::Literal && self.operand_two_state()
-    }
-
-    /// Whether a two-state type gives the expression's type: by its type for
-    /// an expression typed here, and by the state its operands give for a
-    /// signing cast. A number literal is of a four-state type whatever its
-    /// digits (§5.7).
-    pub(crate) fn of_two_state_type(&self) -> bool {
-        match self.state {
-            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state(),
-            OperandState::Computed(two_state) => two_state,
-            OperandState::Literal => false,
-        }
     }
 
     /// Check assignment compatibility before conversion erases the source
@@ -357,15 +358,6 @@ impl<'a> Evaluator<'a> {
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
-    }
-
-    /// A constant expression read on its own, in one walk, for a caller that
-    /// reads its type with its value: what [`Self::evaluate`] reads without
-    /// a target, with the type and the state of the type kept beside the
-    /// value, which is not read when `want` is not set. Elaboration reads a
-    /// cast and `$signed` and `$unsigned` with it over its own scope.
-    pub(crate) fn read_constant(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
-        self.eval(expr, SELF, want)
     }
 
     /// Report an incompatible assignment at its right-hand side.

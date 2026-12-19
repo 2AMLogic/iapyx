@@ -2419,7 +2419,7 @@ fn casts_are_read_as_the_typing_layer_reads_them() {
     assert_eq!(decimal(&design, "top", "E"), "<error>");
     assert_eq!(
         design.render_diagnostics(),
-        "top.sv:1:28: error: a cast to `void` gave no value\n"
+        "top.sv:1:28: error: `void'(3)` gave no value\n"
     );
 }
 

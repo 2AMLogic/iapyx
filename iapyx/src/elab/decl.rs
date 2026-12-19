@@ -1120,20 +1120,46 @@ impl RangeConstants<'_, '_> {
             self.reference_position(),
             &|name| self.site_declaration(name),
         );
-        self.recorded(result)
-    }
-
-    /// What the typing layer's evaluator read in the finished plan, with its
-    /// diagnostics reported and the functions it checked recorded.
-    fn recorded(&mut self, result: super::plan::CallResult) -> eval::Called {
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
+        self.recorded(result.ran, &result.diagnostics);
         eval::Called {
             value: result.value,
             two_state: result.two_state,
             dimensions: result.dimensions,
+        }
+    }
+
+    /// An expression read through the typing layer's evaluator in the
+    /// finished plan: the evaluator reads the already lowered types and
+    /// values of the names a block around the expression declares. Its
+    /// diagnostics are reported and the functions it checked recorded by
+    /// [`Self::recorded`].
+    fn read_expression(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> super::plan::ExpressionResult {
+        let mut result = super::plan::expression_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            target,
+            want_value,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
+        );
+        self.recorded(std::mem::take(&mut result.ran), &result.diagnostics);
+        result
+    }
+
+    /// Reports the diagnostics of a read through the typing layer in the
+    /// finished plan, and records the functions it checked.
+    fn recorded(&mut self, ran: impl IntoIterator<Item = Loc>, diagnostics: &[Diagnostic]) {
+        self.elaborator.constant_functions.extend(ran);
+        for diagnostic in diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
         }
     }
 
@@ -1259,18 +1285,26 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> eval::Concatenated {
+        let result = self.read_expression(node, target, want_value);
+        eval::Concatenated {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
     fn typed_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = super::plan::expression_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            want_value,
-            self.reference_position(),
-            // The evaluator reads the already lowered types and values of
-            // the names a block around the expression declares.
-            &|name| self.site_declaration(name),
-        );
-        self.recorded(result)
+        let result = self.read_expression(node, None, want_value);
+        eval::Called {
+            two_state: (!matches!(result.value, Value::Error)).then_some(result.two_state),
+            value: result.value,
+            dimensions: None,
+        }
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
