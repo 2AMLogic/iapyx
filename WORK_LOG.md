@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #549**: feat(names): report a new calling a local or protected constructor
+- **PR #533**: refactor(elab): read a string index through the typing evaluator
+- **Issue #516** (closed): Retire the elaborator evaluator: the index of a string (#481, prior context #472)
 - **PR #540**: feat(elab): read string methods through the typing evaluator
 - **PR #532**: feat(typing): read array queries of a dynamic array and a queue
 - **PR #542**: refactor(elab): read constant-expression names through the typing layer

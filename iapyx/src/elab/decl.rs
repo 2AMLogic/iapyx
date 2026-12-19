@@ -7,6 +7,8 @@
 //! the two views have to agree; a port of a header that declares its ports
 //! has one view.
 
+use std::collections::HashSet;
+
 use iapyx_syntax::ast::{self, AstNode, ModuleDecl, UnpackedDimension};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
@@ -94,6 +96,7 @@ impl Elaborator<'_> {
         let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
         let mut direction = Some(Direction::Inout);
         let mut inherited: Option<View> = None;
+        let mut connected_ports = None;
         for node in nodes {
             match node.kind() {
                 PORT_DECL => {}
@@ -153,26 +156,56 @@ impl Elaborator<'_> {
                 self.declare(object);
             }
             // An initializer in the header, `output reg q = 1`, runs like
-            // one in the body (IEEE 1364-2005 §12.3.3).
-            // An input's default applies only to a connection left out
-            // (IEEE 1800 §23.2.2.4); the design has no such binding yet,
-            // and driving it would override a connected actual.
+            // one in the body (IEEE 1364-2005 §12.3.3). An input's default
+            // is the value the port takes in an instance that leaves it
+            // unconnected (IEEE 1800 §23.2.2.4).
             if direction == Some(Direction::Input) {
-                for item in node.child_nodes(DECL_ITEM) {
-                    if ast::exprs(&item).next().is_none() {
-                        continue;
-                    }
-                    let loc = self.loc(&item);
-                    let name = item.child_text(NAME).unwrap_or_default().to_owned();
-                    self.unsupported(
-                        Section::Ports,
-                        loc,
-                        &format!("the default value of the input port `{name}`"),
-                    );
-                }
+                self.input_port_defaults(ctx, &decl, view.net.is_none(), &mut connected_ports);
                 continue;
             }
             self.declaration_assignments(ctx, &node, view.net.is_none());
+        }
+    }
+
+    /// Every declared input default must be a constant expression, even in an
+    /// instance that supplies an actual. Only an unconnected port gets a driver.
+    fn input_port_defaults(
+        &mut self,
+        ctx: Ctx,
+        decl: &ast::PortDecl,
+        variable: bool,
+        connected_ports: &mut Option<HashSet<Loc>>,
+    ) {
+        for item in decl.names() {
+            let Some(value) = item.value() else { continue };
+            match self.declaration_constant(ctx, &value, Code::Port) {
+                Value::Error => continue,
+                Value::Type(_) => {
+                    self.error(
+                        Code::Port,
+                        self.loc(&value),
+                        "an input port default requires a value expression".to_owned(),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            // Binding has already placed actuals in formal-port order. Index
+            // the connected declarations once, only if a default needs it.
+            let connected = connected_ports.get_or_insert_with(|| {
+                let design = self.design();
+                let instance = design.instance(ctx.instance);
+                instance
+                    .connections
+                    .iter()
+                    .zip(&design.def(instance.def).ports)
+                    .filter(|(connection, _)| connection.expr.is_some())
+                    .map(|(_, port)| port.loc)
+                    .collect()
+            });
+            if !connected.contains(&self.name_loc(item.syntax())) {
+                self.declaration_assignment(ctx, item.syntax(), &value, variable);
+            }
         }
     }
 
@@ -908,15 +941,7 @@ impl Elaborator<'_> {
         if value.is_some() {
             return value;
         }
-        let mut constants = RangeConstants {
-            elaborator: self,
-            ctx,
-            at: loc,
-            code: Code::Range,
-            defining: None,
-        };
-        let evaluated = eval::eval(&mut constants, expr);
-        match evaluated {
+        match self.declaration_constant(ctx, expr, Code::Range) {
             Value::Error => None,
             value => value
                 .to_i128()
@@ -930,6 +955,18 @@ impl Elaborator<'_> {
                     None
                 }),
         }
+    }
+
+    fn declaration_constant(&mut self, ctx: Ctx, expr: &SyntaxNode, code: Code) -> Value {
+        let at = self.loc(expr);
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            code,
+            defining: None,
+        };
+        eval::eval(&mut constants, expr)
     }
 
     fn literal_bound(&mut self, number: &SyntaxNode, negate: bool) -> Option<i64> {
@@ -993,14 +1030,13 @@ impl Elaborator<'_> {
 }
 
 /// A constant expression read where the design is being lowered, in the
-/// scope of a block or of the instance: a range bound, or the value of a
-/// parameter a block declares.
+/// scope of a block or of the instance: a range bound, an input port default,
+/// or the value of a parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
     at: Loc,
-    /// The code of a report: `Range` for a range bound, `Parameter` for
-    /// the value of a parameter a block declares.
+    /// The diagnostic code of the declaration being evaluated.
     code: Code,
     /// The parameter a block declares whose type or value is being read:
     /// its name hides an enclosing one in the whole block, so a reference

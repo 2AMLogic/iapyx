@@ -1206,8 +1206,9 @@ the cases where the references disagree are covered in
 for `compare` and `icompare` (§§6.16.6–7). This crate returns the
 difference of the two bytes at the first position where they differ, as the
 pinned Verilator does, and the comparisons there include it. A method
-called on the result of a method, as `s.toupper().len()`, does not parse
-here.
+called on the result of a method, as `s.toupper().len()`, parses as a
+member expression of a call ([`syntax.md`](syntax.md)); the evaluator
+reports it as an expression it does not read.
 
 Where the references and the standard part:
 
