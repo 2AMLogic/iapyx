@@ -39,9 +39,9 @@ otherwise: of 206 such probes, 35 carry the same message.
 
 1381 probes in 19 families were read on 2026-12-19. Every probe that
 differs was then run as a parameter through Icarus Verilog 13.0
-(`iverilog -g2012 -s top`, then `vvp`) and the local Verilator 5.050
-(`verilator --binary --timing -Wno-fatal --top-module top`), the unpinned
-local build of the 5.054 pin, each printing `%b` and `%0d`. Icarus
+(`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
+(`verilator --binary --timing -Wno-fatal --top-module top`, from
+`tools/oracle` first on `PATH`), each printing `%b` and `%0d`. Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
 alone.
@@ -142,7 +142,7 @@ These parts of `eval.rs` have no probe here. Each is **untested**.
 ## Differences
 
 Each row is a probe the two evaluators read differently. "Reference" is
-what Verilator 5.050 printed for it, with Icarus Verilog 13.0 where the
+what Verilator 5.054 printed for it, with Icarus Verilog 13.0 where the
 probe stands alone. A reference that rejects is a rejection by both; a
 reference that prints a value sides with the layer that prints it.
 
@@ -232,7 +232,7 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `$bits(T [1:0])` | `Value::Error` | 4 | 8 | IEEE 1800-2017 §6.20.3, Annex A.2.2.1 | both |
 | `$size(S)`, `$left(S)` | 24, 23 | 1, 0 | 24, 24 | IEEE 1800-2017 §20.7 gives a string no dimension | neither pinned; decide with a differential test |
 | `$ln(S)`, `$itor(S)`, `$rtoi(S)`, `$realtobits(S)`, `$bitstoreal(S)` | the bytes of the string as a number | no value | rejects | IEEE 1800-2017 §20.4, §20.8 | elaboration |
-| `real'(S)` | 6382179.0 | NaN, and no report | compiles | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
+| `real'(S)` | 6382179.0 | NaN, and no report | compiles, printing 6382179 | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
 | `$itor(R)` | 3, the integer Icarus Verilog rounds to | 2.5 | rejects | IEEE 1364-2005 §17.4 takes an integer | both: each should report it |
 | `S.len()`, `S.getc(0)`, `S.getc(5)`, `S.getc(-1)`, `S.tolower()`, `S.compare("abc")`, `S.icompare("ABC")`, `S.substr(1, 2)`, `EMPTY.len()` | `Value::Error`: "a call through a hierarchical name" | 3, 97, 0, 0, the string, 0, 0, `"bc"`, 0 | as typing | IEEE 1800-2017 §6.16.3, Table 6-9 | elaboration |
 
@@ -271,5 +271,5 @@ By the table, and by what each family needs first:
   verilator --binary --timing -Wno-fatal --top-module top -o sim top.sv && ./obj_dir/sim
   ```
 
-Measured on 2026-12-19 at `37056ad`, with Verilator 5.050 and Icarus
+Measured on 2026-12-19 at `37056ad`, with Verilator 5.054 and Icarus
 Verilog 13.0 on `PATH`.
