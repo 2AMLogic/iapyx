@@ -21,10 +21,14 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Base, Constant, Constants, Dimensions};
+use super::eval::{self, Concatenated, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId, Site};
+use super::{
+    expression_resolved, render_path, selection_resolved, ExpressionResult, Parameter, Plan,
+    ScopeId, Site,
+};
+use crate::typing::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -220,16 +224,12 @@ impl Probe<'_> {
     /// 1364-2005 §9.8.1). A design with an error reads none here.
     fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
         self.lowered_parameter(block, name)
-            .map(|(constant, _)| constant)
+            .map(|(_, constant)| constant)
     }
 
-    /// [`Self::lowered_constant`], with the type the elaborated design
-    /// holds for the parameter, as the typing evaluator reads it.
-    fn lowered_parameter(
-        &self,
-        block: TextRange,
-        name: &str,
-    ) -> Option<(Constant, crate::typing::DataType)> {
+    /// [`Self::lowered_constant`] with the type the parameter took in the
+    /// instance, as the typing layer reads it.
+    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Constant)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -240,24 +240,30 @@ impl Probe<'_> {
         let design = &elaborated.design;
         let id = design.lookup(scope, name)?;
         let ty = super::data_type(design.r#type(design.object(id).ty));
-        Some((crate::elab::decl::constant_of(design, id)?, ty))
+        Some((ty, crate::elab::decl::constant_of(design, id)?))
     }
 
-    /// A name the blocks around the call declare, as the typing evaluator
-    /// reads it: a block label hides the names of the scope, and a
-    /// parameter of a block is the one the instance gave it.
+    /// What a name the blocks around the call declare stands for, where the
+    /// typing layer reads a concatenation of it: a parameter of a block
+    /// with the value of the instance, which hides a parameter of the
+    /// module; a variable of a block, which hides the name and gives no
+    /// constant.
     fn site_declaration(&self, name: &str) -> Option<Declaration> {
-        match self.local(name)? {
-            Local::Block => Some(Declaration::Other),
-            Local::Object { block, decl, .. } if decl.kind() == PARAM_DECL => {
-                let (constant, ty) = self.lowered_parameter(block, name)?;
-                Some(Declaration::LoweredConstant {
-                    ty,
-                    value: constant.value,
-                })
-            }
-            Local::Object { .. } => Some(Declaration::Other),
+        let Local::Object { block, decl, .. } = self.local(name)? else {
+            return None;
+        };
+        if decl.kind() != PARAM_DECL {
+            return Some(Declaration::Other);
         }
+        Some(
+            self.lowered_parameter(block, &super::simple_name(name))
+                .map_or(Declaration::Other, |(ty, constant)| {
+                    Declaration::LoweredConstant {
+                        ty,
+                        value: constant.value,
+                    }
+                }),
+        )
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -503,6 +509,19 @@ impl Reader<'_> {
     }
 }
 
+impl Reader<'_> {
+    /// Reads an expression of the scope through the typing layer over the
+    /// finished plan. The reader reports nothing, as it reports no name, and
+    /// reads no specparam.
+    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+        read(Site {
+            reference: None,
+            in_specparam: false,
+            declaration: &|_| None,
+        })
+    }
+}
+
 impl Constants for Reader<'_> {
     fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
         self.find(name)
@@ -516,22 +535,28 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
-    fn selection(&mut self, node: &SyntaxNode, of: Base<'_>) -> Option<(Value, bool)> {
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does,
+        // which reads no specparam either.
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        });
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
         // The reader reports nothing, as it reports no name.
-        let read = super::selection_resolved(
-            self.design,
-            self.scope,
-            node,
-            of,
-            Site {
-                reference: None,
-                in_specparam: false,
-                declaration: &|_| None,
-            },
-        )
-        .read()
-        .0;
-        Some(read)
+        let read = self.typed(|site| selection_resolved(self.design, self.scope, node, path, site));
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -594,6 +619,19 @@ impl Probe<'_> {
     }
 }
 
+impl Probe<'_> {
+    /// Reads an expression of the probe through the typing layer over the
+    /// finished plan: a probe is a process expression, which reads the value
+    /// of a specparam (IEEE 1364-2005 §17.1.1.2).
+    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+        read(Site {
+            reference: Some(self.reference),
+            in_specparam: true,
+            declaration: &|name| self.site_declaration(name),
+        })
+    }
+}
+
 impl Constants for Probe<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
         let found = self.find(name, Some(at));
@@ -628,27 +666,30 @@ impl Constants for Probe<'_> {
         self.local_bits(node)
     }
 
-    fn selection(&mut self, node: &SyntaxNode, of: Base<'_>) -> Option<(Value, bool)> {
-        let this: &Self = self;
-        let found = super::selection_resolved(
-            self.design,
-            self.scope,
-            node,
-            of,
-            Site {
-                reference: Some(self.reference),
-                // A probe reads the value of a specparam (IEEE 1364-2005 §17.1.1.2).
-                in_specparam: true,
-                declaration: &|name| this.site_declaration(name),
-            },
-        );
-        let (read, diagnostics, _) = found.read();
-        self.errors.extend(
-            diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.clone()),
-        );
-        Some(read)
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        });
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        Concatenated {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
+        let read = self.typed(|site| selection_resolved(self.design, self.scope, node, path, site));
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

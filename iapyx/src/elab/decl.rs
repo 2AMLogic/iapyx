@@ -1130,6 +1130,20 @@ impl RangeConstants<'_, '_> {
         self.ctx.in_process.then_some(self.at)
     }
 
+    /// Reads an expression of the range through the typing layer over the
+    /// finished plan. A declaration range reads no specparam value (IEEE
+    /// 1800 §6.20.5).
+    fn typed(
+        &self,
+        read: impl FnOnce(super::plan::Site<'_>) -> super::plan::ExpressionResult,
+    ) -> super::plan::ExpressionResult {
+        read(super::plan::Site {
+            reference: self.reference_position(),
+            in_specparam: false,
+            declaration: &|name| self.site_declaration(name),
+        })
+    }
+
     fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
         self.elaborator
             .visible_declaration(self.ctx, name, self.at)
@@ -1248,24 +1262,47 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
-    fn selection(&mut self, node: &SyntaxNode, of: eval::Base<'_>) -> Option<(Value, bool)> {
-        let result = super::plan::selection_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            of,
-            super::plan::Site {
-                reference: self.reference_position(),
-                in_specparam: false,
-                declaration: &|name| self.site_declaration(name),
-            },
-        );
-        let (read, diagnostics, ran) = result.read();
-        self.elaborator.constant_functions.extend(ran);
-        for diagnostic in &diagnostics {
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> eval::Concatenated {
+        let result = self.typed(|site| {
+            super::plan::expression_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                target,
+                want_value,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
-        Some(read)
+        eval::Concatenated {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
+        let result = self.typed(|site| {
+            super::plan::selection_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                path,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        (result.value, result.two_state)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

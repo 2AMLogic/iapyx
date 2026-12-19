@@ -135,6 +135,10 @@ pub(crate) enum OperandState {
     /// The state carried forward from operands by an operator or a signing
     /// cast.
     Computed(bool),
+    /// A replication with a count of zero inside a concatenation: it has no
+    /// bits, so the concatenation ignores it, its state as well as its
+    /// width (IEEE 1800-2017 §11.4.12.1).
+    Ignored,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -167,6 +171,14 @@ impl Evaluated {
         self
     }
 
+    /// Records that a concatenation ignores the expression: a replication
+    /// with a count of zero, which leaves the state type of the vector to
+    /// the operands that remain.
+    pub(crate) fn ignored(mut self) -> Self {
+        self.state = OperandState::Ignored;
+        self
+    }
+
     /// Whether the expression gives a two-state type to the result of the
     /// operator it stands in: by its state and its type, and by its value,
     /// since an unknown bit produced under an operator stays seen under the
@@ -177,6 +189,7 @@ impl Evaluated {
             OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
             OperandState::Literal => known,
             OperandState::Computed(two_state) => two_state && known,
+            OperandState::Ignored => true,
         }
     }
 

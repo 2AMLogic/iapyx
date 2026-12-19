@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Called, Constant, Constants};
+use super::eval::{self, Called, Concatenated, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -460,11 +460,20 @@ impl Constants for Context<'_> {
         const_fn::call(self, node, call, name, false)
     }
 
-    fn selection(&mut self, node: &SyntaxNode, of: eval::Base<'_>) -> Option<(Value, bool)> {
-        let (read, diagnostics, ran) = const_fn::selection(self, node, of).read();
-        self.builder.diagnostics.extend(diagnostics);
-        self.builder.ran.extend(ran);
-        Some(read)
+    fn concatenated(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Concatenated {
+        const_fn::expression(self, node, target, want_value)
+    }
+
+    fn selection(&mut self, node: &SyntaxNode, path: &SyntaxNode) -> (Value, bool) {
+        let result = const_fn::selection(self, node, path);
+        self.builder.diagnostics.extend(result.diagnostics);
+        self.builder.ran.extend(result.ran);
+        (result.value, result.two_state)
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {
