@@ -1290,6 +1290,20 @@ impl eval::Constants for RangeConstants<'_, '_> {
         result.read
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::plan::string_index_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            self.reference_position(),
+            &|name| self.site_declaration(name),
+            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
+            false,
+            want_value,
+        );
+        self.read_by_typing(result)
+    }
+
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
         Some(self.read_method(node, want_value))
     }

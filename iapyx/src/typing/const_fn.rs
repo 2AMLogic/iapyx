@@ -184,23 +184,38 @@ impl Evaluator<'_> {
         self.call_function(call, function, false)
     }
 
-    /// Type an unevaluated operand and check the bodies of the constant
-    /// functions it references without running them.
-    pub(crate) fn type_with_checked_calls(&mut self, operand: &SyntaxNode) -> Evaluated {
+    /// Type an unevaluated operand and check the constant functions it references
+    /// without running them (IEEE 1800-2017 §11.4.11, §13.4.3).
+    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
         let typed = self.eval(operand, SELF, false);
-        if !self.check_untaken_calls(&SyntaxElement::Node(operand.clone())) {
+        if typed.ty == DataType::Error
+            || !self.check_untaken_expression(&SyntaxElement::Node(operand.clone()))
+        {
             return Self::poison();
         }
         typed
     }
 
-    /// The conditional has already typed both operands. Check the function
-    /// bodies referenced by the skipped operand without requesting its value.
-    pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
+    /// The conditional has already typed both operands. Check the skipped
+    /// operand's referenced function bodies without evaluating it.
+    pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
         self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+    }
+
+    /// Read a query operand for its type. Elaboration also needs to know
+    /// which function declarations this use checks, including nested callees.
+    pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        let operand = self.eval(node, SELF, false);
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        {
+            return Self::poison();
+        }
+        operand
     }
 
     /// Check each referenced body once, including calls reached through
@@ -995,7 +1010,7 @@ impl Frame {
                         .collect();
                     for call in calls {
                         let element = SyntaxElement::Node(call.syntax().clone());
-                        if !evaluator.check_untaken_calls(&element) {
+                        if !evaluator.check_untaken_expression(&element) {
                             return Err(());
                         }
                     }

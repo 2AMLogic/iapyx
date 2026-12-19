@@ -261,6 +261,9 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
+    /// A constant expression delegated by elaboration records functions
+    /// used only in type queries.
+    pub(super) in_elaboration_constant: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -291,6 +294,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags,
             on_undefined_escape: None,
@@ -339,6 +343,30 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         result.value.map(|value| value.convert_to(target))
+    }
+
+    /// The type and value of `expr` in its expression context (IEEE
+    /// 1800-2017 §11.6.1):
+    /// what elaboration asks for a construct family it reads through this
+    /// evaluator, since it keeps the state type of each value it holds.
+    /// Check types and referenced function bodies in untaken conditional
+    /// arms without evaluating them (§11.4.11, §13.4.3).
+    pub(crate) fn evaluate_with_type(
+        &mut self,
+        expr: &SyntaxNode,
+        context: Context,
+        want: bool,
+    ) -> Evaluated {
+        let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
+        let evaluated = if want {
+            self.assignment_pattern(expr, None, true)
+                .or_else(|| self.new_array(expr, None, true))
+                .unwrap_or_else(|| self.eval(expr, context, true))
+        } else {
+            self.type_of_untaken(expr)
+        };
+        self.in_elaboration_constant = saved;
+        evaluated
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`
@@ -421,6 +449,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,
