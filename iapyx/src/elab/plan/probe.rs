@@ -12,6 +12,7 @@
 //! constant expression written in a scope the plan elaborates, so the plan
 //! gives it, per instance.
 
+use crate::design::{Design, ObjectId};
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
@@ -227,11 +228,7 @@ impl Probe<'_> {
     }
 
     /// The object lowered for a block declaration in this instance.
-    fn lowered_object(
-        &self,
-        block: TextRange,
-        name: &str,
-    ) -> Option<(&crate::design::Design, crate::design::ObjectId)> {
+    fn lowered_object(&self, block: TextRange, name: &str) -> Option<(&Design, ObjectId)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -256,6 +253,12 @@ impl Probe<'_> {
                 "`{name}` names a block and cannot be used as a value"
             )));
         };
+        let unread = || {
+            Declaration::NoValue(format!(
+                "`{name}` does not name a parameter or a specparam of `{}`",
+                self.design.path(self.scope)
+            ))
+        };
         if let Some((design, id)) = self.lowered_object(block, name) {
             let ty = super::data_type(design.r#type(design.object(id).ty));
             return Some(match crate::elab::decl::constant_of(design, id) {
@@ -263,6 +266,7 @@ impl Probe<'_> {
                     ty,
                     value: constant.value,
                 },
+                None if decl.kind() == PARAM_DECL => unread(),
                 None => Declaration::LoweredVariable(ty),
             });
         }
@@ -284,7 +288,13 @@ impl Probe<'_> {
             self.variable_types.borrow_mut().insert(key, ty.clone());
             return Some(Declaration::LoweredVariable(ty));
         }
-        Some(Declaration::Other)
+        Some(match iapyx_syntax::ast::DeclItem::cast(item) {
+            Some(declarator) => Declaration::Object {
+                base: decl,
+                declarator,
+            },
+            None => unread(),
+        })
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -518,6 +528,23 @@ impl Constants for ScopeConstants<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            None,
+            &|_| None,
+            false,
+            want_value,
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
+    }
+
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
         let result = super::string_method_resolved(
             self.design,
@@ -626,6 +653,29 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            Some(self.reference),
+            &|name| self.site(name),
+            true,
+            want_value,
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
     }
 
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {

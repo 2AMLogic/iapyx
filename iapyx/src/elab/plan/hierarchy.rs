@@ -405,6 +405,10 @@ impl Constants for Context<'_> {
         const_fn::call(self, node, call, name, false)
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        const_fn::string_index(self, node, want_value)
+    }
+
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<Called> {
         Some(const_fn::string_method(self, node, want_value))
     }

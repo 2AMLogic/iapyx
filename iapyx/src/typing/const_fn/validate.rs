@@ -35,8 +35,7 @@ enum Local {
 enum Access {
     /// A value is read, so a variable of the scope is an error.
     Read,
-    /// A constant expression at a call site. Its select indices must also
-    /// be constant, even when the enclosing expression is only checked.
+    /// A constant expression must also read constant values in its selects.
     Constant,
     /// A name shall resolve and need not have a constant value: a type
     /// reference, or a select of a path, whose index has a value only where
@@ -48,6 +47,12 @@ enum Access {
     Index,
     /// A value is assigned.
     Write,
+}
+
+impl Access {
+    fn reads_value(self) -> bool {
+        matches!(self, Self::Read | Self::Constant)
+    }
 }
 
 enum Visit {
@@ -209,7 +214,7 @@ fn walk(
 ) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
-        let (node, access) = match visit {
+        let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::Declare(name, kind) => {
                 locals.push((name, kind));
@@ -261,6 +266,7 @@ fn walk(
             TF_PORT | ATTRIBUTE => continue,
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
+                access = path_access(&node, access, scope);
                 if calls.is_some() && path.is_system() {
                     // A system call names no declaration, and a call tree
                     // that is not run reads it for a value.
@@ -287,20 +293,14 @@ fn walk(
                 node.children()
                     .map(|child| Visit::Node(child, Access::Names)),
             ),
-            PATH_EXPR => {
-                // The selects of a path are checked for the names in them.
-                // The value of an index is required only where the statement
-                // runs, which the evaluator checks. A write in an index is
-                // checked unless a type query leaves the path unevaluated.
-                pending.extend(node.children().map(|child| {
-                    let access = if child.kind() == SELECT {
-                        select_access(access)
-                    } else {
-                        access
-                    };
-                    Visit::Node(child, access)
-                }))
-            }
+            PATH_EXPR => pending.extend(node.children().map(|child| {
+                let access = if child.kind() == SELECT {
+                    select_access(access)
+                } else {
+                    access
+                };
+                Visit::Node(child, access)
+            })),
             FOREACH_STMT => {
                 // The loop variables are variables of the body alone. Visits
                 // pushed here run in the order pushed, all before the body
@@ -421,13 +421,26 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     Some(target)
 }
 
-/// The access of a select of a path: its names only, in the operand of a type
-/// query, which is not evaluated, and otherwise an index that is evaluated
-/// where the statement runs.
+/// The access of a path's select. A type query needs no value, a constant
+/// expression requires a constant index, and a statement evaluates the
+/// index when it runs.
 fn select_access(path: Access) -> Access {
     match path {
         Access::Names | Access::Constant => path,
         _ => Access::Index,
+    }
+}
+
+/// An enum query reads its receiver and any selects only for their type.
+fn path_access(node: &SyntaxNode, access: Access, scope: &dyn Resolver) -> Access {
+    if access == Access::Constant
+        && node
+            .child_text(PATH_NAME)
+            .is_some_and(|name| enum_type_query(node, name, scope))
+    {
+        Access::Names
+    } else {
+        access
     }
 }
 
@@ -453,6 +466,7 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
+        let access = path_access(callee.syntax(), access, scope);
         // A method that writes the string it is called on assigns to what
         // precedes it in the callee, as the left-hand side of an assignment
         // does (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Its name
@@ -473,9 +487,7 @@ fn call_children(
             access
         };
         check_path(callee.syntax(), access, locals, scope)?;
-        // A name in an index of the receiver is checked even when the branch
-        // is not run; the value of the index is required only where the
-        // statement runs.
+        // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
             callee
                 .selects()
@@ -563,7 +575,7 @@ fn check_system_call(
 ) -> Result<(), BodyError> {
     let function = crate::typing::system::constant_function(name)
         .map_err(|message| BodyError::Invalid(range, message))?;
-    if values && matches!(access, Access::Read | Access::Constant) && function.is_none() {
+    if values && access.reads_value() && function.is_none() {
         return Err(BodyError::Invalid(
             range,
             format!("`{name}` is not a constant system function"),
@@ -616,7 +628,7 @@ fn check_path(
         message
     } else {
         match scope.constant_name(name) {
-            ConstantName::Variable if matches!(access, Access::Read | Access::Constant) => {
+            ConstantName::Variable if access.reads_value() => {
                 if enum_type_query(node, name, scope) {
                     return Ok(());
                 }
@@ -625,7 +637,7 @@ fn check_path(
                     crate::typing::expr::variable_read(name),
                 ));
             }
-            ConstantName::Specparam if matches!(access, Access::Read | Access::Constant) => {
+            ConstantName::Specparam if access.reads_value() => {
                 crate::typing::expr::specparam_read(name)
             }
             ConstantName::Other if hierarchical => {

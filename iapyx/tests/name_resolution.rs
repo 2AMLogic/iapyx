@@ -1639,6 +1639,32 @@ fn an_instance_select_is_compared_wherever_the_hierarchy_is_entered() {
     )));
 }
 
+/// An instance select whose index is an index of a string is compared as
+/// the plan reads a constant (IEEE 1800-2017 §6.16, Table 6-9; §23.6):
+/// through the typing layer's evaluator over the scope of the plan, which
+/// keeps no reading of the index of its own.
+#[test]
+fn an_instance_select_indexed_by_an_index_of_a_string_is_compared() {
+    let program = |index: &str| {
+        format!(
+            "module child; wire z; endmodule module top; localparam string S = \"ab\"; \
+             child u[1:0](); wire y = u[{index}].z; endmodule"
+        )
+    };
+    // `S[1]` is 98: an index of 1 selects an element, and one of 98 none.
+    clean(&resolve(&program("S[1] - 97")));
+    one_error(
+        &resolve(&program("S[1]")),
+        &[selects_nothing(
+            "98",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[S[1]].z",
+        )
+        .as_str()],
+    );
+}
+
 #[test]
 fn an_instance_select_is_compared_in_each_instance() {
     // A parameter gives the index in one instance a value the array has

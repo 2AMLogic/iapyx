@@ -378,7 +378,10 @@ impl Evaluator<'_> {
             }
         }
         let previous = std::mem::replace(&mut self.in_type_reference, true);
-        let ty = self.eval_element(&operand, SELF, false).ty;
+        let ty = match &operand {
+            SyntaxElement::Node(node) => self.type_query_operand(node).ty,
+            SyntaxElement::Token(_) => self.eval_element(&operand, SELF, false).ty,
+        };
         self.in_type_reference = previous;
         ty
     }
