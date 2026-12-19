@@ -152,8 +152,10 @@
 //! the `new` initializes or the value it is assigned to. Verilator refuses
 //! the call outside the classes that may call the constructor and accepts
 //! it inside them. Both tools accept a shallow copy, `new handle`, which
-//! calls no constructor (§8.12). The resolver agrees on all seventeen programs,
-//! which `constructors_declared_local_or_protected_agree_with_verilator`
+//! calls no constructor (§8.12). The member of a handle is read in the handle's
+//! specialization, and a `protected` constructor is held for the
+//! specialization the calling class extends (§8.25). The resolver agrees on
+//! all twenty-one programs, which `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
@@ -4597,7 +4599,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// derived class whose own constructor is implicit, a class that declares
 /// no constructor and one whose constructor anyone calls. Both tools accept
 /// a shallow copy in a declaration or an assignment, which calls no
-/// constructor (§8.12). The resolver agrees on all seventeen programs.
+/// constructor (§8.12). The resolver agrees on all twenty-one programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -4767,6 +4769,50 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             )
             .to_owned(),
             accepted.clone(),
+        ),
+        (
+            "member_type_from_the_handles_arguments_accepted",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Public; endclass\n",
+                "class Box #(type T=Hidden); T item; endclass\n",
+                "module top;\n  Box#(Public) box = new;\n  initial box.item = new;\nendmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "member_type_from_the_handles_arguments_refused",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class Box #(type T=int); T item; endclass\n",
+                "module top;\n  Box#(Hidden) box = new;\n  initial box.item = new;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ),
+        (
+            "protected_in_the_extended_specialization",
+            concat!(
+                "class B #(int P=0); protected function new(); endfunction endclass\n",
+                "class D extends B#(1);\n  static function void f(); B#(1) b = new; endfunction\nendclass\n",
+                "module top; initial D::f(); endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "protected_in_another_specialization",
+            concat!(
+                "class B #(int P=0); protected function new(); endfunction endclass\n",
+                "class D extends B#(1);\n  static function void f(); B#(2) b = new; endfunction\nendclass\n",
+                "module top; initial D::f(); endmodule\n",
+            )
+            .to_owned(),
+            (
+                vec![hidden("protected")],
+                vec!["different specialization".to_owned()],
+            ),
         ),
     ];
     let work = Scratch::new("iapyx-names", "constructors");

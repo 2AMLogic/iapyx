@@ -6002,6 +6002,9 @@ impl Builder {
         if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
             return;
         }
+        // What the handle's type gives the parameters the member's type is
+        // declared against.
+        let mut arguments = ClassBindings::new();
         let declared = match context.kind() {
             DECL_ITEM => context
                 .child_node(NAME)
@@ -6009,16 +6012,26 @@ impl Builder {
                 .and_then(|name| self.scopes[scope].symbols.get(&name).copied()),
             _ => {
                 // The walk has read the left side before this check.
-                let target = context
+                let path = context
                     .child_node(LVALUE)
-                    .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+                    .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
+                let target = path.as_ref().and_then(|path| {
+                    self.references
+                        .iter()
+                        .rev()
+                        .find(|reference| reference.node == *path)?
+                        .target
+                });
+                arguments = path
+                    .as_ref()
                     .and_then(|path| {
-                        self.references
-                            .iter()
-                            .rev()
-                            .find(|reference| reference.node == path)?
-                            .target
-                    });
+                        path::parse(path)
+                            .segments
+                            .last()
+                            .map(|s| Use::at(file, &s.node))
+                    })
+                    .and_then(|at| self.member_bindings.get(&at).cloned())
+                    .unwrap_or_default();
                 match target {
                     Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
                     _ => None,
@@ -6028,7 +6041,7 @@ impl Builder {
         let Some(reference) = declared.and_then(|symbol| self.named_types.get(&symbol)) else {
             return;
         };
-        let Some((members, _)) = self.denoted(reference, &[]) else {
+        let Some((members, given)) = self.denoted(reference, &arguments) else {
             return;
         };
         if self.scopes[members].kind != ScopeKind::Class {
@@ -6048,9 +6061,26 @@ impl Builder {
             return;
         };
         let read_in = self.enclosing_classes(scope, file, &allocated);
-        if read_in.iter().any(|&written| {
+        if let Some(receiver) = read_in.iter().copied().find(|&written| {
             written == class || (qualifier == "protected" && self.derives_from(written, class))
         }) {
+            // The class that reads the constructor may hold it for one
+            // specialization of a parameterized class and not another
+            // (§8.18, §8.25): the specialization built is compared with the
+            // reader's once the receivers are known.
+            if self.in_generic_class(self.elements[class].scope) {
+                self.scoped_members.insert(
+                    Use::at(file, &allocated),
+                    ScopedMember {
+                        range: new.text_range(),
+                        receiver,
+                        qualifier: MemberPrefix::Class(class, given),
+                        visibility: Some(qualifier),
+                        symbol: constructor,
+                        path: "new".to_owned(),
+                    },
+                );
+            }
             return;
         }
         let owner = &self.elements[class].name;
@@ -8237,6 +8267,17 @@ impl Builder {
                 Vec::new()
             };
             cursor = stepped;
+        }
+        // A member read through a handle is declared against what the
+        // handle's type gives the class's parameters (§8.25): a `new` that
+        // assigns it constructs the class that specialization names.
+        if let (Some(Cursor::Member(_)), Some(last)) = (&cursor, parsed.segments.last()) {
+            if bindings.is_empty() {
+                self.member_bindings.remove(&Use::at(file, &last.node));
+            } else {
+                self.member_bindings
+                    .insert(Use::at(file, &last.node), bindings.clone());
+            }
         }
         // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {

@@ -13334,6 +13334,40 @@ fn a_constructor_declared_local_or_protected_is_called_only_where_its_class_read
 }
 
 #[test]
+fn a_constructor_is_read_in_the_specialization_a_handle_gives_its_member() {
+    let box_ = "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    // The member's type is what the handle's specialization gives `T`.
+    clean(&resolve(&format!(
+        "{box_}class Box #(type T=Hidden); T item; endclass\nmodule top;\n  Box#(Public) box = new;\n  initial box.item = new;\nendmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{box_}class Box #(type T=int); T item; endclass\nmodule top;\n  Box#(Hidden) box = new;\n  initial box.item = new;\nendmodule\n"
+        ),
+        6,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A protected constructor is held for the specialization its reader
+    // extends and no other (§8.18, §8.25).
+    let derived = |arg| {
+        format!(
+            "class B #(int P=0);\n  protected function new(); endfunction\nendclass\nclass D extends B#(1);\n  static function void f();\n    B#({arg}) b = new;\n  endfunction\nendclass\nmodule top; initial D::f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&derived(1)));
+    error_at(
+        &derived(2),
+        6,
+        "new;",
+        &[
+            "`new` is `protected` in the class `B`",
+            "different specialization",
+        ],
+    );
+}
+
+#[test]
 fn hidden_members_require_the_declaring_specialization() {
     for visibility in ["local", "protected"] {
         let hidden = format!("`s` is `{visibility}` in the class `C`");

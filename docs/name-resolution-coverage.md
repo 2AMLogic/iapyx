@@ -812,7 +812,13 @@ constructor is `protected`, a derived class whose own constructor is
 implicit, a class that declares no constructor and one whose constructor
 anyone calls. Both tools accept a shallow copy, `new handle`, in a
 declaration or an assignment even when the constructor is `local` or
-`protected` (§8.12). The resolver agrees on all seventeen programs, which
+`protected` (§8.12). The class a member of a handle names is read in the
+handle's specialization (§8.25), so `box.item = new` constructs `Public` for
+a `Box#(Public)` whose `T` defaults to a class with a `local` constructor,
+and `Hidden` for a `Box#(Hidden)` whose `T` defaults to `int`; a `protected`
+constructor is held for the specialization the calling class extends and no
+other, so `B#(2) b = new;` in a class that extends `B#(1)` is refused. The
+resolver agrees on all twenty-one programs, which
 `constructors_declared_local_or_protected_agree_with_verilator` holds both
 to. The return type of a function and an argument of a call name no class
 the resolver reads, so `return new;` and `f(new)` are not checked.

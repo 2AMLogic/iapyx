@@ -273,6 +273,10 @@ pub(crate) struct Builder {
     pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
+    /// What the type of the handle a path's last member is read through gives
+    /// the class parameters its declared type is written against, by the
+    /// member's name (§8.25).
+    pub(super) member_bindings: BTreeMap<resolve::Use, ClassBindings>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,
@@ -414,6 +418,7 @@ impl Builder {
             inline_aggregates: HashMap::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
+            member_bindings: BTreeMap::new(),
             class_qualifiers: BTreeMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
