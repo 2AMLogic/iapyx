@@ -111,6 +111,27 @@ pub fn check_pin(name: &str, program: &OsStr) {
     );
 }
 
+/// The first line of the banner the reference `name` on `PATH` prints with
+/// its version flag, trimmed, for a recorded run to name the versions it
+/// measured. Best effort: the stdout is read whether or not the command
+/// succeeded, a first line of whitespace only is returned empty, and a
+/// reference that cannot be run or prints no line gives `unknown`.
+#[allow(dead_code)] // the value and typing differential tests alone call it
+pub fn version_banner(name: &str) -> String {
+    Command::new(name)
+        .arg(version_flag(name))
+        .output()
+        .map_or_else(
+            |_| "unknown".to_string(),
+            |out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .map_or_else(|| "unknown".to_string(), |line| line.trim().to_string())
+            },
+        )
+}
+
 /// The first executable `command` on `path`: the first directory of it
 /// that holds a file of that name this process may execute, which is the
 /// one a spawn of the bare name runs. `None` when `path` is unset or no

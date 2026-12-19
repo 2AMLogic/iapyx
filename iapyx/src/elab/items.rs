@@ -9,7 +9,7 @@ use super::{Ctx, DefId, Elaborator};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
     GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
-    Section, Strength,
+    Section, StmtId, Strength,
 };
 
 impl Elaborator<'_> {
@@ -115,6 +115,31 @@ impl Elaborator<'_> {
         }
     }
 
+    /// The blocking assignment the initializer of a `for` header's
+    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1). `None`
+    /// for an item the declaration does not initialize.
+    pub(crate) fn header_initializer(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
+        let value = ast::exprs(item).next()?;
+        let name = item.child_node(NAME)?;
+        let object = name
+            .first_token_text()
+            .and_then(|name| self.lookup(ctx, name))?;
+        let target = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc: self.loc(&name),
+        });
+        let rhs = self.lower_expr(ctx, &value);
+        Some(self.builder.add_stmt(crate::design::Stmt {
+            kind: crate::design::StmtKind::Assign {
+                blocking: true,
+                lhs: target,
+                rhs,
+                control: None,
+            },
+            loc: self.loc(item),
+        }))
+    }
+
     /// A procedural process: an `initial`, a `final` or an `always`
     /// construct, with the delay or event control that opens it (IEEE
     /// 1364-2005 clause 9; IEEE 1800 §9.2).
@@ -134,6 +159,10 @@ impl Elaborator<'_> {
             .find(|child| matches!(child.kind(), STMT | NULL_STMT))
         else {
             return;
+        };
+        let ctx = Ctx {
+            in_process: true,
+            ..ctx
         };
         let body = match node
             .children()
