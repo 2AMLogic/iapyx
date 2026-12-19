@@ -48,6 +48,7 @@ use super::param;
 use super::value::Value;
 use crate::typing::data_type::Range;
 use crate::typing::literal::digits;
+use crate::typing::string_byte;
 use crate::typing::system::{
     array_query as query_dimensions, bitstoreal, clog2_of, control_bit, count_matching_bits,
     is_array_query, math_arguments, math_value, rtoi, rtoi_integral, string_operand, ArrayQuery,
@@ -1032,8 +1033,10 @@ fn part_select(
     indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
 }
 
-/// A string subscript reads one unsigned byte, starting at its leftmost
-/// character. An unknown or out-of-bounds index reads zero (IEEE 1800 §6.16).
+/// A string subscript reads one byte, starting at its leftmost character:
+/// the signed `byte` that `getc` returns, through the reading the typing
+/// layer gives it (IEEE 1800-2017 §6.16, Table 6-9; §6.16.3; §6.11.1). An
+/// unknown or out-of-bounds index reads zero (§6.16.3).
 fn string_index(
     cx: &mut Preparation<'_, impl Constants>,
     bytes: &[u8],
@@ -1055,12 +1058,8 @@ fn string_index(
     let value = cx.operand_in(&index, unbased.then_some(GETC_INDEX_WIDTH));
     match value {
         Value::Int(bits, sign) => {
-            let byte = getc_index(&bits, sign)
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| bytes.get(index))
-                .copied()
-                .unwrap_or(0);
-            Value::Int(Vec4::from_u128(8, u128::from(byte)), Sign::Unsigned)
+            let (bits, sign) = string_byte(bytes, getc_index(&bits, sign));
+            Value::Int(bits, sign)
         }
         Value::Error => Value::Error,
         _ => invalid(cx.scope, &index, "a string index shall be an integer"),

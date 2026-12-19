@@ -6656,101 +6656,218 @@ fn a_cell_override_reads_only_the_parents_of_instances_that_are_elaborated() {
 }
 
 #[test]
-fn an_override_value_does_not_pass_through_an_instance_the_configuration_binds() {
+fn a_hierarchical_override_value_is_read_through_the_definition_the_configuration_binds() {
+    // IEEE 1800-2017 §33.4.1: a use clause binds an instance to the cell it
+    // names. The parameter a hierarchical identifier in an override names
+    // is read in the definition the configuration gives each instance it
+    // passes through, in the parent scope of each instance the clause
+    // selects (§33.4.3).
     let program = concat!(
-        "module top; empty s(); leaf a(); mid m(); endmodule\n",
+        "module top; DECL s(); leaf a(); mid m(); endmodule\n",
         "module mid; sized s(); leaf b(); endmodule\n",
         "module empty; endmodule\n",
         "module sized; parameter SIZE=3; endmodule\n",
         "module leaf #(parameter W=1) (); endmodule\n",
-        "config cfg; design top; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+        "config cfg; design top; RULE cell leaf use leaf.W(VALUE); endconfig\n",
     );
-    // Neither the declared hierarchy nor the bound one is read for the value.
-    an_error_at(
-        program,
-        6,
-        "s.SIZE",
-        &[
-            "passes through the instance `s`",
-            "binds to another definition",
-        ],
-    );
-    // A binding that removes the parameter is reported alike.
-    let removed = program
-        .replace("empty s(); leaf a", "sized s(); leaf a")
-        .replace("use sized;", "use empty;");
-    an_error_at(
-        &removed,
-        6,
-        "s.SIZE",
-        &[
-            "passes through the instance `s`",
-            "through a bound instance",
-        ],
-    );
-    // So is a binding by a cell clause, and one written after the override.
-    let by_cell = program.replace("instance top.s use sized;", "cell empty use sized;");
-    an_error_at(&by_cell, 6, "s.SIZE", &["passes through the instance `s`"]);
-    // An instance clause's own value is read after every rule is known.
+    let with = |decl: &str, rule: &str, value: &str| {
+        program
+            .replace("DECL", decl)
+            .replace("RULE", rule)
+            .replace("VALUE", value)
+    };
+    let missing =
+        "the configuration binds the instance `s` to module `empty`, which does not declare `SIZE` (s.SIZE)";
+    // An instance clause and a cell clause give `top.s` the parameter;
+    // `mid.s` keeps its declared definition.
+    for rule in ["instance top.s use sized;", "cell empty use sized;"] {
+        let design = resolve(&with("empty", rule, "s.SIZE"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "s.SIZE"),
+            Target::Symbol(symbol_of(&design, "sized", "SIZE"))
+        );
+    }
+    // A binding that takes the parameter away is reported at the name that
+    // is missing, in each parent scope that reads it there.
+    for (rule, parents) in [
+        ("instance top.s use empty;", "module `top`"),
+        ("cell sized use empty;", "module `top`, module `mid`"),
+    ] {
+        let expected = format!("{missing} (when read in {parents})");
+        error_at(
+            &with("sized", rule, "s.SIZE"),
+            6,
+            "SIZE)",
+            &[expected.as_str()],
+        );
+    }
+    // An instance clause's own value is read once every rule is known.
     let instance_value = concat!(
+        "module top; DECL s(); leaf a(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.a use .W(s.SIZE); instance top.s use BOUND; endconfig\n",
+    );
+    clean(&resolve(
+        &instance_value
+            .replace("DECL", "empty")
+            .replace("BOUND", "sized"),
+    ));
+    error_at(
+        &instance_value
+            .replace("DECL", "sized")
+            .replace("BOUND", "empty"),
+        5,
+        "SIZE)",
+        &[missing],
+    );
+    // Without a binding, the declared hierarchy is read.
+    clean(&resolve(&with("sized", "", "s.SIZE")));
+    // A binding to another configuration is not a definition to read.
+    let to_config = concat!(
         "module top; empty s(); leaf a(); endmodule\n",
         "module empty; endmodule\n",
         "module sized; parameter SIZE=3; endmodule\n",
         "module leaf #(parameter W=1) (); endmodule\n",
-        "config cfg; design top; instance top.a use .W(s.SIZE); instance top.s use sized; endconfig\n",
+        "config other; design sized; endconfig\n",
+        "config cfg; design top; instance top.s use other:config; cell leaf use leaf.W(s.SIZE); endconfig\n",
     );
-    an_error_at(
-        instance_value,
-        5,
-        "s.SIZE",
-        &["passes through the instance `s`"],
+    error_at(
+        to_config,
+        6,
+        "SIZE)",
+        &["the configuration binds the instance `s` to configuration `other`: iapyx does not resolve"],
     );
-    // Without a binding, the declared hierarchy is read.
-    let unbound = program
-        .replace(" instance top.s use sized;", "")
-        .replace("empty s(); leaf a", "sized s(); leaf a");
-    clean(&resolve(&unbound));
+    // The definition an instance is bound to is entered in its turn, by
+    // either clause, and an instance clause reaches an instance in it.
+    let nested = concat!(
+        "module top; empty s(); leaf a(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; unit u(); unit bank[1:0](); endmodule\n",
+        "module unit; parameter SIZE=2; logic w; endmodule\n",
+        "module other; parameter SIZE=4; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; BIND RULE cell leaf use leaf.W(VALUE); endconfig\n",
+    );
+    let nested_with = |bind: &str, rule: &str, value: &str| {
+        nested
+            .replace("BIND", bind)
+            .replace("RULE", rule)
+            .replace("VALUE", value)
+    };
+    let instance = "instance top.s use sized;";
+    for bind in [instance, "cell empty use sized;"] {
+        let design = resolve(&nested_with(bind, "", "s.u.SIZE"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "s.u.SIZE"),
+            Target::Symbol(symbol_of(&design, "unit", "SIZE"))
+        );
+        let design = resolve(&nested_with(
+            bind,
+            "instance top.s.u use other;",
+            "s.u.SIZE",
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "s.u.SIZE"),
+            Target::Symbol(symbol_of(&design, "other", "SIZE"))
+        );
+        // What a hierarchical identifier in an override shall not pass
+        // through counts in the definition bound too.
+        error_at(
+            &nested_with(bind, "", "s.bank[0].SIZE"),
+            7,
+            "bank",
+            &["`s.bank[0].SIZE` resolves through the arrayed instance `bank`"],
+        );
+    }
+    for (rule, value, expected) in [
+        (
+            "instance top.s.u use other;",
+            "s.u.NOSUCH",
+            "the configuration binds the instance `u` to module `other`, which does not declare `NOSUCH` (s.u.NOSUCH)",
+        ),
+        ("", "s.u.NOSUCH", "`NOSUCH` is not declared in `u` (s.u.NOSUCH)"),
+        (
+            "",
+            "s.u.w",
+            "`s.u.w` is a variable, not a parameter: a hierarchical identifier in an override names a parameter of the design (§33.4.3)",
+        ),
+    ] {
+        let at = format!("{})", value.rsplit('.').next().unwrap());
+        error_at(&nested_with(instance, rule, value), 7, &at, &[expected]);
+    }
 }
 
 #[test]
-fn a_top_qualified_override_value_does_not_pass_through_a_bound_instance() {
+fn a_top_qualified_override_value_is_read_through_the_bound_definition() {
+    // A hierarchical identifier that starts at a top-level cell the design
+    // statement names, from `$root` or by its name, is read through the
+    // definition the configuration binds each instance it names to, alike
+    // from every parent scope (§33.4.1, §33.4.3).
     let program = concat!(
-        "module top; sized s(); leaf a(); mid m(); endmodule\n",
+        "module top; DECL s(); leaf a(); mid m(); endmodule\n",
         "module mid; leaf b(); endmodule\n",
         "module empty; endmodule\n",
         "module sized; parameter SIZE=3; endmodule\n",
         "module leaf #(parameter W=1) (); endmodule\n",
-        "config cfg; design top; instance top.s use empty; cell leaf use leaf.W(top.s.SIZE); endconfig\n",
+        "config cfg; design top; RULE cell leaf use leaf.W(top.s.SIZE); endconfig\n",
     );
     for value in ["top.s.SIZE", "$root.top.s.SIZE"] {
-        an_error_at(
-            &program.replace("top.s.SIZE", value),
+        let bound = program.replace("top.s.SIZE", value);
+        clean(&resolve(
+            &bound
+                .replace("DECL", "empty")
+                .replace("RULE", "instance top.s use sized;"),
+        ));
+        let expected = format!(
+            "which does not declare `SIZE` ({value}) (when read in module `top`, module `mid`)"
+        );
+        error_at(
+            &bound
+                .replace("DECL", "sized")
+                .replace("RULE", "cell sized use empty;"),
             6,
-            value,
-            &["passes through the instance `s`"],
+            "SIZE)",
+            &[expected.as_str()],
         );
     }
-    // A cell clause binds the instance alike, and an instance clause can
-    // carry the value.
-    let by_cell = program.replace("instance top.s use empty;", "cell sized use empty;");
-    an_error_at(
-        &by_cell,
-        6,
-        "top.s.SIZE",
-        &["passes through the instance `s`"],
-    );
-    let by_instance = program.replace(
-        "cell leaf use leaf.W(top.s.SIZE)",
-        "instance top.a use .W(top.s.SIZE)",
-    );
-    an_error_at(
+    // An instance clause can carry the value.
+    let by_instance = program
+        .replace("DECL", "sized")
+        .replace(
+            "cell leaf use leaf.W(top.s.SIZE)",
+            "instance top.a use .W(top.s.SIZE)",
+        )
+        .replace("RULE", "instance top.s use empty;");
+    error_at(
         &by_instance,
         6,
-        "top.s.SIZE",
-        &["passes through the instance `s`"],
+        "SIZE)",
+        &["which does not declare `SIZE` (top.s.SIZE)"],
     );
     // Without the binding, the declared hierarchy is read.
-    clean(&resolve(&program.replace(" instance top.s use empty;", "")));
+    clean(&resolve(
+        &program.replace("DECL", "sized").replace("RULE", ""),
+    ));
+    // A top-level cell the design statement does not name is not bound.
+    let outside = concat!(
+        "module top; leaf a(); endmodule\n",
+        "module spare; empty s(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell empty use sized; cell leaf use leaf.W(spare.s.SIZE); endconfig\n",
+    );
+    error_at(
+        outside,
+        6,
+        "SIZE)",
+        &["`SIZE` is not declared in `s` (spare.s.SIZE)"],
+    );
 }
 
 #[test]
@@ -6855,6 +6972,8 @@ fn a_hierarchical_override_uses_the_effective_instance_binding() {
         "module leaf #(parameter W=1) (); endmodule\n",
         "config cfg; design top; cell sized use empty; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
     );
+    // An instance rule that keeps the declared definition takes precedence
+    // over a cell rule that would change it.
     for value in ["s.SIZE", "top.s.SIZE", "$root.top.s.SIZE"] {
         let selected = program.replace("W(s.SIZE)", &format!("W({value})"));
         clean(&resolve(&selected));
@@ -6862,15 +6981,17 @@ fn a_hierarchical_override_uses_the_effective_instance_binding() {
             "instance top.s use sized;",
             "instance top.s liblist work;",
         )));
-        an_error_at(
+        // Without it, the cell rule takes the parameter away.
+        error_at(
             &selected.replace("instance top.s use sized;", ""),
             5,
-            value,
-            &["passes through the instance `s`"],
+            "SIZE)",
+            &["the configuration binds the instance `s` to module `empty`, which does not declare `SIZE`"],
         );
     }
 
-    // A rule for one occurrence of a parent does not affect the other.
+    // A rule for one occurrence of a parent does not affect the other: the
+    // instance the name is read in is the one that does not find `SIZE`.
     let repeated = program
         .replace("sized s(); leaf a();", "mid m(); mid n();")
         .replace(
@@ -6878,11 +6999,45 @@ fn a_hierarchical_override_uses_the_effective_instance_binding() {
             "module mid; sized s(); leaf a(); endmodule\nmodule sized;",
         )
         .replace("instance top.s use sized;", "instance top.m.s use sized;");
-    an_error_at(&repeated, 6, "s.SIZE", &["passes through the instance `s`"]);
+    error_at(
+        &repeated,
+        6,
+        "SIZE)",
+        &[
+            "the configuration binds the instance `s` to module `empty`",
+            "which does not declare `SIZE` (s.SIZE in the instance `top.n`)",
+        ],
+    );
     clean(&resolve(&repeated.replace(
         "cell leaf use",
         "instance top.n.s use sized; cell leaf use",
     )));
+}
+
+#[test]
+fn an_instance_rule_binds_only_the_occurrence_its_path_names() {
+    // An instance clause names occurrences by their path from a top-level
+    // cell (§33.4.1.3). An instance of the same name in a parent the path
+    // does not name keeps its declared definition, whichever way the rule
+    // binds the one it names.
+    let program = concat!(
+        "module top; sized s(); leaf a(); mid m(); endmodule\n",
+        "module mid; sized s(); leaf b(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.m.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+    error_at(
+        &program.replace("use sized; cell", "use empty; cell"),
+        6,
+        "SIZE)",
+        &[
+            "the configuration binds the instance `s` to module `empty`, which does not declare `SIZE` (s.SIZE)",
+            "(when read in module `mid`)",
+        ],
+    );
 }
 
 #[test]
@@ -12369,7 +12524,8 @@ fn a_hierarchical_interface_array_is_sized_in_its_declaring_instance() {
 fn an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings() {
     // IEEE 1800-2017 §33.4.3: a name is read starting in the parent scope of
     // each instance, and §23.8 finds `s` in the instance that encloses it.
-    // A binding that gives `s` another definition removes its `SIZE`.
+    // A binding that gives `s` another definition takes its `SIZE` away:
+    // the name is reported at `SIZE`, in each parent scope that reads it.
     let program = concat!(
         "module sized; parameter SIZE=3; endmodule\n",
         "module empty; endmodule\n",
@@ -12382,15 +12538,15 @@ fn an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings() {
         "endconfig\n",
     );
     clean(&resolve(program));
+    let missing = [
+        "the configuration binds the instance `s` to module `empty`",
+        "which does not declare `SIZE` (s.SIZE)",
+        "(when read in module `left_m`, module `right_m`)",
+    ];
     for binding in ["  instance top.s use empty;\n", "  cell sized use empty;\n"] {
         let bound = program.replace("endconfig", &format!("{binding}endconfig"));
-        let rendered = rendered(&resolve(&bound));
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("`s.SIZE` passes through the instance `s`")),
-            "{rendered:#?}"
-        );
+        let expected: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        one_error_at(&bound, 8, "SIZE)", &expected);
     }
 }
 

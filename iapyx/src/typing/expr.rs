@@ -16,7 +16,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::literal;
 use crate::typing::methods::{
-    dotted_method_name, getc, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
+    dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
@@ -1108,7 +1108,8 @@ impl Evaluator<'_> {
                 DataType::Vector(VectorType::scalar(ElementType::Byte)),
                 match value {
                     Some(Value::Str(bytes)) if want => {
-                        Some(string_byte(index.map_or(0, |index| getc(&bytes, index))))
+                        let (bits, sign) = string_byte(&bytes, index);
+                        Some(Value::Int(bits, sign))
                     }
                     _ => None,
                 },

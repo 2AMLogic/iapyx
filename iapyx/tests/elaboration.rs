@@ -1037,6 +1037,102 @@ fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
     }
 }
 
+/// A byte read from a string through an index is one value in both layers
+/// that evaluate a constant, the elaborator's own evaluator and the typing
+/// layer. IEEE 1800-2017 Table 6-9 (§6.16) makes `S[i]` semantically
+/// equivalent to `S.getc(i)`, §6.16.3 gives `getc` the type `byte`, and
+/// §6.11.1 makes `byte` a signed 8-bit integer: a byte at or above 0x80
+/// reads negative, and a wider type takes it extended with its sign bit
+/// (§6.11.2). An index outside the string or one that is not known reads 0.
+/// Verilator 5.054 reads the byte unsigned, which
+/// `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+/// records.
+#[test]
+fn elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string() {
+    use iapyx::typing::{Binding, Sign, Value};
+
+    let strings = "localparam string H = 24'h6162ff; localparam string A = 24'h6180fe; \
+                   localparam string S = \"ab\"; localparam string E = \"\";";
+    let parameters = [
+        // (name, declaration without its value, initializer, bits, signed)
+        ("BYTE", "localparam BYTE", "H[2]", "11111111", true),
+        ("LOW", "localparam LOW", "A[1]", "10000000", true),
+        ("NEAR", "localparam NEAR", "A[2]", "11111110", true),
+        ("CHAR", "localparam CHAR", "S[1]", "01100010", true),
+        ("PAST", "localparam PAST", "H[3]", "00000000", true),
+        ("BEFORE", "localparam BEFORE", "H[-1]", "00000000", true),
+        ("EMPTY", "localparam EMPTY", "E[0]", "00000000", true),
+        ("UNKNOWN", "localparam UNKNOWN", "H[1'bx]", "00000000", true),
+        (
+            "INT",
+            "localparam int INT",
+            "H[2]",
+            "11111111111111111111111111111111",
+            true,
+        ),
+        (
+            "WIDE",
+            "localparam [11:0] WIDE",
+            "H[2]",
+            "111111111111",
+            false,
+        ),
+        (
+            "WIDE_LOW",
+            "localparam [11:0] WIDE_LOW",
+            "A[1]",
+            "111110000000",
+            false,
+        ),
+        ("NEGATIVE", "localparam NEGATIVE", "H[2] < 0", "1", false),
+    ];
+    let mut body = format!("  {strings}\n");
+    for (_, declared, initializer, _, _) in &parameters {
+        body.push_str(&format!("  {declared} = {initializer};\n"));
+    }
+    let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let scope = typing::scope_of_sv(&body);
+    for (name, _, initializer, bits, signed) in &parameters {
+        let Some(Binding::Value {
+            value: Some(typed), ..
+        }) = scope.get(name)
+        else {
+            panic!("typing reads no constant for `{name}`");
+        };
+        let Value::Int(typed_bits, sign) = typed else {
+            panic!("typing reads `{initializer}` as {typed:?}, not as an integer");
+        };
+        assert_eq!(
+            typed_bits.to_string(),
+            *bits,
+            "typing reads `{initializer}`"
+        );
+        assert_eq!(
+            *sign,
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+            "typing reads `{initializer}`"
+        );
+        let held = top_parameter(&found, name)
+            .unwrap_or_else(|| panic!("top.{name} has no value: {}", found.render()));
+        assert_eq!(
+            held,
+            Const::Int {
+                value: typed_bits.clone(),
+                signed: *sign == Sign::Signed,
+            },
+            "elaboration reads `{initializer}`"
+        );
+    }
+    let byte = found.design.object(object(&found, "top.BYTE"));
+    assert_eq!(found.design.r#type(byte.ty).width(), Some(8));
+    assert!(found.design.r#type(byte.ty).signed);
+}
+
 // ---- where a design came from -----------------------------------------------
 
 #[test]
