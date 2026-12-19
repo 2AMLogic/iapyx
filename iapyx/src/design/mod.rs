@@ -777,7 +777,11 @@ impl Design {
 
     /// The hierarchical name of an instance, generate, or procedural scope.
     /// A scope without a name, the scope of a loop's variables, is no
-    /// segment of a path.
+    /// segment of a path, unless two scopes of one name would then share a
+    /// path: IEEE 1800 §9.3.5 gives a block without a name no name, so the
+    /// named blocks of two such blocks are told apart by `unnamedblk<n>`,
+    /// the block that holds the second, where the first keeps the plain
+    /// path.
     pub fn scope_path(&self, scope: ScopeId) -> String {
         let found = self.scope(scope);
         if found.name.is_empty() {
@@ -788,12 +792,63 @@ impl Design {
         }
         if let Some(parent) = found.parent {
             let mut path = self.scope_path(parent);
+            if !self.owns_plain_path(scope) && self.scope(parent).name.is_empty() {
+                path.push_str(&format!(".unnamedblk{}", self.unnamed_ordinal(parent)));
+            }
             path.push('.');
             Self::write_path_name(&mut path, &found.name);
             path
         } else {
             self.instance_path(found.instance)
         }
+    }
+
+    /// Whether the scope is directly inside a scope with a name, or at the
+    /// top of its instance.
+    fn is_direct(&self, scope: ScopeId) -> bool {
+        self.scope(scope)
+            .parent
+            .is_none_or(|parent| !self.scope(parent).name.is_empty())
+    }
+
+    /// Whether the scope has the path without a segment for the blocks
+    /// without a name around it: no other scope of its name stands in the
+    /// same named scope and comes before it, a scope directly in the named
+    /// scope first, then the others in the order they were declared.
+    fn owns_plain_path(&self, scope: ScopeId) -> bool {
+        let found = self.scope(scope);
+        let named = self.named_parent(found.parent);
+        let direct = self.is_direct(scope);
+        !self.scopes.iter().enumerate().any(|(index, other)| {
+            let other_id = ScopeId::from(index as u32);
+            other_id != scope
+                && other.name == found.name
+                && other.instance == found.instance
+                && self.named_parent(other.parent) == named
+                && match (self.is_direct(other_id), direct) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => other_id < scope,
+                }
+        })
+    }
+
+    /// The place of a scope without a name among those of the named scope
+    /// around it, from one.
+    fn unnamed_ordinal(&self, scope: ScopeId) -> usize {
+        let found = self.scope(scope);
+        let named = self.named_parent(found.parent);
+        1 + self
+            .scopes
+            .iter()
+            .enumerate()
+            .filter(|(index, other)| {
+                ScopeId::from(*index as u32) < scope
+                    && other.name.is_empty()
+                    && other.instance == found.instance
+                    && self.named_parent(other.parent) == named
+            })
+            .count()
     }
 
     /// The hierarchical name of an object, through its enclosing scopes. A
@@ -814,6 +869,45 @@ impl Design {
 
     /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
+        self.find_by_walk(path).or_else(|| self.find_by_path(path))
+    }
+
+    /// Finds a scope or an object by the path `scope_path` writes for it
+    /// when a segment names a block without a name, which the walk of
+    /// `find_by_walk` does not take.
+    fn find_by_path(&self, path: &str) -> Option<Found> {
+        let wanted: Vec<String> = path_segments(path)?
+            .iter()
+            .map(PathSegment::local_name)
+            .collect();
+        let segments_of = |scope: ScopeId| -> Option<Vec<String>> {
+            Some(
+                path_segments(&self.scope_path(scope))?
+                    .iter()
+                    .map(PathSegment::local_name)
+                    .collect(),
+            )
+        };
+        let (last, parent) = wanted.split_last()?;
+        for (index, scope) in self.scopes.iter().enumerate() {
+            let id = ScopeId::from(index as u32);
+            if scope.name.is_empty() {
+                continue;
+            }
+            let own = segments_of(id)?;
+            if own == wanted {
+                return Some(Found::Scope(id));
+            }
+            if own == parent {
+                if let Some(object) = self.lookup(id, last) {
+                    return Some(Found::Object(object));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_by_walk(&self, path: &str) -> Option<Found> {
         let segments: Vec<String> = path_segments(path)?
             .iter()
             .map(PathSegment::local_name)

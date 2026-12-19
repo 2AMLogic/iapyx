@@ -18,7 +18,6 @@ use iapyx_syntax::SyntaxKind::{
     PATH_NAME, SELECT, SEQ_BLOCK, UNPACKED_DIMENSION, VAR_DECL,
 };
 use iapyx_syntax::SyntaxNode;
-use iapyx_syntax::TextRange;
 
 use super::eval::{self, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
@@ -48,17 +47,8 @@ impl Plan {
                     // `%m` names each after the scope of the process (IEEE
                     // 1364-2005 §17.1.1.2, §9.8.1). A block without a name
                     // is no segment of the path.
-                    let mut blocks: Vec<(TextRange, String)> = process
-                        .descendants()
-                        .filter(|node| matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK))
-                        .filter_map(|node| {
-                            node.child_text(NAME)
-                                .map(|name| (node.text_range(), name.to_owned()))
-                        })
-                        .filter(|(range, _)| range.cover(call.syntax().text_range()) == *range)
-                        .collect();
-                    blocks.sort_by_key(|(range, _)| range.start);
-                    let blocks: Vec<String> = blocks.into_iter().map(|(_, name)| name).collect();
+                    let blocks = block_names(&self.scopes[scope].processes, &call);
+
                     // What the blocks and the `for` headers around the call
                     // declare, innermost first: a name they declare hides
                     // the one of the module (IEEE 1800 §6.20, §23.9).
@@ -113,6 +103,131 @@ impl Plan {
         }
         Ok(lines)
     }
+}
+
+/// A block of a process that opens a scope: a block with a name, a block
+/// without one that declares, or a `for` with a declaration in its header.
+struct Opener {
+    process: usize,
+    node: SyntaxNode,
+    name: Option<String>,
+    /// The position in the processes of the scope, in the order of the
+    /// source.
+    order: usize,
+}
+
+impl Opener {
+    fn of(process: usize, node: SyntaxNode, order: usize) -> Option<Opener> {
+        let name = node.child_text(NAME).map(str::to_owned);
+        let opens = match node.kind() {
+            SEQ_BLOCK | PAR_BLOCK => {
+                name.is_some() || node.child_nodes(BLOCK_ITEM).next().is_some()
+            }
+            FOR_STMT => node
+                .child_node(FOR_SPEC)
+                .is_some_and(|spec| spec.child_nodes(VAR_DECL).next().is_some()),
+            _ => false,
+        };
+        let name = if node.kind() == FOR_STMT { None } else { name };
+        opens.then_some(Opener {
+            process,
+            node,
+            name,
+            order,
+        })
+    }
+}
+
+/// The path the block names of a call take: the plain names of the named
+/// blocks around it, outermost first, and `unnamedblk<n>` before a named
+/// block that shares its path with another one, as `Design::scope_path`
+/// writes them: the one directly in its named scope, or else the first, keeps
+/// the plain path.
+fn block_names(processes: &[SyntaxNode], call: &iapyx_syntax::ast::Call) -> Vec<String> {
+    let mut all: Vec<Opener> = Vec::new();
+    for (index, each) in processes.iter().enumerate() {
+        for node in each.descendants() {
+            if let Some(opener) = Opener::of(index, node, all.len()) {
+                all.push(opener);
+            }
+        }
+    }
+    let at = call.syntax().text_range();
+    let chain_of = |of: &Opener| -> Vec<usize> {
+        let mut chain: Vec<usize> = (0..all.len())
+            .filter(|&other| {
+                let other = &all[other];
+                other.process == of.process
+                    && other.order != of.order
+                    && other.node.text_range().cover(of.node.text_range())
+                        == other.node.text_range()
+            })
+            .collect();
+        chain.sort_by_key(|&other| all[other].node.text_range().start);
+        chain
+    };
+    let named_ancestor = |chain: &[usize]| {
+        chain
+            .iter()
+            .rev()
+            .find(|&&other| all[other].name.is_some())
+            .copied()
+    };
+    let direct = |chain: &[usize]| chain.last().is_none_or(|&last| all[last].name.is_some());
+    let owns_plain = |of: &Opener| -> bool {
+        let chain = chain_of(of);
+        let (named, is_direct) = (named_ancestor(&chain), direct(&chain));
+        !all.iter().any(|other| {
+            if other.order == of.order || other.name != of.name {
+                return false;
+            }
+            let chain = chain_of(other);
+            named_ancestor(&chain) == named
+                && match (direct(&chain), is_direct) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => other.order < of.order,
+                }
+        })
+    };
+    let ordinal = |of: usize| -> usize {
+        let chain = chain_of(&all[of]);
+        let named = named_ancestor(&chain);
+        1 + all
+            .iter()
+            .filter(|other| {
+                other.name.is_none()
+                    && other.order < all[of].order
+                    && named_ancestor(&chain_of(other)) == named
+            })
+            .count()
+    };
+    let mut around: Vec<usize> = (0..all.len())
+        .filter(|&index| {
+            all[index].node.text_range().cover(at) == all[index].node.text_range()
+                && processes[all[index].process].text_range().cover(at)
+                    == processes[all[index].process].text_range()
+        })
+        .collect();
+    around.sort_by_key(|&index| all[index].node.text_range().start);
+    let mut names = Vec::new();
+    for (position, &index) in around.iter().enumerate() {
+        let Some(name) = &all[index].name else {
+            continue;
+        };
+        if !owns_plain(&all[index]) {
+            if let Some(&parent) = position
+                .checked_sub(1)
+                .and_then(|before| around.get(before))
+            {
+                if all[parent].name.is_none() {
+                    names.push(format!("unnamedblk{}", ordinal(parent)));
+                }
+            }
+        }
+        names.push(name.clone());
+    }
+    names
 }
 
 /// Reads a format of `%m`, `%0d`, `%%` and text.
@@ -196,6 +311,30 @@ impl Probe<'_> {
                 .flatten()?
         };
         let (decl, item) = self.local(&name)?;
+        // The bounds of a declaration are read where it is declared (IEEE
+        // 1800 §6.20, §23.9): the names a block nested inside it declares,
+        // which the call may stand in, do not hide the ones it was written
+        // with.
+        // Declarations come before the statements of their block, so those
+        // of a block nested inside it start after the declaration.
+        let start = decl.text_range().start;
+        let all = self.locals.clone();
+        self.locals
+            .retain(|local| local.text_range().start <= start);
+        let bits = self.declared_bits(node, &name, &decl, &item);
+        self.locals = all;
+        Some(bits)
+    }
+
+    /// The width of the variable `item` of the declaration `decl`, with the
+    /// names in scope where it is declared.
+    fn declared_bits(
+        &mut self,
+        node: &SyntaxNode,
+        name: &str,
+        decl: &SyntaxNode,
+        item: &SyntaxNode,
+    ) -> Result<u32, iapyx_syntax::Diagnostic> {
         let fail = |what: &str| {
             Err(iapyx_syntax::Diagnostic::error(
                 node.text_range(),
@@ -207,9 +346,9 @@ impl Probe<'_> {
         let alone =
             node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
         if !alone {
-            return Some(fail(
+            return fail(
                 "only the bare name of a variable is read in a probe, not a select or an expression of it",
-            ));
+            );
         }
         let element = match decl.kind() {
             VAR_DECL => {
@@ -227,7 +366,7 @@ impl Probe<'_> {
             _ => None,
         };
         let Some((mut bits, packed)) = element else {
-            return Some(fail("the type is not read in a probe"));
+            return fail("the type is not read in a probe");
         };
         let unpacked: Vec<SyntaxNode> = item
             .children()
@@ -242,26 +381,26 @@ impl Probe<'_> {
                         eval::eval(self, right).to_i128(),
                     ) {
                         (Some(left), Some(right)) => (left - right).unsigned_abs() + 1,
-                        _ => return Some(fail("a bound is not constant")),
+                        _ => return fail("a bound is not constant"),
                     }
                 }
                 [count] => match eval::eval(self, count).to_i128() {
                     Some(count) if count > 0 => count.unsigned_abs(),
-                    _ => return Some(fail("a size is not constant")),
+                    _ => return fail("a size is not constant"),
                 },
-                _ => return Some(fail("a dimension is not read in a probe")),
+                _ => return fail("a dimension is not read in a probe"),
             };
             bits = match u64::try_from(size)
                 .ok()
                 .and_then(|size| bits.checked_mul(size))
             {
                 Some(bits) => bits,
-                None => return Some(fail("the width overflows")),
+                None => return fail("the width overflows"),
             };
         }
-        Some(u32::try_from(bits).map_err(|_| {
+        u32::try_from(bits).map_err(|_| {
             iapyx_syntax::Diagnostic::error(node.text_range(), "`$bits` overflows".to_owned())
-        }))
+        })
     }
 
     fn display_path(&self) -> String {

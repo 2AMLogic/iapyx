@@ -11038,6 +11038,82 @@ fn a_named_block_inside_an_unnamed_block_that_declares_is_found_by_its_path() {
     assert!(found.design.find("top.i").is_none());
 }
 
+/// Two blocks without a name that each hold a named block of one name have
+/// distinct paths, and each scope and each of its objects is found by the
+/// path it is rendered with. The first keeps the plain path.
+#[test]
+fn named_blocks_of_one_name_in_distinct_unnamed_blocks_have_distinct_paths() {
+    let program = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    begin : b int first; $display(\"%m\"); end\n",
+        "  end\n",
+        "  initial begin\n",
+        "    int j;\n",
+        "    begin : b int second; $display(\"%m\"); end\n",
+        "  end\n",
+        "  initial #1 $finish;\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let mut paths = Vec::new();
+    for name in ["first", "second"] {
+        let Some(index) = found
+            .design
+            .objects()
+            .iter()
+            .position(|object| object.name == name)
+        else {
+            panic!("no object `{name}`: {}", found.render());
+        };
+        let id = iapyx::design::ObjectId::from(index as u32);
+        let path = found.design.object_path(id);
+        assert!(
+            matches!(found.design.find(&path), Some(Found::Object(again)) if again == id),
+            "{path}"
+        );
+        let scope = found.design.object(id).scope;
+        let scope_path = found.design.scope_path(scope);
+        assert!(
+            matches!(found.design.find(&scope_path), Some(Found::Scope(again)) if again == scope),
+            "{scope_path}"
+        );
+        paths.push(path);
+    }
+    assert_eq!(paths[0], "top.b.first");
+    assert_ne!(paths[0], paths[1]);
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_ne!(lines[0], lines[1]);
+    assert_eq!(lines[0], "top.b");
+}
+
+/// The bounds of a block variable are read where it is declared: a variable
+/// of a block nested in the one that declares it does not change them
+/// (IEEE 1800 §6.20, §23.9). Both references print `4` for each display.
+#[test]
+fn a_probe_reads_the_dimensions_of_a_block_variable_where_it_is_declared() {
+    for declaration in ["logic [$bits(x)-1:0] y;", "bit y [$bits(x)];"] {
+        let program = format!(
+            "module top;\n  initial begin : outer_b\n    bit [3:0] x;\n    {declaration}\n    $display(\"%m %0d\", $bits(y));\n    begin : inner_b\n      bit [7:0] x;\n      $display(\"%m %0d\", $bits(y));\n    end\n    $finish;\n  end\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+        assert_eq!(lines.len(), 2, "{declaration}: {lines:?}");
+        assert!(lines[0].ends_with(" 4"), "{declaration}: {lines:?}");
+        assert!(lines[1].ends_with(" 4"), "{declaration}: {lines:?}");
+    }
+}
+
 /// A probe reads a name in the scope it is written in: a variable a block
 /// declares hides the parameter of the module with its name.
 #[test]
