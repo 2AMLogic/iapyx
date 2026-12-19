@@ -490,11 +490,10 @@ impl Evaluator<'_> {
 
     /// A `new [ size ] [ ( source ) ]` at the top of `expr`, through
     /// grouping parentheses: a dynamic array of `size` elements in the
-    /// type its target gives (IEEE 1800-2017 §7.5.1). Each element is the
-    /// default value of the element type; a `source` that is an array the
-    /// target takes gives the new array its elements in order, and any
-    /// other `source` is the value of each element. `None` when `expr` is
-    /// no `new` with a size.
+    /// type its target gives (IEEE 1800-2017 §7.5.1). An optional
+    /// assignment-compatible array supplies the leading elements in order.
+    /// Each remaining element takes its type's default value. Returns
+    /// `None` when `expr` is no `new` with a size.
     pub(crate) fn new_array(
         &mut self,
         expr: &SyntaxNode,

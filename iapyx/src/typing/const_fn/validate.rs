@@ -93,7 +93,6 @@ pub(super) fn call_tree(
     call: &ast::Call,
     site: &dyn Resolver,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    let declaring_scope = site.declaring_scope().unwrap_or(site);
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(call.syntax().clone(), Access::Read)],
@@ -101,6 +100,44 @@ pub(super) fn call_tree(
         site,
         Some(&mut calls),
     )?;
+    referenced_bodies(calls, site)
+}
+
+/// The expression checker has already typed this operand's arguments in
+/// their own contexts (including type queries). Start at its user functions.
+pub(super) fn typed_call_tree(
+    node: &SyntaxNode,
+    site: &dyn Resolver,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    let mut calls = Vec::new();
+    for call in std::iter::once(node.clone())
+        .chain(node.descendants())
+        .filter_map(ast::Call::cast)
+    {
+        let Some(callee) = call.callee() else {
+            continue;
+        };
+        let segments: Vec<_> = callee.segments().collect();
+        let names: Vec<_> = segments.iter().map(String::as_str).collect();
+        if let Some(function) = site.function(&names) {
+            let args = super::Evaluator::arguments(&call);
+            record_call(
+                function,
+                &args,
+                call.syntax().text_range(),
+                Access::Names,
+                Some(&mut calls),
+            )?;
+        }
+    }
+    referenced_bodies(calls, site)
+}
+
+fn referenced_bodies(
+    calls: Vec<ReferencedCall>,
+    site: &dyn Resolver,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    let declaring_scope = site.declaring_scope().unwrap_or(site);
     let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
     let mut checked = Vec::new();
     let mut functions = Vec::new();
@@ -350,139 +387,6 @@ fn walk(
     Ok(disable_targets)
 }
 
-/// The names a function declares in a scope nested in its body: a block, a
-/// loop or a `foreach`. A name there can shadow one of the function's own.
-pub(super) fn nested_names(function: &ast::FunctionDecl) -> Vec<String> {
-    let mut names = Vec::new();
-    for scope in function
-        .syntax()
-        .descendants()
-        .filter(|node| matches!(node.kind(), SEQ_BLOCK | FOR_STMT | FOREACH_STMT))
-    {
-        for node in scope.descendants() {
-            if matches!(
-                node.kind(),
-                DECL_ITEM | PARAM_ASSIGN | TYPEDEF_DECL | ENUM_NAME
-            ) {
-                if let Some(name) = node.child_text(NAME) {
-                    names.push(identifier_key(name).to_owned());
-                }
-            }
-        }
-        if scope.kind() == FOREACH_STMT {
-            names.extend(
-                super::loop_variable_slots(&scope)
-                    .into_iter()
-                    .flatten()
-                    .map(|variable| identifier_key(variable.text()).to_owned()),
-            );
-        }
-    }
-    names
-}
-
-/// The outermost expressions of a body that a type-only read can check: those
-/// that name nothing declared in a nested scope and hold no assignment
-/// pattern, `new` or type, whose type the context decides.
-pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) -> Vec<SyntaxNode> {
-    let mut roots = Vec::new();
-    let mut pending: Vec<SyntaxNode> = function
-        .syntax()
-        .children()
-        .filter(|n| matches!(n.kind(), BLOCK_ITEM | STMT))
-        .collect();
-    while let Some(node) = pending.pop() {
-        if matches!(node.kind(), TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL) {
-            continue;
-        }
-        if ast::is_expr(&node) {
-            let held = std::iter::once(node.clone())
-                .chain(node.descendants())
-                .any(|inner| {
-                    matches!(
-                        inner.kind(),
-                        ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
-                    ) || (inner.kind() == PATH_EXPR
-                        && inner
-                            .child_text(PATH_NAME)
-                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
-                });
-            if !held {
-                roots.push(node);
-            }
-            continue;
-        }
-        pending.extend(node.children());
-    }
-    roots.reverse();
-    roots
-}
-
-/// The assignments `lvalue = new [ size ] ...` of a body whose two sides name
-/// nothing declared in a nested scope: the left-hand side gives the `new` its
-/// target (IEEE 1800-2017 §7.5.1), so a type-only read can check a
-/// constructor in a branch a call does not take.
-pub(super) fn new_assignments(
-    function: &ast::FunctionDecl,
-    nested: &[String],
-) -> Vec<(SyntaxNode, SyntaxNode)> {
-    let names_nested = |node: &SyntaxNode| {
-        std::iter::once(node.clone())
-            .chain(node.descendants())
-            .any(|inner| {
-                matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
-                    || (inner.kind() == PATH_EXPR
-                        && inner
-                            .child_text(PATH_NAME)
-                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
-            })
-    };
-    let mut found = Vec::new();
-    for assignment in function
-        .syntax()
-        .descendants()
-        .filter_map(ast::BlockingAssign::cast)
-    {
-        // A compound assignment does not give `new` a target.
-        let compound = assignment
-            .syntax()
-            .children_with_tokens()
-            .filter_map(|element| element.into_token())
-            .any(|token| token.kind().compound_assignment_operator().is_some());
-        let (Some(lvalue), Some(mut value)) = (assignment.lvalue(), assignment.value()) else {
-            continue;
-        };
-        // Through the wrapper node of an expression and grouping parentheses.
-        let outer = value.clone();
-        loop {
-            let inner = if value.kind() == PAREN_EXPR {
-                ast::ParenExpr::from_syntax(value.clone()).inner()
-            } else if value.kind() == EXPR && value.children().count() == 1 {
-                value.children().next()
-            } else {
-                None
-            };
-            let Some(inner) = inner else { break };
-            value = inner;
-        }
-        // The left-hand side is wrapped in a node of its own.
-        let lvalue = lvalue.syntax().clone();
-        let lvalue = if ast::is_expr(&lvalue) {
-            lvalue
-        } else {
-            match lvalue.children().find(ast::is_expr) {
-                Some(inner) => inner,
-                None => continue,
-            }
-        };
-        if compound || value.kind() != NEW_EXPR || names_nested(&lvalue) || names_nested(&outer) {
-            continue;
-        }
-        found.push((lvalue, outer));
-    }
-    found
-}
-
 /// Resolve the first name lexically. Any remaining names must descend
 /// through named blocks enclosing this statement in the same function.
 fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
@@ -591,27 +495,7 @@ fn call_children(
             };
             (callee.syntax().text_range(), message)
         })?;
-        let ports: Vec<_> = function.ports().collect();
-        let actuals = match_arguments(name, &ports, &args, call.syntax().text_range())?;
-        if let Some(calls) = calls {
-            let defaults = ports
-                .iter()
-                .zip(actuals)
-                .filter_map(|(port, actual)| {
-                    if actual.is_none() {
-                        port.default_value()
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            calls.push(ReferencedCall {
-                function,
-                range: call.syntax().text_range(),
-                defaults,
-                access,
-            });
-        }
+        record_call(function, &args, call.syntax().text_range(), access, calls)?;
     }
 
     let type_query = callee.is_system()
@@ -625,6 +509,37 @@ fn call_children(
             access
         };
         pending.push(Visit::Node(arg.syntax().clone(), operand));
+    }
+    Ok(())
+}
+
+fn record_call(
+    function: ast::FunctionDecl,
+    args: &[ast::Arg],
+    range: TextRange,
+    access: Access,
+    calls: Option<&mut Vec<ReferencedCall>>,
+) -> Result<(), BodyError> {
+    let ports: Vec<_> = function.ports().collect();
+    let actuals = match_arguments(function.name().unwrap_or_default(), &ports, args, range)?;
+    if let Some(calls) = calls {
+        let defaults = ports
+            .iter()
+            .zip(actuals)
+            .filter_map(|(port, actual)| {
+                if actual.is_none() {
+                    port.default_value()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        calls.push(ReferencedCall {
+            function,
+            range,
+            defaults,
+            access,
+        });
     }
     Ok(())
 }

@@ -16240,9 +16240,9 @@ fn one_diagnostic(body: &str) -> (String, String) {
 /// whose elements would be too wide or too many, or which stands in a
 /// parameter initializer, `new` being no constant expression outside a
 /// constant function; at the parentheses that hold other than one value; and
-/// at a value that is neither an array the target takes nor of the element
-/// type. A `new` that is an operand or an argument is unsupported at the
-/// `new`, as Verilator 5.054 does not parse it as an argument.
+/// at a source that is not an assignment-compatible array. A `new` that is
+/// an operand or an argument is unsupported at the `new`, as Verilator
+/// 5.054 does not parse it as an argument.
 #[test]
 fn new_reports_what_breaks_a_rule_where_it_is_written() {
     for (statements, construct, message) in [
@@ -16373,9 +16373,8 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
 }
 
 /// Where a variable is initialized at run time, `new` is typed and gives no
-/// value: its size is integral and its value in parentheses is an array the
-/// target takes or a value of the element type, and the errors are the
-/// ones a constant function reports.
+/// value. Its size must be integral and its optional source must be an
+/// assignment-compatible array, as in a constant function.
 #[test]
 fn new_is_typed_where_a_runtime_variable_is_initialized() {
     let scope = scope_of_sv(
@@ -16519,6 +16518,16 @@ const LASTS: &str = r#"localparam int Q[$] = '{3, 7, 9};
              v[$] = 1;
              return 100 * q.size() + v.size();
            endfunction
+           function automatic int empty_nested_increment();
+             int qq[$][$];
+             qq[$][0]++;
+             return qq.size();
+           endfunction
+           function automatic int empty_nested_add_pop();
+             int qq[$][$]; int q[$] = '{4, 5};
+             qq[$][0] += q.pop_back();
+             return 100 * qq.size() + 10 * q.size() + q[0];
+           endfunction
            function automatic int still_read();
              int q[$];
              q[$] = pos;
@@ -16606,6 +16615,8 @@ fn the_last_element_of_a_queue_is_written_through_a_dollar() {
         ("nested_written()", 97),
         ("member_written()", 37),
         ("empty_written()", 0),
+        ("empty_nested_increment()", 0),
+        ("empty_nested_add_pop()", 14),
         ("pop_back_right()", 213),
         ("pop_front_right()", 221),
         ("pop_compound_right()", 216),
