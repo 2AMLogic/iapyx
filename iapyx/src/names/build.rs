@@ -164,7 +164,7 @@ pub(crate) struct Builder {
     pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
-    /// What binding an `extends` clause reported, with its index in
+    /// What reading an `extends` clause reported, with its index in
     /// `diagnostics`: the walk of the class reads the clause again and must
     /// not report it twice.
     pub(super) base_reported: HashMap<(FileId, TextRange, String), usize>,
@@ -426,7 +426,7 @@ impl Builder {
 
     pub(super) fn error(&mut self, file: FileId, range: TextRange, message: String) {
         // A clause read twice, as an `extends` clause is when its base is
-        // bound and when the class is walked, reports a problem once. The
+        // read and when the class is walked, reports a problem once. The
         // entry counts only while the diagnostic it names is still listed.
         if let Some(&index) = self.base_reported.get(&(file, range, message.clone())) {
             let seen = self.diagnostics.get(index);

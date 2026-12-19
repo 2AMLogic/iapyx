@@ -5462,7 +5462,9 @@ impl Builder {
             let symbol = match self.lookup(scope, name, self.used(file, path.syntax())) {
                 Ok(symbol) => symbol,
                 Err(miss) => {
+                    let reported = self.diagnostics.len();
                     self.miss(file, path.syntax(), name, miss);
+                    self.base_reported_since(reported);
                     return None;
                 }
             };
@@ -5606,11 +5608,7 @@ impl Builder {
         };
         self.typed.truncate(typed);
         self.references.truncate(references);
-        for index in reported..self.diagnostics.len() {
-            let seen = &self.diagnostics[index];
-            self.base_reported
-                .insert((seen.file, seen.range, seen.message.clone()), index);
-        }
+        self.base_reported_since(reported);
         // `extends C#(D)::Inner` names `Inner` read in the specialization
         // `C#(D)` (§8.25.1), as the declaration spelling of the type does.
         let arguments = arguments.map_or_else(Vec::new, |mut own| {
@@ -5618,6 +5616,14 @@ impl Builder {
             own
         });
         (base, arguments)
+    }
+
+    fn base_reported_since(&mut self, reported: usize) {
+        for index in reported..self.diagnostics.len() {
+            let seen = &self.diagnostics[index];
+            self.base_reported
+                .insert((seen.file, seen.range, seen.message.clone()), index);
+        }
     }
 
     fn resolve_names(&mut self, scope: ScopeId) {

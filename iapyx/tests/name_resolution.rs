@@ -12586,6 +12586,77 @@ fn an_extends_clause_is_checked_as_a_class_type() {
 }
 
 #[test]
+fn a_base_class_an_extends_clause_cannot_bind_is_reported_once() {
+    // The clause is read when its base is bound and again when the class is
+    // walked (§8.26). A name neither reading binds is reported once, at
+    // the name in the clause, whichever way the lookup fails: not declared,
+    // in the compilation unit and inside a module, declared after the
+    // clause, or ambiguous between two wildcard imports.
+    let not_declared = "`Missing` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import";
+    for (program, line, name, message) in [
+        (
+            "class X extends Missing; endclass\nmodule top; endmodule\n",
+            1,
+            "Missing",
+            not_declared,
+        ),
+        (
+            "module top; class X extends Missing; endclass endmodule\n",
+            1,
+            "Missing",
+            not_declared,
+        ),
+        (
+            "class A extends B;\nendclass\nclass B extends A;\nendclass\nmodule top; endmodule\n",
+            1,
+            "B",
+            "`B` is used before its declaration: the design element is declared at 3:1",
+        ),
+        (
+            "package p; class A; endclass endpackage\npackage q; class A; endclass endpackage\nimport p::*;\nimport q::*;\nclass X extends A;\nendclass\nmodule top; endmodule\n",
+            5,
+            "A",
+            "`A` is ambiguous: it is exported by `p` and `q`",
+        ),
+    ] {
+        error_at(program, line, name, &[message]);
+    }
+    // Two clauses that miss the same name are each reported once, at
+    // their own name.
+    assert_eq!(
+        reported(
+            "class X extends Missing; endclass\nclass Y extends Missing; endclass\nmodule top; endmodule\n"
+        ),
+        [
+            format!("t.sv:1:17: error: {not_declared}"),
+            format!("t.sv:2:17: error: {not_declared}"),
+        ]
+    );
+    // A later base of an interface class that misses is reported once, at
+    // its own name, as the first base is (§8.26).
+    error_at(
+        "interface class Root; endclass\ninterface class A extends Root, Missing; endclass\nmodule top; endmodule\n",
+        2,
+        "Missing",
+        &[not_declared],
+    );
+    assert_eq!(
+        reported(
+            "interface class Root; endclass\ninterface class A extends Root, Missing; endclass\nmodule top; endmodule\n"
+        ),
+        [format!("t.sv:2:33: error: {not_declared}")]
+    );
+    // A base that binds and is refused for another reason is reported
+    // once, as before.
+    error_at(
+        "typedef int T;\nclass X extends T; endclass\nmodule top; endmodule\n",
+        2,
+        "T",
+        &["`T` is not a class and cannot be extended"],
+    );
+}
+
+#[test]
 fn an_interface_array_is_distributed_over_an_array_of_instances() {
     // Each instance of an array takes one element of the interface array
     // connected to its port, by position as by name (§23.3.3.5, §25.3).
