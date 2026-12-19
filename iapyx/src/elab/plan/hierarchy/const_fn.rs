@@ -1078,7 +1078,6 @@ fn run(
         }
     });
     finished(
-        file,
         &name,
         location,
         evaluation,
@@ -1095,7 +1094,6 @@ fn run(
 /// no value was asked for, as in an untaken arm, and nothing was reported,
 /// the initial value of the type supplies the shape preparation needs.
 fn finished(
-    file: usize,
     name: &str,
     location: Loc,
     evaluation: Evaluation,
@@ -1104,6 +1102,7 @@ fn finished(
     value: Option<Typed>,
     want_value: bool,
 ) -> CallResult {
+    let file = location.unit as usize;
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
@@ -1262,7 +1261,6 @@ fn read_system_function(
         ty
     };
     finished(
-        file,
         &name,
         location,
         evaluation,
