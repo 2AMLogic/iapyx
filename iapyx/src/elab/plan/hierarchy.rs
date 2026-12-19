@@ -294,7 +294,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                     name: param.declared.name.clone(),
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
-                    packed_range: param.ty.range(),
                     ty: param.ty.clone(),
                     local: param.declared.local,
                     origin: param.origin,
@@ -370,74 +369,17 @@ struct Context<'a> {
     in_specparam: bool,
 }
 
-impl Context<'_> {
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it up to its module instance: a loop index at its
-    /// iteration, a parameter, resolved first, or, in the expression of a
-    /// specparam, another specparam.
-    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        use const_fn::Declaration;
-        let name = super::simple_name(name);
-        let declared = self.builder.declaration(self.design, self.scope, &name);
-        let error = match declared {
-            Some((_, Declaration::Index(value))) => return Some(Constant::index(value)),
-            Some((id, Declaration::Parameter(index))) => {
-                self.builder.resolve(self.design, id, index, at);
-                let param = &self.builder.scopes[id].params[index];
-                let ty = &param.ty;
-                let value = param.resolved.clone()?;
-                return Some(Constant {
-                    dimensions: ty.dimensions(&value),
-                    value,
-                    range: ty.range(),
-                    two_state: ty.two_state(),
-                });
-            }
-            Some((id, Declaration::Specparam { index, declared })) => {
-                let at = at?;
-                if let Some(message) = super::specparam_order_error(
-                    &name,
-                    declared,
-                    loc(self.builder.file(self.scope), at.text_range()),
-                ) {
-                    message
-                } else if self.in_specparam {
-                    self.builder
-                        .resolve_specparam(self.design, id, index, Some(at));
-                    let specparam = &self.builder.scopes[id].specparams[index];
-                    let ty = specparam.ty.as_ref()?;
-                    let value = specparam.resolved.clone()?;
-                    return Some(Constant {
-                        dimensions: ty.dimensions(&value),
-                        value,
-                        range: ty.range(),
-                        two_state: ty.two_state(),
-                    });
-                } else {
-                    crate::typing::specparam_read(&name)
-                }
-            }
-            Some((_, Declaration::Function { .. })) => {
-                format!("`{name}` names a function: call it with parentheses")
-            }
-            _ => {
-                format!("`{name}` does not name a parameter or a loop index variable in this scope")
-            }
-        };
-        if let Some(at) = at {
-            self.report(at, error);
-        }
-        None
-    }
-}
-
 impl Constants for Context<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
-        self.find(name, Some(at))
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        const_fn::name(self, path, before).constant()
     }
 
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one. Reports nothing, so a name that is not one may still be
+    /// read another way: as the data type a type parameter names (IEEE 1800
+    /// §6.20.3), or as the size of a size cast (§6.24.1).
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|constant| constant.value)
+        const_fn::lookup(self, name)
     }
 
     fn has_value_name(&self, name: &str) -> bool {

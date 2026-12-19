@@ -5050,7 +5050,7 @@ fn forward_references_to_block_parameters_have_recorded_reference_disagreements(
     );
     let error = ours(forward, Language::SystemVerilog, false).unwrap_err();
     assert!(
-        error.contains("`B` does not name a constant in this scope"),
+        error.contains("`B` is not a name this scope knows"),
         "{error}"
     );
     assert_eq!(

@@ -324,6 +324,9 @@ impl ResolvedType {
         }
     }
 
+    /// The packed range a declared one gives; the tests of the specparams
+    /// read it.
+    #[cfg(test)]
     pub(crate) fn range(&self) -> Option<(i128, i128)> {
         match self {
             Self::Integral { range, .. } => *range,
@@ -339,43 +342,6 @@ impl ResolvedType {
             Self::Integral { two_state, .. } | Self::Inferred { two_state } => *two_state,
             Self::Array { element, .. } => element.two_state(),
             _ => false,
-        }
-    }
-
-    /// The dimensions the array query functions read of a constant of this
-    /// type (IEEE 1800-2017 §20.7). A parameter whose type comes from its
-    /// value, and a string, are read by the value.
-    pub(crate) fn dimensions(&self, value: &Value) -> eval::Dimensions {
-        match self {
-            Self::Array {
-                left,
-                right,
-                element,
-            } => {
-                let mut dimensions = eval::Dimensions {
-                    ranges: vec![(*left, *right)],
-                    unpacked: 1,
-                };
-                let first = match value {
-                    Value::Array { elements, .. } => elements.first(),
-                    _ => None,
-                };
-                let inner = element.dimensions(first.unwrap_or(value));
-                dimensions.ranges.extend(inner.ranges);
-                dimensions.unpacked += inner.unpacked;
-                dimensions
-            }
-            Self::Integral { width, range, .. } => eval::Dimensions {
-                ranges: match *range {
-                    Some(range) => vec![range],
-                    None => eval::implicit_range(Some(*width)),
-                },
-                unpacked: 0,
-            },
-            Self::Real => eval::Dimensions::default(),
-            Self::Inferred { .. } | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
-                eval::Dimensions::of_value(value)
-            }
         }
     }
 
@@ -739,9 +705,26 @@ fn written(node: &SyntaxNode) -> String {
     node.text().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The one identifier a name is, when the expression is a name with no
+/// select; the simple name, as an escaped identifier writes it.
+pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
+    // The parser may wrap an expression in more than one `EXPR` node.
+    let mut node = node.clone();
+    while node.kind() == EXPR {
+        node = node.children().next()?;
+    }
+    if node.kind() != PATH_EXPR || node.child_nodes(SELECT).next().is_some() {
+        return None;
+    }
+    let mut names = node.child_nodes(PATH_NAME);
+    let name = names.next()?;
+    let name = name.first_token_text()?;
+    names.next().is_none().then(|| super::simple_name(name))
+}
+
 /// Whether an expression is one name with no select.
 fn is_a_name(node: &SyntaxNode) -> bool {
-    eval::single_name(node).is_some()
+    single_name(node).is_some()
 }
 
 /// The value a default or an instance override gives a parameter, in the

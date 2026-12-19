@@ -216,7 +216,9 @@ pub struct Scope {
     pub file: FileId,
     /// The design element the scope is the body of.
     pub element: Option<ElementId>,
-    /// The symbol whose type has these members, for a struct or enum scope.
+    /// The symbol whose type has these members, for a struct or enum scope;
+    /// `None` for an aggregate written in place where a type parameter is
+    /// given its type.
     pub owner: Option<SymbolId>,
     /// The names declared in the scope, an explicit import included.
     pub symbols: BTreeMap<String, SymbolId>,

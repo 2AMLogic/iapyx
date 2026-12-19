@@ -1316,8 +1316,8 @@ fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
         ))
     );
     assert_eq!(
-        located("top.sv:7:18: error: `MISSING` does not name a parameter"),
-        Some(("top.sv", "`MISSING` does not name a parameter"))
+        located("top.sv:7:18: error: `MISSING` is not a name this scope knows"),
+        Some(("top.sv", "`MISSING` is not a name this scope knows"))
     );
     assert_eq!(located("top.sv:16: error: no column"), None);
     assert_eq!(located("no location here"), None);
