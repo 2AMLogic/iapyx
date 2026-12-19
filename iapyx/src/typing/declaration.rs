@@ -1331,7 +1331,7 @@ impl Resolver for EnumScope<'_> {
 impl Evaluator<'_> {
     /// A typedef: the name it gives its type (IEEE 1800-2017 §6.18). The
     /// dimensions after the name are the type's unpacked dimensions.
-    pub(super) fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
+    pub(crate) fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
         let node = decl.syntax();
         let name = name_of(node)?;
         let ty = self.type_in(node).unwrap_or(DataType::Error);
