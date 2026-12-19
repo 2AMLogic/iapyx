@@ -118,6 +118,18 @@
 //! outside the class, which belongs to an object (§8.7); the resolver
 //! reports it, and the same test holds each to its own verdict.
 //!
+//! The programs about where a class member is read (IEEE 1800 §8.10, §8.18)
+//! have Verilator 5.054 as their one reference as well. It refuses a member
+//! that is `local` outside the class that declares it and one that is
+//! `protected` outside that class and the classes derived from it, wherever
+//! the name is written, and a property or a method that is not static, read
+//! or called by a static method without an object; the resolver refuses and
+//! accepts the same programs, which `class_member_access_agrees_with_verilator`
+//! holds both to. Verilator 5.054 refuses a name written in a class nested
+//! in the declaring class beyond the first level of nesting, and a `new`
+//! that calls a constructor declared `local`; the resolver accepts both, and
+//! the same test holds those programs each to its own verdict.
+//!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
 //! another name of that class, so both references accept a class extending
@@ -3395,6 +3407,748 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
                 "--timing",
                 "-Wno-fatal",
                 "-Werror-NONSTD",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        let as_expected = match &verdict {
+            Ok(()) => verilator_expected.is_empty(),
+            Err(diagnostics) => {
+                !verilator_expected.is_empty()
+                    && verilator_expected
+                        .iter()
+                        .all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where a class member is read (IEEE 1800 §8.10, §8.18). Verilator 5.054
+/// refuses a member that is `local` outside the class that declares it and
+/// one that is `protected` outside that class and the classes derived from
+/// it, after `::`, through a handle, after `super` and by name, a
+/// constructor included. It refuses a property or a method that is not
+/// static, read or called by a static method by name, after `::` and after
+/// `this` or `super`. The resolver refuses and accepts the same programs.
+/// They differ where a name is written in a class nested in the class that
+/// declares the member: the resolver reads it there at any depth of
+/// nesting, and lets a class nested in a derived class read what the
+/// derived class reads, where Verilator 5.054 refuses beyond the first
+/// level. Verilator 5.054 also refuses a `new` that calls a constructor
+/// declared `local` or `protected`; the resolver reads no member there.
+/// Those programs this test holds each to its own verdict.
+#[test]
+fn class_member_access_agrees_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let hidden = |member: &str, qualifier: &str| {
+        format!("'{member}' is hidden as '{qualifier}' within this context")
+    };
+    let reads = |member: &str, method: &str| {
+        format!("Cannot access non-static member variable '{member}' from a static method '{method}' without object")
+    };
+    let calls =
+        |member: &str| format!("Cannot call non-static member function '{member}' without object");
+    let ours_hidden = |member: &str, qualifier: &str, owner: &str| {
+        format!("`{member}` is `{qualifier}` in the class `{owner}`")
+    };
+    let ours_reads = |member: &str, owner: &str, method: &str| {
+        format!(
+            "`{member}` is a property of the class `{owner}` that is not static, so the static method `{method}` does not read it without an object"
+        )
+    };
+    let ours_calls = |member: &str, owner: &str, method: &str| {
+        format!(
+            "`{member}` is a method of the class `{owner}` that is not static, so the static method `{method}` does not call it without an object"
+        )
+    };
+    /// What Verilator says of a program and what the resolver says: the
+    /// fragments of each diagnostic, none for a program that is accepted.
+    type Verdicts = (Vec<String>, Vec<String>);
+    let refused = |verilator: String, ours: String| (vec![verilator], vec![ours]);
+    let accepted: Verdicts = (Vec::new(), Vec::new());
+    let statics = concat!(
+        "class C #(int p = 1); local static int s = 1; endclass\n",
+        "class D; local static int s = 1; protected static int t = 2;\n",
+        "  local static function int f(); return 5; endfunction\n",
+        "  protected static function int g(); return 6; endfunction\n",
+        "endclass\n",
+        "class E extends D; endclass\n",
+        "class F extends E;\n",
+        "  function int read(); return D::t + E::t + F::t + D::g() + E::g(); endfunction\n",
+        "endclass\n",
+        "typedef D D_t;\n",
+        "package pk; class P; local static int s = 1; endclass endpackage\n",
+    );
+    let in_top = |body: &str| format!("{statics}module top;\n  {body}\nendmodule\n");
+    let declared = |class: &str| format!("{class}module top; endmodule\n");
+    let in_static = |members: &str, method: &str, tail: &str| {
+        format!(
+            "class C;\n{members}\n  static function int {method}(); {tail} endfunction\nendclass\nmodule top;\n  initial $display(C::{method}());\nendmodule\n"
+        )
+    };
+    let in_derived_static = |members: &str, tail: &str| {
+        format!(
+            "class B; {members} endclass\nclass C extends B;\n  static function int g(); {tail} endfunction\nendclass\nmodule top;\n  initial $display(C::g());\nendmodule\n"
+        )
+    };
+    let programs: Vec<(&str, String, Verdicts)> = vec![
+        (
+            "local_static_property_outside",
+            in_top("int v = D::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_property_inside",
+            declared(concat!(
+                "class D; local static int s = 1;\n",
+                "  function int f(); return D::s; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_derived",
+            declared(concat!(
+                "class D; local static int s = 1; endclass\n",
+                "class E extends D;\n  function int f(); return D::s; endfunction\nendclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "protected_static_property_outside",
+            in_top("int v = D::t;"),
+            refused(hidden("t", "protected"), ours_hidden("t", "protected", "D")),
+        ),
+        (
+            "protected_static_property_inside",
+            declared(concat!(
+                "class D; protected static int t = 2;\n",
+                "  function int f(); return D::t; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_property_in_derived",
+            declared(concat!(
+                "class D; protected static int t = 2; endclass\n",
+                "class E extends D;\n  function int f(); return D::t; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_members_in_a_grandchild",
+            format!("{statics}module top; endmodule\n"),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_of_derived_in_derived",
+            declared(concat!(
+                "class D; local static int s = 1; endclass\n",
+                "class E extends D;\n  function int f(); return E::s; endfunction\nendclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_function_outside",
+            in_top("int v = D::f();"),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "local_static_function_inside",
+            declared(concat!(
+                "class D;\n  local static function int f(); return 5; endfunction\n",
+                "  function int g(); return D::f(); endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_function_in_derived",
+            declared(concat!(
+                "class D; local static function int f(); return 5; endfunction endclass\n",
+                "class E extends D;\n  function int g(); return D::f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "protected_static_function_outside",
+            in_top("int v = D::g();"),
+            refused(hidden("g", "protected"), ours_hidden("g", "protected", "D")),
+        ),
+        (
+            "local_property_after_scope_outside",
+            concat!(
+                "class D; local int x = 3; endclass\n",
+                "module top;\n  int v = D::x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(
+                hidden("x", "local"),
+                "`x` is a property of the class `D` that is not static".to_owned(),
+            ),
+        ),
+        (
+            "protected_property_after_scope_outside",
+            concat!(
+                "class D; protected int x = 3; endclass\n",
+                "module top;\n  int v = D::x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(
+                hidden("x", "protected"),
+                "`x` is a property of the class `D` that is not static".to_owned(),
+            ),
+        ),
+        (
+            "local_property_through_handle_outside",
+            concat!(
+                "class D; local int x = 3; endclass\n",
+                "module top;\n  D d = new;\n  int v = d.x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "D")),
+        ),
+        (
+            "protected_property_through_handle_outside",
+            concat!(
+                "class D; protected int x = 3; endclass\n",
+                "module top;\n  D d = new;\n  int v = d.x;\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("x", "protected"), ours_hidden("x", "protected", "D")),
+        ),
+        (
+            "local_method_through_handle_outside",
+            concat!(
+                "class D; local function int f(); return 5; endfunction endclass\n",
+                "module top;\n  D d = new;\n  int v = d.f();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "D")),
+        ),
+        (
+            "local_static_property_through_typedef_outside",
+            in_top("int v = D_t::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "D")),
+        ),
+        (
+            "local_static_property_through_package_outside",
+            in_top("int v = pk::P::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "P")),
+        ),
+        (
+            "local_static_property_of_specialization_outside",
+            in_top("int v = C#(2)::s;"),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "C")),
+        ),
+        (
+            "local_constructor_outside",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top;\n  D d = D::new();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("new", "local"), ours_hidden("new", "local", "D")),
+        ),
+        (
+            "protected_constructor_outside",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "module top;\n  D d = D::new();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(hidden("new", "protected"), ours_hidden("new", "protected", "D")),
+        ),
+        (
+            "protected_constructor_in_derived",
+            declared(concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "class E extends D;\n",
+                "  function new();\n    D d = D::new();\n  endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_constructor_inside",
+            declared(concat!(
+                "class D; local function new(); endfunction\n",
+                "  function D make(); D d = D::new(); return d; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "new_calls_a_local_constructor_outside",
+            concat!(
+                "class D; local function new(); endfunction endclass\n",
+                "module top;\n  D d = new;\nendmodule\n",
+            )
+            .to_owned(),
+            (vec![hidden("new", "local")], Vec::new()),
+        ),
+        (
+            "new_parenthesized_calls_a_protected_constructor_outside",
+            concat!(
+                "class D; protected function new(); endfunction endclass\n",
+                "module top;\n  initial begin D d; d = new(); end\nendmodule\n",
+            )
+            .to_owned(),
+            (vec![hidden("new", "protected")], Vec::new()),
+        ),
+        (
+            "local_static_property_read_by_nested_class",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N; function int f(); return O::s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_static_property_read_by_nested_class",
+            declared(concat!(
+                "class O; protected static int s = 1;\n",
+                "  class N; function int f(); return O::s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_of_nested_read_by_outer",
+            declared(concat!(
+                "class O;\n",
+                "  class N; local static int s = 1; endclass\n",
+                "  function int f(); return N::s; endfunction\n",
+                "endclass\n",
+            )),
+            refused(hidden("s", "local"), ours_hidden("s", "local", "N")),
+        ),
+        (
+            "local_static_property_in_property_initializer",
+            declared("class D; local static int s = 1; int y = D::s; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_static_method",
+            declared(concat!(
+                "class D; local static int s = 1;\n",
+                "  static function int g(); return D::s; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "local_static_property_in_external_method",
+            declared(concat!(
+                "class D; local static int s = 1; extern function int f(); endclass\n",
+                "function int D::f(); return D::s; endfunction\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_property_by_name_in_derived",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "base_protected_property_by_name_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_method_by_name_in_derived",
+            declared(concat!(
+                "class I; local function int f(); return 4; endfunction endclass\n",
+                "class J extends I;\n  function int g(); return f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "I")),
+        ),
+        (
+            "base_local_property_through_super_in_derived",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return super.x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "base_protected_property_through_super_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(); return super.x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "own_local_through_this",
+            declared(concat!(
+                "class I; local int x = 2;\n",
+                "  function int f(); return this.x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "nested_reads_outer_local_static_by_name",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N; function int f(); return s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "protected_through_base_handle_in_derived",
+            declared(concat!(
+                "class I; protected int x = 2; endclass\n",
+                "class J extends I;\n  function int f(I c); return c.x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "base_local_method_on_handle_in_derived",
+            declared(concat!(
+                "class I; local function int f(); return 4; endfunction endclass\n",
+                "class J extends I;\n  function int g(I c); return c.f(); endfunction\nendclass\n",
+            )),
+            refused(hidden("f", "local"), ours_hidden("f", "local", "I")),
+        ),
+        (
+            "extern_local_called_by_name_in_class",
+            declared(concat!(
+                "class I; extern local function int f();\n",
+                "  function int g(); return f(); endfunction\n",
+                "endclass\n",
+                "function int I::f(); return 4; endfunction\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "own_local_property_in_property_initializer",
+            declared("class I; local int x = 2; int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "grandchild_reads_base_local_by_name",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I; endclass\n",
+                "class K extends J;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "derived_declares_same_name_local",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class J extends I; local int x = 3;\n  function int f(); return x; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "handle_member_of_unrelated_class_local",
+            declared(concat!(
+                "class I; local int x = 2; endclass\n",
+                "class U;\n  function int f(I c); return c.x; endfunction\nendclass\n",
+            )),
+            refused(hidden("x", "local"), ours_hidden("x", "local", "I")),
+        ),
+        (
+            "nested_of_nested_reads_outermost_local",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N;\n    class M;\n      function int f(); return O::s; endfunction\n    endclass\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "local")], Vec::new()),
+        ),
+        (
+            "nested_of_nested_reads_outermost_local_by_name",
+            declared(concat!(
+                "class O; local static int s = 1;\n",
+                "  class N;\n    class M;\n      function int f(); return s; endfunction\n    endclass\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "local")], Vec::new()),
+        ),
+        (
+            "nested_class_of_derived_reads_protected_base",
+            declared(concat!(
+                "class C; protected static int s = 1; endclass\n",
+                "class D extends C;\n",
+                "  class N;\n    function int f(); return C::s; endfunction\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "protected")], Vec::new()),
+        ),
+        (
+            "nested_class_of_derived_reads_protected_base_by_name",
+            declared(concat!(
+                "class C; protected static int s = 1; endclass\n",
+                "class D extends C;\n",
+                "  class N;\n    function int f(); return s; endfunction\n  endclass\n",
+                "endclass\n",
+            )),
+            (vec![hidden("s", "protected")], Vec::new()),
+        ),
+        (
+            "static_method_reads_nonstatic_property",
+            in_static("  int x = 2;", "g", "return x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_reads_static_property",
+            in_static("  static int s = 2;", "g", "return s;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_calls_nonstatic_method",
+            in_static("  function int f(); return 1; endfunction", "g", "return f();"),
+            refused(calls("f"), ours_calls("f", "C", "g")),
+        ),
+        (
+            "static_method_calls_static_method",
+            in_static("  static function int f(); return 1; endfunction", "g", "return f();"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_derived_reads_nonstatic_base_property",
+            in_derived_static("int x = 2;", "return x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_method_of_derived_reads_static_base_property",
+            in_derived_static("static int s = 2;", "return s;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_through_handle",
+            concat!(
+                "class C; int x = 2;\n",
+                "  static function int g(C c); return c.x; endfunction\n",
+                "endclass\n",
+                "module top;\n  C c = new;\n  initial $display(C::g(c));\nendmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "this_in_static_method",
+            in_static("  int x = 2;", "g", "return this.x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "this_calls_a_nonstatic_method_in_static_method",
+            in_static(
+                "  function int f(); return 1; endfunction",
+                "g",
+                "return this.f();",
+            ),
+            refused(calls("f"), ours_calls("f", "C", "g")),
+        ),
+        (
+            "super_in_static_method_of_derived",
+            in_derived_static("int x = 2;", "return super.x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_task_reads_nonstatic_property",
+            concat!(
+                "class C; int x = 2;\n",
+                "  static task t(); $display(x); endtask\n",
+                "endclass\n",
+                "module top;\n  initial C::t();\nendmodule\n",
+            )
+            .to_owned(),
+            refused(reads("x", "t"), ours_reads("x", "C", "t")),
+        ),
+        (
+            "external_static_method_reads_nonstatic_property",
+            declared(concat!(
+                "class C; int x = 1; extern static function int g();\nendclass\n",
+                "function int C::g(); return x; endfunction\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_scopes_a_nonstatic_property",
+            in_static("  int x = 2;", "g", "return C::x;"),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_of_derived_scopes_a_nonstatic_base_property",
+            in_derived_static("int x = 2;", "return C::x;"),
+            refused(reads("x", "g"), ours_reads("x", "B", "g")),
+        ),
+        (
+            "static_method_of_nested_reads_outer_static_property",
+            declared(concat!(
+                "class O; static int s = 2;\n",
+                "  class N; static function int g(); return s; endfunction endclass\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_nested_reads_outer_nonstatic_property",
+            declared(concat!(
+                "class O; int x = 2;\n",
+                "  class N; static function int g(); return x; endfunction endclass\n",
+                "endclass\n",
+            )),
+            refused(
+                reads("x", "g"),
+                "which a nested class reads through an object".to_owned(),
+            ),
+        ),
+        (
+            "static_method_reads_nonstatic_property_in_a_block",
+            declared(concat!(
+                "class C; int x = 1; static function int g();\n",
+                "  int m = 0;\n",
+                "  begin : b m = x; end\n",
+                "  return m;\n",
+                "endfunction\nendclass\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "method_reads_nonstatic_property",
+            declared(concat!(
+                "class C; int x = 2;\n",
+                "  function int g(); return x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_a_local",
+            in_static("", "g", "int x = 5; return x;"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_an_argument_named_as_a_property",
+            declared(concat!(
+                "class C; int x;\n",
+                "  static function int g(int x); return x; endfunction\n",
+                "endclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_assigns_nonstatic_property",
+            declared(concat!(
+                "class C; int x;\n",
+                "  static function void g(); x = 1; endfunction\n",
+                "endclass\n",
+            )),
+            refused(reads("x", "g"), ours_reads("x", "C", "g")),
+        ),
+        (
+            "static_method_calls_nonstatic_task",
+            in_static(
+                "  task t(); $display(\"t\"); endtask",
+                "g",
+                "t(); return 1;",
+            ),
+            refused(calls("t"), ours_calls("t", "C", "g")),
+        ),
+        (
+            "property_initializer_reads_nonstatic_property",
+            declared("class C; int x = 2; int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "static_property_initializer_reads_nonstatic_property",
+            declared("class C; int x = 2; static int y = x + 1; endclass\n"),
+            accepted.clone(),
+        ),
+        (
+            "static_method_reads_protected_base_static_property",
+            declared(concat!(
+                "class B; protected static int s = 2; endclass\n",
+                "class C extends B;\n  static function int g(); return s; endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+        (
+            "static_method_calls_its_method_after_the_class",
+            in_static(
+                "  static function int f(); return 1; endfunction",
+                "g",
+                "return C::f();",
+            ),
+            accepted.clone(),
+        ),
+        (
+            "static_method_of_derived_calls_nonstatic_base_method",
+            in_derived_static(
+                "function int f(); return 1; endfunction",
+                "return f();",
+            ),
+            refused(calls("f"), ours_calls("f", "B", "g")),
+        ),
+        (
+            "static_method_reads_a_local_named_as_a_property",
+            declared(concat!(
+                "class C; int x = 2; static function int g();\n",
+                "  int x = 7;\n",
+                "  return x;\n",
+                "endfunction\nendclass\n",
+            )),
+            accepted.clone(),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "member-access");
+    let mut failures = Vec::new();
+    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
                 "--top-module",
                 "top",
             ])

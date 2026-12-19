@@ -7354,7 +7354,8 @@ impl Builder {
     /// object, or reads a static one by name (IEEE 1800 §8.23): a bare name
     /// that is a non-static property of an enclosing class is an error.
     /// A member is static by the class-item qualifier `static` (§8.9,
-    /// §8.10), not by the lifetime of the same spelling (§6.21).
+    /// §8.10), not by the lifetime of the same spelling (§6.21). Returns
+    /// whether the name was reported.
     fn check_outer_instance_property(
         &mut self,
         scope: ScopeId,
@@ -7362,19 +7363,19 @@ impl Builder {
         node: &SyntaxNode,
         symbol: SymbolId,
         name: &str,
-    ) {
+    ) -> bool {
         let declared = &self.symbols[symbol];
         if !matches!(
             declared.kind,
             SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
         ) {
-            return;
+            return false;
         }
         if !self.scopes[declared.scope]
             .element
             .is_some_and(|element| self.elements[element].kind == ElementKind::Class)
         {
-            return;
+            return false;
         }
         // The classes that enclose the reference, innermost first.
         let mut classes = Vec::new();
@@ -7389,11 +7390,11 @@ impl Builder {
             at = self.scopes[current].parent;
         }
         let Some((&inner, outer)) = classes.split_first() else {
-            return;
+            return false;
         };
         // A member the innermost class declares or inherits is its own.
         if self.tables().class_member(inner, name) == Some(symbol) {
-            return;
+            return false;
         }
         // Lookup found it through an enclosing class, declared there or in
         // a base class of it.
@@ -7402,11 +7403,11 @@ impl Builder {
             .iter()
             .find(|&&class| tables.class_member(class, name) == Some(symbol))
         else {
-            return;
+            return false;
         };
         // The member is static by its declaration, which `is_static_member` reads.
         if self.is_static_member(symbol) {
-            return;
+            return false;
         }
         let class = self.elements[through].name.clone();
         let what = if self.symbols[symbol].kind == SymbolKind::Var {
@@ -7421,6 +7422,7 @@ impl Builder {
                 "`{name}` is a {what} of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
             ),
         );
+        true
     }
 
     /// A method of a class does not take a static lifetime (IEEE 1800
@@ -7500,7 +7502,7 @@ impl Builder {
                         resolved.compact_sites()
                     }
                     Ok(symbol) => {
-                        self.check_outer_instance_property(scope, file, node, symbol, &first.text);
+                        self.check_bare_member(scope, file, node, symbol, &first.text);
                         let array = self
                             .cursor_of(symbol, site)
                             .and_then(|cursor| self.array_at(&cursor, first));
@@ -7701,7 +7703,15 @@ impl Builder {
                     && matches!(problem, IndexProblem::Missing(_))
                     && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
                 {
-                    match self.step_member(current.clone(), segment, file, text, false, &bindings) {
+                    match self.step_member(
+                        current.clone(),
+                        segment,
+                        file,
+                        text,
+                        false,
+                        &bindings,
+                        read_in.scope,
+                    ) {
                         view @ Some(Cursor::Modport(..)) => {
                             if let Some(problem) = self.outside(&current, previous, text, read) {
                                 let (range, message) = problem.diagnostic(previous);
@@ -7784,7 +7794,15 @@ impl Builder {
                 Link::Member => {
                     scope_arguments.clear();
                     explicit_scope_assignment = false;
-                    self.step_member(current.clone(), segment, file, text, call, &bindings)
+                    self.step_member(
+                        current.clone(),
+                        segment,
+                        file,
+                        text,
+                        call,
+                        &bindings,
+                        read_in.scope,
+                    )
                 }
             };
             bindings = if !scope_arguments.is_empty() {
@@ -8588,7 +8606,7 @@ impl Builder {
     ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
         if let Ok(symbol) = found {
-            self.check_outer_instance_property(scope, file, &first.node, symbol, &first.text);
+            self.check_bare_member(scope, file, &first.node, symbol, &first.text);
         }
         match found {
             Ok(symbol) if self.bound.contains_key(&symbol) => {
@@ -9957,6 +9975,10 @@ impl Builder {
         None
     }
 
+    /// After the name of a class, `::` reaches a member that is not static
+    /// only through an implicit object of the class that declares it or of
+    /// a class derived from it (§8.10, §8.23), and a static method has no
+    /// such object. Returns whether the member was reported.
     fn check_scope_member(
         &mut self,
         symbol: SymbolId,
@@ -9965,26 +9987,21 @@ impl Builder {
         path: &Path,
         written_in: ScopeId,
         qualifier: Option<(ElementId, &[(SymbolId, ClassArgument)])>,
-    ) {
+    ) -> bool {
         let declared = &self.symbols[symbol];
         let Some(owner) = self.scopes[declared.scope]
             .element
             .filter(|&id| self.elements[id].kind == ElementKind::Class)
         else {
-            return;
+            return false;
         };
         if !matches!(
             declared.kind,
             SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
         ) || self.is_static_member(symbol)
-            || (declared.kind == SymbolKind::Function
-                && declared
-                    .node
-                    .child_node(NAME)
-                    .and_then(|n| n.first_token())
-                    .is_some_and(|t| t.kind() == KW_new))
+            || self.is_constructor(symbol)
         {
-            return;
+            return false;
         }
         if let Some(receiver) = self
             .receiver_class(written_in)
@@ -10018,8 +10035,18 @@ impl Builder {
                     );
                 }
             }
-            return;
+            return false;
         }
+        if self.check_static_method_member(
+            symbol,
+            written_in,
+            file,
+            &segment.node,
+            &path.to_string(),
+        ) {
+            return true;
+        }
+        let declared = &self.symbols[symbol];
         let (what, how) = if declared.kind == SymbolKind::Var {
             ("property", "read")
         } else {
@@ -10030,6 +10057,205 @@ impl Builder {
         self.error(file, segment.node.text_range(), format!(
             "`{member}` is a {what} of the class `{owner}` that is not static, so it is {how} through an object, not after `::` outside the class ({path})"
         ));
+        true
+    }
+
+    /// Whether a method of a class is its constructor (§8.7).
+    fn is_constructor(&self, symbol: SymbolId) -> bool {
+        let declared = &self.symbols[symbol];
+        declared.kind == SymbolKind::Function
+            && declared
+                .node
+                .child_node(NAME)
+                .and_then(|name| name.first_token())
+                .is_some_and(|token| token.kind() == KW_new)
+    }
+
+    /// The static method a name written at `scope` is in, and its class
+    /// (IEEE 1800 §8.10): `None` outside a method, in a method that is not
+    /// static and in a property initializer. The body of a method declared
+    /// outside its class is in the scope of its prototype (§8.24).
+    fn static_method(&self, scope: ScopeId) -> Option<(SymbolId, ElementId)> {
+        for id in std::iter::successors(Some(scope), |&id| self.scopes[id].parent) {
+            let current = &self.scopes[id];
+            if current.kind == ScopeKind::Class {
+                return None;
+            }
+            if matches!(current.kind, ScopeKind::Function | ScopeKind::Task) {
+                let method = current.owner?;
+                if !self.is_static_member(method) {
+                    return None;
+                }
+                let class = self.scopes[self.symbols[method].scope].element?;
+                return Some((method, class));
+            }
+        }
+        None
+    }
+
+    /// A static method has no object of its class, so a property or a
+    /// method of the class that is not static is read or called through an
+    /// object only (IEEE 1800 §8.10). By name, after `::`, after `this` and
+    /// after `super`, such a member is reported at the name, `text` being
+    /// what the name is written as. Returns whether it was reported.
+    fn check_static_method_member(
+        &mut self,
+        symbol: SymbolId,
+        written_in: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        text: &str,
+    ) -> bool {
+        let declared = &self.symbols[symbol];
+        let Some(owner) = self.scopes[declared.scope]
+            .element
+            .filter(|&id| self.elements[id].kind == ElementKind::Class)
+        else {
+            return false;
+        };
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) || self.is_static_member(symbol)
+            || self.is_constructor(symbol)
+        {
+            return false;
+        }
+        let Some((method, _)) = self.static_method(written_in) else {
+            return false;
+        };
+        let (what, verb) = if declared.kind == SymbolKind::Var {
+            ("property", "read")
+        } else {
+            ("method", "call")
+        };
+        let member = &declared.name;
+        let owner = &self.elements[owner].name;
+        let method = &self.symbols[method].name;
+        self.error(
+            file,
+            node.text_range(),
+            format!(
+                "`{member}` is a {what} of the class `{owner}` that is not static, so the static method `{method}` does not {verb} it without an object ({text})"
+            ),
+        );
+        true
+    }
+
+    /// The access qualifier of a class member, `local` or `protected`
+    /// (IEEE 1800 §8.18); `None` for a public member. As
+    /// [`Self::is_static_member`] reads `static`, the declaration holding
+    /// the member's declarator owns the qualifier.
+    fn member_visibility(&self, symbol: SymbolId) -> Option<&'static str> {
+        let owner = self.scopes[self.symbols[symbol].scope].element?;
+        let range = self.symbols[symbol].node.text_range();
+        let holder = self.elements[owner].node.descendants().find(|holder| {
+            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
+                && holder.text_range().contains(range.start)
+        })?;
+        let has = |kind| {
+            holder
+                .children_with_tokens()
+                .any(|part| part.kind() == kind)
+        };
+        if has(KW_local) {
+            Some("local")
+        } else if has(KW_protected) {
+            Some("protected")
+        } else {
+            None
+        }
+    }
+
+    /// Where a name written at `scope` is, for a diagnostic: the class it
+    /// is in, else the element whose body it is in, else the compilation
+    /// unit.
+    fn where_written(&self, scope: ScopeId) -> String {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find_map(|id| {
+                let element = self.scopes[id].element?;
+                let kind = &self.elements[element];
+                Some(format!(
+                    "{}{} `{}`",
+                    if kind.kind == ElementKind::Class {
+                        "the "
+                    } else {
+                        ""
+                    },
+                    kind.kind.as_str(),
+                    kind.name
+                ))
+            })
+            .unwrap_or_else(|| "the compilation unit".to_owned())
+    }
+
+    /// A member declared `local` is available only to methods of the class
+    /// that declares it, and one declared `protected` also to a class
+    /// derived from it (IEEE 1800 §8.18). A name is read in the class it is
+    /// written in, a class nested in that one included, as a nested class is
+    /// a member of it (§8.23), and in the body of a method of it declared
+    /// outside the class (§8.24). Returns whether the name was reported.
+    fn check_member_access(
+        &mut self,
+        symbol: SymbolId,
+        written_in: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        text: &str,
+    ) -> bool {
+        if self.scopes[self.symbols[symbol].scope].kind != ScopeKind::Class {
+            return false;
+        }
+        let Some(qualifier) = self.member_visibility(symbol) else {
+            return false;
+        };
+        let Some(owner) = self.scopes[self.symbols[symbol].scope].element else {
+            return false;
+        };
+        let read_in = self.enclosing_classes(written_in, file, node);
+        if read_in.contains(&owner)
+            || (qualifier == "protected"
+                && read_in.iter().any(|&class| self.derives_from(class, owner)))
+        {
+            return false;
+        }
+        let member = &self.symbols[symbol].name;
+        let owner_name = &self.elements[owner].name;
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        let written = self.where_written(written_in);
+        self.error(
+            file,
+            node.text_range(),
+            format!(
+                "`{member}` is `{qualifier}` in the class `{owner_name}`, so it is read {allowed}, and this name is written in {written} ({text})"
+            ),
+        );
+        true
+    }
+
+    /// A name found by lexical lookup that is a member of a class is
+    /// reported once, by the first rule it breaks: a nested class has no
+    /// object of the class that declares it (§8.23), a static method has no
+    /// object of its class (§8.10), and a class does not read a member
+    /// whose access qualifier it does not hold (§8.18).
+    fn check_bare_member(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        symbol: SymbolId,
+        name: &str,
+    ) {
+        if self.check_outer_instance_property(scope, file, node, symbol, name)
+            || self.check_static_method_member(symbol, scope, file, node, name)
+        {
+            return;
+        }
+        self.check_member_access(symbol, scope, file, node, name);
     }
 
     /// Whether a member of a class carries the class-item qualifier
@@ -10186,7 +10412,17 @@ impl Builder {
                 let symbol = self.scope_member(scope, segment, file, path)?;
                 if self.scopes[scope].kind == ScopeKind::Class {
                     let qualifier = self.scopes[scope].element.zip(arguments);
-                    self.check_scope_member(symbol, segment, file, path, written_in, qualifier);
+                    let reported =
+                        self.check_scope_member(symbol, segment, file, path, written_in, qualifier);
+                    if !reported {
+                        self.check_member_access(
+                            symbol,
+                            written_in,
+                            file,
+                            &segment.node,
+                            &path.to_string(),
+                        );
+                    }
                 }
                 if self.scopes[scope].kind == ScopeKind::Enum {
                     Some(Cursor::Member(symbol))
@@ -10295,6 +10531,7 @@ impl Builder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_member(
         &mut self,
         cursor: Cursor,
@@ -10303,6 +10540,7 @@ impl Builder {
         text: &str,
         is_call: bool,
         bindings: &[(SymbolId, ClassArgument)],
+        written_in: ScopeId,
     ) -> Option<Cursor> {
         // Where the path is in the configured design, while a hierarchical
         // identifier in the value of an override is resolved.
@@ -10338,9 +10576,24 @@ impl Builder {
                 );
                 None
             }
+            // After `this` or `super`, a member of the class is read as
+            // `::` reads it: a static method has no object of its class
+            // (§8.10), and the class the name is written in holds the
+            // member's access qualifier or does not (§8.18).
             Cursor::Scope(scope, instance) => self
                 .scope_member(scope, segment, file, text)
                 .and_then(|symbol| {
+                    if self.scopes[scope].kind == ScopeKind::Class
+                        && !self.check_static_method_member(
+                            symbol,
+                            written_in,
+                            file,
+                            &segment.node,
+                            text,
+                        )
+                    {
+                        self.check_member_access(symbol, written_in, file, &segment.node, text);
+                    }
                     self.config_member(symbol, instance, segment, file, text, entered.as_ref())
                 }),
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
@@ -10610,7 +10863,13 @@ impl Builder {
                 None
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
-                self.member_of_value(symbol, segment, file, text, is_call, bindings)
+                let member = self.member_of_value(symbol, segment, file, text, is_call, bindings);
+                // A class member is read where the class the name is written
+                // in holds its access qualifier (§8.18).
+                if let Some(Cursor::Member(member)) = &member {
+                    self.check_member_access(*member, written_in, file, &segment.node, text);
+                }
+                member
             }
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
