@@ -21,10 +21,11 @@ use iapyx_syntax::SyntaxKind::{
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::OnceCell;
 
-use super::eval::{self, Constant, Constants, Dimensions};
+use super::eval::{self, Called, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{render_path, system_function_resolved, Parameter, Plan, ScopeId};
+use crate::typing::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -219,6 +220,13 @@ impl Probe<'_> {
     /// elaborated design that lowered the block once per instance (IEEE
     /// 1364-2005 §9.8.1). A design with an error reads none here.
     fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+        self.lowered_parameter(block, name)
+            .map(|(constant, _)| constant)
+    }
+
+    /// [`Self::lowered_constant`], with the type the design holds for the
+    /// parameter, as the typing layer reads it.
+    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(Constant, DataType)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -227,7 +235,33 @@ impl Probe<'_> {
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
         let design = &elaborated.design;
-        crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
+        let object = design.lookup(scope, name)?;
+        let ty = design.r#type(design.object(object).ty);
+        Some((
+            crate::elab::decl::constant_of(design, object)?,
+            super::data_type(ty),
+        ))
+    }
+
+    /// What a name the blocks around the call declares, for the resolver
+    /// of the typing layer (IEEE 1800 §6.20, §23.9): a parameter of a block
+    /// as the lowered design holds it, and a variable, an event or a block
+    /// label as a name no constant expression reads. `None` for a name they
+    /// do not declare, which the scope of the instance answers.
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        match self.local(name)? {
+            Local::Block => Some(Declaration::Other),
+            Local::Object { block, decl, .. } => {
+                if decl.kind() != PARAM_DECL {
+                    return Some(Declaration::Other);
+                }
+                self.lowered_parameter(block, &super::simple_name(name))
+                    .map(|(constant, ty)| Declaration::LoweredConstant {
+                        ty,
+                        value: constant.value,
+                    })
+            }
+        }
     }
 
     /// The width of a `$bits` operand that names a variable of a block
@@ -487,6 +521,29 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn system_function(
+        &mut self,
+        _node: &SyntaxNode,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> Called {
+        let result = system_function_resolved(
+            self.design,
+            self.scope,
+            call,
+            name,
+            want_value,
+            None,
+            &|_| None,
+        );
+        Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        }
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -581,6 +638,35 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn system_function(
+        &mut self,
+        _node: &SyntaxNode,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> Called {
+        let result = system_function_resolved(
+            self.design,
+            self.scope,
+            call,
+            name,
+            want_value,
+            Some(self.reference),
+            &|name| self.site_declaration(name),
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        }
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

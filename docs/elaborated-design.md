@@ -279,19 +279,23 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   integer and a real and between a real and its bits (IEEE 1364-2005
   §17.4; IEEE 1800-2017 §20.4). Each is read in a parameter initializer, a
   range bound, a generate condition, an instance override, a defparam
-  value and a probe, with the definition the typing layer gives the same
-  call inside a constant function. `$rtoi` of an integral argument extends it by its
+  value and a probe; the mathematical functions and the conversions by
+  the typing layer's evaluator, in the scope of the call, as the same
+  call inside a constant function is (#524), so a string parameter, a
+  type parameter, a real argument of `$itor` and a named argument are
+  errors at the argument. `$rtoi` of an integral argument extends it by its
   signedness or keeps the low 32 bits directly. An integral value becomes
   a real by reading `x` and `z` bits as zero and rounding the whole
-  magnitude once. This applies to real operators, real conditionals and
-  arguments to system functions. The array query functions are of
-  IEEE 1800 alone, the conversions of a `shortreal` are not read, and
-  neither are array queries of a net or a variable outside a constant
-  function. The references disagree on the value of a real beyond
-  the range of an `integer`, on `$itor` of a real argument, on
-  `$dimensions` of a packed vector and on the size of a value without a
-  dimension; elaboration follows the standard and, where the standard
-  leaves room, Icarus Verilog 13.0. The readings are in
+  magnitude once. This applies to real operators, real conditionals, a
+  cast to `real` and arguments to system functions, in each layer. The
+  array query functions are of IEEE 1800 alone, the conversions of a
+  `shortreal` are not read, and neither are array queries of a net or a
+  variable outside a constant function. The references disagree on the
+  value of a real beyond the range of an `integer`, on a `string`
+  parameter and on a real given to the mathematical functions and the
+  conversions, on `$dimensions` of a packed vector and on the size of a
+  value without a dimension; elaboration follows the standard and, where
+  the standard leaves room, Icarus Verilog 13.0. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Unpacked array parameters.** A parameter with unpacked dimensions
   (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element

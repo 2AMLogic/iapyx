@@ -463,6 +463,16 @@ impl Constants for Context<'_> {
         const_fn::call(self, node, call, name, false)
     }
 
+    fn system_function(
+        &mut self,
+        _node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> Called {
+        const_fn::system_function(self, call, name, want_value)
+    }
+
     fn report_range(&mut self, range: TextRange, message: String) {
         let file = self.builder.file(self.scope);
         self.builder.diagnostics.push(Diagnostic::error(

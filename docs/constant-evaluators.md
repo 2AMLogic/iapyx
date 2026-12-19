@@ -66,7 +66,7 @@ cargo test -p iapyx --test elaboration elaboration_and_typing_give_one_parameter
 | `eval_with_width(cx, node, width)` | `pub(super)` | a typed parameter's value in its declared width; a leaf of an assignment pattern | `plan/param.rs` | the same `Value::Error` rule |
 | `eval_with_state(cx, node)` | `pub(super)` | an untyped parameter's value, with the state of its type | `plan/param.rs`, into `ResolvedType::Inferred { two_state }` | the two-state tracking of [risk 2](#risk-2-the-state-type-of-an-untyped-parameter) |
 | `compound_assignment(cx, node, op, lhs, rhs)` | `pub(super)` | a loop generate step, `i += 1` | `plan/hierarchy.rs` | none |
-| `real_of(value)` | `pub(super)` | the real a value reads as | a real generate-case comparison (`plan/hierarchy.rs`); a real parameter (`plan/param.rs`) | the integral-to-real conversion that [differs](#differences) |
+| `real_of(value)` | `pub(super)` | the real a value reads as | a real operator and a real conditional, a cast to `real` (all in `eval.rs`); a real generate-case comparison (`plan/hierarchy.rs`); a real parameter (`plan/param.rs`) | none since #524 settled the integral-to-real conversion in the typing evaluator; a string still reads as its constant here and not there (the cast rows of the [differences](#differences)) |
 | `unwrapped`, `single_name`, `implicit_range`, `Dimensions::of_type`, `Dimensions::of_value`, `Constant::index`, `State::of_two_state_type` | `pub`, `pub(crate)` or `pub(super)` | node and type helpers | `plan/param.rs`, `plan/hierarchy/const_fn.rs`, `elab/decl.rs` | none of their own |
 | `Constant`, `Dimensions`, `Called` and the `Constants` trait | `pub` | the interface the three scopes implement | `Context` (the hierarchy being built), `Reader` and `Probe` (a finished plan), `RangeConstants` (lowering, `elab/decl.rs`) | the diagnostic words |
 
@@ -96,15 +96,17 @@ issue deletes the row once the family has moved.
 | Bit-vector queries and `$countbits` | `bit_query`, `count_bits`, `is_fixed_bit_stream` | 70 | 58 | 11 | 1 | t 1 | differ (#522): a named argument | [#522](https://github.com/2AMLogic/iapyx/issues/522) |
 | `$bits` and `$clog2` | `system_call`, `bits_of_type`, `cast_size` for the `$bits` operand | 102 | 77 | 18 | 7 | t 6 | differ (#523): an array, a string, a net or a variable as the operand; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Array query functions | `array_query`, `queried_dimensions`, `declared_dimensions`, `call_dimensions`, `cast_dimensions`, `string_leaf` | 118 | 96 | 13 | 9 | t 7 | differ (#523): a net or a variable as the argument; a string parameter; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
-| Mathematical functions | `math_function`, `arguments_of`, `argument_value` | 53 | 42 | 6 | 5 | t 1, e 1 | differ (#524): an unknown bit in a real argument; a string parameter; a named argument | [#524](https://github.com/2AMLogic/iapyx/issues/524) |
-| Conversions: `$itor`, `$rtoi`, `$realtobits`, `$bitstoreal` | `conversion` | 73 | 47 | 14 | 12 | t 4, e 4 | differ (#524): the same three, and a real argument of `$itor` | [#524](https://github.com/2AMLogic/iapyx/issues/524) |
 | String methods | `call`, which reports a name of more than one segment | 19 | 7 | 2 | 10 | t 10 | differ (#525): every method of a string parameter | [#525](https://github.com/2AMLogic/iapyx/issues/525) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **19 families** | | **1381** | **1063** | **206** | **112** | t 73, e 11 | 3 families agree, 15 differ, and names agree in value only | |
+| **17 families** | | **1255** | **974** | **186** | **95** | t 68, e 6 | 3 families agree, 13 differ, and names agree in value only | |
 
-Of the 112 probes that differ, 73 are read by the typing evaluator
-alone, 11 by elaboration alone, and 28 give two values. The seven agreeing probes of the string methods are
+Of the 95 probes that differ, 68 are read by the typing evaluator
+alone, 6 by elaboration alone, and 21 give two values. The mathematical
+functions and the conversions, 126 probes of which 17 differed, have moved
+to the typing evaluator ([#524](https://github.com/2AMLogic/iapyx/issues/524))
+and are no longer counted; the measurement of 2026-12-19 read 1381 probes
+in 19 families, of 112 differed. The seven agreeing probes of the string methods are
 `"abc".len()` and its like, which the parser reports as a syntax error:
 both evaluators then read the literal alone, and agree on it. They are
 not a reading of a method.
@@ -126,7 +128,6 @@ each layer already pins against its reference:
 | Bit-vector queries and `$countbits` | `tests/elaboration.rs::bit_vector_queries_preserve_their_result_width_and_inspect_all_bits`, `tests/elaboration.rs::countbits_counts_the_bits_its_control_bits_name`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names` |
 | `$bits`, `$clog2` and the array query functions | `tests/elaboration.rs::array_queries_give_the_dimensions_of_a_constant`, `tests/elaboration.rs::array_queries_keep_declared_bounds_through_grouping_and_selects`, `tests/elaboration.rs::fixed_size_queries_use_the_declared_types_of_nets_and_variables`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters` |
 | What only the typing evaluator reads | `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
-| Mathematical functions and conversions | `tests/elaboration.rs::mathematical_functions_give_a_real_of_their_arguments`, `tests/elaboration.rs::conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 
 ## What the probe did not read
 
@@ -146,7 +147,13 @@ These parts of `eval.rs` have no probe here. Each is **untested**.
 Each row is a probe the two evaluators read differently. "Reference" is
 what Verilator 5.054 printed for it, with Icarus Verilog 13.0 where the
 probe stands alone. A reference marked "inconclusive" stopped on an internal error of Verilator 5.054, which says nothing of the language; one that rejects is a rejection by both; a
-reference that prints a value sides with the layer that prints it.
+reference that prints a value sides with the layer that prints it. A row
+is deleted once its difference is settled; the mathematical functions and
+the conversions ([#524](https://github.com/2AMLogic/iapyx/issues/524))
+settled an unknown bit in a real argument, a string parameter, a real
+argument of `$itor`, a type parameter and a named argument, each in the
+layer the measurement named, and the integral-to-real conversion with
+them, which the operator and the cast rows shared.
 
 ### Risk 1: `Value::Error` for a hierarchical name or a construct of a later stage
 
@@ -174,14 +181,15 @@ moves with it, and the test
 `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
 loses those constructs.
 
-Three typings-side readings are silent, with no diagnostic: `NAN ? 1 : 2`
+Two typings-side readings are silent, with no diagnostic: `NAN ? 1 : 2`
 returns no value and reports nothing (elaboration and Verilator give 1);
-a named argument to a system function (`$signed(.x(1))`, `$countones(.x(V))`,
-`$clog2(.x(1))`, `$bits(.x(1))`, `$ln(.x(1.0))`, `$size(.x(A))`, `$itor(.x(1))`)
-and a scoped system name (`$signed.with(1)`) are accepted, where
-elaboration and Verilator reject them (IEEE 1800-2017 Annex A.8.2); and a
-type parameter as the argument of `$itor`, `$rtoi` or `$realtobits`
-returns a value of all `x` next to its report.
+and a named argument to a system function (`$signed(.x(1))`,
+`$countones(.x(V))`, `$clog2(.x(1))`, `$bits(.x(1))`, `$size(.x(A))`) and a
+scoped system name (`$signed.with(1)`) are accepted, where elaboration and
+Verilator reject them (IEEE 1800-2017 Annex A.8.2). The mathematical
+functions and the conversions no longer take a named, an empty or a type
+argument, or a longer callee: #524 made the typing evaluator report each
+where it stands, as elaboration did.
 
 ### Risk 2: the state type of an untyped parameter
 
@@ -213,7 +221,6 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `A[1][5]`, `A[1][31]` | `Value::Error`: "a select of a value that is not an array" | the bit of the element | 0 | IEEE 1800-2017 §11.5.1, §7.4 | elaboration |
 | `A[R]` | the element's default value | no value: "`real` is not an integer" | unreliable | IEEE 1800-2017 §11.5.1: an index is an integral expression | elaboration |
 | `V[1][0]`, `V[P][0]` | `Value::Error`: "a multi-dimensional select of a constant" | a bit of the bit select | rejects | IEEE 1364-2005 §5.2.1, Annex A.8.4 | typing |
-| `8'hx1 + 0.5`, `X + 0.0`, `$ln(8'hx1)`, `$ln(X)`, `$itor(8'hx1)`, `$itor(X)`, `$realtobits(X)`, `real'(8'hx1)`, `real'(X)` | the unknown bit reads 0: 1.5, 2.0, 0.0, 0.693, 1.0, 2.0 | NaN or all `x` | as elaboration | IEEE 1364-2005 §4.8.2 rounds the integral value to a real; an unknown bit has no real, and both references read 0 | typing |
 | `!R`, `!NAN`, `!INF` | `Value::Error`: "this operator on a real operand" | 0, `x`, 0 | 0, 0 (Verilator holds no `x`) | IEEE 1364-2005 Table 5-22 lists a real operand of `!` | elaboration |
 | `NAN == NAN`, `NAN != NAN`, `NAN < 1.0`, `NAN > 1.0` | 0, 1, 0, 0 | `x` | 0, 1, 0, 0 | IEEE 1800-2017 §11.4.4, §11.4.5 with the IEEE 754 order of reals | typing |
 | `NAN ? 1 : 2` | 1 | no value, no report | 1 | IEEE 1800-2017 §11.4.11 | typing |
@@ -233,9 +240,7 @@ type where the typing evaluator casts a string to `bit`, `int` or
 | `$bits(int [3:0])`, `$size(int [1:0])` | `Value::Error`: "`int` takes no range" | 128, 2 | rejects | IEEE 1800-2017 Annex A.2.2.1 | typing |
 | `$bits(T [1:0])` | `Value::Error` | 4 | 8 | IEEE 1800-2017 §6.20.3, Annex A.2.2.1 | both |
 | `$size(S)`, `$left(S)` | 24, 23 | 1, 0 | 24, 24 | IEEE 1800-2017 §20.7 gives a string no dimension | neither pinned; decide with a differential test |
-| `$ln(S)`, `$itor(S)`, `$rtoi(S)`, `$realtobits(S)`, `$bitstoreal(S)` | the bytes of the string as a number | no value | inconclusive: an internal error of Verilator 5.054 for each | IEEE 1800-2017 §20.4, §20.8 | elaboration |
 | `real'(S)` | 6382179.0 | NaN, and no report | compiles, printing 6382179 | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
-| `$itor(R)` | 3, the integer Icarus Verilog rounds to | 2.5 | inconclusive: an internal error of Verilator 5.054 | IEEE 1364-2005 §17.4 takes an integer | both: each should report it |
 | `S.len()`, `S.getc(0)`, `S.getc(5)`, `S.getc(-1)`, `S.tolower()`, `S.compare("abc")`, `S.icompare("ABC")`, `S.substr(1, 2)`, `EMPTY.len()` | `Value::Error`: "a call through a hierarchical name" | 3, 97, 0, 0, the string, 0, 0, `"bc"`, 0 | as typing | IEEE 1800-2017 §6.16.3, Table 6-9 | elaboration |
 
 ## Order of retirement
@@ -248,10 +253,13 @@ By the table, and by what each family needs first:
    to move but the pass-through, once no other family calls it.
 3. **Names** (#514): the values agree; only the words of a rejected name
    differ, and they have to keep the design incomplete.
-4. **Operators** (#517): the typing evaluator's integral-to-real
-   conversion, its NaN comparison and its condition fix four other
-   families (mathematical functions and conversions, casts, the
-   conditional expression).
+4. **Operators** (#517): the typing evaluator's NaN comparison and its
+   condition remain to settle (the rows `NAN == NAN`, `NAN < 1.0` and
+   `NAN ? 1 : 2`). Its integral-to-real conversion, which the measurement
+   found at fault in four families, now reads an unknown bit as 0 as
+   elaboration and both references do (#524): the row `8'hx1 + 0.5` of
+   the differences is settled, with the cast rows `real'(8'hx1)` and
+   `real'(X)`.
 5. **The literal decision** (#513): the unsized decimal past 32 bits
    moves `$clog2` and `$ln` with it.
 6. **Parentheses, min:typ:max, attribute instances and the entry points**
@@ -260,7 +268,10 @@ By the table, and by what each family needs first:
 
 ## Reproducing the measurement
 
-- The agreeing probes: the command under "How it was measured".
+- The agreeing probes: the command under "How it was measured", and
+  `cargo test -p iapyx --test elaboration mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use -j 2`
+  for the family that has moved, which also holds each call neither layer
+  reads to one verdict.
 - The full corpus: the probe lists of
   `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
   and of each follow-on issue, read as `parameter PROBE = <expr>;` in

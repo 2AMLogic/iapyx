@@ -12614,6 +12614,215 @@ fn clog2_reads_a_real_operand() {
     }
 }
 
+/// An `x` or a `z` bit of an integral argument reads 0 where a mathematical
+/// function or a conversion makes the value a real (IEEE 1364-2005 §4.8.2,
+/// §17.11, §17.4; IEEE 1800-2017 §20.8, §20.4): the standard rounds the
+/// integral value to a real and names no value for an unknown bit. Icarus
+/// Verilog 13.0 and Verilator 5.054 print `$ln(8'hx1)` as 0, `$ln(X)` for
+/// `localparam X = 4'bx010` as 0.693147, `$itor(8'hx1)` as 1 and `$itor(X)`
+/// as 2; Verilator 5.054 prints the bits of 2.0 for `$realtobits(X)`, where
+/// Icarus Verilog 13.0 refuses to evaluate it. The same conversion is read
+/// by a real operator and by a cast to `real` (IEEE 1800-2017 §6.24.1),
+/// which print 1.5 for `8'hx1 + 0.5` and 2 for `real'(X)`. Measured with
+/// `tools/oracle` on 2026-12-19; `docs/elaboration-coverage.md` records the
+/// one disagreement.
+#[test]
+fn mathematical_functions_and_conversions_read_an_unknown_bit_as_zero() {
+    let scope = scope_of_sv("localparam X = 4'bx010;");
+    for (call, expected) in [
+        ("$ln(8'hx1)", 0.0),
+        ("$ln(X)", 2f64.ln()),
+        ("$itor(8'hx1)", 1.0),
+        ("$itor(X)", 2.0),
+        ("$pow(X, 3)", 8.0),
+        ("8'hx1 + 0.5", 1.5),
+        ("real'(X)", 2.0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value, Some(Value::Real(expected)), "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let value = eval_sv_diags(&scope, "$realtobits(X)", &mut diagnostics);
+    assert!(
+        diagnostics.messages().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        value,
+        Some(Value::int(2.0f64.to_bits() as i128, 64, Sign::Unsigned))
+    );
+}
+
+/// A string parameter is no number (IEEE 1800-2017 §20.4, §20.8 take a
+/// numeric argument, and §6.16 a string is not an integral value): each
+/// mathematical function and each conversion reports the argument and gives
+/// no value. Verilator 5.054 refuses each with an internal error; Icarus
+/// Verilog 13.0 reads the bytes of the string for `$ln`, `$itor` and
+/// `$rtoi` and refuses the two conversions of the bits, which
+/// `docs/elaboration-coverage.md` records. A string literal stands for the
+/// unsigned constant of its bytes (IEEE 1364-2005 §2.6.1), which both
+/// references read.
+#[test]
+fn a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("localparam string S = \"abc\";");
+    for (call, need) in [
+        ("$ln(S)", "needs an integral or a real argument"),
+        ("$itor(S)", "needs an integral argument"),
+        ("$rtoi(S)", "needs an integral or a real argument"),
+        ("$realtobits(S)", "needs an integral or a real argument"),
+        ("$bitstoreal(S)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a string")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "$ln(\"abc\")"),
+        Value::Real(6382179f64.ln())
+    );
+    assert_eq!(eval_sv(&scope, "$itor(\"abc\")"), Value::Real(6382179.0));
+}
+
+/// `$itor` takes an integer (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4): a
+/// real argument is an error at the argument, and the call gives no value
+/// in a value read and in a type read alike. Icarus Verilog 13.0 rounds the
+/// argument to the nearest integer, 3 for `$itor(R)` with `localparam real
+/// R = 2.5`, and Verilator 5.054 stops with an internal error; the standard
+/// is followed, and `docs/elaboration-coverage.md` records the
+/// disagreement. `$rtoi` and `$realtobits` take the real.
+#[test]
+fn itor_takes_an_integer_and_reports_a_real_argument() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for call in ["$itor(R)", "$itor(2.5)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$rtoi(R)").to_i128(), Some(2));
+    assert_eq!(
+        eval_sv(&scope, "$realtobits(R)").to_u128(),
+        Some(2.5f64.to_bits() as u128)
+    );
+    assert_eq!(eval_sv(&scope, "$itor(3)"), Value::Real(3.0));
+}
+
+/// A type parameter is a type, not a value (IEEE 1800-2017 §6.20.3), and a
+/// data type written as an argument is one too: each mathematical function
+/// and each conversion reports the argument and gives no value, where a
+/// value is asked for and where only the type is. Both references refuse
+/// it, Icarus Verilog 13.0 with `Type names are not valid expressions here`
+/// and Verilator 5.054 with `Data type used where a non-data type is
+/// expected`.
+#[test]
+fn a_type_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("parameter type T = logic [3:0];");
+    for (call, need) in [
+        ("$ln(T)", "needs an integral or a real argument"),
+        ("$itor(T)", "needs an integral argument"),
+        ("$rtoi(T)", "needs an integral or a real argument"),
+        ("$realtobits(T)", "needs an integral or a real argument"),
+        ("$bitstoreal(T)", "needs an integral argument"),
+        ("$ln(int)", "needs an integral or a real argument"),
+        ("$itor(int)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a type")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+}
+
+/// A mathematical function and a conversion take positional arguments and
+/// a bare identifier (IEEE 1800-2017 Annex A.8.2): a named argument is an
+/// error at the argument, an omitted argument, a trailing comma and another
+/// count at the call, and the call gives no value. Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse each, the first with `The system function $ln has
+/// no argument called x`.
+#[test]
+fn a_mathematical_function_and_a_conversion_refuse_a_malformed_call() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for (call, message) in [
+        ("$ln(.x(1.0))", "`$ln` takes no named argument"),
+        ("$itor(.x(1))", "`$itor` takes no named argument"),
+        ("$rtoi(.r(R))", "`$rtoi` takes no named argument"),
+        ("$ln(1,)", "`$ln` takes one argument"),
+        ("$ln(,)", "`$ln` takes one argument"),
+        ("$ln()", "`$ln` takes one argument"),
+        ("$ln(1, 2)", "`$ln` takes one argument"),
+        ("$pow(2)", "`$pow` takes two arguments"),
+        ("$pow(2, 3, 4)", "`$pow` takes two arguments"),
+        ("$pow(2,)", "`$pow` takes two arguments"),
+        ("$itor(1, 2)", "`$itor` takes one argument"),
+        (
+            "$ln.with(1.0)",
+            "`$ln` requires a bare system function identifier",
+        ),
+        (
+            "$ln.extra(1.0)",
+            "`$ln` requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), [message], "{call}");
+    }
+}
+
 /// A constant function returns from inside a loop, runs the `else` of an
 /// `if` whose condition is unknown, reads only the branch of `?:` that the
 /// condition selects, and reads its free names where it was declared.

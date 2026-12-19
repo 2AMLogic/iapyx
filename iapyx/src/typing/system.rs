@@ -68,6 +68,78 @@ pub(crate) fn math_arguments(name: &str) -> Option<usize> {
         .then_some(if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 })
 }
 
+/// The conversions between an integer and a real and between a real and
+/// its bits (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4): `$itor`, `$rtoi`,
+/// `$bitstoreal` and `$realtobits`. `name` is the function's without its
+/// `$`.
+pub(crate) fn is_integer_real_conversion(name: &str) -> bool {
+    matches!(name, "itor" | "rtoi" | "bitstoreal" | "realtobits")
+}
+
+/// Whether `name` is a conversion between a number and its bits (IEEE
+/// 1364-2005 §17.4; IEEE 1800-2017 §20.4): one [`is_integer_real_conversion`]
+/// names, or `$shortrealtobits` or `$bitstoshortreal`. `name` is the
+/// function's without its `$`.
+pub(crate) fn is_conversion(name: &str) -> bool {
+    is_integer_real_conversion(name) || matches!(name, "shortrealtobits" | "bitstoshortreal")
+}
+
+/// A system function of a number: a mathematical function or a conversion
+/// (IEEE 1364-2005 §17.4, §17.11; IEEE 1800-2017 §20.4, §20.8). It takes
+/// positional arguments, none named, and a bare identifier (IEEE 1800-2017
+/// Annex A.8.2). `name` is the function's without its `$`.
+pub(crate) fn is_number_function(name: &str) -> bool {
+    math_arguments(name).is_some() || is_conversion(name)
+}
+
+/// What an argument is when a system function of a number needs one, in the
+/// words of its diagnostic.
+pub(crate) const NUMERIC: &str = "needs an integral or a real argument";
+pub(crate) const INTEGRAL: &str = "needs an integral argument";
+
+/// A system function of a number called as it may not be: a longer callee
+/// or a `with` clause, a named argument, an empty or an omitted one, or
+/// another count than it takes (IEEE 1800-2017 Annex A.8.2). Icarus Verilog
+/// 13.0 and Verilator 5.054 refuse each. `None` for a call as the function
+/// takes. `name` is the function's without its `$`, and `written_name` as
+/// written.
+fn number_function_call(
+    callee: &ast::PathExpr,
+    call: Option<&ast::Call>,
+    name: &str,
+    written_name: &str,
+    args: &[ast::Arg],
+) -> Option<(TextRange, String)> {
+    if let Err(diagnostic) = BitQuery::validate_bare(callee, call, written_name) {
+        return Some((diagnostic.range, diagnostic.message));
+    }
+    if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
+        return Some((
+            named.syntax().text_range(),
+            format!("`${name}` takes no named argument"),
+        ));
+    }
+    let expected = if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 };
+    let malformed = call
+        .and_then(ast::Call::args)
+        .is_some_and(|list| list.has_trailing_comma())
+        || args.iter().any(ast::Arg::is_empty);
+    if args.len() == expected && !malformed {
+        return None;
+    }
+    let count = match expected {
+        1 => "one argument",
+        _ => "two arguments",
+    };
+    Some((
+        call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        ),
+        format!("`${name}` takes {count}"),
+    ))
+}
+
 /// The real a mathematical function gives of its arguments as reals (IEEE
 /// 1364-2005 §17.11; IEEE 1800-2017 §20.8); `second` is unused by a
 /// function of one argument. The result of a call outside the function's
@@ -107,7 +179,7 @@ pub(crate) fn rtoi(real: f64) -> Vec4 {
 
 /// The `integer` `$rtoi` gives of an integral operand: keep the low 32
 /// bits, extending a narrow value by its own signedness. Unknown bits
-/// read as zero, as in the elaboration evaluator.
+/// read as zero, as Icarus Verilog 13.0 and Verilator 5.054 read them.
 pub(crate) fn rtoi_integral(bits: &Vec4, sign: Sign) -> Vec4 {
     convert_bits(bits, 32, sign, true)
 }
@@ -565,6 +637,13 @@ impl Evaluator<'_> {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.countbits(call, &args, range, want)
+        } else if is_number_function(name) {
+            if let Some((at, message)) =
+                number_function_call(callee, call, name, written_name, &args)
+            {
+                return self.error(at, message);
+            }
+            self.dispatch(name, &args, range, want)
         } else {
             self.dispatch(name, &args, range, want)
         };
@@ -633,8 +712,8 @@ impl Evaluator<'_> {
             "clog2" => self.clog2(args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
-            | "bitstoshortreal" => self.conversion_function(name, args, range, want),
-            mathematical => self.math_function(mathematical, args, range, want),
+            | "bitstoshortreal" => self.conversion_function(name, args, want),
+            mathematical => self.math_function(mathematical, args, want),
         }
     }
 
@@ -879,37 +958,19 @@ impl Evaluator<'_> {
     }
 
     /// The mathematical functions over reals (IEEE 1364-2005 §17.11; IEEE
-    /// 1800-2017 §20.8). An unknown argument gives an unknown result.
-    fn math_function(
-        &mut self,
-        name: &str,
-        args: &[ast::Arg],
-        range: TextRange,
-        want: bool,
-    ) -> Evaluated {
-        let expected = if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 };
-        if args.len() != expected {
-            return self.error(
-                range,
-                format!(
-                    "`${name}` takes {expected} argument{}",
-                    if expected == 1 { "" } else { "s" }
-                ),
-            );
-        }
+    /// 1800-2017 §20.8). Each argument is read as a real, an integral one by
+    /// its known bits (§4.8.2), and a type as one is reported where it
+    /// stands. The call has the count the function takes.
+    fn math_function(&mut self, name: &str, args: &[ast::Arg], want: bool) -> Evaluated {
         let mut numbers = Vec::with_capacity(args.len());
         for arg in args {
-            let evaluated = self.argument(arg, SELF, want);
-            if evaluated.ty == DataType::Error {
+            let Some(evaluated) = self.value_argument(name, arg, NUMERIC, want) else {
                 return Evaluated::error();
-            }
+            };
             if !evaluated.ty.is_integral() && !evaluated.ty.is_real() {
                 return self.error(
                     arg.syntax().text_range(),
-                    format!(
-                        "`${name}` needs an integral or a real argument, and this is a {}",
-                        evaluated.ty
-                    ),
+                    format!("`${name}` {NUMERIC}, and this is a {}", evaluated.ty),
                 );
             }
             numbers.push(
@@ -927,34 +988,69 @@ impl Evaluator<'_> {
         )
     }
 
-    /// `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`, `$shortrealtobits`
-    /// and `$bitstoshortreal` (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4).
-    fn conversion_function(
+    /// An argument a system function of a number reads (IEEE 1800-2017
+    /// §6.20.3): a data type written as one, or a type parameter, is a type
+    /// and not a value, and is reported where it stands with `need`, what
+    /// the function asks of its argument. `None` after a diagnostic.
+    fn value_argument(
         &mut self,
         name: &str,
-        args: &[ast::Arg],
-        range: TextRange,
+        arg: &ast::Arg,
+        need: &str,
         want: bool,
-    ) -> Evaluated {
-        let Some(evaluated) = self.one_argument(name, args, range, want) else {
+    ) -> Option<Evaluated> {
+        let not_a_value = |this: &mut Self| {
+            this.error(
+                arg.syntax().text_range(),
+                format!("`${name}` {need}, and this is a type"),
+            );
+            None
+        };
+        if Self::written_type(arg).is_some() {
+            return not_a_value(self);
+        }
+        let evaluated = self.argument(arg, SELF, want);
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if evaluated.is_type {
+            return not_a_value(self);
+        }
+        Some(evaluated)
+    }
+
+    /// `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`, `$shortrealtobits`
+    /// and `$bitstoshortreal` (IEEE 1364-2005 §17.4; IEEE 1800-2017
+    /// §20.4), each of one argument. `$itor` takes an integer, as §17.4
+    /// gives it, and `$bitstoreal` its kind an integral value; `$rtoi` and
+    /// `$realtobits` its kind take a number. An integral value read as a
+    /// real goes by its known bits (§4.8.2), and a type as the argument is
+    /// reported where it stands. The call has one argument.
+    fn conversion_function(&mut self, name: &str, args: &[ast::Arg], want: bool) -> Evaluated {
+        let [arg] = args else {
             return Evaluated::error();
         };
-        if evaluated.ty == DataType::Error {
+        let integral_only = matches!(name, "itor" | "bitstoreal" | "bitstoshortreal");
+        let need = if integral_only { INTEGRAL } else { NUMERIC };
+        let Some(evaluated) = self.value_argument(name, arg, need, want) else {
             return Evaluated::error();
+        };
+        // `$itor` and `$bitstoreal` its kind take an integral value alone;
+        // `$rtoi` and `$realtobits` its kind take a real too.
+        let taken = evaluated.ty.is_integral() || (!integral_only && evaluated.ty.is_real());
+        if !taken {
+            return self.error(
+                arg.syntax().text_range(),
+                format!("`${name}` {need}, and this is a {}", evaluated.ty),
+            );
         }
-        let numeric = evaluated.ty.is_integral() || evaluated.ty.is_real();
+        let real = evaluated.value.as_ref().and_then(real_of);
         match name {
-            "itor" if numeric => Evaluated::new(
+            "itor" => Evaluated::new(
                 DataType::real(),
-                Some(Value::Real(
-                    evaluated
-                        .value
-                        .as_ref()
-                        .and_then(real_of)
-                        .unwrap_or(f64::NAN),
-                )),
+                Some(Value::Real(real.unwrap_or(f64::NAN))),
             ),
-            "rtoi" if numeric => Evaluated::new(
+            "rtoi" => Evaluated::new(
                 DataType::integer(),
                 Some(Value::Int(
                     match evaluated.value.as_ref() {
@@ -965,39 +1061,40 @@ impl Evaluator<'_> {
                 )),
             ),
             "bitstoreal" | "bitstoshortreal" => {
-                let Some(bits) = self.integral_argument(name, &evaluated, range) else {
-                    return Evaluated::error();
-                };
                 let short = name == "bitstoshortreal";
                 let ty = if short {
                     DataType::shortreal()
                 } else {
                     DataType::real()
                 };
-                let value = bits.map(|bits| {
-                    if short {
-                        let real = bits
-                            .resized(32, Sign::Unsigned)
-                            .to_u128()
-                            .map(|raw| f64::from(f32::from_bits(raw as u32)));
-                        return Value::Real(real.unwrap_or(f64::NAN));
-                    }
-                    Value::Real(bitstoreal(&bits))
-                });
+                let value = evaluated
+                    .value
+                    .as_ref()
+                    .and_then(integral_bits)
+                    .map(|bits| {
+                        if short {
+                            let real = bits
+                                .resized(32, Sign::Unsigned)
+                                .to_u128()
+                                .map(|raw| f64::from(f32::from_bits(raw as u32)));
+                            return Value::Real(real.unwrap_or(f64::NAN));
+                        }
+                        Value::Real(bitstoreal(&bits))
+                    });
                 Evaluated::new(ty, value)
             }
-            "realtobits" if numeric => Evaluated::new(
+            "realtobits" => Evaluated::new(
                 DataType::time(),
-                Some(match evaluated.value.as_ref().and_then(real_of) {
+                Some(match real {
                     Some(real) => {
                         Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
                     }
                     None => Value::unknown(64, Sign::Unsigned),
                 }),
             ),
-            "shortrealtobits" if numeric => Evaluated::new(
+            "shortrealtobits" => Evaluated::new(
                 DataType::vector(32, Sign::Unsigned),
-                Some(match evaluated.value.as_ref().and_then(real_of) {
+                Some(match real {
                     Some(real) => Value::Int(
                         Vec4::from_u128(32, (real as f32).to_bits() as u128),
                         Sign::Unsigned,
@@ -1005,18 +1102,7 @@ impl Evaluator<'_> {
                     None => Value::unknown(32, Sign::Unsigned),
                 }),
             ),
-            _ => self.error(
-                range,
-                format!(
-                    "`${name}` needs {} argument, and this is a {}",
-                    if name.starts_with("bitsto") {
-                        "an integral"
-                    } else {
-                        "an integral or a real"
-                    },
-                    evaluated.ty
-                ),
-            ),
+            _ => unreachable!("a conversion of a number"),
         }
     }
 

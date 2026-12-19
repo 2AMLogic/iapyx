@@ -103,13 +103,17 @@ impl Value {
         }
     }
 
-    /// The real, or the integral value read as a real; `None` for a string,
-    /// an aggregate and when an integral value has an unknown bit.
+    /// The real, or the integral value read as a real: by its sign, an `x`
+    /// or a `z` bit of it reading 0, as Icarus Verilog 13.0 and Verilator
+    /// 5.054 read it (IEEE 1364-2005 §4.8.2 rounds the integral value to a
+    /// real and names no value for an unknown bit). `None` for a string and
+    /// an aggregate.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
             Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(_, _) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Int(bits, sign) => Some(real_of_bits(&collapse_unknown(bits), *sign)),
+            Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
@@ -757,11 +761,20 @@ mod tests {
                 .as_real(),
             Some(255.0)
         );
-        assert!(Value::unknown(8, Sign::Signed)
-            .convert_to(&DataType::real())
-            .as_real()
-            .unwrap()
-            .is_nan());
+        // An unknown bit reads 0 in a real (IEEE 1364-2005 §4.8.2), the
+        // sign bit kept: `1001x000` signed is -112.
+        assert_eq!(
+            Value::unknown(8, Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(0.0)
+        );
+        assert_eq!(
+            Value::Int(iapyx_value::Vec4::parse("1001x000").unwrap(), Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(-112.0)
+        );
         assert_eq!(
             Value::int(-1, 32, Sign::Signed)
                 .convert_to(&DataType::Vector(

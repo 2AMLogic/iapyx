@@ -1077,6 +1077,33 @@ fn run(
             evaluator.constant_call_type(call, &function)
         }
     });
+    finished(
+        file,
+        &name,
+        location,
+        evaluation,
+        diagnostics,
+        evaluated.ty,
+        evaluated.value,
+        want_value,
+    )
+}
+
+/// What a read through the typing evaluator came to: its diagnostics in the
+/// words and under the code elaboration reports them, its value as
+/// elaboration holds it, and whether the type it read is two-state. Where
+/// no value was asked for, as in an untaken arm, and nothing was reported,
+/// the initial value of the type supplies the shape preparation needs.
+fn finished(
+    file: usize,
+    name: &str,
+    location: Loc,
+    evaluation: Evaluation,
+    diagnostics: Diagnostics,
+    ty: DataType,
+    value: Option<Typed>,
+    want_value: bool,
+) -> CallResult {
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
@@ -1106,18 +1133,16 @@ fn run(
                 .in_section(Section::Typing)
             }),
     );
-    // Preparation needs the return shape for an untaken arm. Its default
-    // supplies that shape without executing the body or its arguments.
     let value = if want_value || diagnostics.has_errors() {
-        evaluated.value
+        value
     } else {
-        Typed::initial(&evaluated.ty)
+        Typed::initial(&ty)
     };
     let two_state = value
         .as_ref()
-        .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
+        .map(|_| ty.is_integral() && ty.is_two_state());
     let value = match value {
-        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+        Some(value) => value_of(&ty, value).unwrap_or_else(|what| {
             reported.push(
                 Diagnostic::error(
                     Code::Unsupported,
@@ -1139,7 +1164,7 @@ fn run(
             Value::Error
         }
     };
-    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
+    let dimensions = crate::typing::system::fixed_dimensions(&ty)
         .filter(|_| !matches!(value, Value::Error))
         .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
     CallResult {
@@ -1149,4 +1174,101 @@ fn run(
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
+}
+
+/// [`read_system_function`] in the scopes being built: the value of the
+/// call, with its diagnostics and the declarations it checked recorded in
+/// the builder.
+pub(super) fn system_function(
+    cx: &mut Context<'_>,
+    call: &ast::Call,
+    name: &str,
+    want_value: bool,
+) -> super::Called {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        in_specparam: cx.in_specparam,
+    };
+    let result = read_system_function(scopes, cx.scope, call, name, want_value);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::Called {
+        value: result.value,
+        two_state: result.two_state,
+        dimensions: result.dimensions,
+    }
+}
+
+/// [`read_system_function`] in a finished plan.
+pub(in crate::elab) fn system_function_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    call: &ast::Call,
+    name: &str,
+    want_value: bool,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+) -> CallResult {
+    read_system_function(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration,
+            reference,
+            in_specparam: false,
+        },
+        scope,
+        call,
+        name,
+        want_value,
+    )
+}
+
+/// A constant system function the typing layer's evaluator reads alone
+/// (IEEE 1364-2005 §17.4, §17.11; IEEE 1800-2017 §20.4, §20.8): a
+/// mathematical function, or `$itor`, `$rtoi`, `$bitstoreal` and
+/// `$realtobits`. The call is read in the scope `id` with the evaluator a
+/// constant function runs with; where `want_value` is false, as in an
+/// untaken arm, only its type is read.
+fn read_system_function(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    call: &ast::Call,
+    name: &str,
+    want_value: bool,
+) -> CallResult {
+    let name = simple_name(name);
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let node = call.syntax();
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let (ty, value) = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        if want_value {
+            (DataType::Error, evaluator.evaluate(node, None))
+        } else {
+            (evaluator.type_of(node), None)
+        }
+    });
+    // The type of a value read is the one the function gives.
+    let ty = if want_value {
+        crate::typing::system::constant_result_type(&name[1..]).unwrap_or(DataType::real())
+    } else {
+        ty
+    };
+    finished(
+        file,
+        &name,
+        location,
+        evaluation,
+        diagnostics,
+        ty,
+        value,
+        want_value,
+    )
 }
