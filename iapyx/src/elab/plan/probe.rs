@@ -230,6 +230,34 @@ impl Probe<'_> {
         crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
     }
 
+    /// A name a block around the call declares, as the typing layer's
+    /// resolver reads it: a parameter of the block has the type and the
+    /// value the instance gave it (IEEE 1364-2005 §9.8.1), and a variable,
+    /// an event or a label names no constant.
+    fn local_declaration(&self, name: &str) -> Option<Declaration> {
+        let Local::Object { block, decl, .. } = self.local(name)? else {
+            return Some(Declaration::Other);
+        };
+        if decl.kind() != PARAM_DECL {
+            return Some(Declaration::Other);
+        }
+        let lowered = || {
+            let (elaborated, blocks) = self
+                .lowered
+                .get_or_init(|| super::super::lower(self.design));
+            if elaborated.has_errors() {
+                return None;
+            }
+            let scope = blocks.get(&(self.scope, block))?.scope?;
+            let design = &elaborated.design;
+            let id = design.lookup(scope, name)?;
+            let ty = super::data_type(design.r#type(design.object(id).ty));
+            let value = crate::elab::decl::constant_of(design, id)?.value;
+            Some(Declaration::LoweredConstant { ty, value })
+        };
+        Some(lowered().unwrap_or(Declaration::Other))
+    }
+
     /// The width of a `$bits` operand that names a variable of a block
     /// around the call, from its declaration.
     fn local_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
@@ -487,6 +515,24 @@ impl Constants for Reader<'_> {
         self.design.has_value_name(self.scope, name)
     }
 
+    fn bit_vector_query(
+        &mut self,
+        call: &iapyx_syntax::ast::Call,
+        want_value: bool,
+    ) -> Option<Value> {
+        Some(
+            super::hierarchy::const_fn::system_function_resolved(
+                self.design,
+                self.scope,
+                call,
+                want_value,
+                None,
+                &|_| None,
+            )
+            .value,
+        )
+    }
+
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -581,6 +627,31 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn bit_vector_query(
+        &mut self,
+        call: &iapyx_syntax::ast::Call,
+        want_value: bool,
+    ) -> Option<Value> {
+        // A name a block around the call declares is read as this probe
+        // reads it, and hides the parameter of the instance of that name.
+        let local = |name: &str| self.local_declaration(name);
+        let result = super::hierarchy::const_fn::system_function_resolved(
+            self.design,
+            self.scope,
+            call,
+            want_value,
+            Some(self.reference),
+            &local,
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        Some(result.value)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

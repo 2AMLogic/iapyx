@@ -450,6 +450,10 @@ impl Constants for Context<'_> {
         const_fn::operand_bits(self, node)
     }
 
+    fn bit_vector_query(&mut self, call: &ast::Call, want_value: bool) -> Option<Value> {
+        Some(const_fn::system_function(self, call, want_value))
+    }
+
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
         const_fn::call(self, node, call, name, true)
     }
