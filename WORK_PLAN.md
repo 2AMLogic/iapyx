@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T22:44:05Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T02:15:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,15 +52,18 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#445**: A cell-clause override value is not read in a parent when the cell has several (§33.4.3)
-- **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16)
-- **#459**: Share simulator subprocess timeout cleanup between conformance and corpus
+- **#468**: test: syntax conformance hand-rolls scratch directories instead of the shared Scratch helper
+- **#472**: The elaborator's evaluator and typing disagree on the width of a string's index (§6.16.3)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#455**: feat(names): read members in parameterized class specializations
+- **#466**: feat(elab): declare block and for-header variables in their own scopes
+- **#470**: test: move syntax conformance tests onto the Scratch helper
+- **#477**: fix(elab): cut a string index to the int of getc, as typing does
+- **#478**: feat(typing): support indexed string writes in constant functions
 
 ## Approved (Awaiting Merge)
 
@@ -78,8 +81,7 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#445**: A cell-clause override value is not read in a parent when the cell has several (§33.4.3) *(curated)*
-- **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16) *(curated)*
+- **#472**: The elaborator's evaluator and typing disagree on the width of a string's index (§6.16.3) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -102,11 +104,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 2 |
-| PRs awaiting review | 1 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 0 |
+| PRs awaiting review | 5 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 5 |
+| Curated | 4 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

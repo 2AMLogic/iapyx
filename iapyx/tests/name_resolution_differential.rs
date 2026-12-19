@@ -94,6 +94,17 @@
 //! `configuration_parameters_follow_ieee_1800` holds the references to
 //! what they say.
 //!
+//! The programs with a parameterized class (IEEE 1800 §8.25) have Verilator
+//! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
+//! class. It reads a member of a value whose declared type is a type
+//! parameter in the specialization that gives the parameter its type, and
+//! refuses the unadorned name of a class with no default specialization, a
+//! parameter the class does not declare, a local parameter overridden and a
+//! value given to a type parameter; the resolver agrees on each, which
+//! `parameterized_classes_agree_with_verilator` holds both to. The unadorned
+//! name before `::` outside the class (§8.25.1) it warns of and passes, so
+//! `name_resolution.rs` covers that rule alone.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -2716,6 +2727,341 @@ fn out_of_block_methods_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
+/// reference for a parameterized class (IEEE 1800 §8.25). It and the
+/// resolver accept a member of a value whose declared type is a type
+/// parameter, read in the specialization that gives the parameter its type:
+/// by name, by position, through a specialization of another parameterized
+/// class, through a typedef of a specialization and through the default
+/// type of the parameter. They refuse a member the specialization does not
+/// declare, the unadorned name of a class with no default specialization
+/// (§8.25), a parameter the class does not declare, a local parameter of
+/// the class and a value given to a type parameter. Outside the class, the
+/// unadorned name before `::` is illegal (§8.25.1): Verilator 5.054 warns,
+/// `%Warning-NONSTD`, and passes the program, so `name_resolution.rs` covers
+/// that rule alone.
+#[test]
+fn parameterized_classes_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class E; int n; endclass\n",
+        "class B #(int K = 1); int q; endclass\n",
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "class F #(type V = D); V z; endclass\n",
+        "class N #(int p, int r = 1); int s; endclass\n",
+        "class K #(localparam int q = 1, parameter type T = int); T x; endclass\n",
+        "package pk; class D; int m; endclass class Q #(int P); endclass endpackage\n",
+        "class G #(type T = pk::D); T x; endclass\n",
+        "class H #(type T = D, type U = T); U x; endclass\n",
+        "class QE; int n; endclass\n",
+        "class QU #(type T = QE, type U = T); endclass\n",
+        "class QB #(type T = QE); static T s; typedef T elem_t; endclass\n",
+        "class QC #(type U = QE) extends QB#(U); endclass\n",
+        "class QN #(type T = QE); class Inner; T x; static T s; endclass Inner i; endclass\n",
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "member_through_a_named_type_parameter",
+            "module top; C #(.T(D)) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_positional_type_parameter",
+            "module top; C #(D, 2) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_specialization_of_a_parameterized_class",
+            "module top; C #(B #(3)) a; initial $display(a.x.q); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_a_typedef_of_a_specialization",
+            "module top; typedef C #(D) CD_t; CD_t a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_through_the_default_type_of_a_type_parameter",
+            "module top; F a; initial $display(a.z.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_type_actual_and_default",
+            "module top; C #(.T(pk::D)) a; G b; G #(.T()) c; initial $display(a.x.m, b.x.m, c.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "explicit_builtin_overrides_class_default",
+            "module top; F #(int) a; initial $display(a.z.m); endmodule\n",
+            &["Member"],
+            &["`z` is a variable and has no member `m`"],
+        ),
+        (
+            "dependent_default_in_specialization",
+            "module top; H #(E) a; H b; initial $display(a.x.n, b.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "derived_parameter_forwarded_to_base",
+            "class Mid #(type U = D) extends C#(.T(U)); endclass\n\
+             module top; Mid a; Mid#(E) b; initial $display(a.x.m, b.x.n); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "overridden_derived_parameter_changes_inherited_member",
+            "class Mid #(type U = D) extends C#(U); endclass\n\
+             module top; Mid#(E) b; initial $display(b.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
+            "dependent_default_does_not_use_overridden_type",
+            "module top; H #(E) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
+            "positional_override_skips_local_parameter",
+            "module top; K #(D) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "positional_override_past_overridable_parameters",
+            "module top; K #(D, 2) a; endmodule\n",
+            &["Parameter not found"],
+            &["its assignment gives more"],
+        ),
+        (
+            "required_parameter_in_nested_type",
+            "module top; C #(N) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "empty_required_parameter_override",
+            "module top; N #(.p()) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_scope_prefix",
+            "module top; int x = N#()::p; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_qualified_scope_prefix",
+            "module top; int x = pk::Q#()::P; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`Q` has no default specialization: parameter `P` has no default value"],
+        ),
+        (
+            "unknown_parameter_in_scope_prefix",
+            "module top; int x = B#(.BAD(2))::K; endmodule\n",
+            &["Parameter not found: 'BAD'"],
+            &["parameter `BAD` is not declared by `B`"],
+        ),
+        (
+            "required_parameters_supplied",
+            "module top; C #(N#(2)) a; N #(.p(2)) b; int x = N#(2)::p; int y = B#(.K())::K; int z = pk::Q#(2)::P; initial $display(a.x.s, b.s); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "member_the_specialization_does_not_declare",
+            "module top; C #(.T(E)) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m` (a.x.m)"],
+        ),
+        (
+            "class_with_no_default_specialization_used_by_its_name",
+            "module top; N a; initial $display(a.s); endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "parameter_the_class_does_not_declare",
+            "module top; C #(.X(1)) a; initial $display(1); endmodule\n",
+            &["Parameter not found: 'X'"],
+            &["parameter `X` is not declared by `C`"],
+        ),
+        (
+            "local_parameter_of_the_class_overridden",
+            "module top; K #(.q(2)) a; initial $display(1); endmodule\n",
+            &["it is a local parameter"],
+            &["local parameter `q` of `K` cannot be overridden"],
+        ),
+        (
+            "qualified_dependent_default",
+            "module top; QU#(D)::U v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_dependent_default_rejects_a_member_of_the_default",
+            "module top; QU#(D)::U v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_type",
+            "module top; QC#(D)::elem_t v; initial $display(v.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_type_rejects_a_member_of_the_default",
+            "module top; QC#(D)::elem_t v; initial $display(v.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_inherited_static_property",
+            "module top;  initial $display(QC#(D)::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_inherited_static_property_rejects_a_member_of_the_default",
+            "module top;  initial $display(QC#(D)::s.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_class",
+            "module top; QN#(D)::Inner v; initial $display(v.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_class_rejects_a_member_of_the_default",
+            "module top; QN#(D)::Inner v; initial $display(v.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "nested_instance_property",
+            "module top; QN#(D) v; initial $display(v.i.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "nested_instance_property_rejects_a_member_of_the_default",
+            "module top; QN#(D) v; initial $display(v.i.x.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "qualified_nested_static_property",
+            "module top; initial $display(QN#(D)::Inner::s.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_nested_static_property_rejects_a_member_of_the_default",
+            "module top; initial $display(QN#(D)::Inner::s.n); endmodule\n",
+            &["Member 'n' not found in class 'D'"],
+            &["no member `n`"],
+        ),
+        (
+            "value_given_to_a_type_parameter",
+            "module top; C #(.T(1)) a; initial $display(1); endmodule\n",
+            &["Parameter type pin value isn't a type"],
+            &["a type parameter override requires a type"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "parameterized-classes");
+    let mut failures = Vec::new();
+    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
+        let program = format!("{classes}{body}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match &ours {
+            Ok(diagnostics) => {
+                diagnostics.len() == ours_expected.len()
+                    && ours_expected
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
+            }
+            Err(_) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The out-of-block declaration of a parameterized class method may name
+/// a type of the class without a specialization before `::` (§8.24, §8.25.1).
+/// Treat Verilator's NONSTD warning as an error to verify the exemption.
+#[test]
+fn parameterized_external_method_return_types_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let program = concat!(
+        "class C #(int p = 1); typedef int T; class D; endclass\n",
+        "  extern function T f(); extern function D g(); endclass\n",
+        "function C::T C::f(); return 1; endfunction\n",
+        "function C::D C::g(); C::D d; return d; endfunction\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let work = Scratch::new("iapyx-names", "parameterized-method-return-types");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    let linted = Command::new("verilator")
+        .args([
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "-Werror-NONSTD",
+            "--top-module",
+            "top",
+        ])
+        .arg(&source)
+        .output()
+        .expect("run Verilator");
+    assert!(
+        linted.status.success(),
+        "Verilator {version}: {}",
+        String::from_utf8_lossy(&linted.stderr)
+    );
+    assert_eq!(ours(program), Ok(Vec::new()));
 }
 
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested

@@ -775,7 +775,17 @@ pub(crate) fn string_written(
 ) -> Vec<u8> {
     let argument = |index: usize| args.get(index).and_then(Option::as_ref);
     match method {
-        StringMethod::Putc => putc(bytes, argument(0), argument(1)),
+        StringMethod::Putc => {
+            let mut written = bytes.to_vec();
+            if let Some(byte) = argument(1).and_then(Value::to_i128) {
+                putc(
+                    &mut written,
+                    argument(0).and_then(Value::to_i128),
+                    byte as u8,
+                );
+            }
+            written
+        }
         StringMethod::Itoa | StringMethod::Hextoa | StringMethod::Octtoa | StringMethod::Bintoa => {
             match argument(0) {
                 Some(value) => integer_text(
@@ -797,29 +807,18 @@ pub(crate) fn string_written(
     }
 }
 
-/// The string after `putc` writes the byte `byte` where the index `index`
-/// names (IEEE 1800-2017 §6.16.2). A character that is 0, a negative index
-/// and an index at or past the end of the string leave the string
-/// unchanged, as slang and the pinned Verilator read the clause. The index
-/// and the byte are read in the two-state types of the formal arguments,
-/// so a bit that is not known is 0 in them.
-fn putc(bytes: &[u8], index: Option<&Value>, byte: Option<&Value>) -> Vec<u8> {
-    let (Some(index), Some(byte)) = (
-        index.and_then(Value::to_i128),
-        byte.and_then(Value::to_i128),
-    ) else {
-        return bytes.to_vec();
-    };
-    let Ok(index) = usize::try_from(index) else {
-        return bytes.to_vec();
-    };
-    let byte = byte as u8;
-    if byte == 0 || index >= bytes.len() {
-        return bytes.to_vec();
+/// Replace one character for `putc` or an indexed assignment (§6.16.2).
+/// A zero byte or an index that names no character leaves the string intact.
+pub(super) fn putc(bytes: &mut [u8], index: Option<i128>, byte: u8) {
+    if byte == 0 {
+        return;
     }
-    let mut written = bytes.to_vec();
-    written[index] = byte;
-    written
+    if let Some(slot) = index
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| bytes.get_mut(i))
+    {
+        *slot = byte;
+    }
 }
 
 /// The text of an integral value in `base`, 2, 8, 10 or 16, without

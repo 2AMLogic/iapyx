@@ -12136,6 +12136,451 @@ fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
     );
 }
 
+// ---- parameterized classes (§8.25, §8.25.1)
+
+#[test]
+fn a_member_of_a_value_whose_type_is_a_type_parameter_is_read_in_the_specialization() {
+    let design = resolve(concat!(
+        "class D; int m; endclass\n",
+        "class B #(int K = 1); int q; endclass\n",
+        "class F #(type V = D); V z; endclass\n",
+        "class C #(type T = int, int W = 1); T x; T y[2]; endclass\n",
+        "module top;\n",
+        "  C #(.T(D)) a;\n",
+        "  C #(D, 2) b;\n",
+        "  C #(B #(3)) c;\n",
+        "  typedef C #(D) CD_t;\n",
+        "  CD_t e;\n",
+        "  F f;\n",
+        "  initial $display(a.x.m, b.x.m, c.x.q, e.x.m, a.y[0].m, f.z.m);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for (path, owner, member) in [
+        ("a.x.m", "D", "m"),
+        ("b.x.m", "D", "m"),
+        ("c.x.q", "B", "q"),
+        ("e.x.m", "D", "m"),
+        ("a.y[0].m", "D", "m"),
+        ("f.z.m", "D", "m"),
+    ] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member);
+        assert_eq!(design.symbol(symbol).scope, body(&design, owner));
+    }
+}
+
+#[test]
+fn a_member_the_specialization_does_not_declare_is_reported_at_the_member() {
+    let design = resolve(concat!(
+        "class E; int n; endclass\n",
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(.T(E)) a; initial $display(a.x.m); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `m` (a.x.m)"],
+    );
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(int) b; initial $display(b.x.m); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `m` (b.x.m)"],
+    );
+}
+
+#[test]
+fn a_class_parameter_assignment_names_the_parameters_of_the_class() {
+    let head = concat!(
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "class K #(localparam int q = 1, type T = int); T x; endclass\n",
+    );
+    for (declaration, at, expected) in [
+        (
+            "C #(.X(1)) a;",
+            "X(1)",
+            "parameter `X` is not declared by `C`",
+        ),
+        (
+            "C #(.T(1)) b;",
+            "1)",
+            "a type parameter override requires a type",
+        ),
+        ("C #(.T(Q)) c;", "Q)", "`Q` is a parameter, not a type"),
+        (
+            "K #(.q(2)) d;",
+            "q(2)",
+            "local parameter `q` of `K` cannot be overridden",
+        ),
+    ] {
+        let program = format!("{head}module top; parameter Q = 1; {declaration} endmodule\n");
+        error_at(&program, 3, at, &[expected]);
+    }
+    let design = resolve(concat!(
+        "class C #(type T = int, int W = 1); T x; endclass\n",
+        "module top; parameter Q = 2; C #(.W(Q), .T(int)) a; C #(int, Q) b; C #(C #(int), 1) c;\n",
+        "  C #() d; C e; initial $display(a.x, b.x, c.x, d.x, e.x); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_class_with_no_default_specialization_is_not_a_type_by_its_name_alone() {
+    let head = concat!(
+        "class D #(int p, int q = 1); int r; endclass\n",
+        "class E #(int s = 1); int t; endclass\n",
+    );
+    for (declaration, at) in [
+        ("D obj;", "D"),
+        ("D #() o2;", "D #()"),
+        ("D #(.q(2)) o3;", "D #(.q(2))"),
+        ("typedef D D_t;", "D"),
+    ] {
+        let program =
+            format!("{head}module top;\n  {declaration}\n  initial $display(1);\nendmodule\n");
+        error_at(
+            &program,
+            4,
+            at,
+            &["`D` has no default specialization: parameter `p` has no default value"],
+        );
+    }
+    let design = resolve(concat!(
+        "class D #(int p, int q = 1); int r; endclass\n",
+        "class E #(int s = 1); int t; endclass\n",
+        "module top; D #(2) a; D #(.p(2)) b; E c; E #() d; typedef E E_t; E_t e;\n",
+        "  initial $display(a.r, b.r, c.t, d.t, e.t); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator_outside_it() {
+    let class = concat!(
+        "class C #(int p = 1, type T = int); int x = C::p; T y;\n",
+        "  function int f(); return C::p + C::W; endfunction\n",
+        "  localparam int W = 5;\n",
+        "  extern function int g();\n",
+        "endclass\n",
+        "function int C::g(); return C::p; endfunction\n",
+    );
+    let design = resolve(&format!(
+        "{class}module top; int a = C#()::p; int b = C#(3)::p; typedef C C_t; int c = C_t::p; endmodule\n"
+    ));
+    clean(&design);
+    let class_scope = body(&design, "C");
+    assert_eq!(
+        target(&design, "C#(3)::p"),
+        Target::Symbol(design.symbols_of(class_scope)["p"])
+    );
+    assert_eq!(
+        target(&design, "C_t::p"),
+        Target::Symbol(design.symbols_of(class_scope)["p"])
+    );
+    let program = format!("{class}module top; int a = C::p; endmodule\n");
+    error_at(
+        &program,
+        7,
+        "C::p",
+        &[
+            "`C` is a parameterized class; outside the class, `::` needs a specialization, `C#()` or `C#(...)` (C::p)",
+        ],
+    );
+}
+
+// The return type of an out-of-block method is read in the scope of its
+// declaration (§8.24), but the declaration is exempt from the requirement
+// to specialize a parameterized class before `::` (§8.25.1).
+#[test]
+fn a_parameterized_class_names_its_types_in_external_method_return_types() {
+    let class = concat!(
+        "class C #(int p = 1);\n",
+        "  typedef int T;\n",
+        "  class D; endclass\n",
+        "  extern function T f();\n",
+        "  extern function D g();\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{class}function C::T C::f(); return 1; endfunction\nfunction C::D C::g(); return null; endfunction\n"
+    ));
+    clean(&design);
+    let class_scope = body(&design, "C");
+    assert_eq!(
+        target(&design, "C::T"),
+        Target::Symbol(design.symbols_of(class_scope)["T"])
+    );
+    let nested = nested_class(&design, class_scope, "D");
+    assert_eq!(
+        target(&design, "C::D"),
+        Target::Scope(design.element_by_id(nested).scope)
+    );
+
+    // The exception belongs to C's methods. The leading type of a method
+    // of another class still requires a specialization of C.
+    let unrelated = format!(
+        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n"
+    );
+    error_at(
+        &unrelated,
+        8,
+        "C::T",
+        &["`C` is a parameterized class; outside the class, `::` needs a specialization"],
+    );
+}
+
+// The type actual may be qualified, and an explicit non-class type
+// overrides a class default just as another class does (§8.25).
+#[test]
+fn class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides() {
+    let classes = concat!(
+        "package pk; class D; int m; endclass endpackage\n",
+        "class D; int other; endclass\n",
+        "class C #(type T = pk::D); T x; endclass\n",
+        "class F #(type T = D); T x; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; F #(.T(pk::D)) a; C b; C #(.T()) c; initial $display(a.x.m, b.x.m, c.x.m); endmodule\n"
+    ));
+    clean(&design);
+    let Target::Member(explicit) = target(&design, "a.x.m") else {
+        panic!("expected a class member");
+    };
+    assert_eq!(target(&design, "b.x.m"), Target::Member(explicit));
+    assert_eq!(target(&design, "c.x.m"), Target::Member(explicit));
+    assert_eq!(design.symbol(explicit).name, "m");
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(int) a; initial $display(a.x.m); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `m`"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; F #(int) a; initial $display(a.x.other); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `other`"],
+    );
+}
+
+// A default referring to another type parameter is evaluated in the
+// specialization's bindings (§8.25).
+#[test]
+fn dependent_class_type_defaults_use_the_specialization() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class E; int n; endclass\n",
+        "class B #(type V = int); V z; endclass\n",
+        "class C #(type T = D, type U = T); U x; B #(U) y; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C #(E) a; C b; initial $display(a.x.n, b.x.m, a.y.z.n, b.y.z.m); endmodule\n"
+    ));
+    clean(&design);
+    for (path, owner) in [
+        ("a.x.n", "E"),
+        ("b.x.m", "D"),
+        ("a.y.z.n", "E"),
+        ("b.y.z.m", "D"),
+    ] {
+        let Target::Member(member) = target(&design, path) else {
+            panic!("expected a class member");
+        };
+        assert_eq!(design.symbol(member).scope, body(&design, owner));
+    }
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(E) a; initial $display(a.x.m); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `m`"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(int) a; initial $display(a.y.z.m); endmodule\n"
+        )),
+        &["`z` is a variable and has no member `m`"],
+    );
+}
+
+// Local parameters are skipped by ordered assignments (§8.25, §6.20.4).
+#[test]
+fn ordered_class_arguments_skip_local_parameters() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class C #(localparam int L = 1, parameter type T = int); T x; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C #(D) a; initial $display(a.x.m); endmodule\n"
+    ));
+    clean(&design);
+    let Target::Member(member) = target(&design, "a.x.m") else {
+        panic!("expected a class member");
+    };
+    assert_eq!(design.symbol(member).scope, body(&design, "D"));
+    one_error(
+        &resolve(&format!("{classes}module top; C #(D, 2) a; endmodule\n")),
+        &["its assignment gives more"],
+    );
+}
+
+// Every explicit specialization, including a type argument and a
+// qualifier of a scoped name, must supply required parameters (§8.25).
+#[test]
+fn class_specializations_require_parameters_in_nested_types_and_scope_prefixes() {
+    let classes = concat!(
+        "class N #(int P); int m; endclass\n",
+        "class C #(type T = int); T x; endclass\n",
+        "class K #(int P = 1); endclass\n",
+        "package pk; class Q #(int P); endclass endpackage\n",
+    );
+    for declaration in [
+        "C #(N) a;",
+        "C #(N#()) a;",
+        "N #(.P()) a;",
+        "int x = N#()::P;",
+        "int x = N#(.P())::P;",
+    ] {
+        let design = resolve(&format!("{classes}module top; {declaration} endmodule\n"));
+        one_error(
+            &design,
+            &["`N` has no default specialization: parameter `P` has no default value"],
+        );
+    }
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; int x = pk::Q#()::P; endmodule\n"
+        )),
+        &["`Q` has no default specialization: parameter `P` has no default value"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; int x = K#(.BAD(2))::P; endmodule\n"
+        )),
+        &["parameter `BAD` is not declared by `K`"],
+    );
+    clean(&resolve(&format!(
+        "{classes}module top; C #(N#(2)) a; N #(.P(2)) b; int x = N#(2)::P; int y = K#(.P())::P; int z = pk::Q#(2)::P; initial $display(a.x.m, b.m); endmodule\n"
+    )));
+}
+
+const SPECIALIZED: &str = concat!(
+    "class D; int m; endclass\n",
+    "class E; int n; endclass\n",
+    "class C #(type T = E); typedef T elem_t; static T s; T x; endclass\n",
+    "package pk; class P #(type T = E); T x; endclass endpackage\n",
+);
+
+fn reported(program: &str) -> Vec<String> {
+    rendered(&resolve(program))
+}
+
+#[test]
+fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
+    // `C#(D)::elem_t` is `D`, not the default `E` (§8.25.1).
+    clean(&resolve(&format!(
+        "{SPECIALIZED}module top; C#(D)::elem_t a; typedef C#(D)::elem_t alias_t; alias_t c; C#(C#(D)::elem_t) d; initial $display(a.m, c.m, d.x.m, C#(D)::s.m); endmodule\n"
+    )));
+    for member in ["a.n", "c.n", "d.x.n", "C#(D)::s.n"] {
+        let errors = reported(&format!(
+            "{SPECIALIZED}module top; C#(D)::elem_t a; typedef C#(D)::elem_t alias_t; alias_t c; C#(C#(D)::elem_t) d; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_type_parameter_and_a_static_member_are_read_in_the_specialization_written() {
+    // `C#(D)::T` and `CD::s` with `typedef C#(D) CD` read `T` as `D`, not as
+    // the default `E` (§8.25.1).
+    let prefix =
+        format!("{SPECIALIZED}class F #(type T = E); static T s; endclass typedef C#(D) CD; ");
+    clean(&resolve(&format!(
+        "{prefix}module top; C#(D)::T v; initial $display(v.m, CD::s.m); endmodule\n"
+    )));
+    for member in ["v.n", "CD::s.n"] {
+        let errors = reported(&format!(
+            "{prefix}module top; C#(D)::T v; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn an_inherited_member_is_read_in_the_specialization_the_extends_clause_writes() {
+    clean(&resolve(&format!(
+        "{SPECIALIZED}class Child extends C#(D); endclass class Far extends pk::P#(D); endclass class Deep extends Child; endclass module top; Child b; Far f; Deep g; initial $display(b.x.m, f.x.m, g.x.m, b.s.m); endmodule\n"
+    )));
+    for member in ["b.x.n", "f.x.n", "g.x.n"] {
+        let errors = reported(&format!(
+            "{SPECIALIZED}class Child extends C#(D); endclass class Far extends pk::P#(D); endclass class Deep extends Child; endclass module top; Child b; Far f; Deep g; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn an_extends_clause_reads_a_nested_base_in_the_specialization_its_qualifier_writes() {
+    // `C#(D)::Inner` is `Inner` read in `C#(D)` (§8.25.1, §8.23), in an
+    // `extends` clause as in a declaration. Verilator 5.054 faults on the
+    // clause (`Extended class is unresolved`), so the standard decides.
+    let classes = "class D; int m; endclass class E; int n; endclass class C #(type T = E); class Inner; T x; static T s; endclass endclass class X extends C#(D)::Inner; endclass ";
+    clean(&resolve(&format!(
+        "{classes}module top; C#(D)::Inner decl; X ext; initial $display(decl.x.m, ext.x.m, X::s.m); endmodule\n"
+    )));
+    for member in ["decl.x.n", "ext.x.n", "X::s.n"] {
+        let errors = reported(&format!(
+            "{classes}module top; C#(D)::Inner decl; X ext; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_derived_class_can_forward_its_type_parameter_to_its_base() {
+    // The actual in the extends clause names the derived class's parameter
+    // (§8.25, §8.26). Each specialization supplies its own inherited type.
+    for (base, path) in [("C#(U)", "x"), ("pk::P#(.T(U))", "x"), ("C#(C#(U))", "x.x")] {
+        let classes = format!(
+            "{SPECIALIZED}package derived; class Mid #(type U = D) extends {base}; endclass endpackage\n"
+        );
+        let module = "module top; derived::Mid a; derived::Mid#(E) b;";
+        clean(&resolve(&format!(
+            "{classes}{module} initial $display(a.{path}.m, b.{path}.n); endmodule\n"
+        )));
+        one_error(
+            &resolve(&format!(
+                "{classes}{module} initial $display(b.{path}.m); endmodule\n"
+            )),
+            &["no member `m`"],
+        );
+    }
+}
+
+#[test]
+fn an_extends_clause_is_checked_as_a_class_type() {
+    let named = reported("class C #(int P = 1); endclass class X extends C#(.NOPE(2)); endclass\n");
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("NOPE"), "{named:?}");
+    let bare = reported("class C #(int P); endclass class X extends C; endclass\n");
+    assert_eq!(bare.len(), 1, "{bare:?}");
+    assert!(bare[0].contains("no default specialization"), "{bare:?}");
+    // A name the clause misses is reported once, not once per reading.
+    let undeclared =
+        reported("class C #(type T = int); endclass class X extends C#(Nope); endclass\n");
+    assert_eq!(undeclared.len(), 1, "{undeclared:?}");
+    clean(&resolve(
+        "class C #(int P); endclass class X extends C#(2); endclass class Y extends C#(.P(3)); endclass\n",
+    ));
+}
+
 #[test]
 fn an_interface_array_is_distributed_over_an_array_of_instances() {
     // Each instance of an array takes one element of the interface array
@@ -12593,3 +13038,102 @@ fn a_value_that_reads_alike_in_every_parent_is_checked_when_generate_activity_is
         "{rendered:#?}"
     );
 }
+
+#[test]
+fn a_scope_qualifier_specializes_defaults_inherited_types_and_nested_classes() {
+    // Each read selects `m` of `D` and rejects `n` of the default `E` (§8.25.1, §8.26).
+    let forms = [
+        // A default that names another parameter.
+        (
+            "class C #(type T = E, type U = T); endclass ",
+            "C#(D)::U v; ",
+            "v",
+        ),
+        // A type and a static property inherited through `extends Base#(U)`.
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "C#(D)::elem_t v; ",
+            "v",
+        ),
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "C#(D)::T v; ",
+            "v",
+        ),
+        (
+            "class Base #(type T = E); static T s; typedef T elem_t; endclass \
+             class C #(type U = E) extends Base#(U); endclass ",
+            "",
+            "C#(D)::s",
+        ),
+        // A typedef keeps its specialization across a package qualifier.
+        (
+            "class C #(type T = E); typedef T elem_t; endclass \
+             package p; typedef C#(D) CD; endpackage ",
+            "p::CD::T v; ",
+            "v",
+        ),
+        (
+            "class C #(type T = E); typedef T elem_t; endclass \
+             package p; typedef C#(D) CD; endpackage ",
+            "typedef p::CD::elem_t elem_t; elem_t v; ",
+            "v",
+        ),
+        // A nested class reached through the specialization.
+        (
+            "class C #(type T = E); class Inner; T x; endclass endclass ",
+            "C#(D)::Inner v; ",
+            "v.x",
+        ),
+    ];
+    for (classes, declaration, value) in forms {
+        clean(&resolve(&format!(
+            "{SPECIALIZED_BASE}{classes}module top; {declaration}initial $display({value}.m); endmodule\n"
+        )));
+        let errors = reported(&format!(
+            "{SPECIALIZED_BASE}{classes}module top; {declaration}initial $display({value}.n); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{classes}{declaration}{value}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{errors:?}");
+    }
+}
+
+#[test]
+fn nested_class_members_use_the_enclosing_specialization() {
+    // A nested class belongs to the specialization of its outer class (§8.23, §8.25).
+    let classes = "class C #(type T = E); \
+                   class Inner; T x; static T s; endclass \
+                   Inner i; typedef Inner Alias; Alias a; static Inner si; endclass";
+    let top = format!("{SPECIALIZED_BASE}{classes} module top; C#(D) v;");
+    for value in ["v.i.x", "v.a.x", "C#(D)::si.x", "C#(D)::Inner::s"] {
+        let source = |member| format!("{top} initial $display({value}.{member}); endmodule");
+        clean(&resolve(&source("m")));
+        let errors = reported(&source("n"));
+        assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{value}: {errors:?}");
+    }
+}
+
+#[test]
+fn nested_and_enclosing_classes_can_specialize_the_same_base_independently() {
+    // The inherited property belongs to the specialization in the inner
+    // class's extends clause (§8.23, §8.26).
+    for base in ["B#(E)", "B#()"] {
+        let top = format!(
+            "{SPECIALIZED_BASE}class B #(type X=E); static X s; X x; endclass \
+            class C #(type T=E) extends B#(T); class Inner extends {base}; endclass \
+            Inner i; endclass module top; C#(D) v;"
+        );
+        for value in ["v.i.x", "C#(D)::Inner::s"] {
+            let source = |member| format!("{top} initial $display({value}.{member}); endmodule");
+            clean(&resolve(&source("n")));
+            let errors = reported(&source("m"));
+            assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+            assert!(errors[0].contains("no member `m`"), "{value}: {errors:?}");
+        }
+    }
+}
+
+const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";

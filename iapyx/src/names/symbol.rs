@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use iapyx_syntax::SyntaxNode;
 
+use super::build::TypeRef;
 use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId};
 
 /// A declaration at the compilation unit or nested in another element.
@@ -120,6 +121,9 @@ pub struct Element {
     pub exports: Vec<Export>,
     /// The base class of a class with an `extends` clause.
     pub base: Option<ElementId>,
+    /// What the `extends` clause gives the type parameters of the base
+    /// class (§8.25.1, §8.26): the specialization its members are read in.
+    pub(super) base_arguments: Vec<(SymbolId, TypeRef)>,
 }
 
 /// What a scope belongs to.
