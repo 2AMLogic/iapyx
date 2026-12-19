@@ -59,7 +59,9 @@ assignment converts it, and the characters are joined in order; a
 replication repeats them, and the characters are bounded as the bits of a
 value are. A single index reads a byte from the result, the signed `byte`
 that `getc` returns (IEEE 1800-2017 §6.16.3, Table 6-9, §6.11.1), with zero
-for an index outside the string. The result initializes a string and
+for an index outside the string. An index of a named string, `S[i]` of a
+string parameter or `v[i]` of a string variable, reads the same byte
+through the same reading (Table 6-9). The result initializes a string and
 compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is

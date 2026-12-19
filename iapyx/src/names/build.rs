@@ -172,6 +172,8 @@ pub(crate) struct Builder {
     /// The source node elaboration uses for each generated scope. A loop body
     /// and its surrounding implicit conditional block may share a source node.
     pub(super) generate_sources: BTreeMap<ScopeId, TextRange>,
+    /// The index that denotes an implicit local parameter inside each loop body (§27.4).
+    pub(super) loop_indices: BTreeMap<ScopeId, String>,
     pub(super) generate_names: BTreeMap<ScopeId, String>,
     modport_items: Vec<(ElementId, SymbolId, ModportItem)>,
     pub(super) types: Vec<Vec<PendingType>>,
@@ -304,6 +306,7 @@ impl Builder {
             targets: Vec::new(),
             guarded_scopes: BTreeSet::new(),
             generate_sources: BTreeMap::new(),
+            loop_indices: BTreeMap::new(),
             generate_names: BTreeMap::new(),
             modport_items: Vec::new(),
             types: Vec::new(),
@@ -1913,20 +1916,21 @@ impl Builder {
                     }
                 }
                 if let Some(spec) = generate.spec() {
-                    if spec
-                        .descendant_tokens()
-                        .any(|token| token.kind() == KW_genvar)
+                    let genvar = spec
+                        .descendants()
+                        .find(|node| node.kind() == LVALUE)
+                        .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+                        .and_then(|path| path.child_node(PATH_NAME));
+                    if let Some((node, text)) =
+                        genvar.and_then(|node| path::identifier(&node).map(|text| (node, text)))
                     {
-                        let genvar = spec
-                            .descendants()
-                            .find(|node| node.kind() == LVALUE)
-                            .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
-                            .and_then(|path| path.child_node(PATH_NAME));
-                        if let Some(genvar) = genvar {
-                            if let Some(text) = path::identifier(&genvar) {
-                                self.declare(inner, &text, SymbolKind::Genvar, genvar, file);
-                            }
+                        if spec
+                            .descendant_tokens()
+                            .any(|token| token.kind() == KW_genvar)
+                        {
+                            self.declare(inner, &text, SymbolKind::Genvar, node, file);
                         }
+                        self.loop_indices.insert(inner, text);
                     }
                 }
                 if let Some(block) = block {
