@@ -13242,3 +13242,32 @@ fn a_block_variable_in_an_automatic_module_is_reported_before_static_initializat
     assert_eq!(processes.len(), 1);
     assert_eq!(procedural(&found, "top", 0).0, Construct::Initial);
 }
+
+/// A parameter of a block that hides an enclosing one is in scope in the
+/// whole block, so its own value or its own packed bounds naming it are a
+/// recursive reference, reported at the source (IEEE 1800 §6.20.1) and not
+/// read from the parameter it hides.
+#[test]
+fn a_parameter_of_a_block_naming_itself_is_a_recursive_reference() {
+    for keyword in ["parameter", "localparam"] {
+        let found = plain(&format!(
+            "module top;\n  parameter N = 4;\n  initial begin : b\n    {keyword} N = N + 1;\n  end\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{keyword}: {}", found.render());
+        assert!(errors[0].starts_with("top.v:4:"), "{errors:?}");
+        assert!(errors[0].contains("`N`"), "{errors:?}");
+    }
+    let found = plain(concat!(
+        "module top;\n  parameter W = 8;\n  initial begin : b\n",
+        "    localparam [W-1:0] W = 3, B = 129;\n  end\nendmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("top.v:4:") && e.contains("`W`")),
+        "{}",
+        found.render()
+    );
+}

@@ -282,6 +282,7 @@ impl Elaborator<'_> {
                     ctx,
                     at: loc,
                     code: Code::Parameter,
+                    defining: Some(name.clone()),
                 };
                 let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
                 let (value, two_state) = match &declared.default {
@@ -912,6 +913,7 @@ impl Elaborator<'_> {
             ctx,
             at: loc,
             code: Code::Range,
+            defining: None,
         };
         let evaluated = eval::eval(&mut constants, expr);
         match evaluated {
@@ -1000,6 +1002,10 @@ struct RangeConstants<'a, 'plan> {
     /// The code of a report: `Range` for a range bound, `Parameter` for
     /// the value of a parameter a block declares.
     code: Code,
+    /// The parameter a block declares whose type or value is being read:
+    /// its name hides an enclosing one in the whole block, so a reference
+    /// to it from its own declaration is a cycle (IEEE 1800 §6.20.1).
+    defining: Option<String>,
 }
 
 /// The parameter an object is, as a constant expression reads it: its
@@ -1147,6 +1153,9 @@ impl RangeConstants<'_, '_> {
     /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
         self.reference_position()?;
+        if self.defining.as_deref() == Some(name) {
+            return None;
+        }
         match self.declaration(name)? {
             LexicalDeclaration::Object(id) => {
                 let design = self.elaborator.design();
@@ -1233,6 +1242,9 @@ fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
 
 impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
+        if self.defining.as_deref() == Some(name) {
+            return None;
+        }
         let LexicalDeclaration::Object(id) = self.declaration(name)? else {
             return None;
         };
@@ -1244,6 +1256,13 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
+        if self.defining.as_deref() == Some(name) {
+            self.report(
+                at,
+                format!("`{name}` is defined in terms of itself: a recursive parameter reference"),
+            );
+            return None;
+        }
         let message = match self.declaration(name) {
             Some(LexicalDeclaration::NonValue(kind)) => Some(kind.value_error(name)),
             Some(LexicalDeclaration::Object(id)) => {
