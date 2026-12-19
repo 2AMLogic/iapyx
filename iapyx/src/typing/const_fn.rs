@@ -23,7 +23,8 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    dotted_method_name, putc, string_byte, string_written, writing_method, Method,
+    deferred_array_method, dotted_method_name, method_of, putc, string_byte, string_written,
+    writing_method, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -933,6 +934,19 @@ impl Frame {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
                     }
+                    if let Some(callee) = call.callee() {
+                        if self.array_method(evaluator, &callee)? {
+                            return Err(());
+                        }
+                    }
+                } else if let Some(callee) = task
+                    .syntax()
+                    .child_node(SyntaxKind::PATH_EXPR)
+                    .and_then(ast::PathExpr::cast)
+                {
+                    if self.array_method(evaluator, &callee)? {
+                        return Err(());
+                    }
                 }
                 let name = task
                     .syntax()
@@ -957,6 +971,11 @@ impl Frame {
                 if let Some(call) = void_call(statement) {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
+                    }
+                    if let Some(callee) = call.callee() {
+                        if self.array_method(evaluator, &callee)? {
+                            return Err(());
+                        }
                     }
                 }
                 evaluator
@@ -1089,6 +1108,7 @@ impl Frame {
         let names = loop_variable_slots(statement.syntax());
         let named = names.iter().filter(|name| name.is_some()).count();
         let mut slots = Vec::new();
+        let mut holds_none = false;
         for (index, name) in names.into_iter().enumerate() {
             // An empty slot iterates nothing, so it reads no value either.
             let Some(variable) = name else {
@@ -1097,12 +1117,45 @@ impl Frame {
             };
             match dimensions.get(index) {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
-                Some(Iterated::Values(kind)) => {
+                // The elements a dynamic array or a queue holds are read
+                // from its value when the loop starts (IEEE 1800-2017
+                // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
+                // loop variable of their own only when the dimension is the
+                // first the loop variables name.
+                Some(Iterated::Values(Values::Associative)) => {
                     evaluator.diags.unsupported(
                         variable.text_range(),
-                        format!("`foreach` over a {kind} in a constant function"),
+                        "`foreach` over an associative array in a constant function",
                     );
                     return Err(());
+                }
+                Some(Iterated::Values(kind)) => {
+                    let value = if index == 0 {
+                        self.value_of(evaluator, path.syntax(), None).ok()
+                    } else {
+                        None
+                    };
+                    let Some(Value::Array(elements)) = value else {
+                        evaluator.diags.unsupported(
+                            variable.text_range(),
+                            format!(
+                                "`foreach` over a {kind}, nested in another dimension of its array, \
+                                 in a constant function"
+                            ),
+                        );
+                        return Err(());
+                    };
+                    // An empty one runs no pass, but its header is still
+                    // checked whole.
+                    if elements.is_empty() {
+                        holds_none = true;
+                        slots.push(Slot::Skipped);
+                        continue;
+                    }
+                    slots.push(Slot::Variable(
+                        variable,
+                        Range::new(0, elements.len() as i128 - 1),
+                    ));
                 }
                 None => {
                     // What has no dimension for its loop variable: the array
@@ -1124,7 +1177,7 @@ impl Frame {
                 }
             }
         }
-        if !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
+        if holds_none || !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
             return Ok(Flow::Next);
         }
         let loops = Loops {
@@ -1648,12 +1701,51 @@ impl Frame {
             .map(|_| Some(Flow::Next))
     }
 
+    /// Reports a deferred or invalid method in a statement on a local
+    /// array. Supported methods fall through to the ordinary call handling.
+    fn array_method(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<bool, ()> {
+        let Some(method) = dotted_method_name(callee) else {
+            return Ok(false);
+        };
+        let segments: Vec<String> = callee.segments().collect();
+        let [base, _, ..] = segments.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.bindings.get(identifier_key(base)),
+            Some(Local::Variable(..) | Local::FunctionResult(..))
+        ) {
+            return Ok(false);
+        }
+        let steps = value_selections(callee.syntax(), 1)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|(range, message)| evaluator.diags.error(range, message))?;
+        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        if ty.array().is_none() || method_of(&ty, text).is_some() {
+            return Ok(false);
+        }
+        if let Some(construct) = deferred_array_method(&ty, text) {
+            evaluator.diags.unsupported(method.text_range(), construct);
+        } else {
+            evaluator.diags.error(
+                method.text_range(),
+                format!("`{text}` is not a method of a value of type `{ty}`"),
+            );
+        }
+        Ok(true)
+    }
+
     /// Resolve each select and each member name once, using the type the
     /// ones before it give: an element of an unpacked array, a member of a
     /// struct, then the bits of the integral value they lead to. A member of
-    /// a packed struct is a part select of its bits. An index outside the
-    /// declared range, or one with an `x` or a `z`, names no element, and
-    /// the target reaches none.
+    /// a packed struct is a part select of its bits. The next index of a
+    /// queue with room to grow selects a new element. Further selections
+    /// apply to its default value.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1662,16 +1754,24 @@ impl Frame {
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Target::default();
+        let mut reached = self.binding(name).and_then(Binding::value);
+        let mut in_new_element = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if !member
                 && ty.array().is_some_and(|array| {
-                    !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                    matches!(
+                        array.dims.first(),
+                        Some(ArrayDimension::Any | ArrayDimension::Associative(_))
+                    )
                 })
             {
                 evaluator.diags.unsupported(
                     step.text_range(),
-                    format!("an element write to the non-fixed array `{name}` of type `{ty}` in a constant function"),
+                    format!(
+                        "an element write to the associative array `{name}` of type `{ty}` \
+                         in a constant function"
+                    ),
                 );
                 return Err(());
             }
@@ -1690,8 +1790,32 @@ impl Frame {
                     ty = selected_type;
                 }
                 Selected::Element(position) => {
-                    path.parts.push(Part::Element(position));
-                    ty = ty.array().expect("an array").element_type();
+                    let array = ty.array().expect("an array");
+                    let element = array.element_type();
+                    // Below an append, a dynamic array or queue in the new
+                    // element's default value starts empty (§7.5.1, §7.10.2).
+                    let len = match reached {
+                        Some(Value::Array(elements)) => Some(elements.len()),
+                        _ if in_new_element => Some(0),
+                        _ => None,
+                    };
+                    let part = match (position, len, array.dims.first()) {
+                        (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
+                            if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
+                        {
+                            in_new_element = true;
+                            Part::Append(element.clone())
+                        }
+                        (
+                            Some(pos),
+                            Some(len),
+                            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }),
+                        ) if pos >= len => Part::Missing(element.clone()),
+                        (Some(pos), _, _) => Part::Element(pos),
+                        (None, _, _) => Part::Missing(element.clone()),
+                    };
+                    path.parts.push(part);
+                    ty = element;
                 }
                 Selected::Member(index, member_type) => {
                     path.parts.push(Part::Member(index));
@@ -1702,6 +1826,11 @@ impl Frame {
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
             }
+            reached = reached.and_then(|value| match (path.parts.last(), value) {
+                (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
+                (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
+                _ => None,
+            });
         }
         Ok((ty, path))
     }
@@ -1720,9 +1849,18 @@ impl Frame {
                 "the left-hand side of the assignment is not a value",
             );
         };
+        let mut initial;
         for part in &path.parts {
             value = match (part, value) {
-                (Part::Element(Some(position)), Value::Array(elements)) => {
+                (Part::Append(ty) | Part::Missing(ty), _) => {
+                    initial = Value::initial(ty).ok_or_else(|| {
+                        evaluator
+                            .diags
+                            .error(range, "the array element has no default constant value");
+                    })?;
+                    &initial
+                }
+                (Part::Element(position), Value::Array(elements)) => {
                     elements.get(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
@@ -1840,16 +1978,60 @@ impl Frame {
             };
             return fail(evaluator, range, message);
         };
-        // Only a string or an aggregate replacement can change the size.
-        // Count the enclosing array once, then charge each changed element.
-        if size.is_none() && matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)) {
+        // Only a string or an aggregate replacement can change the size of
+        // a fixed-size array, but any element appended to a variable-size
+        // one grows it. Count the enclosing array once, then charge each
+        // changed element.
+        if size.is_none()
+            && (ty.value_bits().is_none()
+                || matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)))
+        {
             *size = Some(AggregateSize::of(ty, current));
         }
-        for part in &path.parts {
+        // The type of the part reached, to charge a value at its own width.
+        let mut reached_ty = ty.clone();
+        let mut parts = path.parts.iter();
+        while let Some(part) = parts.next() {
+            let inner_ty = match part {
+                Part::Missing(_) => return Ok(Flow::Next),
+                Part::Append(ty) => Some(ty.clone()),
+                Part::Element(_) => reached_ty.array().map(|array| array.element_type()),
+                Part::Member(index) => match &reached_ty {
+                    DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
+                    _ => None,
+                },
+                Part::StringByte(_) => None,
+            };
+            reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
-                // An index that names no element gives nothing a value.
-                (Part::Element(None), _) => return Ok(Flow::Next),
-                (Part::Element(Some(position)), Value::Array(elements)) => {
+                (Part::Append(ty), Value::Array(elements)) => {
+                    let mut push = |element: Value| -> Result<(), ()> {
+                        if let Some(size) = size {
+                            let grown = size
+                                .bits
+                                .saturating_add(element.unaccounted_bits_of(ty, size.declared));
+                            checked_total(grown, "the constant")
+                                .map_err(|message| evaluator.diags.error(range, message))?;
+                            size.bits = grown;
+                        }
+                        elements.push(element);
+                        Ok(())
+                    };
+                    if parts.as_slice().is_empty() && path.bits.is_empty() {
+                        push(value)?;
+                        return Ok(Flow::Next);
+                    }
+                    let Some(initial) = Value::initial(ty) else {
+                        return fail(
+                            evaluator,
+                            range,
+                            "the queue element has no default constant value",
+                        );
+                    };
+                    push(initial)?;
+                    elements.last_mut().expect("just appended")
+                }
+                (Part::Element(position), Value::Array(elements)) => {
                     elements.get_mut(*position).ok_or(())?
                 }
                 (Part::Member(index), Value::Struct(members)) => {
@@ -1866,7 +2048,7 @@ impl Frame {
         }
         if path.bits.is_empty() {
             if let Some(size) = size {
-                if let Err(message) = size.replace(current, &value) {
+                if let Err(message) = size.replace(&reached_ty, current, &value) {
                     return fail(evaluator, range, message);
                 }
             }
@@ -1881,26 +2063,25 @@ impl Frame {
     }
 }
 
-/// The declared width of an aggregate plus the string payload it holds.
+/// The width reserved for an aggregate and its stored payload.
 struct AggregateSize {
     bits: u128,
-    /// A known declared width already counts one byte for each string.
-    included_bytes: usize,
+    /// Whether a declared width was reserved.
+    declared: bool,
 }
 
 impl AggregateSize {
     fn of(ty: &DataType, value: &Value) -> Self {
         let declared = ty.value_bits();
-        let included_bytes = usize::from(declared.is_some());
         Self {
-            bits: declared.unwrap_or(0) + value.additional_string_bits(included_bytes),
-            included_bytes,
+            bits: declared.unwrap_or(0) + value.unaccounted_bits_of(ty, declared.is_some()),
+            declared: declared.is_some(),
         }
     }
 
-    fn replace(&mut self, old: &Value, new: &Value) -> Result<(), String> {
-        let retained = self.bits - old.additional_string_bits(self.included_bytes);
-        let bits = retained + new.additional_string_bits(self.included_bytes);
+    fn replace(&mut self, ty: &DataType, old: &Value, new: &Value) -> Result<(), String> {
+        let retained = self.bits - old.unaccounted_bits_of(ty, self.declared);
+        let bits = retained + new.unaccounted_bits_of(ty, self.declared);
         checked_total(bits, "the constant")?;
         self.bits = bits;
         Ok(())
@@ -1968,9 +2149,28 @@ enum Iterated {
     /// A fixed number of elements, from the left bound of the range to its
     /// right bound.
     Fixed(Range),
-    /// As many elements as the array holds, which a constant function does
-    /// not read: `[]`, `[$]` or `[*]`.
-    Values(&'static str),
+    /// As many elements as the array holds: `[]`, `[$]` or `[*]` (IEEE
+    /// 1800-2017 §12.7.5).
+    Values(Values),
+}
+
+/// An array whose elements are counted, not declared: a dynamic array, a
+/// queue or an associative array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Values {
+    Dynamic,
+    Queue,
+    Associative,
+}
+
+impl std::fmt::Display for Values {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dynamic => "dynamic array",
+            Self::Queue => "queue",
+            Self::Associative => "associative array",
+        })
+    }
 }
 
 /// The dimensions a `foreach` over a value of `ty` iterates, outermost
@@ -1984,10 +2184,10 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
     while let DataType::Array(array) = base {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
             ArrayDimension::Fixed(range) => Iterated::Fixed(*range),
-            ArrayDimension::Dynamic => Iterated::Values("dynamic array"),
-            ArrayDimension::Queue { .. } => Iterated::Values("queue"),
+            ArrayDimension::Dynamic => Iterated::Values(Values::Dynamic),
+            ArrayDimension::Queue { .. } => Iterated::Values(Values::Queue),
             ArrayDimension::Any | ArrayDimension::Associative(_) => {
-                Iterated::Values("associative array")
+                Iterated::Values(Values::Associative)
             }
         }));
         base = &array.element;
@@ -2009,9 +2209,7 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 /// The selects of the left-hand side of an assignment in a constant
 /// function: the elements of the unpacked arrays and the members of the
 /// unpacked structs it descends through, in source order, then the bits of
-/// the integral value they lead to. An element that is `None` names no
-/// element: an index outside the declared range, or one with an `x` or a
-/// `z`, gives no element a value (IEEE 1800-2017 §11.5.1).
+/// the integral value they lead to.
 #[derive(Default)]
 struct Target {
     parts: Vec<Part>,
@@ -2021,9 +2219,12 @@ struct Target {
 /// A step of the left-hand side of an assignment through an aggregate value
 /// of a constant function.
 enum Part {
-    /// An element of an unpacked array at its position in the declared
-    /// range; `None` where an index names no element.
-    Element(Option<usize>),
+    /// An existing element at its position in the unpacked array.
+    Element(usize),
+    /// The next element of a queue with room to grow.
+    Append(DataType),
+    /// An invalid index reads the element type's default and ignores writes.
+    Missing(DataType),
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
@@ -2039,12 +2240,17 @@ impl Target {
         Ok(value)
     }
 
-    /// Whether every select names an element, a member or bits of the
-    /// variable.
+    /// An append grows the queue even if a later select of the new
+    /// element is out of range. A missing element before it ignores the write.
     fn reaches(&self) -> bool {
-        self.parts
-            .iter()
-            .all(|part| !matches!(part, Part::Element(None)))
+        for part in &self.parts {
+            match part {
+                Part::Append(_) => return true,
+                Part::Missing(_) => return false,
+                _ => {}
+            }
+        }
+        true
     }
 }
 

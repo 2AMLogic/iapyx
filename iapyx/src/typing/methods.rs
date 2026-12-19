@@ -1,5 +1,6 @@
 //! The built-in methods of a string and of an enum value, read in a
-//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5).
+//! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5), and
+//! `size` of a dynamic array or a queue (§7.5.3, §7.10.2).
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
@@ -13,7 +14,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{DataType, ElementType, EnumType, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::scope::identifier_key;
 use crate::typing::value::Value;
@@ -55,11 +56,28 @@ pub(crate) enum EnumMethod {
     Name,
 }
 
+/// A method of a dynamic array or of a queue that gives a value (IEEE
+/// 1800-2017 §7.5.3, §7.10.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrayMethod {
+    Size,
+}
+
+impl ArrayMethod {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "size" => Some(Self::Size),
+            _ => None,
+        }
+    }
+}
+
 /// A built-in method of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Method {
     String(StringMethod),
     Enum(EnumMethod),
+    Array(ArrayMethod),
 }
 
 /// A formal argument of a method.
@@ -167,6 +185,14 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
     match ty {
         DataType::String => StringMethod::from_name(name).map(Method::String),
         DataType::Enum(_) => EnumMethod::from_name(name).map(Method::Enum),
+        DataType::Array(array)
+            if matches!(
+                array.dims.first(),
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. })
+            ) =>
+        {
+            ArrayMethod::from_name(name).map(Method::Array)
+        }
         _ => None,
     }
 }
@@ -198,6 +224,7 @@ impl Method {
             Method::Enum(EnumMethod::Prev) => "prev",
             Method::Enum(EnumMethod::Num) => "num",
             Method::Enum(EnumMethod::Name) => "name",
+            Method::Array(ArrayMethod::Size) => "size",
         }
     }
 
@@ -219,6 +246,7 @@ impl Method {
         match self {
             Method::String(_) => "a string",
             Method::Enum(_) => "an enum",
+            Method::Array(_) => "a dynamic array or a queue",
         }
     }
 
@@ -245,9 +273,9 @@ impl Method {
         }
     }
 
-    /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5).
-    /// `first`, `last`, `next` and `prev` return the receiver's enum type,
-    /// and a method that writes its string returns `void`.
+    /// The result type of a method (§6.16.1 to §6.16.10, §6.19.5, §7.5.3,
+    /// §7.10.2). `first`, `last`, `next` and `prev` return the receiver's
+    /// enum type, and a method that writes its string returns `void`.
     fn result_type(self, receiver: &DataType) -> DataType {
         match self {
             Method::String(method) if method.writes() => DataType::Void,
@@ -267,7 +295,7 @@ impl Method {
             Method::Enum(EnumMethod::Num) => DataType::int(),
             Method::Enum(EnumMethod::Name) => DataType::String,
             Method::Enum(_) => receiver.clone(),
-            Method::String(_) => DataType::int(),
+            Method::Array(_) | Method::String(_) => DataType::int(),
         }
     }
 }
@@ -330,6 +358,7 @@ impl Evaluator<'_> {
                 };
                 enum_result(enumeration, method, receiver.value.as_ref(), &values)
             }
+            Method::Array(method) => array_result(method, receiver.value.as_ref()),
         };
         Evaluated::new(ty, result)
     }
@@ -424,6 +453,19 @@ impl Evaluator<'_> {
             return None;
         }
         Some(evaluated.value.map(|value| value.convert_to(&ty)))
+    }
+}
+
+/// The result of a method of a dynamic array or of a queue: `size` is the
+/// number of elements the array holds (IEEE 1800-2017 §7.5.3, §7.10.2).
+fn array_result(method: ArrayMethod, value: Option<&Value>) -> Option<Value> {
+    match method {
+        ArrayMethod::Size => {
+            let Value::Array(elements) = value? else {
+                return None;
+            };
+            Some(Value::int(elements.len() as i128, 32, Sign::Signed))
+        }
     }
 }
 
@@ -746,18 +788,24 @@ impl Evaluator<'_> {
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
         }
-        if !matches!(receiver.ty, DataType::String | DataType::Enum(_)) {
+        if !matches!(
+            receiver.ty,
+            DataType::String | DataType::Enum(_) | DataType::Array(_)
+        ) {
             return None;
         }
         Some(match method_of(&receiver.ty, text) {
             Some(found) => self.method_call(receiver, found, &method, Some(call), want),
-            None => self.error(
-                method.text_range(),
-                format!(
-                    "`{text}` is not a method of a value of type `{}`",
-                    receiver.ty
+            None => match deferred_array_method(&receiver.ty, text) {
+                Some(construct) => self.unsupported(method.text_range(), construct),
+                None => self.error(
+                    method.text_range(),
+                    format!(
+                        "`{text}` is not a method of a value of type `{}`",
+                        receiver.ty
+                    ),
                 ),
-            ),
+            },
         })
     }
 
@@ -772,6 +820,9 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let text = identifier_key(name.first_token_text().unwrap_or_default());
         let Some(found) = method_of(ty, text) else {
+            if let Some(construct) = deferred_array_method(ty, text) {
+                return self.unsupported(name.text_range(), construct);
+            }
             return self.error(
                 name.text_range(),
                 format!("a value of type `{ty}` has no method `{text}`"),
@@ -779,6 +830,50 @@ impl Evaluator<'_> {
         };
         self.method_call(Evaluated::new(ty.clone(), value), found, name, None, want)
     }
+}
+
+/// The diagnostic for an array method that exists on this receiver but is
+/// not yet evaluated (IEEE 1800-2017 §7.5, §7.8, §7.10, §7.12).
+pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String> {
+    let dimension = ty.array()?.dims.first()?;
+    let receiver = match dimension {
+        ArrayDimension::Dynamic => "a dynamic array",
+        ArrayDimension::Queue { .. } => "a queue",
+        ArrayDimension::Fixed(_) => "a fixed-size array",
+        ArrayDimension::Any | ArrayDimension::Associative(_) => "an associative array",
+    };
+    let writes = match name {
+        "delete" if !matches!(dimension, ArrayDimension::Fixed(_)) => true,
+        "insert" | "push_front" | "push_back" | "pop_front" | "pop_back"
+            if matches!(dimension, ArrayDimension::Queue { .. }) =>
+        {
+            true
+        }
+        "reverse" | "sort" | "rsort" | "shuffle"
+            if !matches!(
+                dimension,
+                ArrayDimension::Any | ArrayDimension::Associative(_)
+            ) =>
+        {
+            true
+        }
+        "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
+        | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
+        | "unique_index" => false,
+        "num" | "size" | "exists" | "first" | "last" | "next" | "prev"
+            if matches!(
+                dimension,
+                ArrayDimension::Any | ArrayDimension::Associative(_)
+            ) =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    let action = if writes { ", which writes it," } else { "" };
+    Some(format!(
+        "the `{name}` method of {receiver}{action} in a constant function"
+    ))
 }
 
 /// The final dot name of a path, if it can name a method.

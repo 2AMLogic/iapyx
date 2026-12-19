@@ -977,9 +977,9 @@ impl Evaluator<'_> {
     /// What a name after a value of type `ty` selects (IEEE 1800-2017 §6.7,
     /// §7.2.1): the bits of a member of a packed struct, at the member's
     /// offset, or a member of an unpacked struct, at its index. `Err`
-    /// carries the error a select reports: the methods of a real or of an
-    /// array are not read yet, a name after a string or an enum value is
-    /// a method of it, and a value of another type has no members.
+    /// carries the error a select reports: the methods of a real are not
+    /// read yet, a name after a string, an enum value or an array is a
+    /// method of it, and a value of another type has no members.
     pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
@@ -1059,10 +1059,13 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        // A name after a string or an enum value is a method of it, as
-        // `e.next` is (IEEE 1800-2017 §6.16, §6.19.5).
+        // A name after a string, an enum value or an array is a method of
+        // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
         if select.kind() == SyntaxKind::PATH_NAME
-            && matches!(ty, DataType::String | DataType::Enum(_))
+            && matches!(
+                ty,
+                DataType::String | DataType::Enum(_) | DataType::Array(_)
+            )
         {
             return self.named_method(ty, value, select, want);
         }
@@ -1081,14 +1084,15 @@ impl Evaluator<'_> {
             }
             Ok(Selected::Element(position)) => {
                 let element = ty.array().expect("an array").element_type();
-                let selected = match (value, position) {
-                    (Some(Value::Array(elements)), Some(position)) => {
-                        elements.get(position).cloned()
-                    }
-                    // An index outside the range, or one with an `x` or a
-                    // `z`, reads the default value of the element type
-                    // (IEEE 1800-2017 §11.5.1).
-                    (Some(Value::Array(_)), None) => Value::initial(&element),
+                let selected = match value {
+                    Some(Value::Array(elements)) => position
+                        .and_then(|position| elements.get(position).cloned())
+                        // An index outside the range, one with an `x` or a
+                        // `z`, or one past the elements a dynamic array or a
+                        // queue holds, reads the default value of the
+                        // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
+                        // §11.5.1).
+                        .or_else(|| Value::initial(&element)),
                     _ => None,
                 };
                 Evaluated::new(element, selected)
@@ -1152,11 +1156,16 @@ impl Evaluator<'_> {
                     "an element of an array is selected by one index",
                 ));
             }
-            // The position is in the declared range, from its left bound;
-            // an array whose dimension is not fixed has no element to read.
+            // The position is in the declared range, from its left bound; a
+            // dynamic array or a queue is indexed from 0, and whether it
+            // holds an element there is read from its value (IEEE 1800-2017
+            // §7.5.1, §7.10.1).
             let position = match self.index_for(&exprs[0], want) {
                 Index::Known { number } => match array.dims.first() {
                     Some(ArrayDimension::Fixed(range)) => range.position(number),
+                    Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                        usize::try_from(number).ok()
+                    }
                     _ => None,
                 },
                 Index::Unknown => None,
