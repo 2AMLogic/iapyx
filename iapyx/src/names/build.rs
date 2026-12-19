@@ -70,7 +70,7 @@ pub(super) struct TypeRef {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum TypeName {
     Symbol(SymbolId),
-    Inline(SyntaxNode),
+    Inline { scope: ScopeId, node: SyntaxNode },
     Unknown,
 }
 
@@ -1654,21 +1654,37 @@ impl Builder {
         ) else {
             return;
         };
-        let Some(data_type) = typedef.data_type() else {
-            return;
-        };
-        if let Some(named) = data_type.type_name() {
+        let data_type = typedef.data_type();
+        if let Some(named) = data_type.as_ref().and_then(DataType::type_name) {
             self.types[scope].push(PendingType {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: data_type.class_type().map(|class| class.syntax().clone()),
+                class_type: data_type
+                    .as_ref()
+                    .and_then(DataType::class_type)
+                    .map(|class| class.syntax().clone()),
             });
-        } else if let Some(members) = self.inline_members(scope, file, symbol, &data_type) {
-            self.symbols[symbol].members = Some(members);
-            self.symbols[symbol].kind = SymbolKind::Typedef {
-                members: Some(members),
-            };
+        } else if !typedef.is_forward() {
+            self.named_types.insert(
+                symbol,
+                TypeRef {
+                    name: TypeName::Inline {
+                        scope,
+                        node: typedef.syntax().clone(),
+                    },
+                    arguments: Vec::new(),
+                },
+            );
+            if let Some(members) = data_type
+                .as_ref()
+                .and_then(|data_type| self.inline_members(scope, file, symbol, data_type))
+            {
+                self.symbols[symbol].members = Some(members);
+                self.symbols[symbol].kind = SymbolKind::Typedef {
+                    members: Some(members),
+                };
+            }
         }
     }
 

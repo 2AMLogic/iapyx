@@ -6999,7 +6999,7 @@ impl Builder {
         let data_type = Self::type_data(argument);
         let Some(actual) = self.type_actual(file, argument) else {
             return data_type.map(|node| TypeRef {
-                name: TypeName::Inline(node),
+                name: TypeName::Inline { scope, node },
                 arguments: Vec::new(),
             });
         };
@@ -7657,6 +7657,7 @@ impl Builder {
         // declared type is read as written.
         let mut bindings = Vec::new();
         let mut scope_arguments = Vec::new();
+        let mut explicit_scope_assignment = false;
         let mut last_instance = None;
         let mut through = None;
         let mut array = None;
@@ -7741,7 +7742,8 @@ impl Builder {
                     self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
                     // A bare qualifier naming the receiver class denotes
                     // the current specialization, including its bases.
-                    let current_specialization = previous.assignment.is_none()
+                    explicit_scope_assignment |= previous.assignment.is_some();
+                    let current_specialization = !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
                             && self.scopes[scope].element == self.receiver_class(read_in.scope));
@@ -7752,17 +7754,28 @@ impl Builder {
                         read_in.scope,
                         &mut scope_arguments,
                     );
-                    self.step_scope(
+                    let class = match &qualifier {
+                        Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::Class => {
+                            self.scopes[*scope].element
+                        }
+                        _ => None,
+                    };
+                    let stepped = self.step_scope(
                         qualifier,
                         segment,
                         file,
                         parsed,
                         read_in.scope,
                         (!current_specialization).then_some(scope_arguments.as_slice()),
-                    )
+                    );
+                    if let Some(class) = class {
+                        self.bind_base_parameters(class, &mut scope_arguments, 0);
+                    }
+                    stepped
                 }
                 Link::Member => {
                     scope_arguments.clear();
+                    explicit_scope_assignment = false;
                     self.step_member(current.clone(), segment, file, text, call, &bindings)
                 }
             };
@@ -9943,7 +9956,7 @@ impl Builder {
         file: FileId,
         path: &Path,
         written_in: ScopeId,
-        arguments: Option<&[(SymbolId, ClassArgument)]>,
+        qualifier: Option<(ElementId, &[(SymbolId, ClassArgument)])>,
     ) {
         let declared = &self.symbols[symbol];
         let Some(owner) = self.scopes[declared.scope]
@@ -9968,14 +9981,28 @@ impl Builder {
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
+            .filter(|&class| {
+                let class = &self.elements[class];
+                class.file != file
+                    || !class.node.child_nodes(CLASS_ITEM).any(|item| {
+                        item.child_node(VAR_DECL).is_some_and(|property| {
+                            property
+                                .text_range()
+                                .contains(segment.node.text_range().start)
+                                && has_static_qualifier(&property)
+                        })
+                    })
+            })
         {
-            if let Some(arguments) = arguments {
-                if !self.class_parameters(owner).is_empty() && self.wildcard_uses.is_none() {
+            if let Some((qualifier, arguments)) = qualifier {
+                if self.in_generic_class(self.elements[owner].scope) && self.wildcard_uses.is_none()
+                {
                     self.scoped_members.insert(
                         Use::at(file, &segment.node),
                         ScopedMember {
                             range: segment.node.text_range(),
                             receiver,
+                            qualifier,
                             symbol,
                             path: path.clone(),
                             arguments: arguments.to_vec(),
@@ -10043,7 +10070,7 @@ impl Builder {
     }
 
     /// The class read before `::`, including its enclosing specialization
-    /// from earlier qualifiers and the arguments of its bases (§8.23, §8.25.1, §8.26).
+    /// from earlier qualifiers (§8.23, §8.25.1).
     fn scope_qualifier(
         &mut self,
         cursor: Cursor,
@@ -10071,11 +10098,7 @@ impl Builder {
                         // its receiver specialization is known.
                         let denoted = self
                             .typedef_base(&reference, arguments, 0)
-                            .map(|(id, bindings)| {
-                                let mut bindings = bindings;
-                                self.bind_base_parameters(id, &mut bindings, 0);
-                                (self.elements[id].scope, bindings)
-                            })
+                            .map(|(id, bindings)| (self.elements[id].scope, bindings))
                             .or_else(|| self.denoted(&reference, arguments));
                         if let Some((class, bindings)) = denoted {
                             *arguments = bindings;
@@ -10103,9 +10126,6 @@ impl Builder {
                     );
                 }
             }
-        }
-        if let Some(element) = self.scopes[class].element {
-            self.bind_base_parameters(element, arguments, 0);
         }
         Cursor::Scope(class, instance)
     }
@@ -10157,7 +10177,8 @@ impl Builder {
                 }
                 let symbol = self.scope_member(scope, segment, file, path)?;
                 if self.scopes[scope].kind == ScopeKind::Class {
-                    self.check_scope_member(symbol, segment, file, path, written_in, arguments);
+                    let qualifier = self.scopes[scope].element.zip(arguments);
+                    self.check_scope_member(symbol, segment, file, path, written_in, qualifier);
                 }
                 if self.scopes[scope].kind == ScopeKind::Enum {
                     Some(Cursor::Member(symbol))
@@ -10671,6 +10692,16 @@ impl Builder {
     /// Add the parameters of each base to the specialization of `element`,
     /// reading its arguments in the derived class (§8.26).
     fn bind_base_parameters(&self, element: ElementId, bindings: &mut ClassBindings, depth: usize) {
+        self.bind_class_bases(element, bindings, depth, false);
+    }
+
+    fn bind_class_bases(
+        &self,
+        element: ElementId,
+        bindings: &mut ClassBindings,
+        depth: usize,
+        include_defaults: bool,
+    ) {
         let mut derived = element;
         let mut seen = BTreeSet::from([derived]);
         while let Some(base) = self.elements[derived].base {
@@ -10686,7 +10717,11 @@ impl Builder {
             // same base as its outer class, including the default one.
             let scope = self.elements[base].scope;
             bindings.retain(|(parameter, _)| self.symbols[*parameter].scope != scope);
-            bindings.extend(inherited);
+            if include_defaults {
+                self.bind_parameters(base, &inherited, &[], bindings);
+            } else {
+                bindings.extend(inherited);
+            }
             derived = base;
         }
     }
@@ -10771,8 +10806,24 @@ impl Builder {
             return reference.clone();
         }
 
-        let Some(named) = reference.symbol() else {
-            return reference.clone();
+        let named = match reference.name {
+            TypeName::Symbol(named) => named,
+            TypeName::Inline { .. } => {
+                // Keep any values used by packed bounds after this type is
+                // passed to a different class or read through an alias.
+                let mut ty = reference.clone();
+                ty.arguments.extend(
+                    enclosing
+                        .iter()
+                        .filter(|(id, arg)| {
+                            matches!(arg, ClassArgument::Constant(_))
+                                && !reference.arguments.iter().any(|(bound, _)| bound == id)
+                        })
+                        .cloned(),
+                );
+                return ty;
+            }
+            TypeName::Unknown => return reference.clone(),
         };
         match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => {

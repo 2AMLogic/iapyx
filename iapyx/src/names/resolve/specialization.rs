@@ -6,8 +6,8 @@ use super::{
     lookup, path, Builder, ClassArgument, ClassBindings, ElementId, Path, ScopeId, SymbolId,
     SymbolKind, TextRange, TypeName,
 };
-use crate::typing::{Binding, Diagnostics, Evaluator, Resolver};
-use iapyx_syntax::ast::{AstNode, ParamAssign};
+use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
+use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
 use iapyx_syntax::SyntaxKind::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in crate::names) struct ScopedMember {
     pub(super) range: TextRange,
     pub(super) receiver: ElementId,
+    pub(super) qualifier: ElementId,
     pub(super) symbol: SymbolId,
     pub(super) path: Path,
     pub(super) arguments: ClassBindings,
@@ -22,12 +23,14 @@ pub(in crate::names) struct ScopedMember {
 
 impl Builder {
     pub(super) fn in_generic_class(&self, scope: ScopeId) -> bool {
+        self.lexical_classes(scope)
+            .any(|class| !self.class_parameters(class).is_empty())
+    }
+
+    fn lexical_classes(&self, scope: ScopeId) -> impl Iterator<Item = ElementId> + '_ {
         std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .filter(|&id| self.scopes[id].kind == super::ScopeKind::Class)
             .filter_map(|id| self.scopes[id].element)
-            .any(|id| {
-                self.elements[id].kind == super::ElementKind::Class
-                    && !self.class_parameters(id).is_empty()
-            })
     }
 
     pub(super) fn check_specialized_receivers(&mut self) {
@@ -56,7 +59,7 @@ impl Builder {
                     specializations
                         .entry(receiver)
                         .or_default()
-                        .push(args.clone());
+                        .push(self.specialization_bindings(class, &args, &[]));
                 }
             }
         }
@@ -64,22 +67,15 @@ impl Builder {
             let owner = self.scopes[self.symbols[member.symbol].scope]
                 .element
                 .unwrap();
-            let mismatch = |args: &[(SymbolId, ClassArgument)]| {
-                // Resolve the receiver's own parameters first: its base may
-                // specialize a parameter in terms of one of those parameters.
-                let mut object = self.parameter_bindings(member.receiver, args, &[]);
-                self.bind_base_parameters(member.receiver, &mut object, 0);
-                let actual = self.parameter_bindings(owner, &object, &object);
-                let requested = self.parameter_bindings(owner, &member.arguments, &object);
-                actual.iter().any(|(formal, value)| {
-                    requested
-                        .iter()
-                        .find(|(id, _)| id == formal)
-                        .is_some_and(|(_, other)| self.different_arguments(value, other, 0))
-                })
+            let mismatch = |object: &[(SymbolId, ClassArgument)]| {
+                // Read the qualifier's actuals against the object first.
+                // Its bases then use the resulting qualifier specialization.
+                let requested =
+                    self.specialization_bindings(member.qualifier, &member.arguments, object);
+                self.different_specializations(owner, object, &requested, 0)
             };
-            let mismatch = if self.class_parameters(member.receiver).is_empty() {
-                mismatch(&[])
+            let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
+                mismatch(&self.specialization_bindings(member.receiver, &[], &[]))
             } else {
                 specializations
                     .get(&member.receiver)
@@ -94,15 +90,30 @@ impl Builder {
         }
     }
 
-    /// An override is read at its use. An omitted parameter takes the
-    /// declaration default, which can name an earlier parameter (§8.25).
-    fn parameter_bindings(
+    fn specialization_bindings(
         &self,
         class: ElementId,
         given: &[(SymbolId, ClassArgument)],
         enclosing: &[(SymbolId, ClassArgument)],
     ) -> ClassBindings {
+        let classes: Vec<_> = self.lexical_classes(self.elements[class].scope).collect();
         let mut bindings = Vec::new();
+        for &declared in classes.iter().rev() {
+            self.bind_parameters(declared, given, enclosing, &mut bindings);
+        }
+        self.bind_class_bases(class, &mut bindings, 0, true);
+        bindings
+    }
+
+    /// An override is read at its use. An omitted parameter takes the
+    /// declaration default, which can name an earlier parameter (§8.25).
+    pub(super) fn bind_parameters(
+        &self,
+        class: ElementId,
+        given: &[(SymbolId, ClassArgument)],
+        enclosing: &[(SymbolId, ClassArgument)],
+        bindings: &mut ClassBindings,
+    ) {
         for parameter in self.class_parameters(class) {
             let declaration = &self.symbols[parameter];
             let actual = if let Some((_, arg)) = given.iter().find(|(id, _)| *id == parameter) {
@@ -123,11 +134,27 @@ impl Builder {
                         }),
                 };
                 let Some(default) = default else { continue };
-                self.substituted_argument(parameter, &default, &bindings, 0)
+                self.substituted_argument(parameter, &default, bindings, 0)
             };
             bindings.push((parameter, actual));
         }
-        bindings
+    }
+
+    fn different_specializations(
+        &self,
+        class: ElementId,
+        left: &[(SymbolId, ClassArgument)],
+        right: &[(SymbolId, ClassArgument)],
+        depth: usize,
+    ) -> bool {
+        self.lexical_classes(self.elements[class].scope)
+            .flat_map(|class| self.class_parameters(class))
+            .any(|formal| {
+                let left = left.iter().find(|(id, _)| *id == formal);
+                let right = right.iter().find(|(id, _)| *id == formal);
+                matches!((left, right), (Some((_, a)), Some((_, b)))
+                    if self.different_arguments(a, b, depth + 1))
+            })
     }
 
     // Only a pair of known, unequal actuals proves a mismatch. An
@@ -153,35 +180,56 @@ impl Builder {
                     if x != y {
                         return true;
                     }
-                    let left = self.parameter_bindings(*class, &a.arguments, &[]);
-                    let right = self.parameter_bindings(*class, &b.arguments, &[]);
-                    left.iter().any(|(formal, value)| {
-                        right
-                            .iter()
-                            .find(|(id, _)| id == formal)
-                            .is_some_and(|(_, other)| {
-                                self.different_arguments(value, other, depth + 1)
-                            })
-                    })
+                    let left = self.specialization_bindings(*class, &a.arguments, &[]);
+                    let right = self.specialization_bindings(*class, &b.arguments, &[]);
+                    self.different_specializations(*class, &left, &right, depth)
                 }
-                (TypeName::Inline(a), TypeName::Inline(b)) => {
-                    if a == b {
+                (TypeName::Inline { .. }, TypeName::Inline { .. }) => {
+                    let (Some(left), Some(right)) = (self.inline_type(a), self.inline_type(b))
+                    else {
                         return false;
+                    };
+                    // The evaluator creates a fresh enum or struct for every
+                    // read. An alias of the same declaration keeps its identity.
+                    if matches!(left, DataType::Enum(_) | DataType::Struct(_)) && a.name == b.name {
+                        return left != right;
                     }
-                    let scope = crate::typing::MapScope::new();
-                    let mut diagnostics = Diagnostics::new();
-                    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-                    let (a, b) = (evaluator.data_type(a), evaluator.data_type(b));
-                    diagnostics.is_empty() && !a.matches_type(&b)
+                    !left.matches_type(&right)
                 }
-                (TypeName::Symbol(a), TypeName::Inline(_))
-                | (TypeName::Inline(_), TypeName::Symbol(a)) => {
-                    matches!(self.symbols[*a].kind, SymbolKind::Element(_))
+                (TypeName::Symbol(id), TypeName::Inline { .. }) => {
+                    matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                        && self.inline_type(b).is_some()
+                }
+                (TypeName::Inline { .. }, TypeName::Symbol(id)) => {
+                    matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                        && self.inline_type(a).is_some()
                 }
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    fn inline_type(&self, reference: &super::TypeRef) -> Option<DataType> {
+        let TypeName::Inline { scope, node } = &reference.name else {
+            return None;
+        };
+        let reader = ArgumentScope {
+            builder: self,
+            scope: *scope,
+            enclosing: &reference.arguments,
+            depth: 0,
+            constants: &RefCell::new(BTreeMap::new()),
+        };
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
+        let ty = if let Some(typedef) = TypedefDecl::cast(node.clone()) {
+            evaluator.typedef(&typedef)?.1
+        } else {
+            evaluator.type_in(node)?
+        };
+        (diagnostics.is_empty() && !matches!(ty, DataType::Error | DataType::Named(_)))
+            .then_some(ty)
     }
 
     /// Read each actual in the specialization that contains the assignment.

@@ -12516,6 +12516,143 @@ module top; D d = new; initial $display(d.g()); endmodule"
     );
 }
 
+#[test]
+fn scoped_inherited_method_uses_the_derived_qualifiers_arguments() {
+    let typed = |argument: &str| {
+        format!(
+            "class B #(type T = int); function int f(); return 1; endfunction endclass
+class D #(type U = int) extends B#(U);
+  function int g(); return D#({argument})::f(); endfunction
+endclass
+module top; D#(bit) d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&typed("U")));
+    clean(&resolve(&typed("bit")));
+    error_at(
+        &typed("int"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+
+    let valued = |argument: &str| {
+        format!(
+            "class B #(int N = 1); function int f(); return N; endfunction endclass
+class D #(int M = 1) extends B#(M);
+  function int g(); return D#({argument})::f(); endfunction
+endclass
+module top; D#(2) d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&valued("M")));
+    clean(&resolve(&valued("2")));
+    error_at(
+        &valued("1"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+}
+
+#[test]
+fn scoped_nested_method_uses_the_enclosing_specialization() {
+    let program = |requested: &str, outer: i32| {
+        format!(
+            "class Outer #(int N = 1);
+  class Inner;
+    function int f(); return N; endfunction
+    function int g(); return Outer#({requested})::Inner::f(); endfunction
+  endclass
+endclass
+module top; Outer#({outer})::Inner c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    clean(&resolve(&program("3", 3)));
+    clean(&resolve(&program("N", 2)));
+    clean(&resolve(&program("", 1)));
+    for requested in ["3", ""] {
+        error_at(
+            &program(requested, 2),
+            4,
+            "f()",
+            &["different specialization of class `Inner`"],
+        );
+    }
+}
+
+#[test]
+fn scoped_method_compares_type_aliases_and_named_enums() {
+    let program = |actual: &str, requested: &str| {
+        format!(
+            "typedef int my_t;
+typedef my_t alias_t;
+typedef enum {{ A, B }} first_t;
+typedef enum {{ X, Y }} second_t;
+typedef first_t same_t;
+class C #(type T = int);
+  function int f(); return 1; endfunction
+  function int g(); return C#({requested})::f(); endfunction
+endclass
+module top; C#({actual}) c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    for (actual, requested) in [("int", "alias_t"), ("my_t", "int"), ("first_t", "same_t")] {
+        clean(&resolve(&program(actual, requested)));
+    }
+    for (actual, requested) in [("bit", "my_t"), ("alias_t", "bit"), ("first_t", "second_t")] {
+        error_at(
+            &program(actual, requested),
+            8,
+            "f()",
+            &["different specialization of class `C`"],
+        );
+    }
+}
+
+#[test]
+fn scoped_method_evaluates_packed_type_arguments_in_their_own_scope() {
+    let program = |upper: i32| {
+        format!(
+            "class C #(int N = 2, type T = bit);
+  function int f(); return 1; endfunction
+  function int g(); return C#(N, bit [N-1:0])::f(); endfunction
+endclass
+module top; localparam int N = {upper}; C#(2, bit [N:0]) c = new;
+  initial $display(c.g());
+endmodule"
+        )
+    };
+    clean(&resolve(&program(1)));
+    error_at(
+        &program(2),
+        3,
+        "f()",
+        &["different specialization of class `C`"],
+    );
+}
+
+#[test]
+fn scoped_instance_method_needs_an_object_in_a_property_initializer() {
+    let program = |method: &str, property: &str| {
+        format!(
+            "class C;
+  {method}function int f(); return 1; endfunction
+  {property}int x = C::f();
+endclass
+module top; C c = new; endmodule"
+        )
+    };
+    clean(&resolve(&program("", "")));
+    clean(&resolve(&program("static ", "static ")));
+    error_at(
+        &program("", "static "),
+        3,
+        "f()",
+        &["`f` is a method of the class `C` that is not static"],
+    );
+}
+
 // Outside the class, `::` after the name of a class reaches a class
 // parameter, a typedef, a nested class and a static property, function or
 // task (§8.7, §8.10). A property or a method that is not static belongs to
