@@ -848,8 +848,9 @@ impl Evaluator<'_> {
     /// dimension its bounds, `[0:size-1]`. Only the queries that depend on
     /// the length need to read the expression. `$size` of an expression's
     /// dynamically sized outermost dimension can be typed without a value,
-    /// as `size` is. A size query of a dynamically sized type identifier or
-    /// a nested dynamically sized dimension is an error (§20.7–20.7.1).
+    /// as `size` is. A type operand must have fixed dimensions (§20.7).
+    /// An expression may select a variable-sized dimension only if it is
+    /// the outermost (§20.7.1).
     fn array_query(
         &mut self,
         name: &str,
@@ -869,9 +870,24 @@ impl Evaluator<'_> {
             return Evaluated::error();
         }
         let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
-        let expression = !evaluated.is_type
-            && Self::written_type(arg).is_none()
-            && !matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        let is_type = evaluated.is_type
+            || Self::written_type(arg).is_some()
+            || matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        // The restriction is on the type operand itself, even for dimension
+        // counts or a query of its fixed-size element (§20.7).
+        if is_type
+            && dimensions
+                .iter()
+                .any(|dim| !matches!(dim, Dimension::Fixed(_)))
+        {
+            return self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`${name}` cannot query the dynamically sized array type `{}` directly",
+                    evaluated.ty
+                ),
+            );
+        }
         let number = match rest {
             [] => None,
             [arg] => match self
@@ -897,35 +913,28 @@ impl Evaluator<'_> {
             },
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
-        // A dynamically sized dimension of a type identifier or `type`
-        // reference, and a nested one of an array variable, cannot be
-        // queried directly (IEEE 1800-2017 §20.7, §20.7.1). This holds
-        // whether or not the answer needs the length.
-        if !matches!(name, "dimensions" | "unpacked_dimensions") {
-            let selected = number.map_or(0, |number| number - 1);
-            if matches!(dimensions.get(selected), Some(Dimension::Dynamic(_)))
-                && (!expression || selected > 0)
-            {
-                let message = if name == "size" {
-                    format!(
-                        "the size of a dimension of `{}` is not constant",
-                        evaluated.ty
-                    )
-                } else {
-                    format!(
-                        "`${name}` of a dynamically sized dimension of `{}` is not \
-                         constant and cannot be queried directly",
-                        evaluated.ty
-                    )
-                };
-                return self.error(arg.syntax().text_range(), message);
-            }
+        // A query on an expression may select a dynamic array or queue
+        // dimension only at dimension 1 (§20.7.1).
+        let selected = number.unwrap_or(1) - 1;
+        if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
+            let message = if name == "size" {
+                format!(
+                    "the size of a dimension of `{}` is not constant",
+                    evaluated.ty
+                )
+            } else {
+                format!(
+                    "`${name}` of a dynamically sized dimension of `{}` is not \
+                     constant and cannot be queried directly",
+                    evaluated.ty
+                )
+            };
+            return self.error(arg.syntax().text_range(), message);
         }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
-        let runtime_length = expression
-            && number.unwrap_or(1) == 1
-            && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
+        let runtime_length =
+            selected == 0 && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
         if want && runtime_length && matches!(name, "size" | "right" | "high") {
             match self.held_size(arg) {
                 Err(reported) => return reported,

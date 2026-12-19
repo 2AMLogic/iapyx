@@ -17491,12 +17491,13 @@ fn array_queries_type_check_runtime_size_arguments() {
         );
         assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
     }
-    for (text, argument) in [
-        ("$size(a, 2)", "a"),
-        ("$size(dyn_t)", "dyn_t"),
-        ("$size(queue_t)", "queue_t"),
-        ("$size(type(q))", "type(q)"),
-        ("$size(assoc)", "assoc"),
+    for (text, argument, reason) in [
+        ("$size(a, 2)", "a", "not constant"),
+        ("$size(dyn_t)", "dyn_t", "dynamically sized array type"),
+        ("$size(dyn_t, 2)", "dyn_t", "dynamically sized array type"),
+        ("$size(queue_t)", "queue_t", "dynamically sized array type"),
+        ("$size(type(q))", "type(q)", "dynamically sized array type"),
+        ("$size(assoc)", "assoc", "not constant"),
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -17506,7 +17507,7 @@ fn array_queries_type_check_runtime_size_arguments() {
         );
         assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
         let (message, at) = one_diagnostic(&format!("{declarations} int n = {text};"));
-        assert!(message.contains("not constant"), "{text}: {message}");
+        assert!(message.contains(reason), "{text}: {message}");
         assert_eq!(at, argument, "{text}");
     }
 }
@@ -17563,19 +17564,33 @@ fn array_queries_fall_back_where_a_constant_is_optional() {
 /// or not the answer needs the length (§20.7–20.7.1).
 #[test]
 fn array_queries_reject_invalid_dynamic_arguments_for_every_function() {
-    let scope = scope_of_sv("int a[3][]; typedef int dyn_t[]; int q[$];");
+    let scope = scope_of_sv(
+        "int a[3][]; typedef int dyn_t[]; typedef int queue_t[$]; int q[$]; \
+         typedef int rows_t[3][]; typedef int assoc_t[int]; typedef int fixed_t[3];",
+    );
+    let dynamic_types = ["dyn_t", "queue_t", "type(q)", "rows_t", "assoc_t"];
+    let reject = |text: &str| {
+        let mut typing = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut typing),
+            DataType::Error,
+            "{text}"
+        );
+        assert_eq!(typing.errors().len(), 1, "{text}: {typing:?}");
+        let mut evaluation = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut evaluation).is_none(),
+            "{text}"
+        );
+        assert_eq!(evaluation, typing, "{text}");
+    };
     for function in ["size", "left", "right", "high", "low", "increment"] {
-        for arguments in ["dyn_t", "type(q)", "a, 2"] {
-            let text = format!("${function}({arguments})");
-            let mut diagnostics = Diagnostics::new();
-            assert_eq!(
-                typed_sv_diags(&scope, &text, &mut diagnostics),
-                DataType::Error,
-                "{text}"
-            );
-            assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        for ty in dynamic_types {
+            reject(&format!("${function}({ty})"));
+            reject(&format!("${function}({ty}, 2)"));
         }
-        for arguments in ["a[0]", "a, 3", "q"] {
+        reject(&format!("${function}(a, 2)"));
+        for arguments in ["a[0]", "a, 3", "q", "q, 2", "fixed_t, 2"] {
             let text = format!("${function}({arguments})");
             let mut diagnostics = Diagnostics::new();
             assert_eq!(
@@ -17585,6 +17600,21 @@ fn array_queries_reject_invalid_dynamic_arguments_for_every_function() {
             );
             assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
         }
+    }
+    for function in ["dimensions", "unpacked_dimensions"] {
+        for ty in dynamic_types {
+            reject(&format!("${function}({ty})"));
+        }
+    }
+    for (text, expected) in [
+        ("$size(q, 2)", 32),
+        ("$dimensions(q)", 2),
+        ("$unpacked_dimensions(q)", 1),
+        ("$dimensions(a)", 3),
+        ("$size(fixed_t)", 3),
+        ("$dimensions(type(fixed_t))", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
 }
 

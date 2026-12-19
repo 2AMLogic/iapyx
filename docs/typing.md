@@ -241,9 +241,12 @@ element (-1 when empty), `$left` and `$low` give 0, and `$increment` gives -1
 at every length. The counts, fixed dimensions and other type-determined
 results need only the argument's type. A legal runtime `$size` query of a
 dynamic array or queue expression is typed `int` without a value and reports
-an error if a constant value is required but unavailable. A size query of a
-dynamically sized type identifier or a nested dynamically sized dimension
-reports an error even during type checking (§20.7–20.7.1). A
+an error if a constant value is required but unavailable. All eight array
+queries reject a type identifier or `type(...)` reference for an array with
+a variable-sized dimension, even when the requested dimension is fixed. For
+a queue declared as `int q[$]`, `$dimensions(q)` gives 2 and
+`$size(q, 2)` gives 32. Selecting a nested dynamic array or queue dimension
+of an expression is an error (§20.7–20.7.1). A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
