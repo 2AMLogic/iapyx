@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T04:28:26Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T06:13:09Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,13 +52,15 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#485**: Share one reference-stderr helper across the elaboration differential tests
+- **#486**: A class that extends itself, or a cycle of extends clauses, is not reported (§8.13)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#466**: feat(elab): declare block and for-header variables in their own scopes
+- **#482**: feat(typing): read the value of a dynamic array and of a queue
+- **#490**: fix(names): report a class extending itself or a class derived from it
 
 ## Approved (Awaiting Merge)
 
@@ -102,7 +104,7 @@ Issues carrying `loom:curated`.
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 8 |
 | Held, no other bucket | 0 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
 | Curated | 4 |
 | Architect / Hermit proposals | 2 |

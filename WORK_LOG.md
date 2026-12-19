@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-19
 
+- **PR #484**: feat(names): check the scope operator after a class name
+- **PR #491**: fix(names): report a base an extends clause cannot bind once
+- **PR #488**: test: share one reference-stderr helper across the elaboration tests
+- **Issue #489** (closed): A base class an extends clause cannot bind is reported twice at the same position
+- **Issue #485** (closed): Share one reference-stderr helper across the elaboration differential tests
 - **PR #483**: fix(names): let a class extend a typedef of a class type
 - **PR #477**: fix(elab): cut a string index to the int of getc, as typing does
 - **PR #478**: feat(typing): support indexed string writes in constant functions
