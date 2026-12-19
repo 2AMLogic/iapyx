@@ -1360,7 +1360,9 @@ pub(super) fn system_function(
     }
 }
 
-/// [`read_system_function`] in a finished plan.
+/// [`read_system_function`] in a finished plan; a specparam gives its value
+/// only where `in_specparam` is set.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::elab) fn system_function_resolved(
     plan: &Plan,
     scope: ScopeId,
@@ -1369,6 +1371,7 @@ pub(in crate::elab) fn system_function_resolved(
     want_value: bool,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    in_specparam: bool,
 ) -> CallResult {
     read_system_function(
         Scopes {
@@ -1376,7 +1379,7 @@ pub(in crate::elab) fn system_function_resolved(
             building: None,
             site_declaration,
             reference,
-            in_specparam: false,
+            in_specparam,
         },
         scope,
         call,

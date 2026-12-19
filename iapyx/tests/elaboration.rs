@@ -13331,6 +13331,30 @@ fn a_display_probe_reads_the_mathematical_functions_and_the_conversions() {
     }
 }
 
+/// A `$display` probe is a process expression, so a mathematical function or
+/// a conversion in it reads the value of a specparam, as a concatenation of
+/// the same name does, and as the call reads it whether or not a concatenation
+/// stands inside it (IEEE 1364-2005 §4.10.3, §17.4).
+#[test]
+fn a_display_probe_reads_a_specparam_inside_a_mathematical_function_or_a_conversion() {
+    for (specparam, operand, expected) in [
+        ("SP = 2.5", "$rtoi(SP)", "top 2"),
+        ("SP = 8'd9", "$rtoi({SP})", "top 9"),
+        ("SP = 8'd9", "{SP}", "top 9"),
+        ("SP = 8'd9", "SP", "top 9"),
+    ] {
+        let program = format!(
+            "module top;\n  specparam {specparam};\n  initial $display(\"%m %0d\", {operand});\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        assert_eq!(lines, Ok(vec![expected.to_string()]), "{operand}");
+    }
+}
+
 /// The probe reads `$bits` of the bare name of a block variable alone: a
 /// select or a concatenation of it is another width (IEEE 1800 §20.6.2) and
 /// is refused, not reported with the width of the declaration.

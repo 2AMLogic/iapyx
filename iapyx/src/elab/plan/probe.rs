@@ -537,6 +537,7 @@ impl Constants for Reader<'_> {
             want_value,
             None,
             &|_| None,
+            false,
         );
         Called {
             value: result.value,
@@ -681,6 +682,8 @@ impl Constants for Probe<'_> {
             want_value,
             Some(self.reference),
             &|name| self.site_declaration(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
         );
         self.errors.extend(
             result
