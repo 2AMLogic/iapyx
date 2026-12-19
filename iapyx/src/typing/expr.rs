@@ -655,7 +655,7 @@ impl Evaluator<'_> {
     /// Reads a constant index expression from an operand: an index to
     /// select with, or the nearest i128 endpoint on overflow.
     fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Result<Index, i128> {
-        let evaluated = self.eval_element(node, SELF, want);
+        let evaluated = self.value_of_element(node, SELF, want);
         self.index_of(evaluated, node, want)
     }
 

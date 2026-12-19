@@ -2610,6 +2610,38 @@ fn an_untaken_select_checks_the_index_without_executing_it() {
     }
 }
 
+/// Select bounds are integral expressions (IEEE 1800-2017 §11.5.1).
+/// A type parameter can supply the argument of `$bits` inside a bound.
+#[test]
+fn a_select_requires_a_value_at_each_index_operand() {
+    let module = |expr: &str| {
+        format!(
+            "module top; parameter type T = int; localparam [32:0] V = 33'h1_0000_0000;
+               localparam int A[2] = '{{1, 2}}; localparam P = {expr}; endmodule"
+        )
+    };
+    let found = systemverilog(&module("V[$bits(T)]"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(1, 1, false)));
+
+    for select in [
+        "V[T]", "V[T:0]", "V[7:T]", "V[T+:2]", "V[T-:2]", "V[0+:T]", "V[2-:T]", "A[T]",
+    ] {
+        for expr in [select.to_owned(), format!("1 ? 7 : {select}")] {
+            let source = module(&expr);
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{expr}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{expr}");
+            assert_eq!(diagnostic.message, "`int` is a type, not a value", "{expr}");
+            let loc = diagnostic.loc.unwrap();
+            assert_eq!(loc.start as usize, source.rfind('T').unwrap(), "{expr}");
+            assert_eq!(found.design.sources().text(loc), Some("T"), "{expr}");
+        }
+    }
+}
+
 #[test]
 fn a_select_preserves_the_diagnostic_for_an_invalid_index_name() {
     for select in ["V[IDX]", "V[0+:IDX]", "A[IDX]", "V[A[IDX]]"] {
