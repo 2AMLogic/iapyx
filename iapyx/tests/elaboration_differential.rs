@@ -47,7 +47,11 @@
 //! Verilator cannot read. A thirteenth pins a byte at or above 0x80 read
 //! from a string through an index in a parameter initializer, which Verilator
 //! reads unsigned and elaboration reads as the signed `byte` the standard
-//! gives; Icarus Verilog refuses the string parameter.
+//! gives; Icarus Verilog refuses the string parameter. A fourteenth pins a
+//! specify block and the specparams it declares: both references read them
+//! where the standard places them and elaboration declares them in each
+//! instance, both refuse the placements elaboration refuses, and three
+//! readings Icarus Verilog 13.0 gives against Verilator 5.054 are pinned.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2732,6 +2736,458 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
                      otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
                      make the record again: {printed}",
                     expected.unwrap_or("the program to be read")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and a specify block is an item
+/// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4). Icarus Verilog 13.0
+/// and Verilator 5.054 read a specparam a specify block declares, alone,
+/// with a range, reading a parameter each instance overrides and a specparam
+/// of the body, and elaboration declares it in each instance. With a path,
+/// a timing check or a `PATHPULSE$` specparam beside it the references read
+/// the block, and elaboration reports each item it does not read. Both
+/// references refuse a specparam of a specify block that repeats the name
+/// of a specparam of the body or of a net, a specify block inside a generate
+/// block, and one in an interface, and elaboration refuses each. Three
+/// readings are pinned as the record has them: a specify block written
+/// directly in a generate region, which Icarus Verilog reads and elaboration
+/// reads with it, where Verilator refuses it; a specify block in a program,
+/// which Icarus Verilog reads and Verilator and elaboration refuse; and a
+/// localparam that reads a specparam of a specify block, which Icarus
+/// Verilog reads with a warning and Verilator and elaboration refuse.
+#[test]
+fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
+    const SECTION: &str =
+        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+    const IN_GENERATE: &str = "a specify block may not be declared inside a generate block";
+    const IN_KIND: &str = "a specify block may not be declared in";
+    const READ: &str = "`t` is a specparam: its value is unavailable in this constant expression";
+    const TWICE: &str = "`t` is declared twice in one scope";
+    /// What a reference does with a program: whether it refuses it, and
+    /// what it prints, a warning included when it reads it.
+    struct Reference {
+        refuses: bool,
+        prints: &'static str,
+    }
+    /// What elaboration does with a program: reads it; refuses it with an
+    /// error at each `@`, whose `line:column` the rule follows; or reads it
+    /// but for the items it names, each reported as not elaborated yet.
+    enum Ours {
+        Read,
+        Refuses(&'static str),
+        Unread(&'static [&'static str]),
+    }
+    const READS: Reference = Reference {
+        refuses: false,
+        prints: "",
+    };
+    const REFUSES: fn(&'static str) -> Reference = |prints| Reference {
+        refuses: true,
+        prints,
+    };
+    let cases: &[(&str, Language, Ours, Reference, Reference)] = &[
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify specparam t_rise = 1.5, t_fall = 2.5; endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module top(input a, output y);\n",
+                "  assign #D y = a;\n",
+                "  specify specparam D = 3; endspecify\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (0) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected generate"),
+        ),
+        (
+            concat!(
+                "module m #(parameter W = 4)(input a, output logic b);\n",
+                "  specparam d = W + 1;\n",
+                "  localparam L = 3;\n",
+                "  specify\n",
+                "    specparam [W - 1:0] k = L;\n",
+                "    specparam t = d * 2;\n",
+                "  endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m one(.a(1'b0), .b());\n",
+                "  m #(.W(6)) two(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify\n",
+                "    specparam t_rise = 1.5, t_fall = 2.5;\n",
+                "    (a => b) = (t_rise, t_fall);\n",
+                "  endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Unread(&["a path declaration"]),
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, b, output wire y);\n",
+                "  specify\n",
+                "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+                "    $setup(a, posedge b, t);\n",
+                "    $hold(posedge b, a, t);\n",
+                "    pulsestyle_onevent y;\n",
+                "    showcancelled y;\n",
+                "  endspecify\n",
+                "  assign y = a & b;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b(1'b0), .y());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Unread(&[
+                "a `PATHPULSE$` specparam",
+                "a system timing check",
+                "a system timing check",
+                "a pulse style declaration",
+                "a pulse style declaration",
+            ]),
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specparam t = 1;\n",
+                "  specify specparam @t = 2; endspecify\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(TWICE),
+            REFUSES("'t' has already been declared in this scope"),
+            REFUSES("Duplicate declaration of signal: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  wire t;\n",
+                "  specify specparam @t = 2; endspecify\n",
+                "  assign b = ~a & ~t;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(TWICE),
+            REFUSES("'t' has already been declared in this scope"),
+            REFUSES("Duplicate declaration of signal: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  specify specparam t = 2; endspecify\n",
+                "  localparam K = @t;\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(READ),
+            Reference {
+                refuses: false,
+                prints: "specparam 't' is being used in a constant expression",
+            },
+            REFUSES("Expecting expression to be constant, but variable isn't const: 't'"),
+        ),
+        (
+            concat!(
+                "module m (input a, output b);\n",
+                "  generate\n",
+                "    @specify specparam d = 5; endspecify\n",
+                "  endgenerate\n",
+                "  assign b = ~a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .b());\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Read,
+            READS,
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "program pg(input logic a, output logic b);\n",
+                "  @specify specparam d = 5; endspecify\n",
+                "endprogram\n",
+                "module top;\n",
+                "  logic a, b;\n",
+                "  pg p(.a(a), .b(b));\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_KIND),
+            READS,
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "interface itf; logic a, b;\n",
+                "  @specify specparam d = 5; endspecify\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_KIND),
+            REFUSES("specify blocks are not allowed in interfaces."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (1) begin : g @specify specparam d = 7; endspecify wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  case (1) 1: begin : c @specify specparam d = 7; endspecify end default: begin wire v; end endcase\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : l @specify specparam d = 7; endspecify end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (1) begin : g for (genvar i = 0; i < 1; i = i + 1) begin : l @specify specparam d = 7; endspecify end end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  generate\n",
+                "    if (1) begin : g @specify specparam d = 7; endspecify wire w; end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module top(input a, output b);\n",
+                "  if (0) begin : h @specify specparam d = 7; endspecify end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+        (
+            concat!(
+                "module leaf; if (1) begin : g @specify specparam d = 7; endspecify end endmodule\n",
+                "module top; if (0) begin : h leaf u(); end endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Refuses(IN_GENERATE),
+            REFUSES("specify block is not allowed in generate block."),
+            REFUSES("syntax error, unexpected specify"),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specify-blocks");
+    let mut failures = Vec::new();
+    for (index, (marked, language, mine, icarus, verilator)) in cases.iter().enumerate() {
+        // The program without its `@`s, and for each the `line:column`
+        // where it stood.
+        let mut program = marked.to_string();
+        let mut at = Vec::new();
+        let mut from = 0;
+        while let Some(found) = program[from..].find('@') {
+            let found = from + found;
+            let before = &program[..found];
+            at.push(format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                found - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            ));
+            program.remove(found);
+            from = found;
+        }
+        let result = ours(&program, *language, false);
+        match mine {
+            Ours::Read => {
+                if let Err(error) = result {
+                    failures.push(format!(
+                        "specify block case {index}: iapyx refuses the program: {error}"
+                    ));
+                }
+            }
+            Ours::Refuses(rule) => match result {
+                Err(error) => {
+                    for at in &at {
+                        if !error.contains(&format!("top.sv:{at}: error: {rule}")) {
+                            failures.push(format!(
+                                "specify block case {index}: iapyx reports otherwise than `{rule}` at {at}: {error}"
+                            ));
+                        }
+                    }
+                }
+                Ok(lines) => failures.push(format!(
+                    "specify block case {index}: iapyx accepted the program: {lines:?}"
+                )),
+            },
+            Ours::Unread(items) => match result {
+                Err(error) => {
+                    let reported = error.lines().collect::<Vec<_>>();
+                    let complete = reported.len() == items.len()
+                        && reported
+                            .iter()
+                            .all(|line| line.contains("is not elaborated yet"))
+                        && items
+                            .iter()
+                            .all(|item| error.contains(&format!("{item}{SECTION}")));
+                    if !complete {
+                        failures.push(format!(
+                            "specify block case {index}: iapyx reports otherwise than the unread \
+                             items {items:?}: {error}"
+                        ));
+                    }
+                }
+                Ok(lines) => failures.push(format!(
+                    "specify block case {index}: iapyx read the program whole: {lines:?}"
+                )),
+            },
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if *language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags: &[&str] = if *simulator == "iverilog" {
+                ["-g2012", "-s", "top"].as_slice()
+            } else {
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice()
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted == expected.refuses || !printed.contains(expected.prints) {
+                failures.push(format!(
+                    "specify block case {index}: {simulator} {version} reads the program otherwise \
+                     than docs/elaboration-coverage.md records, which expects `{}`; make the \
+                     record again: {printed}",
+                    if expected.refuses {
+                        expected.prints
+                    } else {
+                        "the program to be read"
+                    }
                 ));
             }
         }
