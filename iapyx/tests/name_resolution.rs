@@ -12371,6 +12371,24 @@ fn an_inherited_member_is_read_in_the_specialization_the_extends_clause_writes()
 }
 
 #[test]
+fn an_extends_clause_reads_a_nested_base_in_the_specialization_its_qualifier_writes() {
+    // `C#(D)::Inner` is `Inner` read in `C#(D)` (§8.25.1, §8.23), in an
+    // `extends` clause as in a declaration. Verilator 5.054 faults on the
+    // clause (`Extended class is unresolved`), so the standard decides.
+    let classes = "class D; int m; endclass class E; int n; endclass class C #(type T = E); class Inner; T x; static T s; endclass endclass class X extends C#(D)::Inner; endclass ";
+    clean(&resolve(&format!(
+        "{classes}module top; C#(D)::Inner decl; X ext; initial $display(decl.x.m, ext.x.m, X::s.m); endmodule\n"
+    )));
+    for member in ["decl.x.n", "ext.x.n", "X::s.n"] {
+        let errors = reported(&format!(
+            "{classes}module top; C#(D)::Inner decl; X ext; initial $display({member}); endmodule\n"
+        ));
+        assert_eq!(errors.len(), 1, "{member}: {errors:?}");
+        assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
+    }
+}
+
+#[test]
 fn a_derived_class_can_forward_its_type_parameter_to_its_base() {
     // The actual in the extends clause names the derived class's parameter
     // (§8.25, §8.26). Each specialization supplies its own inherited type.

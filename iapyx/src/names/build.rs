@@ -163,6 +163,10 @@ pub(crate) struct Builder {
     pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
+    /// What binding an `extends` clause reported, with its index in
+    /// `diagnostics`: the walk of the class reads the clause again and must
+    /// not report it twice.
+    pub(super) base_reported: HashMap<(FileId, TextRange, String), usize>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
@@ -301,6 +305,7 @@ impl Builder {
             resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
+            base_reported: HashMap::new(),
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
             targets: Vec::new(),
@@ -416,13 +421,15 @@ impl Builder {
 
     pub(super) fn error(&mut self, file: FileId, range: TextRange, message: String) {
         // A clause read twice, as an `extends` clause is when its base is
-        // bound and when the class is walked, reports a problem once.
-        if self
-            .diagnostics
-            .iter()
-            .any(|seen| seen.file == file && seen.range == range && seen.message == message)
-        {
-            return;
+        // bound and when the class is walked, reports a problem once. The
+        // entry counts only while the diagnostic it names is still listed.
+        if let Some(&index) = self.base_reported.get(&(file, range, message.clone())) {
+            let seen = self.diagnostics.get(index);
+            if seen.is_some_and(|seen| {
+                seen.file == file && seen.range == range && seen.message == message
+            }) {
+                return;
+            }
         }
         self.diagnostics.push(Diagnostic {
             file,

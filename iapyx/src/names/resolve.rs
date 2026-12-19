@@ -5249,8 +5249,11 @@ impl Builder {
             let reported = self.diagnostics.len();
             let typed = self.typed.len();
             let references = self.references.len();
-            let Resolved { target, .. } =
-                self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
+            let Resolved {
+                target,
+                scope_arguments,
+                ..
+            } = self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
             self.diagnostics.truncate(reported);
             self.typed.truncate(typed);
             self.references.truncate(references);
@@ -5266,7 +5269,14 @@ impl Builder {
             };
             match (target, class) {
                 (_, Some((symbol, base))) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(element, file, path, assignment.as_ref(), symbol, base);
+                    self.bind_base(
+                        element,
+                        path,
+                        assignment.as_ref(),
+                        symbol,
+                        base,
+                        scope_arguments,
+                    );
                 }
                 (Some(Target::Builtin) | None, _) => {}
                 _ => self.error(
@@ -5287,7 +5297,7 @@ impl Builder {
         match self.lookup(scope, &name, self.used(file, path.syntax())) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
-                    self.bind_base(element, file, path, assignment.as_ref(), symbol, base);
+                    self.bind_base(element, path, assignment.as_ref(), symbol, base, Vec::new());
                 }
                 _ => {
                     self.error(
@@ -5309,22 +5319,34 @@ impl Builder {
     fn bind_base(
         &mut self,
         element: ElementId,
-        file: FileId,
         path: &ast::PathExpr,
         assignment: Option<&SyntaxNode>,
         symbol: SymbolId,
         base: ElementId,
+        scope_arguments: Vec<(SymbolId, TypeRef)>,
     ) {
         let typed = self.typed.len();
         let references = self.references.len();
+        let reported = self.diagnostics.len();
+        let file = self.elements[element].file;
         // The derived class's header parameters are in scope for the
         // actuals in `extends`. Bind the base after reading those actuals.
         let scope = self.elements[element].scope;
         let reference = self.class_type_reference(scope, file, path.syntax(), assignment, symbol);
         self.typed.truncate(typed);
         self.references.truncate(references);
+        for index in reported..self.diagnostics.len() {
+            let seen = &self.diagnostics[index];
+            self.base_reported
+                .insert((seen.file, seen.range, seen.message.clone()), index);
+        }
         self.elements[element].base = Some(base);
-        self.elements[element].base_arguments = reference.map_or_else(Vec::new, |r| r.arguments);
+        // `extends C#(D)::Inner` names `Inner` read in the specialization
+        // `C#(D)` (§8.25.1), as the declaration spelling of the type does.
+        self.elements[element].base_arguments = reference.map_or_else(Vec::new, |mut r| {
+            r.arguments.extend(scope_arguments);
+            r.arguments
+        });
     }
 
     fn resolve_names(&mut self, scope: ScopeId) {
