@@ -57,7 +57,10 @@
 //! refuses it at the name. A sixteenth pins where they disagree on one: a
 //! range bound and a generate condition, which Icarus Verilog 13.0 refuses
 //! and Verilator 5.054 reads, and a call through a hierarchy, the other way
-//! round; elaboration refuses each.
+//! round; elaboration refuses each. A seventeenth pins the default of an
+//! input port: both references read it, Verilator 5.054 as the standard
+//! does, and the forms in which Icarus Verilog 13.0 leaves the port at `z`
+//! are pinned beside the assignments elaboration lowers.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -5641,4 +5644,117 @@ fn hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_referenc
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The default of an input port is the value the port takes in an instance
+/// that leaves it unconnected (IEEE 1800-2017 §23.2.2.4): omitted from the
+/// connection list, left out of a positional list or written empty, `.a()`.
+/// Verilator 5.054 reads it so, for a default that names a parameter of the
+/// instance, overridden or not, and for a default wider than the port,
+/// which is cut to the port; elaboration lowers the same assignment in each
+/// such instance and none where the port is connected. Icarus Verilog 13.0
+/// agrees where the port is assigned as a whole, `y = a`, and leaves the
+/// port at `z` where the port is an operand of an operator, `v | b`, where
+/// a parameter makes the port narrower, `W = 3`, and where the default is
+/// wider than the port, `32'd7`. What each prints is pinned beside the
+/// elaborated assignments.
+#[test]
+fn input_port_defaults_drive_the_unconnected_ports_as_verilator_drives_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-default");
+    let program = r#"module leaf #(parameter W = 4, parameter logic [W-1:0] D = '1)
+             (input logic [W-1:0] a = D, input logic [3:0] b, output logic [W-1:0] y);
+  assign y = a;
+endmodule
+module vleaf (input logic [3:0] v = 4'h6, input logic [3:0] b, output logic [3:0] y);
+  assign y = v | b;
+endmodule
+module wide (input logic [3:0] a = 32'd7, output logic [3:0] y); assign y = a; endmodule
+module top;
+  logic [3:0] y0, y1, y2, y3, z0, z1, z2, q;
+  leaf u0 (.b(4'h0), .y(y0));
+  leaf #(.D(4'h5)) u1 (.b(4'h0), .y(y1));
+  leaf u2 (.a(), .b(4'h0), .y(y2));
+  leaf #(.W(3), .D(3'd3)) u3 (.y(y3), .b(4'h0));
+  vleaf w0 (.b(4'h1), .y(z0));
+  vleaf w1 (.v(), .b(4'h1), .y(z1));
+  wide w2 (.y(z2));
+  wide w3 (.a(4'h9), .y(q));
+  initial $display("%m y0=%b y1=%b y2=%b y3=%b z0=%b z1=%b z2=%b q=%b", y0, y1, y2, y3, z0, z1, z2, q);
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // The ports a continuous assignment drives in each instance: the
+    // default where the port is unconnected, and none where it is connected.
+    let driven = |path: &str| -> Vec<String> {
+        found
+            .design
+            .processes_of(match found.design.find(path) {
+                Some(Found::Instance(instance)) => instance,
+                other => panic!("`{path}` is {other:?}, not an instance"),
+            })
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Continuous { assigns, .. } => Some(assigns),
+                _ => None,
+            })
+            .flatten()
+            .filter(|assign| match &found.design.expr(assign.lhs).kind {
+                iapyx::design::ExprKind::Ref(object) => {
+                    found.design.object(*object).port == Some(iapyx::design::Direction::Input)
+                }
+                _ => false,
+            })
+            .map(|assign| found.design.expr_text(assign.lhs))
+            .collect()
+    };
+    for (path, port) in [
+        ("top.u0", "a"),
+        ("top.u1", "a"),
+        ("top.u2", "a"),
+        ("top.u3", "a"),
+        ("top.w0", "v"),
+        ("top.w1", "v"),
+        ("top.w2", "a"),
+    ] {
+        assert_eq!(driven(path), [port.to_owned()], "{path}");
+    }
+    assert!(driven("top.w3").is_empty(), "top.w3");
+    // `a = D` names the parameter of its own instance: 15, 5 and 3.
+    for (path, value, width) in [("top.u0", 15, 4), ("top.u1", 5, 4), ("top.u3", 3, 3)] {
+        let parameter = match found.design.find(&format!("{path}.D")) {
+            Some(Found::Object(object)) => found.design.object(object),
+            other => panic!("`{path}.D` is {other:?}, not an object"),
+        };
+        let iapyx::design::ObjKind::Param { value: taken, .. } = &parameter.kind else {
+            panic!("`{path}.D` is not a parameter");
+        };
+        assert_eq!(
+            taken.as_ref(),
+            Some(&iapyx::design::Const::int(value, width, false)),
+            "{path}.D"
+        );
+    }
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let changed = format!(
+            "{simulator} {version} reads the default of an input port otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+        let printed = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        }
+        .unwrap_or_else(|error| panic!("{changed}: {error}"));
+        let wanted = if *simulator == "iverilog" {
+            ["top y0=1111 y1=0101 y2=1111 y3=zzzz z0=zzzz z1=zzzz z2=zzzz q=1001"]
+        } else {
+            ["top y0=1111 y1=0101 y2=1111 y3=0011 z0=0111 z1=0111 z2=0111 q=1001"]
+        };
+        assert_eq!(lines(&printed), wanted, "{changed}: {:?}", lines(&printed));
+    }
 }

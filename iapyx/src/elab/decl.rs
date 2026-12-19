@@ -71,8 +71,10 @@ impl Elaborator<'_> {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
     /// direction of the declaration before it, the `b` of `input a, b`,
-    /// inherits its whole declaration (IEEE 1364-2005 §12.3.3).
-    pub(crate) fn declare_header(&mut self, ctx: Ctx, module: &ModuleDecl) {
+    /// inherits its whole declaration (IEEE 1364-2005 §12.3.3). `def` is
+    /// the definition the header belongs to: the defaults of its input
+    /// ports are read against the connections of the instance.
+    pub(crate) fn declare_header(&mut self, ctx: Ctx, def: DefId, module: &ModuleDecl) {
         let Some(header) = module.header() else {
             return;
         };
@@ -153,23 +155,11 @@ impl Elaborator<'_> {
                 self.declare(object);
             }
             // An initializer in the header, `output reg q = 1`, runs like
-            // one in the body (IEEE 1364-2005 §12.3.3).
-            // An input's default applies only to a connection left out
-            // (IEEE 1800 §23.2.2.4); the design has no such binding yet,
-            // and driving it would override a connected actual.
+            // one in the body (IEEE 1364-2005 §12.3.3). An input's default
+            // is the value the port takes in an instance that leaves it
+            // unconnected (IEEE 1800 §23.2.2.4).
             if direction == Some(Direction::Input) {
-                for item in node.child_nodes(DECL_ITEM) {
-                    if ast::exprs(&item).next().is_none() {
-                        continue;
-                    }
-                    let loc = self.loc(&item);
-                    let name = item.child_text(NAME).unwrap_or_default().to_owned();
-                    self.unsupported(
-                        Section::Ports,
-                        loc,
-                        &format!("the default value of the input port `{name}`"),
-                    );
-                }
+                self.port_defaults(ctx, def, &node, view.net.is_none());
                 continue;
             }
             self.declaration_assignments(ctx, &node, view.net.is_none());

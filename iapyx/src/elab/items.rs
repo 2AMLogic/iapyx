@@ -62,57 +62,110 @@ impl Elaborator<'_> {
     /// (docs/specs/scheduling.md §S4).
     pub(crate) fn declaration_assignments(&mut self, ctx: Ctx, node: &SyntaxNode, variable: bool) {
         for item in node.child_nodes(DECL_ITEM) {
-            let Some(value) = ast::exprs(&item).next() else {
-                continue;
-            };
-            let Some(name) = item.child_node(NAME) else {
-                continue;
-            };
-            let loc = self.loc(&item);
-            let Some(object) = name
-                .first_token_text()
-                .and_then(|name| self.lookup(ctx, name))
-            else {
-                continue;
-            };
-            let target = self.builder.add_expr(Expr {
-                kind: ExprKind::Ref(object),
-                loc: self.loc(&name),
+            self.declaration_assignment(ctx, &item, variable);
+        }
+    }
+
+    /// The defaults of the input ports a header declaration gives them
+    /// (IEEE 1800 §23.2.2.4): the value a port takes in an instance that
+    /// leaves it unconnected, left out of the connection list or written
+    /// empty, `.a()`. A net port takes a continuous assignment, as a net
+    /// declaration assignment does, and a variable port its initializer.
+    /// An instance that connects the port makes no assignment, so the
+    /// actual alone drives it. The top-level instance connects none.
+    pub(crate) fn port_defaults(
+        &mut self,
+        ctx: Ctx,
+        def: DefId,
+        node: &SyntaxNode,
+        variable: bool,
+    ) {
+        let connected: Vec<(String, bool)> = {
+            let design = self.design();
+            let connections = &design.instance(ctx.instance).connections;
+            design
+                .def(def)
+                .ports
+                .iter()
+                .enumerate()
+                .map(|(index, port)| {
+                    let driven = connections.iter().any(|connection| {
+                        connection.port == Some(index as u32) && connection.expr.is_some()
+                    });
+                    (port.name.clone(), driven)
+                })
+                .collect()
+        };
+        for item in node.child_nodes(DECL_ITEM) {
+            let unconnected = item.child_node(NAME).is_some_and(|name| {
+                name.first_token_text().is_some_and(|text| {
+                    connected
+                        .iter()
+                        .find(|(port, _)| port == text)
+                        .is_some_and(|(_, driven)| !driven)
+                })
             });
-            let rhs = self.lower_expr(ctx, &value);
-            let kind = if variable {
-                let body = self.builder.add_stmt(crate::design::Stmt {
-                    kind: crate::design::StmtKind::Assign {
-                        blocking: true,
-                        lhs: target,
-                        rhs,
-                        control: None,
-                    },
-                    loc,
-                });
-                ProcessKind::Procedural {
-                    construct: Construct::VariableInit,
-                    body,
-                }
-            } else {
-                ProcessKind::Continuous {
-                    assigns: vec![Assign {
-                        lhs: target,
-                        rhs,
-                        loc,
-                    }]
-                    .into_boxed_slice(),
-                    drive: None,
-                    delay: None,
-                }
-            };
-            self.builder.add_process(Process {
-                kind,
-                instance: ctx.instance,
-                scope: ctx.scope,
+            if unconnected {
+                self.declaration_assignment(ctx, &item, variable);
+            }
+        }
+    }
+
+    /// The assignment one declared name carries, `wire w = a`, `reg r = 0`
+    /// or the default of an input port: a variable takes a blocking
+    /// assignment of a process that runs before the others, a net a
+    /// continuous assignment.
+    fn declaration_assignment(&mut self, ctx: Ctx, item: &SyntaxNode, variable: bool) {
+        let Some(value) = ast::exprs(item).next() else {
+            return;
+        };
+        let Some(name) = item.child_node(NAME) else {
+            return;
+        };
+        let loc = self.loc(item);
+        let Some(object) = name
+            .first_token_text()
+            .and_then(|name| self.lookup(ctx, name))
+        else {
+            return;
+        };
+        let target = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc: self.loc(&name),
+        });
+        let rhs = self.lower_expr(ctx, &value);
+        let kind = if variable {
+            let body = self.builder.add_stmt(crate::design::Stmt {
+                kind: crate::design::StmtKind::Assign {
+                    blocking: true,
+                    lhs: target,
+                    rhs,
+                    control: None,
+                },
                 loc,
             });
-        }
+            ProcessKind::Procedural {
+                construct: Construct::VariableInit,
+                body,
+            }
+        } else {
+            ProcessKind::Continuous {
+                assigns: vec![Assign {
+                    lhs: target,
+                    rhs,
+                    loc,
+                }]
+                .into_boxed_slice(),
+                drive: None,
+                delay: None,
+            }
+        };
+        self.builder.add_process(Process {
+            kind,
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
     }
 
     /// The blocking assignment the initializer of a `for` header's

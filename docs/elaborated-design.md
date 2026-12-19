@@ -137,6 +137,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A rejected reference connection has no storage owner. A port of the
   header that nothing declares is reported. A concatenated port
   expression is reported as unread.
+  The default of an input port, `input logic [7:0] a = D`, is the value
+  the port takes in an instance that leaves it unconnected (IEEE 1800
+  §23.2.2.4): that instance gets the assignment the header writes, a
+  continuous assignment to a net port and the initializer of a variable
+  port, read from the parameters of the instance. An instance that
+  connects the port, by order or by name, gets none.
 - **Connections.** Connections bind by order or by name; `.name` stands
   for `.name(name)` and `.name()` connects nothing; `.*` connects every
   port left to the object of its name (IEEE 1800 clause 23). More

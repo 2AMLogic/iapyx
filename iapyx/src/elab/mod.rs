@@ -1085,7 +1085,7 @@ impl Elaborator<'_> {
         }
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
-                self.declare_header(ctx, &module);
+                self.declare_header(ctx, def, &module);
             }
         }
         for item in &scope.items {
