@@ -141,8 +141,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the port takes in an instance that leaves it unconnected (IEEE 1800
   §23.2.2.4): that instance gets the assignment the header writes, a
   continuous assignment to a net port and the initializer of a variable
-  port, read from the parameters of the instance. An instance that
-  connects the port, by order or by name, gets none.
+  port, read from the parameters of the instance. Elaboration checks the
+  default as a constant expression even when an actual supplies the value.
+  If `.*` finds no matching name, binding reports the missing name and
+  the unconnected input retains its default assignment.
 - **Connections.** Connections bind by order or by name; `.name` stands
   for `.name(name)` and `.name()` connects nothing; `.*` connects every
   port left to the object of its name (IEEE 1800 clause 23). More

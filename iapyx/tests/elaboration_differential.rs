@@ -5758,3 +5758,69 @@ endmodule"#;
         assert_eq!(lines(&printed), wanted, "{changed}: {:?}", lines(&printed));
     }
 }
+
+#[test]
+fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-default-binding");
+    for (inputs, actuals, error, icarus, verilator) in [
+        (
+            "input logic a = MISSING",
+            ".a(1'b0), .y(y)",
+            "`MISSING` does not name a constant in this scope",
+            Reading::Prints(&["0"]),
+            Reading::Refuses("Can't find definition of variable: 'MISSING'"),
+        ),
+        (
+            "input wire signal, input wire a = signal",
+            ".signal(1'b1), .y(y)",
+            "`signal` does not name a constant in this scope",
+            Reading::Refuses("is not allowed in a constant expression"),
+            Reading::Prints(&["1"]),
+        ),
+        (
+            "input logic a = 1'b1",
+            ".*",
+            "nothing declares `a`",
+            Reading::Prints(&["1"]),
+            Reading::Refuses("Can't find definition of variable: 'a'"),
+        ),
+    ] {
+        let program = format!(
+            "module leaf({inputs}, output wire y); assign y = a; endmodule\n\
+             module top; wire y; leaf u({actuals}); initial #1 $display(\"%b\", y); endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics for {program}: {}", found.render());
+        };
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.message, error);
+        let Some(Found::Instance(child)) = found.design.find("top.u") else {
+            panic!("missing instance top.u");
+        };
+        let drives_a = found.design.processes_of(child).any(|process| {
+            matches!(&found.design.process(process).kind, ProcessKind::Continuous { assigns, .. }
+                if assigns.iter().any(|assign| found.design.expr_text(assign.lhs) == "a"))
+        });
+        assert_eq!(drives_a, actuals == ".*", "{program}");
+
+        let source = work.path().join("top.sv");
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (expected, result) = if *simulator == "iverilog" {
+                (icarus, run_iverilog(&source, work.path(), 0))
+            } else {
+                (verilator, run_verilator(&source, work.path(), 0))
+            };
+            let agrees = match (expected, &result) {
+                (Reading::Prints(wanted), Ok(output)) => lines(output) == wanted,
+                (Reading::Refuses(message), Err(error)) => error.contains(message),
+                _ => false,
+            };
+            assert!(agrees, "{simulator} {version}: {program} gave {result:?}");
+        }
+    }
+}

@@ -8555,6 +8555,34 @@ fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
 }
 
 #[test]
+fn input_port_defaults_require_a_constant_even_when_connected() {
+    for (default, error) in [
+        (
+            "MISSING",
+            "`MISSING` does not name a constant in this scope",
+        ),
+        ("signal", "`signal` does not name a constant in this scope"),
+        ("T", "an input port default requires a value expression"),
+    ] {
+        for actual in [".a(1'b0)", ".a()", ""] {
+            let program = format!(
+                "module leaf #(parameter type T = logic)\n\
+                 (input wire signal, input wire a = {default}); endmodule\n\
+                 module top; leaf u({actual}); endmodule"
+            );
+            let found = systemverilog(&program);
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors, [format!("top.sv:2:36: {error}")], "{program}");
+            assert_eq!(
+                found.design.processes_of(instance(&found, "top.u")).count(),
+                0,
+                "{program}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unsized_decimals_keep_a_clear_sign_bit_on_both_sides_of_the_boundary() {
     let found =
         plain("module m; wire [63:0] a = 2147483647, b = 2147483648, c = 4294967295; endmodule");
