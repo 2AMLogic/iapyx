@@ -72,6 +72,10 @@ pub struct Declared {
     pub decl: SyntaxNode,
     /// The default expression or data type, when there is one.
     pub default: Option<SyntaxNode>,
+    /// A specparam a specify block declares: no order binds its references
+    /// (IEEE 1800-2017 §6.20.5 asks for the declaration first only of one
+    /// outside a specify block).
+    pub in_specify: bool,
 }
 
 pub(in crate::elab) fn recursive_reference(name: &str) -> String {
@@ -142,6 +146,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         ty,
         decl: assign,
         default: value,
+        in_specify: false,
     }
 }
 
@@ -150,7 +155,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 /// its type; without one a value takes the type of its expression. The
 /// pulse limits of a `PATHPULSE$` specparam are left to be reported where
 /// they stand.
-pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
+pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Declared> {
     let node = decl.syntax();
     let ty = if node.child_node(DIMENSION).is_some() {
         declared_type(node)
@@ -158,7 +163,7 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
         ParamType::Inferred
     };
     decl.assignments()
-        .filter(|assign| assign.pulse_control().is_none())
+        .filter(|assign| !assign.is_pulse_limit())
         .filter_map(|assign| {
             // An assignment without a name is a syntax error, already reported.
             let name = assign.name()?;
@@ -169,6 +174,7 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
                 ty: ty.clone(),
                 decl: assign.syntax().clone(),
                 default: assign.value(),
+                in_specify,
             })
         })
         .collect()
