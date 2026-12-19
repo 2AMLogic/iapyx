@@ -223,17 +223,9 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         }
         let name = segments[0].as_str();
-        let Some(object) = self.lookup(ctx, name) else {
-            if self.is_module_scope(ctx, name) {
-                self.unsupported(Section::Names, loc, "a reference to a module scope");
-            } else {
-                self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-            }
+        let Some(object) = self.expression_object(ctx, name, loc) else {
             return self.unread_expr(loc);
         };
-        if !self.check_reference_order(object, loc) {
-            return self.unread_expr(loc);
-        }
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
@@ -337,7 +329,7 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
             }
             match arg.expr() {
-                Some(written) => args.push(self.written(ctx, &written)),
+                Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
                 None => {
                     self.unsupported(Section::SvExpressions, arg_loc, "an argument");
                     args.push(self.unread_expr(arg_loc));
@@ -351,6 +343,23 @@ impl Elaborator<'_> {
             callee,
             args: args.into_boxed_slice(),
         }
+    }
+
+    fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {
+        // System tasks can take an instance scope directly, as in `$dumpvars(0, u)`.
+        if let (Callee::System(_), Some(name)) = (callee, written.node().and_then(simple_name)) {
+            let loc = self.range(written.text_range());
+            if matches!(
+                self.visible_declaration(ctx, name, loc).0,
+                Some(super::LexicalDeclaration::NonValue(
+                    super::NonValueName::Instance
+                ))
+            ) {
+                self.unsupported(Section::Names, loc, "a reference to a module scope");
+                return self.unread_expr(loc);
+            }
+        }
+        self.written(ctx, written)
     }
 
     /// The value operand of a bit-vector query shall be of a fixed-size

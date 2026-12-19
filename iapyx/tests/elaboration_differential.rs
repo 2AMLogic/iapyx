@@ -3698,3 +3698,654 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A block that declares opens a scope, named or not, and a `for` header
+/// that declares opens a scope for the loop (IEEE 1364-2005 §9.8.1; IEEE
+/// 1800 §12.7.1). Both references print the named blocks a `$display`
+/// stands in after the scope of its process, and each refuses a loop
+/// variable or a variable of a block without a name that is named after
+/// it, and a name a block declares twice; elaboration reads and refuses
+/// each the same way. A variable a block declares is static: its
+/// declaration assignment initializes it once, before the processes start,
+/// and the initializer of a loop's variable is an assignment the loop
+/// makes on each entry. Two forms Verilator 5.054 reads and Icarus Verilog
+/// 13.0 refuses are pinned: a `for` header with two declarations, and,
+/// read as Verilog-2005, a declaration assignment in a block and a
+/// declaration in a block without a name, which are errors here as the
+/// standard reads them.
+#[test]
+fn block_and_loop_declarations_are_read_as_the_references_read_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-declarations");
+    let accepted: [(&str, &str, Language, &[&str]); 5] = [
+        (
+            "a constant function reads its actual in the block",
+            r#"module top;
+                logic [15:0] x;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b
+                    logic [3:0] x;
+                    logic [same($bits(x))-1:0] y;
+                    $display("%m y=%0d", $bits(y));
+                end
+            endmodule"#,
+            Language::SystemVerilog,
+            &["top.b y=4"],
+        ),
+        (
+            "a named block declares",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : blk\n",
+                "    int j = P, k;\n",
+                "    logic [3:0] v;\n",
+                "    event e;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "  initial $display(\"%m %0d\", P);\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top 3", "top.blk 3"],
+        ),
+        (
+            "a block inside a block",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : outer\n",
+                "    int v, w;\n",
+                "    fork : inner\n",
+                "      int v;\n",
+                "      $display(\"%m %0d\", P);\n",
+                "    join\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top.outer.inner 3"],
+        ),
+        (
+            "the block declarations of Verilog-2005",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  initial begin : blk\n",
+                "    reg [7:0] r; integer i; real x; time t; event e;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            &["top.blk 3"],
+        ),
+        (
+            "a for header that declares",
+            concat!(
+                "module top;\n",
+                "  parameter P = 3;\n",
+                "  int s;\n",
+                "  initial begin : loop\n",
+                "    for (int j = 0; j < P; j++) s = s + j;\n",
+                "    $display(\"%m %0d\", P);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            &["top.loop 3"],
+        ),
+    ];
+    for (index, (name, program, language, expected)) in accepted.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program, *language, false);
+        if let Err(error) = &ours {
+            panic!("{name}: iapyx: {error}");
+        }
+        assert_eq!(ours.as_ref().unwrap(), expected, "{name}: iapyx");
+        for (simulator, _path, version) in &references {
+            let reference = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let printed =
+                reference.unwrap_or_else(|error| panic!("{name}: {simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), *expected, "{name}: {simulator} {version}");
+        }
+    }
+
+    let refused = [
+        (
+            "a runtime variable passed to a constant function",
+            r#"module top;
+                parameter N = 16;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b int N; logic [same(N)-1:0] y; end
+            endmodule"#,
+        ),
+        (
+            "two named blocks declared by one anonymous block",
+            r#"module top;
+                initial begin
+                    int counter;
+                    begin : step counter = 1; end
+                    begin : step counter = 2; end
+                end
+            endmodule"#,
+        ),
+        (
+            "a block label duplicates a module variable",
+            "module top; int x; initial begin : x int v; end endmodule",
+        ),
+        (
+            "a generate variable duplicates a preceding block label",
+            "module top; if (1) begin : g initial begin : x int v; end int x; end endmodule",
+        ),
+        (
+            "a loop variable named after its loop",
+            concat!(
+                "module top;\n  initial begin\n    for (int j = 0; j < 2; j++) ;\n",
+                "    j = 1;\n  end\nendmodule\n"
+            ),
+        ),
+        (
+            "a name declared twice in a block",
+            "module top;\n  initial begin : b\n    integer i;\n    int i;\n  end\nendmodule\n",
+        ),
+        (
+            "a variable of a block without a name, named after the block",
+            concat!(
+                "module top;\n  initial begin\n    int i;\n    i = 1;\n  end\n",
+                "  initial i = 2;\nendmodule\n"
+            ),
+        ),
+        (
+            "a variable of a `for` header without an initializer",
+            "module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n",
+        ),
+    ];
+    for (index, (name, program)) in refused.iter().enumerate() {
+        let source = work.path().join(format!("refused{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        match ours(program, Language::SystemVerilog, false) {
+            Err(error) if !error.starts_with("the parser") => {}
+            Err(error) => panic!("{name}: iapyx reports a parse error: {error}"),
+            Ok(lines) => panic!("{name}: iapyx accepted the program: {lines:?}"),
+        }
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                match run_iverilog(&source, work.path(), 10 + index) {
+                    Ok(printed) => {
+                        panic!("{name}: iverilog {version} accepted the program: {printed}")
+                    }
+                    Err(error) => assert!(
+                        error.starts_with("iverilog rejected the program"),
+                        "{name}: iverilog {version} did not reject the program: {error}"
+                    ),
+                }
+            } else if let Err(error) = lint("verilator", &source) {
+                panic!("{name}: verilator {version}: {error}");
+            }
+        }
+    }
+
+    // A variable a block declares is initialized once, and a loop makes
+    // the assignment its header's declaration stands for on each entry.
+    let once = concat!(
+        "module top;\n  initial repeat (2) begin : b\n    int j = 5;\n",
+        "    $display(\"g j=%0d\", j);\n    j = j + 1;\n  end\nendmodule\n"
+    );
+    let once_lowered = lowered_statements(once);
+    assert_eq!(once_lowered.len(), 2);
+    assert_eq!(once_lowered[0], "j = 5;");
+    assert!(
+        once_lowered[1].starts_with("repeat (2) begin : b "),
+        "{}",
+        once_lowered[1]
+    );
+    let each = concat!(
+        "module top;\n  initial repeat (2) for (int j = 0; j < 2; j++) ",
+        "$display(\"loop %0d\", j);\nendmodule\n"
+    );
+    assert_eq!(
+        lowered_statements(each),
+        ["repeat (2) for (j = 0; j < 2; j = j + 1) $display(\"loop %0d\", j);"]
+    );
+    for (index, (program, expected)) in [
+        (once, &["g j=5", "g j=6"][..]),
+        (each, &["loop 0", "loop 0", "loop 1", "loop 1"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("again{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let reference = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), 20 + index)
+            } else {
+                run_verilator(&source, work.path(), 20 + index)
+            };
+            let printed =
+                reference.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+
+    // Two declarations in the header of a `for`: Verilator 5.054 reads
+    // each, Icarus Verilog 13.0 reports a syntax error.
+    let two = concat!(
+        "module top;\n  initial for (int i = 0, k = 10; i < k; i++) ",
+        "$display(\"ik %0d %0d\", i, k);\nendmodule\n"
+    );
+    assert_eq!(
+        lowered_statements(two),
+        ["for (begin i = 0; k = 10; end; i < k; i = i + 1) $display(\"ik %0d %0d\", i, k);"]
+    );
+    let source = work.path().join("two.sv");
+    fs::write(&source, two).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 30).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("syntax error"),
+                "Icarus Verilog {version} reads a `for` header with two declarations: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 30)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                (0..10)
+                    .map(|index| format!("ik {index} 10"))
+                    .collect::<Vec<String>>(),
+                "verilator {version}"
+            );
+        }
+    }
+
+    // Read as Verilog-2005, a declaration assignment in a block and a
+    // declaration in a block without a name are errors (IEEE 1364-2005
+    // §9.8.1): Icarus Verilog 13.0 refuses each under
+    // `-g2005`, Verilator 5.054 reads each as 1364-2005.
+    let verilog = [
+        (
+            "module top;\n  initial begin : b integer i = 1; i = i + 1; end\nendmodule\n",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            "Variable declaration assignments are only allowed at the module level.",
+        ),
+        (
+            "module top;\n  initial begin integer i; i = 1; end\nendmodule\n",
+            "a declaration in a block without a name requires SystemVerilog",
+            "Variable declaration in unnamed block requires SystemVerilog.",
+        ),
+    ];
+    for (index, (program, message, refusal)) in verilog.iter().enumerate() {
+        let parsed = Language::Verilog2005.parse(program);
+        assert!(
+            parsed.is_ok(),
+            "the parser reports: {}",
+            parsed.render("top.v")
+        );
+        let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        let syntax: Vec<&str> = elaborated
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(syntax, [*message], "{}", elaborated.render());
+        assert_eq!(elaborated.diagnostics.len(), 1, "{}", elaborated.render());
+        let source = work.path().join(format!("verilog{index}.v"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                let compiled = Command::new("iverilog")
+                    .args(["-g2005", "-s", "top", "-o"])
+                    .arg(work.path().join(format!("verilog{index}.vvp")))
+                    .arg(&source)
+                    .output()
+                    .expect("run Icarus Verilog");
+                let printed = String::from_utf8_lossy(&compiled.stderr);
+                assert!(
+                    !compiled.status.success() && printed.contains(refusal),
+                    "Icarus Verilog {version} reads a form of IEEE 1800 as Verilog-2005 \
+                     otherwise: {printed}"
+                );
+            } else {
+                let linted = Command::new("verilator")
+                    .args([
+                        "--lint-only",
+                        "--default-language",
+                        "1364-2005",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ])
+                    .arg(&source)
+                    .output()
+                    .expect("run Verilator");
+                assert!(
+                    linted.status.success(),
+                    "Verilator {version} refuses a form as 1364-2005 that \
+                     `elaboration-coverage.md` records it reads: {}",
+                    String::from_utf8_lossy(&linted.stderr)
+                );
+            }
+        }
+    }
+}
+
+/// A name a block declares hides the one of the module with its name, in
+/// the arguments of a probe as in a declaration (IEEE 1800 §23.9): both
+/// references print `top.b 8` for the width of the block's `P`. A block
+/// without a name that declares is a scope the references name, Icarus
+/// Verilog 13.0 `top.$unm_blk_1` and Verilator 5.054 `top.unnamedblk1`;
+/// IEEE 1800 §9.3.5 gives it no name, so elaboration leaves it out of a
+/// path, so the named block inside it is `top.b`.
+#[test]
+fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segment() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-names");
+    let shadowing = concat!(
+        "module top;\n",
+        "  parameter P = 3;\n",
+        "  initial begin : b\n",
+        "    bit [7:0] P;\n",
+        "    $display(\"%m %0d\", $bits(P));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let unnamed = concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    int i;\n",
+        "    $display(\"%m\");\n",
+        "    begin : b\n",
+        "      int j;\n",
+        "      $display(\"%m\");\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(shadowing, Language::SystemVerilog, false).unwrap(),
+        ["top.b 8"]
+    );
+    assert_eq!(
+        ours(unnamed, Language::SystemVerilog, false).unwrap(),
+        ["top", "top.b"]
+    );
+    let parsed = Language::SystemVerilog.parse(unnamed);
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let Some(Found::Scope(block)) = elaborated.design.find("top.b") else {
+        panic!("no scope `top.b`: {}", elaborated.render());
+    };
+    assert_eq!(elaborated.design.scope_path(block), "top.b");
+    let initializer = r#"module top;
+        int x = 5;
+        initial begin : b
+            int y = x, x = 7;
+            $display("%m %0d %0d", y, x);
+        end
+    endmodule"#;
+    for (index, (program, expected)) in [
+        (shadowing, [&["top.b 8"][..], &["top.b 8"][..]]),
+        (initializer, [&["top.b 5 7"][..], &["top.b 0 7"][..]]),
+        (
+            unnamed,
+            [
+                &["top.$unm_blk_1", "top.$unm_blk_1.b"][..],
+                &["top.unnamedblk1", "top.unnamedblk1.b"][..],
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("names{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+}
+
+/// The source order of a variable declaration determines what a range in a
+/// procedural block reads. The references disagree when a generate block
+/// declares a variable after the process that uses its name.
+#[test]
+fn procedural_block_ranges_follow_the_reference_position() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-range-order");
+    for (index, (before, after, expected)) in [
+        ("logic [3:0] x;", "", ["top.g.b 4", "top.g.b 4"]),
+        ("", "logic [3:0] x;", ["top.g.b 16", "top.g.b 4"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!(
+            r#"module top;
+            logic [15:0] x;
+            if (1) begin : g
+                {before}
+                initial begin : b
+                    logic [$bits(x)-1:0] y;
+                    $display("%m %0d", $bits(y));
+                end
+                {after}
+            end
+        endmodule"#
+        );
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            [expected[0]]
+        );
+        let source = work.path().join(format!("range{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+        }
+    }
+}
+
+#[test]
+fn prefix_block_labels_and_display_order_match_the_recorded_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "prefix-and-display-order");
+    for (index, (body, expected, icarus, verilator)) in [
+        (
+            r#"initial x: begin int v; $display("%m %0d", $bits(v)); end"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"initial x: fork int v; $display("%m %0d", $bits(v)); join"#,
+            "top.x 32",
+            None,
+            "top.x 32",
+        ),
+        (
+            r#"initial loop_label: for (int i = 0; i < 2; i++) begin : body
+                int v; $display("%m %0d", $bits(v)); disable loop_label;
+            end : body"#,
+            "top.loop_label.body 32",
+            None,
+            "top.loop_label.unnamedblk1.body 32",
+        ),
+        (
+            r#"initial begin
+                left: if (1) begin : body
+                    int v;
+                    $display("%m %0d", $bits(v));
+                end
+                right: repeat (1) begin : body
+                    byte v;
+                    $display("%m %0d", $bits(v));
+                end
+                $finish;
+            end"#,
+            "top.left.body 32\ntop.right.body 8",
+            None,
+            "top.left.body 32\ntop.right.unnamedblk1_1.body 8",
+        ),
+        (
+            r#"initial begin : \worker int v; $display("%m %0d", $bits(v)); end : worker"#,
+            "top.worker 32",
+            Some("top.worker 32"),
+            "top.worker 32",
+        ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial begin : b int v; $display("%m %0d", P); end
+            int P; end"#,
+            "top.g.b 12",
+            Some("top.g.b 12"),
+            "top.g.b 0",
+        ),
+        (
+            r#"parameter P = 12; if (1) begin : g
+            initial $display("%m %0d", P);
+            int P; end"#,
+            "top.g 12",
+            Some("top.g 12"),
+            "top.g 0",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!("module top; {body} endmodule");
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            expected.lines().collect::<Vec<_>>()
+        );
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), icarus)
+            } else {
+                (run_verilator(&source, work.path(), index), Some(verilator))
+            };
+            if let Some(expected) = expected {
+                let printed =
+                    printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(
+                    lines(&printed),
+                    expected.lines().collect::<Vec<_>>(),
+                    "{simulator} {version}"
+                );
+            } else {
+                assert!(
+                    printed
+                        .unwrap_err()
+                        .contains("iverilog rejected the program"),
+                    "{simulator} {version}"
+                );
+            }
+        }
+    }
+}
+
+/// A variable of a nearer block is an invalid disable target, even when an
+/// enclosing block has the same name. The references differ on this case.
+#[test]
+fn disable_and_automatic_block_lifetime_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-disable-lifetime");
+    let escaped = r#"module top;
+        initial begin : work
+            begin : inner_b
+                begin : \work
+                    int v;
+                    disable work;
+                end
+                $display("continued");
+            end
+        end
+    endmodule"#;
+    let shadowed = r#"module top;
+        initial begin : work
+            begin : inner_b
+                int work;
+                disable work;
+            end
+            $display("continued");
+        end
+    endmodule"#;
+    let automatic = r#"module automatic top;
+        initial begin
+            repeat (2) begin : b
+                int n = 5;
+                $display("n=%0d", n);
+                n = n + 1;
+            end
+        end
+    endmodule"#;
+    let diagnostics = |program| {
+        elaborate(
+            vec![SourceFile::new(
+                "top.sv",
+                Language::SystemVerilog.parse(program),
+            )],
+            None,
+        )
+    };
+    assert!(diagnostics(escaped).diagnostics.is_empty());
+    let found = diagnostics(shadowed);
+    assert!(found.has_errors());
+    assert!(found.render().contains("does not name a block or a task"));
+    let found = diagnostics(automatic);
+    assert!(!found.design.is_complete());
+    assert!(found.render().contains("automatic module lifetime"));
+    let static_module = automatic.replace("module automatic", "module static");
+    assert!(diagnostics(&static_module).diagnostics.is_empty());
+    for (index, program) in [escaped, shadowed, automatic, &static_module]
+        .into_iter()
+        .enumerate()
+    {
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            if index == 1 && *simulator == "verilator" {
+                assert!(
+                    printed.unwrap_err().contains("rejected the program"),
+                    "{simulator} {version}"
+                );
+                continue;
+            }
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            match index {
+                0 => assert_eq!(lines(&printed), ["continued"], "{simulator} {version}"),
+                1 => {} // Icarus accepts a variable as a disable target.
+                2 if *simulator == "verilator" => {
+                    assert_eq!(lines(&printed), ["n=5", "n=5"], "{simulator} {version}")
+                }
+                _ => assert_eq!(lines(&printed), ["n=5", "n=6"], "{simulator} {version}"),
+            }
+        }
+    }
+}

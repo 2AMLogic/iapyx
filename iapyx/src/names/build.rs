@@ -2200,30 +2200,33 @@ impl Builder {
         }
     }
 
+    /// An unnamed block without declarations still tracks lexical lookup
+    /// within its range. The labels inside it belong to the surrounding
+    /// hierarchy, as they do in elaboration.
+    fn block_label_scope(&self, mut scope: ScopeId) -> ScopeId {
+        while let Some(parent) = self.scopes[scope].parent {
+            let block = &self.scopes[scope];
+            if block.name.is_some()
+                || !block.node.as_ref().is_some_and(|node| {
+                    matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK)
+                        && node.child_node(BLOCK_ITEM).is_none()
+                })
+            {
+                break;
+            }
+            scope = parent;
+        }
+        scope
+    }
+
     fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
         match node.kind() {
-            SEQ_BLOCK | PAR_BLOCK => {
-                let label = node
-                    .child_node(NAME)
-                    .and_then(|name| path::identifier(&name));
-                let inner = self.new_scope(
-                    ScopeKind::Block,
-                    label.clone(),
-                    Some(scope),
-                    Some(node.clone()),
-                    file,
-                );
-                if let Some(label) = &label {
-                    if let Some(symbol) =
-                        self.declare(scope, label, SymbolKind::Scope, node.clone(), file)
-                    {
-                        self.symbols[symbol].members = Some(inner);
-                    }
-                }
-                for item in node.child_nodes(BLOCK_ITEM) {
-                    self.declare_item(inner, file, Item::from_node(item));
-                }
-                self.walk_statements(inner, file, &node);
+            FOR_STMT
+                if !node
+                    .child_node(FOR_SPEC)
+                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+            {
+                self.walk_statements(scope, file, &node);
             }
             FOR_STMT | FOREACH_STMT => {
                 let inner = self.new_scope(
@@ -2247,19 +2250,33 @@ impl Builder {
                 self.walk_statements(inner, file, &node);
             }
             STMT => {
-                let mut elements = node
-                    .children_with_tokens()
-                    .filter(|element| !element.is_trivia());
-                let label = match (elements.next(), elements.next()) {
-                    (Some(SyntaxElement::Node(first)), Some(next))
-                        if first.kind() == NAME && next.kind() == COLON =>
-                    {
-                        path::identifier(&first).map(|label| (label, first))
+                let statement = ast::Stmt::from_syntax(node.clone());
+                if let Some((block, label_node)) = statement.block_scope() {
+                    let label = label_node.as_ref().and_then(path::identifier);
+                    let inner = self.new_scope(
+                        ScopeKind::Block,
+                        label.clone(),
+                        Some(scope),
+                        Some(block.clone()),
+                        file,
+                    );
+                    if let Some((label, label_node)) = label.as_ref().zip(label_node) {
+                        let declaration_scope = self.block_label_scope(scope);
+                        if let Some(symbol) = self.declare(
+                            declaration_scope,
+                            label,
+                            SymbolKind::Scope,
+                            label_node,
+                            file,
+                        ) {
+                            self.symbols[symbol].members = Some(inner);
+                        }
                     }
-                    _ => None,
-                };
-                if let Some((label, first)) = label {
-                    self.declare(scope, &label, SymbolKind::Label, first, file);
+                    for item in block.child_nodes(BLOCK_ITEM) {
+                        self.declare_item(inner, file, Item::from_node(item));
+                    }
+                    self.walk_statements(inner, file, block);
+                    return;
                 }
                 self.walk_statements(scope, file, &node);
             }

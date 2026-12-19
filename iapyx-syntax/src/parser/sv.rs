@@ -174,8 +174,7 @@ impl<'s> Parser<'s> {
     }
 
     /// The optional `: name` after `endmodule`, `endpackage`,
-    /// `endinterface`, `endfunction`, `endtask`, `end` or a `join` keyword
-    /// (§A.1.3, §9.3.4, §13.3, §13.4).
+    /// `endinterface` or another declaration terminator (§A.1.3, §13.3, §13.4).
     pub(super) fn end_label(&mut self) {
         if self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT | KW_new) {
             self.bump();
@@ -1482,11 +1481,14 @@ impl<'s> Parser<'s> {
     }
 
     /// The optional label before a statement, `name :` (§9.3.5).
-    pub(super) fn opt_statement_label(&mut self) {
+    pub(super) fn opt_statement_label(&mut self) -> Option<&'s str> {
         if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
+            let name = self.text();
             self.name();
             self.bump();
+            return Some(name);
         }
+        None
     }
 
     /// The `unique`, `unique0` or `priority` before an `if` or a `case`

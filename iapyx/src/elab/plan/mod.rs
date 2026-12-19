@@ -5,10 +5,14 @@ pub mod param;
 pub(super) mod probe;
 pub mod value;
 
+mod blocks;
 mod hierarchy;
 mod timing;
 
-pub(super) use hierarchy::const_fn::{call_resolved, operand_bits_resolved};
+pub(super) use blocks::block_names;
+pub(super) use hierarchy::const_fn::{
+    call_resolved, data_type, operand_bits_resolved, Declaration,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -146,6 +150,9 @@ pub struct Scope {
     pub specparams: Vec<Specparam>,
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
+    /// The names the scope's own items declare: variables, nets, events,
+    /// parameters, genvars and ports.
+    pub declared_names: std::collections::HashSet<String>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,

@@ -111,6 +111,38 @@ pub(crate) struct Ctx {
     pub instance: InstanceId,
     pub scope: ScopeId,
     plan_scope: plan::ScopeId,
+    /// Resolve variable references at their source position throughout a process.
+    in_process: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LexicalDeclaration {
+    Object(ObjectId),
+    NonValue(NonValueName),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonValueName {
+    Block(Loc),
+    GenerateBlock,
+    Instance,
+    Genvar,
+}
+
+impl NonValueName {
+    fn value_error(self, name: &str) -> String {
+        let kind = match self {
+            Self::Block(_) => return block_value_error(name),
+            Self::GenerateBlock => "a generate block",
+            Self::Instance => "an instance",
+            Self::Genvar => "a genvar outside its generate loop",
+        };
+        format!("`{name}` names {kind} and cannot be used as a value")
+    }
+}
+
+fn block_value_error(name: &str) -> String {
+    format!("`{name}` names a block and cannot be used as a value")
 }
 
 /// The state of the directives that apply where a construct stands.
@@ -147,7 +179,6 @@ pub(crate) struct Elaborator<'a> {
     modules: Vec<Option<ModuleDecl>>,
     unit_directives: UnitDirectives,
     units: Vec<UnitDirectives>,
-    child_names: HashMap<ScopeId, Vec<String>>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -155,7 +186,13 @@ pub(crate) struct Elaborator<'a> {
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
-    blocks: Vec<(String, StmtId)>,
+    blocks: Vec<(Loc, StmtId)>,
+    /// Block labels and hierarchy declarations indexed in their declaring scope.
+    non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
+    /// The scopes a block or a `for` header opens: what a declaration range
+    /// reads before it reads the scopes of the plan.
+    block_scopes: std::collections::HashSet<ScopeId>,
+    procedural_blocks: ProceduralBlocks,
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
@@ -167,14 +204,27 @@ pub(crate) struct Elaborator<'a> {
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
+    lower(&plan::build(files, top)).0
+}
+
+#[derive(Default)]
+struct ProceduralBlock {
+    /// Absent inside a statement visited only by syntax-based probes.
+    scope: Option<ScopeId>,
+    /// The anonymous path segment for this block or its objects, if needed.
+    segment: Option<usize>,
+}
+
+type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
+
+fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
     let mut sources = Sources::new();
-    for file in &files {
+    for file in &hierarchy.files {
         sources.add(file.source());
     }
-    let hierarchy = plan::build(files, top);
     let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
-        hierarchy: &hierarchy,
+        hierarchy,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -182,19 +232,24 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         modules: Vec::new(),
         unit_directives: UnitDirectives::default(),
         units: Vec::new(),
-        child_names: HashMap::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
+        non_value_names: HashMap::new(),
+        block_scopes: std::collections::HashSet::new(),
+        procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
         constant_functions,
         function_declarations: Vec::new(),
     };
     elaborator.run();
-    Elaborated {
-        design: elaborator.builder.finish(),
-        diagnostics: elaborator.diagnostics,
-    }
+    (
+        Elaborated {
+            design: elaborator.builder.finish(),
+            diagnostics: elaborator.diagnostics,
+        },
+        elaborator.procedural_blocks,
+    )
 }
 
 /// Renders the hierarchy differential tests' display probes.
@@ -265,7 +320,8 @@ impl Elaborator<'_> {
 
     fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
         if diagnostic.code == Code::Duplicate {
-            // Definition lowering reports duplicates with a note at the first definition.
+            // Lowering reports duplicate definitions and block labels with
+            // a note at the earlier declaration.
             return;
         }
         match (diagnostic.code, diagnostic.section, diagnostic.loc) {
@@ -799,6 +855,7 @@ impl Elaborator<'_> {
                         instance: parent.instance,
                         scope: block,
                         plan_scope: id,
+                        in_process: false,
                     },
                     None,
                 )
@@ -876,6 +933,7 @@ impl Elaborator<'_> {
                     instance,
                     scope: own_scope,
                     plan_scope: id,
+                    in_process: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -886,18 +944,11 @@ impl Elaborator<'_> {
             }
         };
         let unit = self.unit;
-        self.child_names.insert(
-            ctx.scope,
-            scope
-                .children
-                .iter()
-                .filter_map(|&id| {
-                    let child = &hierarchy.scopes[id];
-                    matches!(child.kind, plan::ScopeKind::Instance { .. })
-                        .then(|| child.name.clone())
-                })
-                .collect(),
-        );
+        self.non_value_names
+            .insert(ctx.scope, hierarchy.hierarchy_names(id));
+        for process in &scope.processes {
+            self.declare_block_names(ctx.scope, process);
+        }
         if let plan::ScopeKind::Generate {
             genvar: Some((name, value)),
             ..
@@ -1021,6 +1072,24 @@ impl Elaborator<'_> {
         for child in children {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
+        }
+        if !scope.processes.is_empty() {
+            // Port connections and continuous assignments can have introduced
+            // implicit nets. Reserve their names along with explicit declarations.
+            let design = self.design();
+            let objects = design
+                .scope(ctx.scope)
+                .objects
+                .iter()
+                .map(|&id| design.object(id).name.as_str());
+            let segments = hierarchy.block_segments(id, objects);
+            for (range, n) in segments {
+                let block = self.procedural_blocks.entry((id, range)).or_default();
+                block.segment = Some(n);
+                if let Some(scope) = block.scope {
+                    self.builder.set_block_segment(scope, n);
+                }
+            }
         }
     }
 
@@ -1182,20 +1251,103 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
-    /// The object a scope, or one that encloses it, declares under a
-    /// name.
+    /// Objects, block labels and hierarchy names share a namespace. Resolve
+    /// the nearest declaration before checking its use.
+    fn declarations_named<'s>(
+        &'s self,
+        ctx: Ctx,
+        name: &'s str,
+    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
+        let design = self.design();
+        let key = crate::typing::scope::identifier_key(name);
+        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
+            move |scope| {
+                design
+                    .lookup(scope, name)
+                    .map(LexicalDeclaration::Object)
+                    .or_else(|| {
+                        self.non_value_names
+                            .get(&scope)?
+                            .get(key)
+                            .copied()
+                            .map(LexicalDeclaration::NonValue)
+                    })
+            },
+        )
+    }
+
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
-        let canonical = plan::simple_name(name);
-        let mut scope = Some(ctx.scope);
-        while let Some(current) = scope {
-            if let Some(found) = self
-                .design()
-                .lookup(current, name)
-                .or_else(|| self.design().lookup(current, &canonical))
-            {
-                return Some(found);
+        match self.declarations_named(ctx, name).next()? {
+            LexicalDeclaration::Object(id) => Some(id),
+            LexicalDeclaration::NonValue(_) => None,
+        }
+    }
+
+    fn referenced_object(
+        &mut self,
+        declaration: LexicalDeclaration,
+        name: &str,
+        loc: Loc,
+    ) -> Option<ObjectId> {
+        match declaration {
+            LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
+            LexicalDeclaration::NonValue(kind) => {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Undeclared, loc, kind.value_error(name));
+                if let NonValueName::Block(declared) = kind {
+                    diagnostic = diagnostic.with_note(declared, "block declared here");
+                }
+                self.report(diagnostic);
+                None
             }
-            scope = self.design().scope(current).parent;
+        }
+    }
+
+    /// A later variable cannot hide an earlier, enclosing declaration at
+    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    fn visible_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
+        let mut later = None;
+        let visible = self.declarations_named(ctx, name).find(|&declaration| {
+            let LexicalDeclaration::Object(id) = declaration else {
+                return true;
+            };
+            let object = self.design().object(id);
+            if ctx.in_process
+                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && object.loc.unit == loc.unit
+                && loc.start < object.loc.start
+            {
+                later.get_or_insert(object.loc);
+                return false;
+            }
+            true
+        });
+        (visible, later)
+    }
+
+    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let (visible, later) = self.visible_declaration(ctx, name, loc);
+        if let Some(declaration) = visible {
+            return self.referenced_object(declaration, name, loc);
+        }
+        if let Some(declaration) = later {
+            self.report(
+                Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` is used before its declaration"),
+                )
+                .with_note(declaration, "declared here"),
+            );
+        } else if self.is_module_scope(ctx, name) {
+            self.unsupported(Section::Names, loc, "a reference to a module scope");
+        } else {
+            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         }
         None
     }
@@ -1209,9 +1361,10 @@ impl Elaborator<'_> {
             if instance.name == name
                 || self.design().def(instance.def).name == name
                 || self
-                    .child_names
+                    .non_value_names
                     .get(&id)
-                    .is_some_and(|children| children.iter().any(|child| child == name))
+                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    == Some(&NonValueName::Instance)
             {
                 return true;
             }
@@ -1222,13 +1375,11 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        if let Some(id) = self.lookup(ctx, name) {
-            if self.check_reference_order(id, loc) {
-                return Some(id);
-            }
-        } else {
-            self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        let declaration = self.declarations_named(ctx, name).next();
+        if let Some(declaration) = declaration {
+            return self.referenced_object(declaration, name, loc);
         }
+        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         None
     }
 
@@ -1247,11 +1398,7 @@ impl Elaborator<'_> {
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
-            self.design()
-                .lookup(scope, &plan::simple_name(&name))
-                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
-        }) {
+        if let Some(previous) = self.design().lookup(scope, &name) {
             let previous = self.design().object(previous);
             // Constants are lowered before other objects, even if they appear later.
             let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
@@ -1316,7 +1463,9 @@ impl Elaborator<'_> {
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
         let loc = self.loc(node);
         let simple = expr::simple_name(node);
-        if implicit && simple.is_some_and(|name| self.lookup(ctx, name).is_none()) {
+        if implicit
+            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+        {
             let name = simple.unwrap_or_default();
             return match self.implicit_net(ctx, name, loc) {
                 Some(object) => self.builder.add_expr(crate::design::Expr {
