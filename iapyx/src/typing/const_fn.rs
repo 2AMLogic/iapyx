@@ -10,6 +10,7 @@
 
 mod validate;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -57,7 +58,10 @@ enum Flow {
 struct Frame {
     /// The function's name, which holds its result.
     name: String,
-    bindings: BTreeMap<String, Local>,
+    /// Shared with the evaluators that read the body, so that a pop of a
+    /// queue written as an operand of a larger expression writes the queue
+    /// while that expression is read.
+    bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
     disable_targets: validate::DisableTargets,
 }
@@ -84,13 +88,13 @@ impl Local {
 /// not read at all (§10.3.5: no hierarchical reference).
 struct Locals<'a> {
     parent: &'a dyn Resolver,
-    bindings: &'a BTreeMap<String, Local>,
+    bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
 }
 
 impl Resolver for Locals<'_> {
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        if self.bindings.contains_key(identifier_key(name)) {
+        if self.bindings.borrow().contains_key(identifier_key(name)) {
             None
         } else {
             self.parent.reference_error(name, at)
@@ -101,7 +105,8 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        match self.bindings.get(identifier_key(name)) {
+        let bindings = self.bindings.borrow();
+        match bindings.get(identifier_key(name)) {
             Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _))
                 if !self.read_values =>
             {
@@ -126,9 +131,14 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        match self.bindings.get(identifier_key(name)) {
-            None | Some(Local::FunctionResult(..)) => self.parent.function(path),
-            Some(_) => None,
+        let is_result = matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            None | Some(Local::FunctionResult(..))
+        );
+        if is_result {
+            self.parent.function(path)
+        } else {
+            None
         }
     }
 
@@ -485,10 +495,12 @@ impl Evaluator<'_> {
     ) -> Option<Frame> {
         let mut frame = Frame {
             name: name.to_owned(),
-            bindings: variables
-                .into_iter()
-                .map(|(name, binding)| (name, Local::Variable(binding, None)))
-                .collect(),
+            bindings: RefCell::new(
+                variables
+                    .into_iter()
+                    .map(|(name, binding)| (name, Local::Variable(binding, None)))
+                    .collect(),
+            ),
             shadowed: Vec::new(),
             disable_targets,
         };
@@ -529,7 +541,7 @@ impl Evaluator<'_> {
                     frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared));
                 // A port declared again in the body, as `input n;
                 // integer n;`, keeps the value of its argument.
-                let start = match frame.binding(declared_name).and_then(Binding::value) {
+                let start = match frame.value(declared_name) {
                     Some(value) => Some(value.convert_to(&item_type)),
                     None => Value::initial(&item_type),
                 };
@@ -569,13 +581,29 @@ impl Evaluator<'_> {
 }
 
 impl Frame {
-    fn binding(&self, name: &str) -> Option<&Binding> {
-        self.bindings.get(identifier_key(name)).map(Local::binding)
+    /// The type the frame's name `name` is declared with.
+    fn declared(&self, name: &str) -> Option<DataType> {
+        self.bindings
+            .borrow()
+            .get(identifier_key(name))?
+            .binding()
+            .ty()
+            .cloned()
+    }
+
+    /// The value the frame's name `name` holds.
+    fn value(&self, name: &str) -> Option<Value> {
+        self.bindings
+            .borrow()
+            .get(identifier_key(name))?
+            .binding()
+            .value()
+            .cloned()
     }
 
     fn bind(&mut self, name: &str, local: Local) {
         let name = identifier_key(name).to_owned();
-        let previous = self.bindings.insert(name.clone(), local);
+        let previous = self.bindings.borrow_mut().insert(name.clone(), local);
         if let Some(block) = self.shadowed.last_mut() {
             block.push((name, previous));
         }
@@ -656,6 +684,11 @@ impl Frame {
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
         inner.probing_constant = probing_constant;
+        // A pop written as an operand of a larger expression writes the
+        // queue while the expression is read (`pop_operand`).
+        let pops =
+            |evaluator: &mut Evaluator<'_>, call: &ast::Call| self.pop_operand(evaluator, call);
+        inner.pops = Some(&pops);
         body(&mut inner)
     }
 
@@ -737,7 +770,7 @@ impl Frame {
     }
 
     fn result(&self) -> Option<Value> {
-        self.binding(&self.name).and_then(Binding::value).cloned()
+        self.value(&self.name)
     }
 
     /// Spends one step of the budget of the call.
@@ -788,12 +821,13 @@ impl Frame {
             .into_iter()
             .rev()
         {
+            let mut bindings = self.bindings.borrow_mut();
             match previous {
                 Some(binding) => {
-                    self.bindings.insert(name, binding);
+                    bindings.insert(name, binding);
                 }
                 None => {
-                    self.bindings.remove(&name);
+                    bindings.remove(&name);
                 }
             }
         }
@@ -1083,10 +1117,7 @@ impl Frame {
             ast::StmtKind::IncDec(statement) => self.inc_dec(evaluator, statement),
             ast::StmtKind::Return(statement) => {
                 if let Some(value) = statement.value() {
-                    let ty = self
-                        .binding(&self.name)
-                        .and_then(|binding| binding.ty().cloned())
-                        .unwrap_or(DataType::Error);
+                    let ty = self.declared(&self.name).unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
                     self.store(evaluator, &name, &Target::default(), value, range)?;
@@ -1422,9 +1453,8 @@ impl Frame {
             // The next index follows the value the loop variable has at the
             // end of the pass, which the body may have assigned.
             let Some(next) = self
-                .binding(name)
-                .and_then(Binding::value)
-                .and_then(Value::to_i128)
+                .value(name)
+                .and_then(|current| current.to_i128())
                 .and_then(|current| current.checked_add(step))
             else {
                 return Err(());
@@ -1740,6 +1770,15 @@ impl Frame {
         self.variable_of(evaluator, &path)
     }
 
+    /// Whether the frame's name `name` is a variable the function assigns:
+    /// an argument, a local, the function's own name or a loop variable.
+    fn writable(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            Some(Local::Variable(..) | Local::FunctionResult(..))
+        )
+    }
+
     /// The variable of the frame a path names, and the selects and member
     /// names after the variable's own name, in source order. Only a
     /// variable of the function, its name or a member or an element of one
@@ -1756,14 +1795,7 @@ impl Frame {
             [name] => name,
             // A member of a local, as `s.x`, or of an element of one, as
             // `a[0].x`, is assigned through the local.
-            [base, _, ..]
-                if matches!(
-                    self.bindings.get(identifier_key(base)),
-                    Some(Local::Variable(..) | Local::FunctionResult(..))
-                ) =>
-            {
-                base
-            }
+            [base, _, ..] if self.writable(base) => base,
             _ => {
                 return report(
                     evaluator,
@@ -1772,10 +1804,7 @@ impl Frame {
                 );
             }
         };
-        if !matches!(
-            self.bindings.get(identifier_key(name)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(name) {
             return report(evaluator, at, invalid_target(name));
         }
         // The selects and member names after the variable's own name.
@@ -1843,10 +1872,21 @@ impl Frame {
                 .ok_or(())?
             } else {
                 let rhs = SyntaxElement::Node(value);
-                self.read(evaluator, |inner| {
-                    inner.assignment_operator(operator, left, Operand::Expression(&rhs), &ty, true)
-                })?
-                .ok_or(())?
+                let new = self
+                    .read(evaluator, |inner| {
+                        inner.assignment_operator(
+                            operator,
+                            left,
+                            Operand::Expression(&rhs),
+                            &ty,
+                            true,
+                        )
+                    })?
+                    .ok_or(())?;
+                // A pop written inside the right-hand side may have
+                // shortened the queue the left-hand side selects from.
+                self.refit(&name, &mut path);
+                new
             }
         } else {
             let new = self.value_of(evaluator, &value, Some(&ty))?;
@@ -1933,10 +1973,7 @@ impl Frame {
         let [base, _, ..] = segments.as_slice() else {
             return Ok(false);
         };
-        if !matches!(
-            self.bindings.get(identifier_key(base)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(base) {
             return Ok(false);
         }
         let steps = value_selections(callee.syntax(), 1)
@@ -2033,6 +2070,33 @@ impl Frame {
         Ok(Some((popped.ok_or(())?, element)))
     }
 
+    /// `q.pop_front()` or `q.pop_back()` as an operand of a larger
+    /// expression of the function, read where it is written, before the
+    /// selects of its receiver and the operands after it are read: the
+    /// queue loses the element and the call gives it, in its type (IEEE
+    /// 1800-2017 §7.10.2). `Ok(None)` when the call pops no queue a
+    /// variable of the function holds.
+    fn pop_operand(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Evaluated>, ()> {
+        let Some(writing) = self.array_call(evaluator, call)? else {
+            return Ok(None);
+        };
+        if !writing.method.pops() {
+            return Ok(None);
+        }
+        let range = call.syntax().text_range();
+        let popped = self.write_array(evaluator, &writing, range)?;
+        let element = writing
+            .ty
+            .array()
+            .map(|array| array.element_type())
+            .ok_or(())?;
+        Ok(Some(Evaluated::new(element, popped)))
+    }
+
     /// What a call of a method that writes an array names (IEEE 1800-2017
     /// §7.5, §7.10.2), as an [`ArrayCall`]. `Ok(None)` when the call names
     /// no such method. An element a select appends to a queue is not read
@@ -2040,7 +2104,7 @@ impl Frame {
     /// is not settled by the standard, and Verilator 5.054 reads it another
     /// way.
     fn array_call(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<ArrayCall>, ()> {
@@ -2058,10 +2122,7 @@ impl Frame {
         let [base, _, ..] = segments.as_slice() else {
             return Ok(None);
         };
-        if !matches!(
-            self.bindings.get(identifier_key(base)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(base) {
             return Ok(None);
         }
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
@@ -2108,7 +2169,7 @@ impl Frame {
     /// queue holds none. A path that reaches no element writes nothing.
     /// `None` when the method gives no element.
     fn write_array(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         writing: &ArrayCall,
         range: TextRange,
@@ -2153,8 +2214,10 @@ impl Frame {
         // What the variable holds now is charged before the write, so that
         // a variable nothing has charged yet starts from what it holds.
         self.charge_array(evaluator, name, 0, range)?;
-        let written = match self.elements_at(name, path) {
-            Some(elements) => array_written(*method, elements, args, capacity, default, bits),
+        let written = match self.with_elements_at(name, path, |elements| {
+            array_written(*method, elements, args, capacity, default, bits)
+        }) {
+            Some(written) => written,
             None => Ok((none, 0)),
         };
         if written.is_err() {
@@ -2171,15 +2234,45 @@ impl Frame {
 
     /// Whether the variable `name` holds a value a write can update.
     fn variable_has_value(&self, name: &str) -> bool {
-        self.binding(name).and_then(Binding::value).is_some()
+        self.bindings
+            .borrow()
+            .get(identifier_key(name))
+            .is_some_and(|local| local.binding().value().is_some())
     }
 
-    /// The elements of the unpacked array the selects of `path` reach in
-    /// the variable `name`, when each of them reaches a part its value
-    /// holds and the last one an array.
-    fn elements_at(&mut self, name: &str, path: &Target) -> Option<&mut Vec<Value>> {
+    /// How many elements the array the selects `parts` reach in what the
+    /// variable `name` holds now has, when each of them reaches a part its
+    /// value holds and the last one an array.
+    fn reached_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
+        let bindings = self.bindings.borrow();
+        let mut current = bindings.get(identifier_key(name))?.binding().value()?;
+        for part in parts {
+            current = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get(*position)?,
+                (Part::Last { .. }, Value::Array(elements)) => elements.last()?,
+                (Part::Member(index), Value::Struct(members)) => members.get(*index)?,
+                _ => return None,
+            };
+        }
+        match current {
+            Value::Array(elements) => Some(elements.len()),
+            _ => None,
+        }
+    }
+
+    /// Gives `write` the elements of the unpacked array the selects of
+    /// `path` reach in the variable `name`, and what it gives back, when
+    /// each of them reaches a part its value holds and the last one an
+    /// array; `None` otherwise.
+    fn with_elements_at<R>(
+        &self,
+        name: &str,
+        path: &Target,
+        write: impl FnOnce(&mut Vec<Value>) -> R,
+    ) -> Option<R> {
+        let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
-            self.bindings.get_mut(identifier_key(name))
+            bindings.get_mut(identifier_key(name))
         else {
             return None;
         };
@@ -2196,7 +2289,7 @@ impl Frame {
             };
         }
         match current {
-            Value::Array(elements) => Some(elements),
+            Value::Array(elements) => Some(write(elements)),
             _ => None,
         }
     }
@@ -2206,31 +2299,32 @@ impl Frame {
     /// to a queue. A variable nothing has charged yet is charged for what
     /// it holds now first.
     fn charge_array(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         added: i128,
         range: TextRange,
     ) -> Result<(), ()> {
-        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-            self.bindings.get_mut(identifier_key(name))
-        else {
-            return Err(());
+        let charged = {
+            let mut bindings = self.bindings.borrow_mut();
+            let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
+                bindings.get_mut(identifier_key(name))
+            else {
+                return Err(());
+            };
+            let Binding::Value {
+                ty: declared,
+                value: slot,
+            } = binding
+            else {
+                return Err(());
+            };
+            if size.is_none() {
+                *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
+            }
+            size.as_mut().ok_or(())?.grow_by(added)
         };
-        let Binding::Value {
-            ty: declared,
-            value: slot,
-        } = binding
-        else {
-            return Err(());
-        };
-        if size.is_none() {
-            *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
-        }
-        let Some(size) = size.as_mut() else {
-            return Err(());
-        };
-        if let Err(message) = size.grow_by(added) {
+        if let Err(message) = charged {
             return report(evaluator, range, message);
         }
         Ok(())
@@ -2248,9 +2342,8 @@ impl Frame {
         name: &str,
         steps: &[SyntaxNode],
     ) -> Result<(DataType, Target), ()> {
-        let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
+        let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
-        let mut reached = self.binding(name).and_then(Binding::value);
         let mut in_new_element = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
@@ -2290,10 +2383,10 @@ impl Frame {
                     let element = array.element_type();
                     // Below an append, a dynamic array or queue in the new
                     // element's default value starts empty (§7.5.1, §7.10.2).
-                    let len = match reached {
-                        Some(Value::Array(elements)) => Some(elements.len()),
-                        _ if in_new_element => Some(0),
-                        _ => None,
+                    let len = match self.reached_len(name, &path.parts) {
+                        Some(len) => Some(len),
+                        None if in_new_element => Some(0),
+                        None => None,
                     };
                     let part = match (position, len, array.dims.first()) {
                         (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
@@ -2315,8 +2408,7 @@ impl Frame {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty =
-                        matches!(reached, Some(Value::Array(elements)) if elements.is_empty());
+                    let empty = self.reached_len(name, &path.parts) == Some(0);
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
@@ -2342,12 +2434,6 @@ impl Frame {
                     return Err(());
                 }
             }
-            reached = reached.and_then(|value| match (path.parts.last(), value) {
-                (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
-                (Some(Part::Last { .. }), Value::Array(elements)) => elements.last(),
-                (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
-                _ => None,
-            });
         }
         Ok((ty, path))
     }
@@ -2362,10 +2448,13 @@ impl Frame {
     /// element it holds now, as Verilator 5.054 reads the left-hand side's
     /// `$` after the right-hand side.
     fn refit(&self, name: &str, path: &mut Target) {
-        let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
+        let Some(mut ty) = self.declared(name) else {
             return;
         };
-        let mut reached = self.binding(name).and_then(Binding::value);
+        let bindings = self.bindings.borrow();
+        let mut reached = bindings
+            .get(identifier_key(name))
+            .and_then(|local| local.binding().value());
         for part in &mut path.parts {
             match part {
                 Part::Element(position) | Part::Append(position, _) => {
@@ -2432,7 +2521,11 @@ impl Frame {
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
-        let Some(mut value) = self.binding(name).and_then(Binding::value) else {
+        let bindings = self.bindings.borrow();
+        let Some(mut value) = bindings
+            .get(identifier_key(name))
+            .and_then(|local| local.binding().value())
+        else {
             return report(
                 evaluator,
                 range,
@@ -2541,8 +2634,9 @@ impl Frame {
         value: Value,
         range: TextRange,
     ) -> Ran {
+        let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-            self.bindings.get_mut(identifier_key(name))
+            bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };

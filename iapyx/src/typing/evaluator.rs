@@ -253,6 +253,13 @@ pub(super) struct SelectorRead {
 
 pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
 
+/// The pop of a queue a variable of a constant function holds, written as
+/// an operand of a larger expression (IEEE 1800-2017 §7.10.2): the element
+/// the method removes, in its type. `Ok(None)` when the call is no such
+/// pop; `Err` after its diagnostic.
+pub(super) type QueuePop<'a> =
+    &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -267,6 +274,12 @@ pub struct Evaluator<'a> {
     pub(crate) diags: &'a mut Diagnostics,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    /// Set only while the body of a constant function is read: it removes
+    /// and gives the element of a `pop_front` or `pop_back` of a queue a
+    /// variable of the function holds, written as an operand of a larger
+    /// expression (IEEE 1800-2017 §7.10.2). `Ok(None)` when the call is no
+    /// such pop; `Err` after its diagnostic.
+    pub(super) pops: Option<QueuePop<'a>>,
     pub(crate) spendings: Rc<Spendings>,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -294,6 +307,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags,
             on_undefined_escape: None,
+            pops: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
             function_returns: scope
@@ -424,6 +438,8 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,
+            // A new function has its own frame: no queue of it is popped.
+            pops: None,
             spendings: Rc::clone(&self.spendings),
             selector_reads: None,
             function_returns: Cow::Borrowed(

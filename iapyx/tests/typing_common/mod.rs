@@ -288,3 +288,154 @@ pub fn sv_position(decls: &str, needle: &str) -> iapyx_syntax::Span {
         .line_index()
         .span(parse.source(), iapyx_syntax::TextSize::of(offset))
 }
+
+/// The functions whose bodies write a pop of a queue as an operand of a
+/// larger expression. `fold` folds what a queue holds into one number, its
+/// size first: 41234 is four elements 1, 2, 3 and 4.
+pub const POP_OPERANDS: &str = r#"typedef struct { int q[$]; int z; } holder_t;
+        function automatic int fold(input int q[$]);
+          int n = 0;
+          foreach (q[i]) n = n * 10 + q[i];
+          return q.size() * 10000 + n;
+        endfunction
+        function automatic int twice(input int v);
+          return 2 * v;
+        endfunction
+        function automatic int first_of(input int q[$]);
+          return q.pop_front() * 10 + q.size();
+        endfunction
+        function automatic int sum();
+          int q[$] = '{3, 7};
+          int x = q.pop_front() + 1;
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int product();
+          int q[$] = '{3, 7};
+          int x = 2 * q.pop_back();
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int return_sum();
+          int q[$] = '{3, 7};
+          return q.pop_back() + q.pop_front();
+        endfunction
+        function automatic int both_ends();
+          int q[$] = '{3, 7, 9};
+          int x = q.pop_back() + q.pop_back();
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int with_size();
+          int q[$] = '{3, 7, 9};
+          int x = 100 * q.pop_back() + q.size();
+          return x * 1000 + fold(q);
+        endfunction
+        function automatic int then_element();
+          int q[$] = '{3, 7, 9};
+          int x = q.pop_front() * 10 + q[0];
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int compared();
+          int q[$] = '{3, 7};
+          return 10 * (q.pop_back() == 7) + (q.pop_front() == 3);
+        endfunction
+        function automatic int empty();
+          int q[$];
+          return q.pop_back() + 5 * q.pop_front();
+        endfunction
+        function automatic int empty_four_state();
+          logic [7:0] q[$];
+          logic [7:0] x = q.pop_back() + 8'd1;
+          return $isunknown(x);
+        endfunction
+        function automatic int narrowed();
+          byte q[$];
+          int x;
+          q.push_back(300); q.push_back(-1);
+          x = q.pop_back() + q.pop_front();
+          return x;
+        endfunction
+        function automatic int condition();
+          int q[$] = '{0, 5};
+          int n = 0;
+          while (q.size() > 0) begin if (q.pop_front() + 1) n++; end
+          return n;
+        endfunction
+        function automatic int taken_branch();
+          int q[$] = '{3, 7, 9};
+          int x = q.size() > 2 ? q.pop_back() : 0;
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int untaken_branch();
+          int q[$] = '{3, 7, 9};
+          int x = q.size() > 5 ? q.pop_back() : 0;
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int as_argument();
+          int q[$] = '{3, 7, 9};
+          int x = twice(q.pop_back());
+          return x * 100000 + fold(q);
+        endfunction
+        function automatic int through_argument();
+          int q[$] = '{3, 7};
+          int r = first_of(q);
+          return r * 100 + q.size();
+        endfunction
+        function automatic int as_index();
+          int d[] = '{5, 6};
+          int q[$] = '{1, 0};
+          int x = d[q.pop_front()];
+          return x * 10 + d[q.pop_back()];
+        endfunction
+        function automatic int in_loop();
+          int q[$] = '{1, 2, 3, 4};
+          int s = 0;
+          while (q.size() > 0) s = s * 10 + q.pop_front();
+          return s;
+        endfunction
+        function automatic int member();
+          holder_t s;
+          int x;
+          s.q.push_back(3); s.q.push_back(7);
+          x = s.q.pop_back() + 1;
+          return x * 100000 + fold(s.q);
+        endfunction
+        function automatic int element();
+          int a[2][$];
+          int x;
+          a[0].push_back(3); a[0].push_back(7); a[1].push_back(9);
+          x = a[0].pop_front() * 10 + a[1].pop_back();
+          return x * 1000 + a[0].size() * 100 + a[0][0] * 10 + a[1].size();
+        endfunction
+        function automatic int queue_of_queues();
+          int q[$] = '{3, 7};
+          int qq[$][$];
+          int x;
+          qq.push_back(q);
+          x = qq[0].pop_back() * 10 + q.size();
+          return x * 100 + qq[0].size() * 10 + qq[0][0];
+        endfunction
+        function automatic int string_element();
+          string q[$] = '{"bc"};
+          string s = {"x", q.pop_back()};
+          return s.len() * 10 + q.size();
+        endfunction
+        function automatic int bits_operand();
+          byte q[$];
+          q.push_back(3); q.push_back(7);
+          return {q.pop_back(), q.pop_front()};
+        endfunction
+        function automatic int into_stale_slot();
+          int q[$] = '{1, 2, 3};
+          q[2] = q.pop_back() + 1;
+          return fold(q);
+        endfunction
+        function automatic int into_stale_compound();
+          int q[$] = '{1, 2, 3};
+          q[2] += q.pop_back() + 1;
+          return fold(q);
+        endfunction
+        function automatic int compound_destination();
+          int q[$] = '{1, 2, 3};
+          int s = 10;
+          s += q.pop_back() * 2;
+          return s * 100000 + fold(q);
+        endfunction"#;

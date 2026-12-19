@@ -104,6 +104,13 @@ impl ArrayMethod {
         matches!(self, Self::PopFront | Self::PopBack)
     }
 
+    /// Whether `pop_front` or `pop_back` is written: the two are looked
+    /// for in the frame of a constant function before the value the method
+    /// is called on is read.
+    pub(crate) fn pops_name(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|method| method.pops())
+    }
+
     /// The methods of the dimension `name` names: `size` and `delete` of a
     /// dynamic array, and the seven of a queue.
     fn of(dimension: &ArrayDimension, name: &str) -> Option<Self> {
@@ -465,8 +472,11 @@ impl Evaluator<'_> {
             // A constant function calls a method that writes an array with
             // its parentheses, as a statement, and reads a pop as the whole
             // of the value an assignment, a `return` or a condition takes
-            // (`Frame::array_call` in `const_fn.rs`). The spelling without
-            // parentheses (IEEE 1800-2017 §7.10.2) is not read yet.
+            // (`Frame::array_call` in `const_fn.rs`), and as an operand of a
+            // larger expression while the expression is read (`pops`). What
+            // reaches here is a pop of a queue no variable of the function
+            // holds. The spelling without parentheses (IEEE 1800-2017
+            // §7.10.2) is not read yet.
             if call.is_none() {
                 return self.unsupported(
                     name.text_range(),
@@ -956,6 +966,15 @@ impl Evaluator<'_> {
     ) -> Option<Evaluated> {
         let method = dotted_method_name(callee)?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
+        // A pop of a queue a constant function's frame holds is read before
+        // the receiver is: its write comes first, so a select of the
+        // receiver is resolved once, against the queue without the element
+        // (IEEE 1800-2017 §7.10.2).
+        if want && ArrayMethod::pops_name(text) {
+            if let Some(popped) = self.pop_from_frame(call) {
+                return Some(popped);
+            }
+        }
         let needs_value = EnumMethod::type_query(text).is_none();
         let receiver = self.path_before(callee, SELF, want && needs_value, Some(&method));
         if receiver.ty == DataType::Error {
@@ -980,6 +999,19 @@ impl Evaluator<'_> {
                 ),
             },
         })
+    }
+
+    /// A `pop_front` or `pop_back` of a queue a variable of the constant
+    /// function holds, written as an operand of a larger expression: the
+    /// element the method removes, in its type (`Frame::pop_operand` in
+    /// `const_fn.rs`). `None` when the call is no such pop; a value with no
+    /// diagnostic of its own after the pop reported one.
+    fn pop_from_frame(&mut self, call: &ast::Call) -> Option<Evaluated> {
+        let pops = self.pops?;
+        match pops(self, call) {
+            Ok(popped) => popped,
+            Err(()) => Some(Self::poison()),
+        }
     }
 
     /// A method of a value of type `ty` named where a member would be,
