@@ -12,6 +12,7 @@
 //! constant expression written in a scope the plan elaborates, so the plan
 //! gives it, per instance.
 
+use crate::design::{Design, ObjectId};
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
@@ -281,16 +282,8 @@ impl Probe<'_> {
     /// Read the type already elaborated at the declaration, including bounds
     /// that call constant functions. Partial designs use the syntax probe.
     fn lowered_bits(&self, block: TextRange, name: &str) -> Option<u32> {
-        let (elaborated, blocks) = self
-            .lowered
-            .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
-            return None;
-        }
-        let scope = blocks.get(&(self.scope, block))?.scope?;
-        let design = &elaborated.design;
-        let object = design.object(design.lookup(scope, name)?);
-        let ty = design.r#type(object.ty);
+        let (design, object) = self.lowered_object(block, name)?;
+        let ty = design.r#type(design.object(object).ty);
         u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
     }
 
@@ -484,6 +477,23 @@ impl Constants for ScopeConstants<'_> {
         (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            None,
+            &|_| None,
+            false,
+            want_value,
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
+    }
+
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
         let result = super::string_method_resolved(
             self.design,
@@ -530,9 +540,9 @@ impl Constants for ScopeConstants<'_> {
 }
 
 impl Probe<'_> {
-    /// The value and type of a block parameter in the instance that contains
-    /// the probe (IEEE 1364-2005 §9.8.1).
-    fn lowered_parameter(&self, block: TextRange, name: &str) -> Option<(DataType, Value)> {
+    /// The object declared in this instance of a procedural block. Its
+    /// lowered type includes bounds evaluated in the declaration's scope.
+    fn lowered_object(&self, block: TextRange, name: &str) -> Option<(&Design, ObjectId)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
@@ -548,10 +558,7 @@ impl Probe<'_> {
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
         let design = &elaborated.design;
-        let id = design.lookup(scope, name)?;
-        let constant = crate::elab::decl::constant_of(design, id)?;
-        let object = design.object(id);
-        Some((data_type(design.r#type(object.ty)), constant.value))
+        Some((design, design.lookup(scope, name)?))
     }
 
     /// What the blocks and `for` headers around the call declare under a
@@ -572,12 +579,20 @@ impl Probe<'_> {
             Some(Local::Block) => no_value(format!(
                 "`{name}` names a block and cannot be used as a value"
             )),
+            Some(Local::Object { block, decl, .. }) if decl.kind() == PARAM_DECL => self
+                .lowered_object(block, &name)
+                .and_then(|(design, id)| {
+                    let value = crate::elab::decl::constant_of(design, id)?.value;
+                    let ty = data_type(design.r#type(design.object(id).ty));
+                    Some(Declaration::LoweredConstant { ty, value })
+                })
+                .or_else(unread),
             Some(Local::Object { block, decl, item }) => {
-                if decl.kind() == PARAM_DECL {
-                    return match self.lowered_parameter(block, &name) {
-                        Some((ty, value)) => Some(Declaration::LoweredConstant { ty, value }),
-                        None => unread(),
-                    };
+                if decl.kind() == VAR_DECL {
+                    if let Some((design, id)) = self.lowered_object(block, &name) {
+                        let ty = data_type(design.r#type(design.object(id).ty));
+                        return Some(Declaration::LoweredVariable(ty));
+                    }
                 }
                 let Some(declarator) = iapyx_syntax::ast::DeclItem::cast(item.clone()) else {
                     return unread();
@@ -656,6 +671,29 @@ impl Constants for Probe<'_> {
             self.errors.push(diagnostic.message);
         }
         (!matches!(read.value, Value::Error)).then_some(read.value)
+    }
+
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
+        let result = super::string_index_resolved(
+            self.design,
+            self.scope,
+            node,
+            Some(self.reference),
+            &|name| self.site(name),
+            true,
+            want_value,
+        );
+        self.errors.extend(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: None,
+        }
     }
 
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
