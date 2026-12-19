@@ -2,6 +2,10 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use iapyx::names::{
     Design, Direction, ElementKind, ScopeKind, Site, SourceFile, SymbolId, SymbolKind, Target, ROOT,
 };
@@ -13729,6 +13733,20 @@ fn a_base_class_an_extends_clause_cannot_bind_is_reported_once() {
             format!("t.sv:2:17: error: {not_declared}"),
         ]
     );
+    // A later base of an interface class that misses is reported once, at
+    // its own name, as the first base is (§8.26).
+    error_at(
+        "interface class Root; endclass\ninterface class A extends Root, Missing; endclass\nmodule top; endmodule\n",
+        2,
+        "Missing",
+        &[not_declared],
+    );
+    assert_eq!(
+        reported(
+            "interface class Root; endclass\ninterface class A extends Root, Missing; endclass\nmodule top; endmodule\n"
+        ),
+        [format!("t.sv:2:33: error: {not_declared}")]
+    );
     // A base that binds and is refused for another reason is reported
     // once, as before.
     error_at(
@@ -14564,3 +14582,340 @@ fn a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended() {
 }
 
 const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";
+
+// ---- a class that extends itself or a class derived from it (§8.13)
+
+/// `resolve(program)`, failing when name resolution has not returned in
+/// time: a walk of the base classes that meets a cycle and does not stop
+/// hangs instead of failing.
+fn resolved(program: &str) -> Design {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let program = program.to_owned();
+    let (sent, received) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sent.send(resolve(&program));
+    });
+    received
+        .recv_timeout(LIMIT)
+        .expect("name resolution did not return")
+}
+
+#[test]
+fn a_class_that_extends_itself_is_reported_at_the_name_in_the_clause() {
+    // A derived class extends a class other than itself (§8.13). One whose
+    // `extends` clause names itself is reported at the name in the clause:
+    // by its simple name, as an interface class and through its package.
+    for (program, line, at) in [
+        (
+            "class A extends A;\nendclass\nmodule top; endmodule\n",
+            1,
+            "A;",
+        ),
+        (
+            "interface class A extends A; endclass\nmodule top; endmodule\n",
+            1,
+            "A;",
+        ),
+        (
+            "package p; class A extends p::A; endclass endpackage\nmodule top; endmodule\n",
+            1,
+            "A;",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &["`A` extends itself: a class cannot be its own base class"],
+        );
+    }
+    // A parameter assignment written on the name leaves the cycle.
+    let cycle = "`A` extends itself: a class cannot be its own base class";
+    let design = resolve("class A extends A#(1); endclass\nmodule top; endmodule\n");
+    assert_eq!(
+        rendered(&design)
+            .iter()
+            .filter(|line| line.contains(cycle))
+            .collect::<Vec<_>>(),
+        ["t.sv:1:17: error: `A` extends itself: a class cannot be its own base class"],
+        "{design}"
+    );
+    // The base stays bound, and the name in the clause resolves.
+    assert_eq!(
+        design.element_by_id(named_element(&design, "A")).base,
+        Some(named_element(&design, "A"))
+    );
+    assert!(matches!(target(&design, "A"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_cycle_of_extends_clauses_is_reported_once_naming_its_classes() {
+    // A cycle of `extends` clauses has no base class (§8.13). It is reported
+    // once, at the name in the clause of the class of the cycle that is
+    // declared first, whichever of the two is written first.
+    let two = "`A` extends `B`, which extends `A`: a class cannot extend a class derived from it";
+    error_at(
+        "module top;\n  class A extends B; endclass\n  class B extends A; endclass\nendmodule\n",
+        2,
+        "B;",
+        &[two],
+    );
+    let reversed =
+        "`B` extends `A`, which extends `B`: a class cannot extend a class derived from it";
+    error_at(
+        "module top;\n  class B extends A; endclass\n  class A extends B; endclass\nendmodule\n",
+        2,
+        "A;",
+        &[reversed],
+    );
+    // The clause is reported at its last name, not at its qualifier.
+    error_at(
+        "package p; class B extends q::A; endclass endpackage\npackage q; class A extends p::B; endclass endpackage\nmodule top; endmodule\n",
+        1,
+        "A;",
+        &[reversed],
+    );
+    // Nested classes.
+    error_at(
+        "module top;\n  class Outer;\n    class A extends B; endclass\n    class B extends A; endclass\n  endclass\nendmodule\n",
+        3,
+        "B;",
+        &[two],
+    );
+    // Three classes across packages, and a class that extends one of the
+    // cycle without being in it: the cycle is named, and `D` is not.
+    let design = resolve(concat!(
+        "package p; class A extends q::B; endclass endpackage\n",
+        "package q; class B extends r::C; endclass endpackage\n",
+        "package r; class C extends p::A; endclass endpackage\n",
+        "class D extends p::A; endclass\n",
+        "module top; endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        ["t.sv:1:31: error: `A` extends `B`, which extends `C`, which extends `A`: a class cannot extend a class derived from it"],
+    );
+    for (derived, base) in [("A", "B"), ("B", "C"), ("C", "A"), ("D", "A")] {
+        assert_eq!(
+            design.element_by_id(named_element(&design, derived)).base,
+            Some(named_element(&design, base)),
+            "{derived}"
+        );
+    }
+    // Two cycles in one design are two reports.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  class A extends B; endclass\n  class B extends A; endclass\n",
+        "  class C extends C; endclass\n",
+        "endmodule\n"
+    ));
+    assert_eq!(rendered(&design).len(), 2, "{design}");
+}
+
+#[test]
+fn an_interface_class_checks_every_extends_target_for_cycles() {
+    // Each base in the list can close a cycle (§8.13, §8.26). Point at the
+    // name on the cycle, including when its base is qualified or specialized.
+    error_at(
+        "interface class B; endclass\ninterface class A extends B, A; endclass\nmodule top; endmodule\n",
+        2,
+        "A;",
+        &["`A` extends itself: a class cannot be its own base class"],
+    );
+    error_at(
+        concat!(
+            "package p; interface class B; endclass\n",
+            "  interface class A #(type T = int) extends B, p::A#(int); endclass endpackage\n",
+            "module top; endmodule\n",
+        ),
+        2,
+        "A#(int)",
+        &["`A` extends itself: a class cannot be its own base class"],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  interface class Root; endclass\n",
+            "  interface class A extends Root, B; endclass\n",
+            "  interface class B extends A; endclass\n",
+            "endmodule\n",
+        ),
+        3,
+        "B;",
+        &["`A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+    );
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization() {
+    // T is the formal of I (§8.25, §8.26), including when a class named
+    // T in the enclosing scope would close a cycle. Its default can be
+    // overridden, so it supplies no fixed base of the generic declaration.
+    for outer in ["interface class T extends I#(Extra); endclass", ""] {
+        for (bases, first_base) in [("Root, T", Some("Root")), ("T, Root", None)] {
+            let design = resolve(&format!(
+                "module top;\n\
+                 interface class Root; endclass\n\
+                 interface class Extra; endclass\n\
+                 interface class I #(type T = Extra) extends {bases}; endclass\n\
+                 {outer}\n\
+                 I#(Extra) h;\n\
+                 endmodule\n"
+            ));
+            clean(&design);
+            let class = design.element_by_id(named_element(&design, "I"));
+            assert_eq!(
+                target(&design, "T"),
+                Target::Symbol(design.symbols_of(class.scope)["T"])
+            );
+            assert_eq!(
+                class.base,
+                first_base.map(|name| named_element(&design, name))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_value_parameter_in_the_class_header_cannot_name_a_base_class() {
+    error_at(
+        concat!(
+            "module top;\n",
+            "  interface class T; endclass\n",
+            "  interface class I #(int T = 1) extends T; endclass\n",
+            "endmodule\n",
+        ),
+        3,
+        "T;",
+        &["`T` is not a class and cannot be extended"],
+    );
+}
+
+#[test]
+fn a_diamond_of_specialized_interface_bases_is_legal() {
+    // A shared ancestor is legal (§8.26). Each base has its own assignment.
+    let design = resolve(concat!(
+        "interface class Root; endclass\n",
+        "interface class Left #(type L) extends Root; endclass\n",
+        "interface class Right #(type R) extends Root; endclass\n",
+        "interface class Leaf extends Left#(.L(int)), Right#(.R(int)); endclass\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        design.element_by_id(named_element(&design, "Leaf")).base,
+        Some(named_element(&design, "Left"))
+    );
+}
+
+#[test]
+fn overlapping_interface_extends_cycles_are_each_reported_once() {
+    // The two paths from A to D close different cycles (§8.13, §8.26).
+    let design = resolve(concat!(
+        "module top;\n",
+        "  interface class A extends B, C; endclass\n",
+        "  interface class B extends D; endclass\n",
+        "  interface class C extends D; endclass\n",
+        "  interface class D extends A; endclass\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
+            "t.sv:2:32: error: `A` extends `C`, which extends `D`, which extends `A`: a class cannot extend a class derived from it",
+        ]
+    );
+}
+
+#[test]
+fn an_extends_cycle_qualifies_classes_with_the_same_name() {
+    error_at(
+        concat!(
+            "package p; class A extends q::A; endclass endpackage\n",
+            "package q; class A extends p::A; endclass endpackage\n",
+            "module top; endmodule\n",
+        ),
+        1,
+        "A;",
+        &["`p::A` extends `q::A`, which extends `p::A`"],
+    );
+}
+
+#[test]
+fn a_chain_of_base_classes_that_is_no_cycle_is_not_reported() {
+    // Each class of a chain extends the class declared before it (§8.13).
+    let mut program = String::from("class C0; int m; endclass\n");
+    for index in 1..=12 {
+        program.push_str(&format!(
+            "class C{index} extends C{}; endclass\n",
+            index - 1
+        ));
+    }
+    program.push_str("module top; C12 v; initial $display(v.m); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    for index in 1..=12 {
+        assert_eq!(
+            design
+                .element_by_id(named_element(&design, &format!("C{index}")))
+                .base,
+            Some(named_element(&design, &format!("C{}", index - 1))),
+            "C{index}"
+        );
+    }
+    assert!(matches!(target(&design, "v.m"), Target::Member(_)));
+    // A nested class extending its outer class, and two classes extending
+    // one base, are chains that meet, not cycles.
+    clean(&resolve(concat!(
+        "class Outer; int m; class Inner extends Outer; function int f(); return m; endfunction endclass endclass\n",
+        "class Base; int q; endclass class Left extends Base; endclass class Right extends Base; endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    )));
+}
+
+#[test]
+fn every_walk_of_the_base_classes_terminates_on_a_cycle() {
+    // The base of a class in a cycle stays bound (§8.13), so a walk of the
+    // base classes meets the cycle again and stops by its own guard: a
+    // member read by name, through `this`, through `super` and through a
+    // variable, a member the cycle lacks, and a type parameter a class of
+    // the cycle gives its base.
+    let cycles = [
+        "extends itself: a class cannot be its own base class",
+        "a class cannot extend a class derived from it",
+    ];
+    for program in [
+        concat!(
+            "module top;\n",
+            "  class A #(type T = int) extends A; int p; T x; class Inner; T y; endclass\n",
+            "  function int f(); return p + this.p + super.p; endfunction\n",
+            "  function int g(); return nope; endfunction\n",
+            "endclass\n",
+            "  A a;\n",
+            "  initial $display(a.p, a.f(), a.nope);\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  class A #(type T = int) extends B; int p; T x; class Inner; T y; endclass endclass\n",
+            "  class B #(type U = int) extends A; int q; function int f(); return p + q + x.foo(); endfunction endclass\n",
+            "  A a; B b;\n",
+            "  initial $display(a.p, a.q, b.q, b.nope, b.f());\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "package p; typedef q::B T; class A extends T; int p; endclass endpackage\n",
+            "package q; class B extends p::A; int q; endclass endpackage\n",
+            "module top; p::A a; initial $display(a.p, a.q, a.nope); endmodule\n",
+        ),
+    ] {
+        let design = resolved(program);
+        let errors = rendered(&design);
+        let reported: Vec<&String> = errors
+            .iter()
+            .filter(|line| cycles.iter().any(|cycle| line.contains(cycle)))
+            .collect();
+        assert_eq!(reported.len(), 1, "{program}: {errors:?}");
+    }
+}
