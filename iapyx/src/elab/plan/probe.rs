@@ -22,11 +22,11 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
-use super::eval::{self, Constant, Constants, Dimensions, TypedExpression};
-use super::hierarchy::const_fn::Declaration;
+use super::eval::{self, Constant, Constants, TypedExpression};
+use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
-use super::{expression_resolved, render_path, Parameter, Plan, ScopeId};
-use crate::typing::DataType;
+use super::{expression_resolved, render_path, Plan, ScopeId};
+use crate::typing::data_type::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -235,7 +235,13 @@ impl Probe<'_> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
+        // Process calls may be unsupported by lowering after the block
+        // declarations have been resolved.
+        if elaborated.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == crate::elab::Severity::Error
+                && !(diagnostic.code == crate::elab::Code::Unsupported
+                    && diagnostic.section == Some(crate::elab::Section::TasksFunctions))
+        }) {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
@@ -246,7 +252,9 @@ impl Probe<'_> {
     /// Preserve the nearest block declaration for both value and type queries.
     fn local_declaration(&self, name: &str, at: usize) -> Option<Declaration> {
         let Local::Object { block, decl, item } = self.local(name, at)? else {
-            return Some(Declaration::Other);
+            return Some(Declaration::NoValue(format!(
+                "`{name}` names a block and cannot be used as a value"
+            )));
         };
         if let Some((design, id)) = self.lowered_object(block, name) {
             let ty = super::data_type(design.r#type(design.object(id).ty));
@@ -461,7 +469,7 @@ impl Plan {
     /// gives it, a specparam does not. `None` when the scope gives it none or
     /// the value is not an integer.
     pub(crate) fn constant(&self, scope: ScopeId, node: &SyntaxNode) -> Option<i128> {
-        let mut cx = Reader {
+        let mut cx = ScopeConstants {
             design: self,
             scope,
         };
@@ -473,47 +481,58 @@ impl Plan {
 }
 
 /// A scope of a finished plan, asked for the constants written in it.
-struct Reader<'a> {
+struct ScopeConstants<'a> {
     design: &'a Plan,
     scope: ScopeId,
 }
 
-/// A parameter of a finished plan, as a constant expression reads it.
-fn parameter(parameter: &Parameter) -> Constant {
-    Constant {
-        value: parameter.value.clone(),
-        range: parameter.packed_range,
-        two_state: parameter.ty.two_state(),
-        dimensions: parameter.ty.dimensions(&parameter.value),
-    }
-}
-
-impl Reader<'_> {
-    fn find(&self, name: &str) -> Option<Constant> {
-        let (scope, declared) = self
-            .design
-            .declaration(self.scope, &super::simple_name(name))?;
-        match declared {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => {
-                Some(parameter(&self.design.scopes[scope].params[index]))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Constants for Reader<'_> {
-    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
-        self.find(name)
+impl Constants for ScopeConstants<'_> {
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        const_fn::name_resolved(
+            self.design,
+            self.scope,
+            path,
+            before,
+            None,
+            &|_| None,
+            false,
+        )
+        .constant()
     }
 
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one; reports nothing.
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name).map(|constant| constant.value)
+        const_fn::lookup_resolved(
+            self.design,
+            self.scope,
+            name,
+            None,
+            &|_| None,
+            false,
+            |_| {},
+        )
     }
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            None,
+            &|_| None,
+            false,
+        );
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
     }
 
     fn typed_expression(
@@ -545,82 +564,53 @@ impl Constants for Reader<'_> {
 }
 
 impl Probe<'_> {
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it: a loop index at its iteration, a parameter, or a
-    /// specparam, which a process expression may read.
-    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        match self.local(name, self.reference.start as usize) {
-            Some(Local::Block) => return None,
-            // A parameter of a block hides a parameter of the module, and
-            // its value is the one of the instance the process stands in.
-            Some(Local::Object { block, decl, .. }) => {
-                return if decl.kind() == PARAM_DECL {
-                    self.lowered_object(block, name)
-                        .and_then(|(design, id)| crate::elab::decl::constant_of(design, id))
-                } else {
-                    None
-                };
-            }
-            None => {}
-        }
-        let name = super::simple_name(name);
-        let reference = at.map_or(self.reference, |node| {
-            super::loc(self.design.scopes[self.scope].file, node.text_range())
-        });
-        let (scope, declaration) =
-            self.design
-                .declaration_at(self.scope, &name, Some(reference))?;
-        let scope = &self.design.scopes[scope];
-        match declaration {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => Some(parameter(&scope.params[index])),
-            Declaration::Specparam { index, declared } => {
-                let specparam = &scope.specparams[index];
-                if let Some(at) = at {
-                    let file = self.design.scopes[self.scope].file;
-                    if let Some(error) = super::specparam_order_error(
-                        &name,
-                        declared,
-                        super::loc(file, at.text_range()),
-                    ) {
-                        self.errors.push(error);
-                        return Some(Constant {
-                            value: Value::Error,
-                            range: None,
-                            two_state: false,
-                            dimensions: Dimensions::default(),
-                        });
-                    }
-                }
-                Some(Constant {
-                    value: specparam.value.clone(),
-                    range: specparam.ty.range(),
-                    two_state: specparam.ty.two_state(),
-                    dimensions: specparam.ty.dimensions(&specparam.value),
-                })
-            }
-            _ => None,
-        }
+    /// What the blocks and `for` headers around the call declare under a
+    /// name, for the resolver (IEEE 1800 §6.20, §23.9). A block label names
+    /// no value. A parameter of a block hides a parameter of the module and
+    /// gives the value of the instance the process stands in; a variable or
+    /// an event gives its declared type.
+    fn site(&self, name: &str) -> Option<Declaration> {
+        self.local_declaration(name, self.reference.start as usize)
     }
 }
 
 impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
-        let found = self.find(name, Some(at));
-        if found.is_none() {
-            self.report(
-                at,
-                format!(
-                    "`{name}` does not name a parameter or a specparam of `{}`",
-                    self.design.path(self.scope)
-                ),
-            );
-        }
-        found
+    /// The value a parameter, a type parameter or a loop index denotes, when
+    /// the name is one; reports nothing. A parameter of a block gives the
+    /// value the instance the process stands in gave it.
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        const_fn::lookup_resolved(
+            self.design,
+            self.scope,
+            name,
+            Some(self.reference),
+            &|name| self.site(name),
+            true,
+            |_| {},
+        )
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|constant| constant.value)
+    /// The constant a name denotes in the scope, or in the generate blocks
+    /// that enclose it: a loop index at its iteration, a parameter, or a
+    /// specparam, which a process expression may read.
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        let reference = super::loc(self.design.scopes[self.scope].file, path.text_range());
+        let named = const_fn::name_resolved(
+            self.design,
+            self.scope,
+            path,
+            before,
+            Some(reference),
+            &|name| self.site(name),
+            true,
+        );
+        let messages: Vec<_> = named
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect();
+        self.errors.extend(messages);
+        named.constant()
     }
 
     fn has_value_name(&self, name: &str) -> bool {
@@ -638,6 +628,30 @@ impl Constants for Probe<'_> {
         self.local_bits(node)
     }
 
+    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
+        let result = super::string_method_resolved(
+            self.design,
+            self.scope,
+            node,
+            want_value,
+            Some(self.reference),
+            // A block around the call may declare what an argument names.
+            &|name| self.site(name),
+            // A probe is a process expression: it reads the value of a specparam.
+            true,
+        );
+        let messages = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone());
+        self.errors.extend(messages);
+        Some(eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        })
+    }
+
     fn typed_expression(
         &mut self,
         node: &SyntaxNode,
@@ -651,7 +665,7 @@ impl Constants for Probe<'_> {
             target,
             want_value,
             Some(self.reference),
-            &|name| self.local_declaration(name, self.reference.start as usize),
+            &|name| self.site(name),
             // A probe is a process expression: it reads the value of a specparam.
             true,
         );

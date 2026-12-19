@@ -16,7 +16,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::value::{convert_bits, Value};
+use crate::typing::value::{collapse_unknown, convert_bits, real_of_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
 fn int(number: i128) -> Evaluated {
@@ -415,6 +415,9 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Dimension {
     Fixed(Range),
+    /// A dynamic array or queue dimension, with its length when known.
+    Dynamic(Option<usize>),
+    /// An associative array's index, which has no fixed bounds.
     Unbounded,
 }
 
@@ -424,7 +427,8 @@ pub(crate) enum Dimension {
 pub(crate) enum ArrayQuery {
     /// The value of the function.
     Value(i128),
-    /// `$size` of a dimension whose size is not constant.
+    /// `$size` of a dimension whose size is not constant. A legal runtime
+    /// query can be typed without a value.
     NotConstant,
     /// The dimension asked for is beyond those of the type.
     Fewer { count: usize },
@@ -462,7 +466,25 @@ pub(crate) fn array_query(
             count: dimensions.len(),
         };
     };
-    let range = match dimension {
+    let range = match *dimension {
+        // A dynamic array and a queue index their elements from 0 (IEEE
+        // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
+        // names no element where the array holds none.
+        Dimension::Dynamic(size) => {
+            return match name {
+                "size" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128)
+                }),
+                "left" | "low" => ArrayQuery::Value(0),
+                // An unavailable length leaves the upper bound unknown; only
+                // a known length, empty included, gives `size - 1`.
+                "right" | "high" => size.map_or(ArrayQuery::NotConstant, |size| {
+                    ArrayQuery::Value(size as i128 - 1)
+                }),
+                // IEEE 1800-2017 §20.7 specifies -1 at every length.
+                _ => ArrayQuery::Value(-1),
+            };
+        }
         Dimension::Unbounded => {
             return match name {
                 "size" => ArrayQuery::NotConstant,
@@ -471,7 +493,7 @@ pub(crate) fn array_query(
                 _ => ArrayQuery::Value(1),
             }
         }
-        Dimension::Fixed(range) => *range,
+        Dimension::Fixed(range) => range,
     };
     match name {
         "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
@@ -492,6 +514,7 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     while let Some(array) = ty.array() {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
             ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
+            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Dimension::Dynamic(None),
             _ => Dimension::Unbounded,
         }));
         ty = &array.element;
@@ -531,7 +554,7 @@ pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usiz
         .iter()
         .map(|dimension| match dimension {
             Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Unbounded => None,
+            Dimension::Dynamic(_) | Dimension::Unbounded => None,
         })
         .collect::<Option<Vec<_>>>()?;
     Some((ranges, unpacked))
@@ -634,7 +657,7 @@ impl Evaluator<'_> {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
-            name if is_array_query(name) => self.array_query(name, args, range),
+            name if is_array_query(name) => self.array_query(name, args, range, want),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
             mathematical => self.math_function(mathematical, args, range, want),
@@ -701,7 +724,25 @@ impl Evaluator<'_> {
     /// else is read as an expression, self-determined and without a value.
     fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
         match Self::written_type(arg) {
-            Some(node) => Evaluated::new(self.data_type(&node), None),
+            Some(node) => {
+                // An integer atom type written directly cannot declare packed
+                // dimensions (IEEE 1800-2017 Annex A.2.2.1). A named type can
+                // be the element type of a packed array.
+                if node.child_node(SyntaxKind::DIMENSION).is_some() {
+                    if let Some(atom) = node
+                        .children_with_tokens()
+                        .filter_map(|element| element.into_token())
+                        .find(|token| token.kind().is_integer_atom_type())
+                    {
+                        return self.error(
+                            node.text_range(),
+                            format!("`{}` takes no range", atom.text()),
+                        );
+                    }
+                }
+                let ty = self.data_type(&node);
+                Evaluated::new(ty, None)
+            }
             None => match arg.expr() {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
                     Evaluated::new(self.type_reference(reference.syntax()), None)
@@ -822,7 +863,22 @@ impl Evaluator<'_> {
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
     /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
     /// dimension asked for shall be a positive constant within the type's.
-    fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
+    /// A dynamic array and a queue index their elements from 0 (IEEE
+    /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
+    /// argument is an expression, the elements it holds give the outermost
+    /// dimension its bounds, `[0:size-1]`. Only the queries that depend on
+    /// the length need to read the expression. `$size` of an expression's
+    /// dynamically sized outermost dimension can be typed without a value,
+    /// as `size` is. A type operand must have fixed dimensions (§20.7).
+    /// An expression may select a variable-sized dimension only if it is
+    /// the outermost (§20.7.1).
+    fn array_query(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
@@ -834,34 +890,107 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let is_type = evaluated.is_type
+            || Self::written_type(arg).is_some()
+            || matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        // The restriction is on the type operand itself, even for dimension
+        // counts or a query of its fixed-size element (§20.7).
+        if is_type
+            && dimensions
+                .iter()
+                .any(|dim| !matches!(dim, Dimension::Fixed(_)))
+        {
+            return self.error(
+                arg.syntax().text_range(),
+                format!(
+                    "`${name}` cannot query the dynamically sized array type `{}` directly",
+                    evaluated.ty
+                ),
+            );
+        }
         let number = match rest {
             [] => None,
-            [arg] => match self
-                .argument(arg, SELF, true)
-                .value
-                .and_then(|value| value.to_i128())
-            {
-                Some(number) if number >= 1 => match usize::try_from(number) {
-                    Ok(number) => Some(number),
-                    Err(_) => {
+            [arg] => {
+                let evaluated = self.argument(arg, SELF, want);
+                if evaluated.ty == DataType::Error {
+                    return Self::poison();
+                }
+                if !evaluated.ty.is_integral() || evaluated.is_type {
+                    return self.error(
+                        arg.syntax().text_range(),
+                        "the dimension shall be a positive constant",
+                    );
+                }
+                if !want && evaluated.value.is_none() {
+                    // The result is int independently of which dimension
+                    // is selected. In a skipped arm, do not execute a
+                    // function to obtain the dimension number.
+                    return Evaluated::new(DataType::int(), None);
+                }
+                match evaluated
+                    .value
+                    .and_then(|value| value.to_i128())
+                    .and_then(|number| usize::try_from(number).ok())
+                {
+                    Some(number) if number > 0 => Some(number),
+                    _ => {
                         return self.error(
                             arg.syntax().text_range(),
                             "the dimension shall be a positive constant",
                         )
                     }
-                },
-                _ => {
-                    return self.error(
-                        arg.syntax().text_range(),
-                        "the dimension shall be a positive constant",
-                    )
                 }
-            },
+            }
+
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        // A query on an expression may select a dynamic array or queue
+        // dimension only at dimension 1 (§20.7.1).
+        let selected = number.unwrap_or(1) - 1;
+        if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
+            let message = if name == "size" {
+                format!(
+                    "the size of a dimension of `{}` is not constant",
+                    evaluated.ty
+                )
+            } else {
+                format!(
+                    "`${name}` of a dynamically sized dimension of `{}` is not \
+                     constant and cannot be queried directly",
+                    evaluated.ty
+                )
+            };
+            return self.error(arg.syntax().text_range(), message);
+        }
+        // Resolve the dimension before reading the argument. Type-determined
+        // queries must not evaluate an expression that happens to be an array.
+        let runtime_length =
+            selected == 0 && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
+        if want && runtime_length && matches!(name, "size" | "right" | "high") {
+            match self.held_size(arg) {
+                Err(reported) => return reported,
+                Ok(Some(size)) => dimensions[0] = Dimension::Dynamic(Some(size)),
+                Ok(None) => {}
+            }
+        }
         match array_query(name, &dimensions, unpacked, number) {
             ArrayQuery::Value(value) => int(value),
+            // A legal runtime size query has type int even without a value.
+            ArrayQuery::NotConstant if !want && runtime_length => {
+                Evaluated::new(DataType::int(), None)
+            }
+            // Legal at run time: an optional constant fold may fall back.
+            ArrayQuery::NotConstant if runtime_length => {
+                self.diags.runtime_value_error(
+                    arg.syntax().text_range(),
+                    format!(
+                        "the size of a dimension of `{}` is not constant",
+                        evaluated.ty
+                    ),
+                );
+                Self::poison()
+            }
             ArrayQuery::NotConstant => self.error(
                 arg.syntax().text_range(),
                 format!(
@@ -879,6 +1008,27 @@ impl Evaluator<'_> {
                 ),
             ),
         }
+    }
+
+    /// The number of elements the expression `arg` holds, `None` where it
+    /// has no value to read. The read is a trial: what it reports of a
+    /// variable, or of another value no constant expression may read, is
+    /// dropped with the read, and the dimension is answered as one without
+    /// bounds. Any other diagnostic, and a budget the read exhausts, is
+    /// kept, being a fault of the argument itself or a limit of the whole
+    /// evaluation.
+    fn held_size(&mut self, arg: &ast::Arg) -> Result<Option<usize>, Evaluated> {
+        let saved = std::mem::take(self.diags);
+        let read = self.argument(arg, SELF, true);
+        let trial = std::mem::replace(self.diags, saved);
+        if trial.failed_constant_probe() {
+            self.diags.extend(trial);
+            return Err(Self::poison());
+        }
+        Ok(match read.value {
+            Some(Value::Array(elements)) => Some(elements.len()),
+            _ => None,
+        })
     }
 
     /// The mathematical functions over reals (IEEE 1364-2005 §17.11; IEEE
@@ -949,23 +1099,25 @@ impl Evaluator<'_> {
         match name {
             "itor" if numeric => Evaluated::new(
                 DataType::real(),
-                Some(Value::Real(
-                    evaluated
-                        .value
-                        .as_ref()
-                        .and_then(real_of)
-                        .unwrap_or(f64::NAN),
-                )),
+                evaluated.value.as_ref().map(|value| {
+                    Value::Real(match value {
+                        Value::Int(bits, sign) => real_of_bits(&collapse_unknown(bits), *sign),
+                        Value::Real(real) => real.round(),
+                        _ => f64::NAN,
+                    })
+                }),
             ),
             "rtoi" if numeric => Evaluated::new(
                 DataType::integer(),
-                Some(Value::Int(
-                    match evaluated.value.as_ref() {
-                        Some(Value::Int(bits, sign)) => rtoi_integral(bits, *sign),
-                        value => rtoi(value.and_then(real_of).unwrap_or(f64::NAN)),
-                    },
-                    Sign::Signed,
-                )),
+                evaluated.value.as_ref().map(|value| {
+                    Value::Int(
+                        match value {
+                            Value::Int(bits, sign) => rtoi_integral(bits, *sign),
+                            value => rtoi(real_of(value).unwrap_or(f64::NAN)),
+                        },
+                        Sign::Signed,
+                    )
+                }),
             ),
             "bitstoreal" | "bitstoshortreal" => {
                 let Some(bits) = self.integral_argument(name, &evaluated, range) else {
@@ -991,11 +1143,12 @@ impl Evaluator<'_> {
             }
             "realtobits" if numeric => Evaluated::new(
                 DataType::time(),
-                Some(match evaluated.value.as_ref().and_then(real_of) {
-                    Some(real) => {
-                        Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
-                    }
-                    None => Value::unknown(64, Sign::Unsigned),
+                evaluated.value.as_ref().map(|value| {
+                    let real = match value {
+                        Value::Int(bits, sign) => real_of_bits(&collapse_unknown(bits), *sign),
+                        other => real_of(other).unwrap_or(f64::NAN),
+                    };
+                    Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
                 }),
             ),
             "shortrealtobits" if numeric => Evaluated::new(
