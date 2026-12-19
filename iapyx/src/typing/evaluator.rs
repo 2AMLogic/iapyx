@@ -261,9 +261,9 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
-    /// A constant expression delegated by elaboration requires constant
-    /// operands even in a conditional arm that will never supply a value.
-    pub(super) check_untaken_values: bool,
+    /// A constant expression delegated by elaboration checks constant reads
+    /// in untaken arms and records functions used only in type queries.
+    pub(super) in_elaboration_constant: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -294,7 +294,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
-            check_untaken_values: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags,
             on_undefined_escape: None,
@@ -352,7 +352,7 @@ impl<'a> Evaluator<'a> {
     /// Check types, constant operands and referenced function bodies in
     /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
-        let saved = std::mem::replace(&mut self.check_untaken_values, true);
+        let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
         let evaluated = if want {
             self.assignment_pattern(expr, None, true)
                 .or_else(|| self.new_array(expr, None, true))
@@ -360,7 +360,7 @@ impl<'a> Evaluator<'a> {
         } else {
             Evaluated::new(self.type_of_untaken(expr), None)
         };
-        self.check_untaken_values = saved;
+        self.in_elaboration_constant = saved;
         evaluated
     }
 
@@ -444,7 +444,7 @@ impl<'a> Evaluator<'a> {
             scope,
             constant_scope: scope,
             probing_constant: false,
-            check_untaken_values: false,
+            in_elaboration_constant: false,
             in_type_reference: false,
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,

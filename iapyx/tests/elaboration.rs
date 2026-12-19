@@ -14950,6 +14950,53 @@ fn string_index_in_a_declaration_bound_records_the_constant_function() {
 }
 
 #[test]
+fn a_type_query_in_a_string_index_checks_its_functions_without_running_them() {
+    // These queries need only the fixed return type (IEEE 1800-2017 §6.23, §20.6.2, §20.7).
+    // Elaborate each declaration alone so one use cannot mask a missed function.
+    for declaration in [
+        "localparam P = S[$bits(idx())]; wire [P:0] w;",
+        "wire [S[$bits(idx())]:0] w;",
+        "wire [S[$size(idx())]:0] w;",
+        "wire [S[type(idx())'(1)]:0] w;",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                localparam string S = "ab";
+                function automatic bit spin(); while (1) ; return 0; endfunction
+                function automatic bit [0:0] idx(); return spin(); endfunction
+                {declaration}
+            endmodule"#
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(w.ty).width(), Some(99), "{declaration}");
+    }
+}
+
+#[test]
+fn a_type_query_in_a_string_index_reports_an_error_in_a_referenced_function() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "ab";
+            function automatic bit bad(); bit [MISSING:0] v; return 0; endfunction
+            function automatic bit idx(); return bad(); endfunction
+            wire [S[$bits(idx())]:0] w;
+        endmodule"#,
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("`MISSING` is not a name this scope knows"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn an_untaken_string_index_checks_its_function_without_running_it() {
     // IEEE 1800-2017 §11.4.11, §13.4.3. Use separate scopes so a function
     // checked in the parameter initializer cannot mask a missed bound check.

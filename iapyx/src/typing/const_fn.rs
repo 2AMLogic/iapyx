@@ -204,12 +204,25 @@ impl Evaluator<'_> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        let bodies = if self.check_untaken_values {
+        let bodies = if self.in_elaboration_constant {
             validate::constant_expression_calls(node, self.scope)
         } else {
             validate::typed_call_tree(node, self.scope)
         };
         self.check_call_bodies(bodies)
+    }
+
+    /// Read a query operand for its type. Elaboration also needs to know
+    /// which function declarations this use checks, including nested callees.
+    pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        let operand = self.eval(node, SELF, false);
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        {
+            return Self::poison();
+        }
+        operand
     }
 
     /// Check each referenced body once, including calls reached through
