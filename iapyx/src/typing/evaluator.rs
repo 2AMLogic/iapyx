@@ -283,6 +283,9 @@ pub struct Evaluator<'a> {
     /// expression (IEEE 1800-2017 §7.10.2). `Ok(None)` when the call is no
     /// such pop; `Err` after its diagnostic.
     pub(super) pops: Option<QueuePop<'a>>,
+    /// Elaboration can distinguish a dotted path into another scope from
+    /// member selection on a value declared in this lexical scope.
+    pub(crate) has_value_name: Option<&'a dyn Fn(&str) -> bool>,
     pub(crate) spendings: Rc<Spendings>,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -312,6 +315,7 @@ impl<'a> Evaluator<'a> {
             diags,
             on_undefined_escape: None,
             pops: None,
+            has_value_name: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
             function_returns: scope
@@ -464,6 +468,8 @@ impl<'a> Evaluator<'a> {
             on_undefined_escape: self.on_undefined_escape,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
+            // A function's local declarations can shadow a module instance.
+            has_value_name: None,
             spendings: Rc::clone(&self.spendings),
             selector_reads: None,
             function_returns: Cow::Borrowed(
@@ -481,7 +487,9 @@ impl<'a> Evaluator<'a> {
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let has_value_name = self.has_value_name;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.has_value_name = has_value_name;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner
