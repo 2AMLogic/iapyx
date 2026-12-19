@@ -305,23 +305,32 @@ fn release_pins_its_actions_as_the_licence_gate_does() {
     if skipped() {
         return;
     }
-    let release = fields(&release_text(), ':');
-    let licence = fields(&read(".github/workflows/licence-gate.yml"), ':');
-    for prefix in ["actions/checkout@", "EmbarkStudios/"] {
-        let pinned: Vec<&str> = values(&licence, "uses")
-            .into_iter()
-            .filter(|value| value.starts_with(prefix))
-            .collect();
-        assert_eq!(pinned.len(), 1, "the licence gate pins one {prefix} action");
+    let release = job_fields(&release_text(), "licence-gate");
+    let licence = job_fields(&read(".github/workflows/licence-gate.yml"), "licence-gate");
+    for prefix in ["actions/checkout@", "taiki-e/install-action@"] {
+        let [licence_pin, release_pin] = [&licence, &release].map(|gate| {
+            let pins: Vec<_> = values(gate, "uses")
+                .into_iter()
+                .filter_map(|value| value.strip_prefix(prefix))
+                .map(|value| value.split_whitespace().next().unwrap_or_default())
+                .collect();
+            assert_eq!(pins.len(), 1, "each licence job uses one {prefix} action");
+            pins[0]
+        });
+        assert_eq!(release_pin, licence_pin, "{prefix} pins must match");
         assert!(
-            values(&release, "uses").contains(&pinned[0]),
-            "the release workflow does not pin {prefix} as the licence gate does"
+            licence_pin.len() == 40 && licence_pin.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{prefix} must be pinned to a full commit SHA"
         );
     }
-    assert_eq!(
-        one(&release, "command-arguments"),
-        one(&licence, "command-arguments")
-    );
+    for (name, gate) in [("release.yml", &release), ("licence-gate.yml", &licence)] {
+        assert_eq!(one(gate, "tool"), "cargo-deny@0.22.2", "{name}");
+        assert_eq!(one(gate, "fallback"), "none", "{name}");
+        assert!(
+            values(gate, "run").contains(&"cargo deny --all-features check licenses sources"),
+            "{name} must check licences and sources with all features enabled"
+        );
+    }
 }
 
 #[test]
