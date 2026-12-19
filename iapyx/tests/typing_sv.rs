@@ -16147,6 +16147,10 @@ const SIZED: &str = r#"localparam N = 3;
              int d[] = '{9};
              if (b) d = new[2];
              return d.size();
+           endfunction
+           function automatic int wide_input(input logic [64:0] n);
+             int d[] = new[n];
+             return d.size();
            endfunction"#;
 
 /// `new [ size ]` gives a dynamic array `size` elements in a constant
@@ -16173,6 +16177,7 @@ fn new_gives_a_dynamic_array_its_elements_in_a_constant_function() {
         ("grown_again()", 100),
         ("written_after()", 498),
         ("wide_size()", 16),
+        ("wide_input(65'h1_0000_0000_0000_0003)", 3),
         ("untaken(0)", 1),
         ("untaken(1)", 2),
     ] {
@@ -16324,8 +16329,9 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
         ),
         (
             "int d[]; d = new[{200{1'b1}}];",
-            "new[{200{1'b1}}]",
-            "the new array would have too many elements",
+            "{200{1'b1}}",
+            // The low 64 bits are all ones: the `longint` is -1.
+            "the size of `new` shall not be negative",
         ),
         (
             "int d[][string]; d = new[2];",

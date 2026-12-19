@@ -3466,6 +3466,54 @@ fn an_untaken_constant_call_types_a_new_against_its_target() {
     }
 }
 
+/// A `new` in a body that an `if` statement skips is typed against its
+/// target, as it is in the operand a `?:` skips (IEEE 1800-2017 §7.5.1),
+/// and the skipped function does not run.
+#[test]
+fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
+    use iapyx::typing::{Binding, Diagnostics, MapScope, Value};
+
+    let target = "`new` gives a dynamic array its elements";
+    for (statements, error) in [
+        ("if (take) return f(); return 7;", true),
+        ("if (take) return 3; else return f();", true),
+        ("return take ? f() : 7;", true),
+        // A valid body that would never finish if it ran.
+        ("if (take) return g(); return 7;", false),
+    ] {
+        let source = format!(
+            "module top;
+               function automatic int f(); int x; x = new[2]; return 5; endfunction
+               function automatic int g(); while (1) ; return 5; endfunction
+               function automatic int choose(input int take); {statements} endfunction
+               localparam int R = choose({argument});
+             endmodule",
+            argument = if statements.contains("else") { 1 } else { 0 }
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let value = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        if error {
+            assert_eq!(value, None, "{statements}");
+            assert!(
+                diagnostics.messages().iter().any(|m| m.contains(target)),
+                "{statements}: {diagnostics:?}"
+            );
+        } else {
+            assert_eq!(value, Some(7), "{statements}");
+            assert!(diagnostics.is_empty(), "{statements}: {diagnostics:?}");
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;

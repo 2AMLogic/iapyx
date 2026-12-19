@@ -535,7 +535,16 @@ impl Evaluator<'_> {
             width: Some(64),
             ..SELF
         };
-        let evaluated = self.value_of_node(node, ctx, want);
+        let mut evaluated = self.value_of_node(node, ctx, want);
+        // The size is converted to the signed 64 bits of the `longint`: the
+        // bits above the 64th are dropped, so `65'h1_0000_0000_0000_0003` is 3.
+        if evaluated.ty.is_integral() {
+            if let Some(Value::Int(bits, sign)) = &evaluated.value {
+                if bits.is_two_state() {
+                    evaluated.value = Some(Value::Int(bits.resized(64, *sign), Sign::Signed));
+                }
+            }
+        }
         self.index_of(evaluated, &SyntaxElement::Node(node.clone()), want)
             .unwrap_or(Index::Unknown)
     }

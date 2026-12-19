@@ -962,7 +962,35 @@ impl Frame {
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`if` has no condition");
                 };
-                match self.truth_of(evaluator, &condition)? {
+                let truth = self.truth_of(evaluator, &condition)?;
+                // The arm not taken still has its calls' bodies type-checked
+                // without being run, as the operand of `?:` has.
+                let skipped = if truth == Some(true) {
+                    statement.else_branch()
+                } else {
+                    statement.then_branch()
+                };
+                if let Some(skipped) = skipped {
+                    // The running function's own body is checked already.
+                    let node = skipped.syntax();
+                    let calls: Vec<_> = std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .filter_map(ast::Call::cast)
+                        .filter(|call| {
+                            let callee = call.callee();
+                            let segments: Vec<_> =
+                                callee.iter().flat_map(|c| c.segments()).collect();
+                            segments.as_slice() != [self.name.clone()]
+                        })
+                        .collect();
+                    for call in calls {
+                        let element = SyntaxElement::Node(call.syntax().clone());
+                        if !evaluator.check_untaken_calls(&element) {
+                            return Err(());
+                        }
+                    }
+                }
+                match truth {
                     Some(true) => statement
                         .then_branch()
                         .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
