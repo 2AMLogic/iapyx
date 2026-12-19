@@ -3787,7 +3787,21 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
 fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "block-declarations");
-    let accepted: [(&str, &str, Language, &[&str]); 4] = [
+    let accepted: [(&str, &str, Language, &[&str]); 5] = [
+        (
+            "a constant function reads its actual in the block",
+            r#"module top;
+                logic [15:0] x;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b
+                    logic [3:0] x;
+                    logic [same($bits(x))-1:0] y;
+                    $display("%m y=%0d", $bits(y));
+                end
+            endmodule"#,
+            Language::SystemVerilog,
+            &["top.b y=4"],
+        ),
         (
             "a named block declares",
             concat!(
@@ -3873,6 +3887,24 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     }
 
     let refused = [
+        (
+            "a runtime variable passed to a constant function",
+            r#"module top;
+                parameter N = 16;
+                function automatic int same(input int n); return n; endfunction
+                initial begin : b int N; logic [same(N)-1:0] y; end
+            endmodule"#,
+        ),
+        (
+            "two named blocks declared by one anonymous block",
+            r#"module top;
+                initial begin
+                    int counter;
+                    begin : step counter = 1; end
+                    begin : step counter = 2; end
+                end
+            endmodule"#,
+        ),
         (
             "a loop variable named after its loop",
             concat!(

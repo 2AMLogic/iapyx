@@ -156,9 +156,12 @@ pub(crate) struct Elaborator<'a> {
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(String, StmtId)>,
+    /// The first named procedural block declared under each name in its parent.
+    named_blocks: HashMap<(ScopeId, String), Loc>,
     /// The scopes a block or a `for` header opens: what a declaration range
     /// reads before it reads the scopes of the plan.
     block_scopes: std::collections::HashSet<ScopeId>,
+    procedural_blocks: ProceduralBlocks,
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
@@ -170,14 +173,27 @@ pub(crate) struct Elaborator<'a> {
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
+    lower(&plan::build(files, top)).0
+}
+
+#[derive(Default)]
+struct ProceduralBlock {
+    /// Absent inside a statement visited only by syntax-based probes.
+    scope: Option<ScopeId>,
+    /// The anonymous path segment for this block or its objects, if needed.
+    segment: Option<usize>,
+}
+
+type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
+
+fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
     let mut sources = Sources::new();
-    for file in &files {
+    for file in &hierarchy.files {
         sources.add(file.source());
     }
-    let hierarchy = plan::build(files, top);
     let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
-        hierarchy: &hierarchy,
+        hierarchy,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -189,16 +205,21 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
+        named_blocks: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
+        procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
         constant_functions,
         function_declarations: Vec::new(),
     };
     elaborator.run();
-    Elaborated {
-        design: elaborator.builder.finish(),
-        diagnostics: elaborator.diagnostics,
-    }
+    (
+        Elaborated {
+            design: elaborator.builder.finish(),
+            diagnostics: elaborator.diagnostics,
+        },
+        elaborator.procedural_blocks,
+    )
 }
 
 /// Renders the hierarchy differential tests' display probes.
@@ -1026,6 +1047,24 @@ impl Elaborator<'_> {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
         }
+        if !scope.processes.is_empty() {
+            // Port connections and continuous assignments can have introduced
+            // implicit nets. Reserve their names along with explicit declarations.
+            let design = self.design();
+            let objects = design
+                .scope(ctx.scope)
+                .objects
+                .iter()
+                .map(|&id| design.object(id).name.as_str());
+            let segments = hierarchy.block_segments(id, objects);
+            for (range, n) in segments {
+                let block = self.procedural_blocks.entry((id, range)).or_default();
+                block.segment = Some(n);
+                if let Some(scope) = block.scope {
+                    self.builder.set_block_segment(scope, n);
+                }
+            }
+        }
     }
 
     /// Declares a parameter with its value. The object's type is the type
@@ -1185,6 +1224,22 @@ impl Elaborator<'_> {
     }
 
     // ---- names ----------------------------------------------------------
+
+    fn block_object_in(&self, scope: ScopeId, name: &str) -> Option<&Object> {
+        let design = self.design();
+        let key = crate::typing::scope::identifier_key(name);
+        design
+            .lookup(scope, key)
+            .map(|id| design.object(id))
+            .or_else(|| {
+                design
+                    .scope(scope)
+                    .objects
+                    .iter()
+                    .map(|&id| design.object(id))
+                    .find(|object| crate::typing::scope::identifier_key(&object.name) == key)
+            })
+    }
 
     /// The object a scope, or one that encloses it, declares under a
     /// name.

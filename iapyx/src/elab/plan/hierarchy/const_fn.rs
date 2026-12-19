@@ -51,6 +51,8 @@ pub(in crate::elab::plan) enum Declaration {
         base: SyntaxNode,
         declarator: ast::DeclItem,
     },
+    /// A procedural variable whose type was already lowered in the caller.
+    BlockVariable(DataType),
     /// A named event or a genvar outside its loop iteration.
     Nonconstant,
     Other,
@@ -290,6 +292,9 @@ impl Plan {
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
     building: Option<&'a RefCell<&'b mut Builder>>,
+    /// Lowered variables visible at a procedural call site. Declaration
+    /// scopes resolve names through the hierarchy alone.
+    block_type: &'a dyn Fn(&str) -> Option<DataType>,
     /// Whether the call stands in the expression of a specparam, whose
     /// arguments may read the other specparams of the scope.
     in_specparam: bool,
@@ -336,6 +341,7 @@ impl Scopes<'_, '_> {
         let declared = ScopeView {
             scopes: Self {
                 in_specparam: false,
+                block_type: &|_| None,
                 ..self
             },
             id: module,
@@ -354,6 +360,9 @@ impl Scopes<'_, '_> {
     }
 
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
+        if let Some(ty) = (self.block_type)(name) {
+            return Some((id, Declaration::BlockVariable(ty)));
+        }
         if let Some(builder) = self.building {
             builder.borrow().declaration(self.plan, id, name)
         } else {
@@ -458,7 +467,14 @@ impl ScopeView<'_, '_> {
         }
         self.evaluation.typing_declarations.borrow_mut().push(key);
         // Both packed and unpacked bounds are lexical to the declaration.
-        let owner = ScopeView { id, ..*self };
+        let owner = ScopeView {
+            scopes: Scopes {
+                block_type: &|_| None,
+                ..self.scopes
+            },
+            id,
+            ..*self
+        };
         let ty = owner.with_evaluator(&mut Diagnostics::new(), |evaluator| {
             let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
             evaluator.with_dimensions(&ty, declarator)
@@ -488,7 +504,9 @@ impl Resolver for ScopeView<'_, '_> {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
-            Some((_, Declaration::Object { .. })) => ConstantName::Variable,
+            Some((_, Declaration::Object { .. } | Declaration::BlockVariable(_))) => {
+                ConstantName::Variable
+            }
             _ => ConstantName::Other,
         }
     }
@@ -523,6 +541,7 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
+            Declaration::BlockVariable(ty) => Some(Binding::variable(ty)),
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
                 name,
@@ -602,8 +621,8 @@ fn range_of(left: i64, right: i64) -> Range {
     Range::new(i128::from(left), i128::from(right))
 }
 
-/// A type of the design as typing reads it: the value of a type parameter.
-fn data_type(ty: &Type) -> DataType {
+/// A lowered declaration type as the typing evaluator reads it.
+pub(in crate::elab) fn data_type(ty: &Type) -> DataType {
     let base = match ty.element {
         Element::Real => DataType::real(),
         Element::ShortReal => DataType::shortreal(),
@@ -751,6 +770,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
+        block_type: &|_| None,
         in_specparam: cx.in_specparam,
     };
     scopes.with_evaluator(
@@ -783,6 +803,7 @@ pub(super) fn operand_bits(
         Scopes {
             plan: cx.design,
             building: Some(&builder),
+            block_type: &|_| None,
             in_specparam: cx.in_specparam,
         },
         cx.scope,
@@ -802,6 +823,7 @@ pub(in crate::elab) fn operand_bits_resolved(
         Scopes {
             plan,
             building: None,
+            block_type: &|_| None,
             in_specparam: false,
         },
         scope,
@@ -886,6 +908,7 @@ pub(super) fn call(
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
+        block_type: &|_| None,
         in_specparam: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
@@ -906,11 +929,13 @@ pub(in crate::elab) fn call_resolved(
     call: &ast::Call,
     name: &str,
     want_value: bool,
+    block_type: &dyn Fn(&str) -> Option<DataType>,
 ) -> CallResult {
     run(
         Scopes {
             plan,
             building: None,
+            block_type,
             in_specparam: false,
         },
         scope,

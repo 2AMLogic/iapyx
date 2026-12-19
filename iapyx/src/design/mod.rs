@@ -471,6 +471,7 @@ pub struct Design {
     defs: Vec<Def>,
     instances: Vec<Instance>,
     scopes: Vec<Scope>,
+    block_segments: HashMap<ScopeId, usize>,
     objects: Vec<Object>,
     types: Vec<Type>,
     exprs: Vec<Expr>,
@@ -499,6 +500,7 @@ impl Builder {
                 defs: Vec::new(),
                 instances: Vec::new(),
                 scopes: Vec::new(),
+                block_segments: HashMap::new(),
                 objects: Vec::new(),
                 types: Vec::new(),
                 exprs: Vec::new(),
@@ -528,6 +530,10 @@ impl Builder {
         let id = ScopeId::from(self.design.scopes.len() as u32);
         self.design.scopes.push(scope);
         id
+    }
+
+    pub fn set_block_segment(&mut self, scope: ScopeId, ordinal: usize) {
+        self.design.block_segments.insert(scope, ordinal);
     }
 
     pub fn add_object(&mut self, object: Object) -> ObjectId {
@@ -792,8 +798,8 @@ impl Design {
         }
         if let Some(parent) = found.parent {
             let mut path = self.scope_path(parent);
-            if !self.owns_plain_path(scope) && self.scope(parent).name.is_empty() {
-                path.push_str(&format!(".unnamedblk{}", self.unnamed_ordinal(parent)));
+            if let Some(n) = self.block_segments.get(&scope) {
+                path.push_str(&format!(".unnamedblk{n}"));
             }
             path.push('.');
             Self::write_path_name(&mut path, &found.name);
@@ -803,68 +809,6 @@ impl Design {
         }
     }
 
-    /// Whether the scope is directly inside a scope with a name, or at the
-    /// top of its instance.
-    fn is_direct(&self, scope: ScopeId) -> bool {
-        self.scope(scope)
-            .parent
-            .is_none_or(|parent| !self.scope(parent).name.is_empty())
-    }
-
-    /// Whether the scope has the path without a segment for the blocks
-    /// without a name around it: the named scope holds no object or child
-    /// instance of its name, no other scope of its name stands in the
-    /// same named scope and comes before it, a scope directly in the named
-    /// scope first, then the others in the order they were declared.
-    fn owns_plain_path(&self, scope: ScopeId) -> bool {
-        let found = self.scope(scope);
-        let named = self.named_parent(found.parent);
-        let direct = self.is_direct(scope);
-        // What the named scope already holds under the name has the plain
-        // path: a child instance, an object, or a module object's own path.
-        // A block inside a block without a name does not take it.
-        if let (false, Some(named)) = (direct, named) {
-            let held = self.lookup(named, &found.name).is_some()
-                || self.children(found.instance).iter().any(|&child| {
-                    let child = self.instance(child);
-                    child.parent_scope == Some(named) && child.name == found.name
-                });
-            if held {
-                return false;
-            }
-        }
-        !self.scopes.iter().enumerate().any(|(index, other)| {
-            let other_id = ScopeId::from(index as u32);
-            other_id != scope
-                && other.name == found.name
-                && other.instance == found.instance
-                && self.named_parent(other.parent) == named
-                && match (self.is_direct(other_id), direct) {
-                    (true, false) => true,
-                    (false, true) => false,
-                    _ => other_id < scope,
-                }
-        })
-    }
-
-    /// The place of a scope without a name among those of the named scope
-    /// around it, from one.
-    fn unnamed_ordinal(&self, scope: ScopeId) -> usize {
-        let found = self.scope(scope);
-        let named = self.named_parent(found.parent);
-        1 + self
-            .scopes
-            .iter()
-            .enumerate()
-            .filter(|(index, other)| {
-                ScopeId::from(*index as u32) < scope
-                    && other.name.is_empty()
-                    && other.instance == found.instance
-                    && self.named_parent(other.parent) == named
-            })
-            .count()
-    }
-
     /// The path of what a scope holds: the path of a scope with a name, and
     /// for one without, the path of the scope around it with the
     /// `unnamedblk<n>` segment both references make up for it, so two blocks
@@ -872,7 +816,7 @@ impl Design {
     fn container_path(&self, scope: ScopeId) -> String {
         let mut path = self.scope_path(scope);
         if self.scope(scope).name.is_empty() {
-            path.push_str(&format!(".unnamedblk{}", self.unnamed_ordinal(scope)));
+            path.push_str(&format!(".unnamedblk{}", self.block_segments[&scope]));
         }
         path
     }
@@ -969,7 +913,7 @@ impl Design {
                 // that owns the plain path is the one this path names.
                 candidate.name == *segment
                     && self.named_parent(candidate.parent) == Some(scope)
-                    && self.owns_plain_path(ScopeId::from(*id as u32))
+                    && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
             }) {
                 found = Found::Scope(ScopeId::from(id as u32));
             } else if index + 1 == rest.len() {

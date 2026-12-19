@@ -1,0 +1,141 @@
+//! Assign the synthetic path segments shared by design lookup and display probes.
+
+use std::collections::{HashMap, HashSet};
+
+use iapyx_syntax::SyntaxKind::{
+    BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, SEQ_BLOCK, VAR_DECL,
+};
+use iapyx_syntax::{SyntaxNode, TextRange};
+
+use super::{simple_name, Plan, ScopeId};
+
+/// All blocks that would appear immediately under one named hierarchy path.
+/// Anonymous ancestors are omitted until two names would otherwise coincide.
+#[derive(Default)]
+struct Namespace {
+    occupied: HashSet<String>,
+    anonymous: Vec<TextRange>,
+    /// Named children lifted through an anonymous parent, in declaration order.
+    indirect: Vec<(String, TextRange, TextRange)>,
+}
+
+impl Namespace {
+    fn assign(mut self, segments: &mut HashMap<TextRange, usize>) {
+        // Reserve the plain path for the first indirect child if no direct
+        // declaration owns it. Save the others for qualification by their parent.
+        let qualified: Vec<_> = self
+            .indirect
+            .into_iter()
+            .filter_map(|(name, child, parent)| {
+                (!self.occupied.insert(name)).then_some((child, parent))
+            })
+            .collect();
+        let mut free = (1..).filter(|n| !self.occupied.contains(&format!("unnamedblk{n}")));
+        for range in self.anonymous {
+            segments.insert(range, free.next().expect("finite set of reserved names"));
+        }
+        for (child, parent) in qualified {
+            segments.insert(child, segments[&parent]);
+        }
+    }
+}
+
+/// During a depth-first walk, each open block records the namespace its
+/// children render in. Anonymous blocks share their parent's namespace.
+struct OpenBlock {
+    range: TextRange,
+    namespace: usize,
+    anonymous: bool,
+}
+
+impl Plan {
+    pub(in crate::elab) fn block_segments<'a>(
+        &self,
+        scope: ScopeId,
+        objects: impl Iterator<Item = &'a str>,
+    ) -> HashMap<TextRange, usize> {
+        let scope = &self.scopes[scope];
+        let mut spaces = vec![Namespace::default()];
+        for process in &scope.processes {
+            let mut parents = Vec::<OpenBlock>::new();
+            for node in process.descendants() {
+                let name = match node.kind() {
+                    SEQ_BLOCK | PAR_BLOCK => {
+                        let name = node.child_text(NAME);
+                        if name.is_none() && node.child_node(BLOCK_ITEM).is_none() {
+                            continue;
+                        }
+                        name
+                    }
+                    FOR_STMT
+                        if node
+                            .child_node(FOR_SPEC)
+                            .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+                    {
+                        None
+                    }
+                    _ => continue,
+                };
+                let range = node.text_range();
+                while parents
+                    .last()
+                    .is_some_and(|outer| outer.range.end <= range.start)
+                {
+                    parents.pop();
+                }
+                let parent = parents.last();
+                let space = parent.map_or(0, |block| block.namespace);
+                if let Some(name) = name {
+                    let name = simple_name(name);
+                    if let Some(parent) = parent.filter(|block| block.anonymous) {
+                        spaces[space].indirect.push((name, range, parent.range));
+                    } else {
+                        spaces[space].occupied.insert(name);
+                    }
+                    parents.push(OpenBlock {
+                        range,
+                        namespace: spaces.len(),
+                        anonymous: false,
+                    });
+                    spaces.push(Namespace {
+                        occupied: declared_names(&node),
+                        ..Namespace::default()
+                    });
+                } else {
+                    spaces[space].anonymous.push(range);
+                    parents.push(OpenBlock {
+                        range,
+                        namespace: space,
+                        anonymous: true,
+                    });
+                }
+            }
+        }
+        let mut segments = HashMap::new();
+        if spaces.iter().any(|space| !space.anonymous.is_empty()) {
+            spaces[0]
+                .occupied
+                .extend(scope.declared_names.iter().map(|name| simple_name(name)));
+            spaces[0].occupied.extend(objects.map(simple_name));
+            spaces[0].occupied.extend(
+                scope
+                    .children
+                    .iter()
+                    .map(|&id| simple_name(self.scopes[id].identifier())),
+            );
+            for space in spaces {
+                space.assign(&mut segments);
+            }
+        }
+        segments
+    }
+}
+
+fn declared_names(block: &SyntaxNode) -> HashSet<String> {
+    block
+        .child_nodes(BLOCK_ITEM)
+        .filter_map(|item| item.children().next())
+        .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+        .filter_map(|item| item.child_text(NAME).map(simple_name))
+        .collect()
+}

@@ -5,10 +5,11 @@ pub mod param;
 pub(super) mod probe;
 pub mod value;
 
+mod blocks;
 mod hierarchy;
 mod timing;
 
-pub(super) use hierarchy::const_fn::{call_resolved, operand_bits_resolved};
+pub(super) use hierarchy::const_fn::{call_resolved, data_type, operand_bits_resolved};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

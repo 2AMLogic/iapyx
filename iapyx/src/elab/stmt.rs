@@ -107,6 +107,21 @@ impl Elaborator<'_> {
         })
     }
 
+    fn open_block_scope(&mut self, ctx: &mut Ctx, name: String, node: &SyntaxNode, loc: Loc) {
+        ctx.scope = self.builder.add_scope(Scope {
+            name,
+            parent: Some(ctx.scope),
+            instance: ctx.instance,
+            objects: Vec::new(),
+            loc,
+        });
+        self.block_scopes.insert(ctx.scope);
+        self.procedural_blocks
+            .entry((ctx.plan_scope, node.text_range()))
+            .or_default()
+            .scope = Some(ctx.scope);
+    }
+
     /// A `begin ... end` or a `fork ... join` block. A named block opens a
     /// scope, and so does a block without a name that declares something:
     /// the declarations at its start declare in that scope, and a name of
@@ -123,21 +138,18 @@ impl Elaborator<'_> {
             // The block's name is declared in the scope it stands in, next
             // to the variables of that scope (IEEE 1800 §6.20, §9.3.4).
             // Hierarchy elaboration reports a name the module scope holds.
-            if self.block_scopes.contains(&ctx.scope) {
-                if let Some(previous) = self.design().lookup(ctx.scope, name) {
-                    let first = self.design().object(previous).loc;
-                    self.duplicate_object(name, loc, first);
+            let first_block = *self
+                .named_blocks
+                .entry((ctx.scope, super::plan::simple_name(name)))
+                .or_insert(loc);
+            if first_block != loc {
+                self.duplicate_object(name, loc, first_block);
+            } else if self.block_scopes.contains(&ctx.scope) {
+                if let Some(object) = self.block_object_in(ctx.scope, name) {
+                    self.duplicate_object(name, loc, object.loc);
                 }
             }
-            let scope = self.builder.add_scope(Scope {
-                name: name.clone(),
-                parent: Some(ctx.scope),
-                instance: ctx.instance,
-                objects: Vec::new(),
-                loc,
-            });
-            self.block_scopes.insert(scope);
-            ctx.scope = scope;
+            self.open_block_scope(&mut ctx, name.clone(), node, loc);
             self.blocks.push((name.clone(), id));
         } else if let Some(first) = items.first() {
             if !node.language().is_systemverilog() {
@@ -147,14 +159,7 @@ impl Elaborator<'_> {
                     "a declaration in a block without a name requires SystemVerilog".to_owned(),
                 );
             }
-            ctx.scope = self.builder.add_scope(Scope {
-                name: String::new(),
-                parent: Some(ctx.scope),
-                instance: ctx.instance,
-                objects: Vec::new(),
-                loc,
-            });
-            self.block_scopes.insert(ctx.scope);
+            self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
         for item in &items {
             self.block_item(ctx, item);
@@ -346,15 +351,7 @@ impl Elaborator<'_> {
             let declarations: Vec<SyntaxNode> = spec.child_nodes(VAR_DECL).collect();
             if let Some(first) = declarations.first() {
                 let loc = self.loc(first);
-                let scope = self.builder.add_scope(Scope {
-                    name: String::new(),
-                    parent: Some(ctx.scope),
-                    instance: ctx.instance,
-                    objects: Vec::new(),
-                    loc,
-                });
-                self.block_scopes.insert(scope);
-                ctx.scope = scope;
+                self.open_block_scope(&mut ctx, String::new(), node, loc);
                 for decl in &declarations {
                     self.declare_var(ctx, None, decl);
                 }

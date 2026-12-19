@@ -12,12 +12,14 @@
 //! constant expression written in a scope the plan elaborates, so the plan
 //! gives it, per instance.
 
+use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, PATH_EXPR,
     PATH_NAME, SELECT, SEQ_BLOCK, UNPACKED_DIMENSION, VAR_DECL,
 };
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
+use std::cell::OnceCell;
 
 use super::eval::{self, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
@@ -28,6 +30,7 @@ impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
     /// `Err` names the first probe elaboration cannot print.
     pub fn probe_lines(&self) -> Result<Vec<String>, String> {
+        let lowered = OnceCell::new();
         let mut lines = Vec::new();
         for scope in self.scopes() {
             for process in &self.scopes[scope].processes {
@@ -43,12 +46,6 @@ impl Plan {
                         continue;
                     };
                     let mut arguments = args.exprs();
-                    // The named blocks the call stands in, outermost first:
-                    // `%m` names each after the scope of the process (IEEE
-                    // 1364-2005 §17.1.1.2, §9.8.1). A block without a name
-                    // is no segment of the path.
-                    let blocks = block_names(self, scope, &call);
-
                     // What the blocks and the `for` headers around the call
                     // declare, innermost first: a name they declare hides
                     // the one of the module (IEEE 1800 §6.20, §23.9).
@@ -59,25 +56,43 @@ impl Plan {
                         .filter(|node| node.text_range().cover(at) == node.text_range())
                         .collect();
                     around.sort_by_key(|node| std::cmp::Reverse(node.text_range().start));
-                    let locals: Vec<SyntaxNode> = around
-                        .into_iter()
-                        .flat_map(|node| match node.kind() {
-                            FOR_STMT => node
+                    let mut blocks = Vec::new();
+                    for block in around.iter().rev().filter(|node| node.kind() != FOR_STMT) {
+                        if let Some(name) = block.child_text(NAME) {
+                            let (_, blocks_by_site) =
+                                lowered.get_or_init(|| super::super::lower(self));
+                            if let Some(n) = blocks_by_site
+                                .get(&(scope, block.text_range()))
+                                .and_then(|block| block.segment)
+                            {
+                                blocks.push(format!("unnamedblk{n}"));
+                            }
+                            blocks.push(name.to_owned());
+                        }
+                    }
+                    let mut locals = Vec::new();
+                    for block in around {
+                        let decls = if block.kind() == FOR_STMT {
+                            block
                                 .child_node(FOR_SPEC)
-                                .map(|spec| spec.child_nodes(VAR_DECL).collect::<Vec<_>>())
-                                .unwrap_or_default(),
-                            _ => node
+                                .into_iter()
+                                .flat_map(|spec| spec.child_nodes(VAR_DECL))
+                                .collect::<Vec<_>>()
+                        } else {
+                            block
                                 .child_nodes(BLOCK_ITEM)
                                 .filter_map(|item| item.children().next())
-                                .collect(),
-                        })
-                        .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
-                        .collect();
+                                .filter(|decl| matches!(decl.kind(), VAR_DECL | EVENT_DECL))
+                                .collect()
+                        };
+                        locals.extend(decls.into_iter().map(|decl| (block.text_range(), decl)));
+                    }
                     let mut cx = Probe {
                         design: self,
                         scope,
                         blocks,
                         locals,
+                        lowered: &lowered,
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
@@ -103,160 +118,6 @@ impl Plan {
         }
         Ok(lines)
     }
-}
-
-/// A block of a process that opens a scope: a block with a name, a block
-/// without one that declares, or a `for` with a declaration in its header.
-struct Opener {
-    process: usize,
-    node: SyntaxNode,
-    name: Option<String>,
-    /// The position in the processes of the scope, in the order of the
-    /// source.
-    order: usize,
-}
-
-impl Opener {
-    fn of(process: usize, node: SyntaxNode, order: usize) -> Option<Opener> {
-        let name = node.child_text(NAME).map(str::to_owned);
-        let opens = match node.kind() {
-            SEQ_BLOCK | PAR_BLOCK => {
-                name.is_some() || node.child_nodes(BLOCK_ITEM).next().is_some()
-            }
-            FOR_STMT => node
-                .child_node(FOR_SPEC)
-                .is_some_and(|spec| spec.child_nodes(VAR_DECL).next().is_some()),
-            _ => false,
-        };
-        let name = if node.kind() == FOR_STMT { None } else { name };
-        opens.then_some(Opener {
-            process,
-            node,
-            name,
-            order,
-        })
-    }
-}
-
-/// The path the block names of a call take: the plain names of the named
-/// blocks around it, outermost first, and `unnamedblk<n>` before a named
-/// block that shares its path with another one, as `Design::scope_path`
-/// writes them: the one directly in its named scope, or else the first, keeps
-/// the plain path.
-fn block_names(plan: &Plan, scope: ScopeId, call: &iapyx_syntax::ast::Call) -> Vec<String> {
-    let plan_scope = &plan.scopes[scope];
-    let processes = plan_scope.processes.as_slice();
-    let mut all: Vec<Opener> = Vec::new();
-    for (index, each) in processes.iter().enumerate() {
-        for node in each.descendants() {
-            if let Some(opener) = Opener::of(index, node, all.len()) {
-                all.push(opener);
-            }
-        }
-    }
-    let at = call.syntax().text_range();
-    let chain_of = |of: &Opener| -> Vec<usize> {
-        let mut chain: Vec<usize> = (0..all.len())
-            .filter(|&other| {
-                let other = &all[other];
-                other.process == of.process
-                    && other.order != of.order
-                    && other.node.text_range().cover(of.node.text_range())
-                        == other.node.text_range()
-            })
-            .collect();
-        chain.sort_by_key(|&other| all[other].node.text_range().start);
-        chain
-    };
-    let named_ancestor = |chain: &[usize]| {
-        chain
-            .iter()
-            .rev()
-            .find(|&&other| all[other].name.is_some())
-            .copied()
-    };
-    let direct = |chain: &[usize]| chain.last().is_none_or(|&last| all[last].name.is_some());
-    // Whether the named scope around a block already holds something under
-    // the block's name: a child instance, an item the module declares, or
-    // a variable of the named block.
-    let held = |named: Option<usize>, name: &str| -> bool {
-        match named {
-            None => {
-                plan_scope.declared_names.contains(name)
-                    || plan_scope
-                        .children
-                        .iter()
-                        .any(|&child| plan.scopes[child].identifier() == name)
-            }
-            Some(index) => all[index].node.child_nodes(BLOCK_ITEM).any(|item| {
-                item.children().next().is_some_and(|decl| {
-                    matches!(decl.kind(), VAR_DECL | EVENT_DECL)
-                        && decl.child_nodes(DECL_ITEM).any(|declared| {
-                            declared
-                                .child_text(NAME)
-                                .is_some_and(|text| super::simple_name(text) == name)
-                        })
-                })
-            }),
-        }
-    };
-    let owns_plain = |of: &Opener| -> bool {
-        let chain = chain_of(of);
-        let (named, is_direct) = (named_ancestor(&chain), direct(&chain));
-        if !is_direct && of.name.as_deref().is_some_and(|name| held(named, name)) {
-            return false;
-        }
-        !all.iter().any(|other| {
-            if other.order == of.order || other.name != of.name {
-                return false;
-            }
-            let chain = chain_of(other);
-            named_ancestor(&chain) == named
-                && match (direct(&chain), is_direct) {
-                    (true, false) => true,
-                    (false, true) => false,
-                    _ => other.order < of.order,
-                }
-        })
-    };
-    let ordinal = |of: usize| -> usize {
-        let chain = chain_of(&all[of]);
-        let named = named_ancestor(&chain);
-        1 + all
-            .iter()
-            .filter(|other| {
-                other.name.is_none()
-                    && other.order < all[of].order
-                    && named_ancestor(&chain_of(other)) == named
-            })
-            .count()
-    };
-    let mut around: Vec<usize> = (0..all.len())
-        .filter(|&index| {
-            all[index].node.text_range().cover(at) == all[index].node.text_range()
-                && processes[all[index].process].text_range().cover(at)
-                    == processes[all[index].process].text_range()
-        })
-        .collect();
-    around.sort_by_key(|&index| all[index].node.text_range().start);
-    let mut names = Vec::new();
-    for (position, &index) in around.iter().enumerate() {
-        let Some(name) = &all[index].name else {
-            continue;
-        };
-        if !owns_plain(&all[index]) {
-            if let Some(&parent) = position
-                .checked_sub(1)
-                .and_then(|before| around.get(before))
-            {
-                if all[parent].name.is_none() {
-                    names.push(format!("unnamedblk{}", ordinal(parent)));
-                }
-            }
-        }
-        names.push(name.clone());
-    }
-    names
 }
 
 /// Reads a format of `%m`, `%0d`, `%%` and text.
@@ -305,22 +166,23 @@ struct Probe<'a> {
     blocks: Vec<String>,
     /// The variable and event declarations of the blocks and `for` headers
     /// that enclose the call, innermost first.
-    locals: Vec<SyntaxNode>,
+    locals: Vec<(TextRange, SyntaxNode)>,
+    lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
     errors: Vec<String>,
 }
 
 impl Probe<'_> {
     /// The declaration of `name` in the blocks around the call, when one
     /// declares it.
-    fn local(&self, name: &str) -> Option<(SyntaxNode, SyntaxNode)> {
+    fn local(&self, name: &str) -> Option<(TextRange, SyntaxNode, SyntaxNode)> {
         let name = super::simple_name(name);
-        self.locals.iter().find_map(|decl| {
+        self.locals.iter().find_map(|(block, decl)| {
             decl.child_nodes(DECL_ITEM)
                 .find(|item| {
                     item.child_text(NAME)
                         .is_some_and(|declared| super::simple_name(declared) == name)
                 })
-                .map(|item| (decl.clone(), item))
+                .map(|item| (*block, decl.clone(), item))
         })
     }
 
@@ -339,7 +201,24 @@ impl Probe<'_> {
                 .then(|| name.first_token_text().map(str::to_owned))
                 .flatten()?
         };
-        let (decl, item) = self.local(&name)?;
+        let (block, decl, item) = self.local(&name)?;
+        let alone =
+            node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
+        if !alone {
+            let message = format!(
+                "`$bits` of the block variable `{name}`: only the bare name of a variable \
+                 is read in a probe, not a select or an expression of it"
+            );
+            return Some(Err(iapyx_syntax::Diagnostic::error(
+                node.text_range(),
+                message,
+            )));
+        }
+        if let Some(bits) = self.lowered_bits(block, item.child_text(NAME)?) {
+            return Some(Ok(bits));
+        }
+        // A hierarchy-only probe can still read a declaration in a statement
+        // the full design cannot lower.
         // The bounds of a declaration are read where it is declared (IEEE
         // 1800 §6.20, §23.9): the names a block nested inside it declares,
         // which the call may stand in, do not hide the ones it was written
@@ -349,10 +228,26 @@ impl Probe<'_> {
         let start = decl.text_range().start;
         let all = self.locals.clone();
         self.locals
-            .retain(|local| local.text_range().start <= start);
+            .retain(|(_, local)| local.text_range().start <= start);
         let bits = self.declared_bits(node, &name, &decl, &item);
         self.locals = all;
         Some(bits)
+    }
+
+    /// Read the type already elaborated at the declaration, including bounds
+    /// that call constant functions. Partial designs use the syntax probe.
+    fn lowered_bits(&self, block: TextRange, name: &str) -> Option<u32> {
+        let (elaborated, blocks) = self
+            .lowered
+            .get_or_init(|| super::super::lower(self.design));
+        if elaborated.has_errors() {
+            return None;
+        }
+        let scope = blocks.get(&(self.scope, block))?.scope?;
+        let design = &elaborated.design;
+        let object = design.object(design.lookup(scope, name)?);
+        let ty = design.r#type(object.ty);
+        u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
     }
 
     /// The width of the variable `item` of the declaration `decl`, with the
@@ -370,15 +265,6 @@ impl Probe<'_> {
                 format!("`$bits` of the block variable `{name}`: {what}"),
             ))
         };
-        // A select or a concatenation of the name is an expression of its
-        // own width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
-        let alone =
-            node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
-        if !alone {
-            return fail(
-                "only the bare name of a variable is read in a probe, not a select or an expression of it",
-            );
-        }
         let element = match decl.kind() {
             VAR_DECL => {
                 let declaration = iapyx_syntax::ast::VarDecl::from_syntax(decl.clone());

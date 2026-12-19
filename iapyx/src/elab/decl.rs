@@ -966,6 +966,17 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
+    fn block_object(&self, name: &str) -> Option<&Object> {
+        let mut scope = self.ctx.scope;
+        while self.elaborator.block_scopes.contains(&scope) {
+            if let Some(object) = self.elaborator.block_object_in(scope, name) {
+                return Some(object);
+            }
+            scope = self.elaborator.design().scope(scope).parent?;
+        }
+        None
+    }
+
     /// The width of a `$bits` operand that names a variable a block or a
     /// `for` header declares. The plan knows the scopes of the hierarchy
     /// only, so a name the block declares is read here, before the module's
@@ -987,21 +998,13 @@ impl RangeConstants<'_, '_> {
                     .flatten()
             })
             .collect();
-        let local = names.iter().find_map(|name| {
-            let id = self.elaborator.lookup(self.ctx, name)?;
-            let object = self.elaborator.design().object(id);
-            self.elaborator
-                .block_scopes
-                .contains(&object.scope)
-                .then_some(id)
-        })?;
+        let object = names.iter().find_map(|name| self.block_object(name))?;
         // A select or a concatenation of the name is an expression of its own
         // width, not the declaration's (IEEE 1800 §20.6.2): fail closed.
         let alone = node.kind() == PATH_EXPR
             && names.len() == 1
             && node.children().all(|child| child.kind() == PATH_NAME);
         let design = self.elaborator.design();
-        let object = design.object(local);
         let bits = alone
             .then(|| {
                 let ty = design.r#type(object.ty);
@@ -1033,6 +1036,12 @@ impl RangeConstants<'_, '_> {
             call,
             name,
             want_value,
+            &|name| {
+                let object = self.block_object(name)?;
+                Some(super::plan::data_type(
+                    self.elaborator.design().r#type(object.ty),
+                ))
+            },
         );
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {

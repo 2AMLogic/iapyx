@@ -11069,6 +11069,28 @@ fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
     }
 }
 
+#[test]
+fn duplicate_named_blocks_are_reported_in_their_declaring_scope() {
+    for outer in ["begin", "begin : outer_b"] {
+        let found = systemverilog(&format!(
+            "module top;\n  initial {outer}\n    int counter;\n    begin : step counter = 1; end\n    begin : step counter = 2; end\n  end\nendmodule"
+        ));
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.message.contains("`step`"));
+        assert_eq!(
+            found.design.position(duplicate.loc.unwrap()).unwrap().line,
+            5
+        );
+        assert_eq!(
+            found.design.position(duplicate.notes[0].loc).unwrap().line,
+            4
+        );
+    }
+}
+
 /// A declaration assignment inside a block, and a declaration in a block
 /// without a name, are of IEEE 1800 (IEEE 1364-2005 §9.8.1).
 /// Read as Verilog-2005 each is an error where it stands, as Icarus
@@ -11169,6 +11191,60 @@ fn a_declaration_range_in_a_block_reads_the_names_of_the_block() {
         let object = found.design.object(object(&found, name));
         assert_eq!(found.design.r#type(object.ty).to_string(), ty, "{name}");
     }
+}
+
+#[test]
+fn constant_function_arguments_in_a_block_use_the_callers_declarations() {
+    let program = r#"module top;
+        parameter N = 2;
+        logic [15:0] x;
+        function automatic int same(input int n); return n; endfunction
+        function automatic int scale(input int n); return n * N; endfunction
+        logic [same($bits(x))-1:0] module_y;
+        initial begin : b
+            int N;
+            logic [3:0] \x ;
+            logic [same($bits(x))-1:0] y;
+            logic [scale(same($bits(x)))-1:0] scaled;
+            $display("%m %0d %0d", $bits(y), $bits(scaled));
+        end
+    endmodule"#;
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("top.module_y", 16), ("top.b.y", 4), ("top.b.scaled", 8)] {
+        let ty = found.design.object(object(&found, name)).ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(width), "{name}");
+    }
+
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    assert_eq!(
+        iapyx::elab::probe::lines(files, Some("top")).unwrap(),
+        ["top.b 4 8"]
+    );
+
+    let invalid = systemverilog(
+        r#"module top;
+        parameter N = 16;
+        function automatic int same(input int n); return n; endfunction
+        initial begin : b
+            int N;
+            logic [same(N)-1:0] y;
+        end
+    endmodule"#,
+    );
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error
+                && d.message.contains("constant")
+                && invalid.design.position(d.loc.unwrap()).unwrap().line == 6),
+        "{}",
+        invalid.render()
+    );
 }
 
 /// `$bits` of a select or a concatenation of a variable of a block is the
@@ -11328,6 +11404,60 @@ fn a_direct_named_block_is_found_by_its_path_after_an_indirect_one_of_its_name()
     }
     seen.sort();
     assert_eq!(seen, ["top.outer.b", "top.outer.unnamedblk1.b"]);
+}
+
+#[test]
+fn anonymous_block_paths_skip_explicit_names_in_the_enclosing_scope() {
+    let program = r#"module child; int x; endmodule
+        module top;
+            child unnamedblk2();
+            int unnamedblk4;
+            assign unnamedblk5 = 1'b0;
+            initial begin
+                int x;
+                begin : b $display("%m"); end
+            end
+            initial begin : unnamedblk1 int x; end
+            initial begin : b $display("%m"); end
+            initial for (int x = 0; x < 1; x++) ;
+        endmodule"#;
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let mut paths = Vec::new();
+    for (i, _) in design
+        .objects()
+        .iter()
+        .enumerate()
+        .filter(|(_, obj)| obj.name == "x")
+    {
+        let id = iapyx::design::ObjectId::from(i as u32);
+        let path = design.object_path(id);
+        assert_eq!(design.find(&path), Some(Found::Object(id)), "{path}");
+        paths.push(path);
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "top.unnamedblk1.x",
+            "top.unnamedblk2.x",
+            "top.unnamedblk3.x",
+            "top.unnamedblk6.x"
+        ]
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    assert_eq!(lines, ["top.unnamedblk3.b", "top.b"]);
+    for path in lines {
+        let Some(Found::Scope(scope)) = design.find(&path) else {
+            panic!("{path}")
+        };
+        assert_eq!(design.scope_path(scope), path);
+    }
 }
 
 /// The variables of two blocks without a name have distinct paths under the
