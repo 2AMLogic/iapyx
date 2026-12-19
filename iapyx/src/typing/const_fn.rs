@@ -683,7 +683,16 @@ impl Frame {
         expression: &SyntaxNode,
     ) -> Result<Option<bool>, ()> {
         if let Some(call) = whole_call(expression) {
-            if let Some((value, _)) = self.pop_call(evaluator, &call)? {
+            if let Some((value, ty)) = self.pop_call(evaluator, &call)? {
+                if !readable_as_truth(&ty) {
+                    return report(
+                        evaluator,
+                        expression.text_range(),
+                        format!(
+                            "a condition shall be integral, real or a string, and this is a {ty}"
+                        ),
+                    );
+                }
                 return Ok(value.truth());
             }
         }
@@ -1649,15 +1658,13 @@ impl Frame {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
-        let reaches = path.reaches();
+        let (ty, mut path) = self.selection_path(evaluator, &name, &steps)?;
         let new = if let Some(operator) = operator {
-            // A pop that is the whole right-hand side removes its element
-            // first, as it does for a plain assignment (§7.10.2).
-            let popped = match whole_call(&value) {
-                Some(call) => self.pop_call(evaluator, &call)?,
-                None => None,
-            };
+            // The left-hand side is read before a pop that is the whole
+            // right-hand side removes its element (§7.10.2), as the two
+            // references read it: `q[1] += q.pop_back()` adds the element
+            // the pop removes to the one it leaves at the index.
+            let reaches = path.reaches();
             let current = if reaches {
                 self.selected_value(evaluator, &name, &path, range)?
             } else if let Some(default) = Value::initial(&ty) {
@@ -1670,6 +1677,11 @@ impl Frame {
                     "the left-hand side of the assignment is not a value",
                 );
             };
+            let popped = match whole_call(&value) {
+                Some(call) => self.pop_call(evaluator, &call)?,
+                None => None,
+            };
+            self.refit(&name, &mut path);
             let left = Operand::Value(&ty, Some(&current), lvalue.syntax().text_range());
             if let Some((popped, popped_type)) = popped {
                 let right = Operand::Value(&popped_type, Some(&popped), value.text_range());
@@ -1685,10 +1697,14 @@ impl Frame {
                 .ok_or(())?
             }
         } else {
-            self.value_of(evaluator, &value, Some(&ty))?
+            let new = self.value_of(evaluator, &value, Some(&ty))?;
+            // A pop on the right-hand side may have shortened the queue the
+            // left-hand side selects from.
+            self.refit(&name, &mut path);
+            new
         };
         // Evaluate the right-hand side even when no element takes the result.
-        if reaches {
+        if path.reaches() {
             self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
         } else {
             Ok(Flow::Next)
@@ -1781,17 +1797,17 @@ impl Frame {
         }
         if let Some(writing) = method_of(&ty, text).and_then(Method::array_write) {
             // The statement path reads a method that writes an array with
-            // its parentheses, where its arguments are (`array_write`).
-            let gives = if writing.pops() {
-                "the element it removes"
-            } else {
-                "no value"
-            };
-            evaluator.diags.error(
+            // its parentheses, where its arguments are (`array_write`). The
+            // spelling without them (§7.10.2) is not read yet.
+            evaluator.diags.unsupported(
                 method.text_range(),
                 format!(
-                    "call `{text}` with parentheses: the method writes the array it is called \
-                     on and gives {gives}"
+                    "the `{text}` method of {} called without parentheses in a constant function",
+                    if writing.pops() {
+                        "a queue"
+                    } else {
+                        "a dynamic array or a queue"
+                    }
                 ),
             );
             return Ok(true);
@@ -2155,6 +2171,63 @@ impl Frame {
             });
         }
         Ok((ty, path))
+    }
+
+    /// Reads the parts of `path`, chosen from what the variable `name` held
+    /// when its selects were evaluated, against what it holds now, keeping
+    /// each index as it was evaluated: a pop on the right-hand side of the
+    /// assignment may have shortened a queue the path goes through. An
+    /// index at the end of a queue now appends, as the next index of a
+    /// queue with room does, and one past it names no element (IEEE
+    /// 1800-2017 §7.10.1, §7.10.2).
+    fn refit(&self, name: &str, path: &mut Target) {
+        let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
+            return;
+        };
+        let mut reached = self.binding(name).and_then(Binding::value);
+        for part in &mut path.parts {
+            match part {
+                Part::Element(position) => {
+                    let position = *position;
+                    let Some(array) = ty.array() else {
+                        return;
+                    };
+                    let element = array.element_type();
+                    let Some(Value::Array(elements)) = reached else {
+                        return;
+                    };
+                    if position >= elements.len() {
+                        *part = match array.dims.first() {
+                            Some(ArrayDimension::Queue { bound })
+                                if position == elements.len()
+                                    && bound.is_none_or(|b| (position as i128) <= b) =>
+                            {
+                                Part::Append(element)
+                            }
+                            _ => Part::Missing(element),
+                        };
+                        return;
+                    }
+                    reached = elements.get(position);
+                    ty = element;
+                }
+                Part::Member(index) => {
+                    let DataType::Struct(record) = &ty else {
+                        return;
+                    };
+                    let Some(member) = record.members.get(*index) else {
+                        return;
+                    };
+                    let member_ty = member.ty.clone();
+                    reached = match reached {
+                        Some(Value::Struct(members)) => members.get(*index),
+                        _ => None,
+                    };
+                    ty = member_ty;
+                }
+                _ => return,
+            }
+        }
     }
 
     fn selected_value(

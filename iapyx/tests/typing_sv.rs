@@ -15190,9 +15190,9 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
 #[test]
 fn array_method_diagnostics_depend_on_the_receiver_and_name() {
     for (body, method, unsupported) in [
-        ("return q.pop_front;", "pop_front", false),
-        ("return s.q.pop_front;", "pop_front", false),
-        ("q.pop_front; return 1;", "pop_front", false),
+        ("return q.pop_front;", "pop_front", true),
+        ("return s.q.pop_front;", "pop_front", true),
+        ("q.pop_front; return 1;", "pop_front", true),
         ("return q.sum();", "sum", true),
         ("return d.sum;", "sum", true),
         ("return a.sum();", "sum", true),
@@ -15244,6 +15244,33 @@ fn array_method_diagnostics_depend_on_the_receiver_and_name() {
         assert_eq!(&parse.source()[start..end], method, "{source}");
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
     }
+}
+
+/// A pop read as a condition is checked in the type of the element it
+/// removes, as a condition on a variable of that type is.
+#[test]
+fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
+    let source = "module m; typedef struct { int x; } rec_t;
+         function automatic int f(); rec_t q[$]; rec_t r; r.x = 1; q.push_back(r);
+         if (q.pop_front()) return 1; return 0; endfunction
+         localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let [diagnostic] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        diagnostic
+            .message
+            .starts_with("a condition shall be integral"),
+        "{diagnostic:?}"
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none());
 }
 
 // ---- the methods that write a dynamic array and a queue (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3) ----
@@ -15315,6 +15342,37 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
            function automatic int insert_unknown();
              int q[$] = '{1, 2, 3};
              q.insert(1'bx, 9);
+             return fold(q);
+           endfunction
+           function automatic int foreach_delete();
+             int q[$] = '{1, 2, 3}; int n = 0;
+             foreach (q[i]) begin n++; if (i == 0) q.delete(2); end
+             return 100 * n + q.size();
+           endfunction
+           function automatic int delete_unknown();
+             int q[$] = '{1, 2, 3};
+             q.delete(1'bx);
+             return fold(q);
+           endfunction
+           function automatic int zero_bit_bounded();
+             typedef int row_t[$];
+             row_t e; row_t rows[$:1];
+             rows.push_back(e); rows.push_back(e); rows.push_back(e);
+             return rows.size();
+           endfunction
+           function automatic int pop_into_own_slot();
+             int q[$] = '{10, 20};
+             q[1] = q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_own_slot_compound();
+             int q[$] = '{10, 20};
+             q[1] += q.pop_back();
+             return fold(q);
+           endfunction
+           function automatic int pop_into_slot_past_end();
+             int q[$] = '{10, 20, 30};
+             q[2] = q.pop_front();
              return fold(q);
            endfunction
            function automatic int delete_all();
@@ -15499,9 +15557,14 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
         ("insert_end()", 41239),
         ("insert_out_of_range()", 30123),
         ("insert_negative()", 30123),
-        // The index is read in the `int` of the formal argument, where an
-        // unknown bit is 0.
-        ("insert_unknown()", 49123),
+        // An unknown index leaves the queue as it is.
+        ("insert_unknown()", 30123),
+        ("delete_unknown()", 30123),
+        ("foreach_delete()", 302),
+        ("zero_bit_bounded()", 2),
+        ("pop_into_own_slot()", 20120),
+        ("pop_into_own_slot_compound()", 20140),
+        ("pop_into_slot_past_end()", 32310),
         ("delete_all()", 0),
         ("delete_index()", 20013),
         ("delete_out_of_range()", 30123),
@@ -15615,15 +15678,15 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         ),
         (
             "q.pop_front; return 1;",
-            "call `pop_front` with parentheses: the method writes the array it is called on \
-             and gives the element it removes",
-            false,
+            "the `pop_front` method of a queue called without parentheses in a constant \
+             function is not supported yet",
+            true,
         ),
         (
             "q.delete;",
-            "call `delete` with parentheses: the method writes the array it is called on and \
-             gives no value",
-            false,
+            "the `delete` method of a dynamic array or a queue called without parentheses \
+             in a constant function is not supported yet",
+            true,
         ),
         (
             "a.delete();",

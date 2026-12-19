@@ -455,20 +455,19 @@ impl Evaluator<'_> {
             // A constant function calls a method that writes an array with
             // its parentheses, as a statement, and reads a pop as the whole
             // of the value an assignment, a `return` or a condition takes
-            // (`Frame::array_call` in `const_fn.rs`); anywhere else the
-            // write would be passed over in silence (IEEE 1800-2017 §7.10.2).
+            // (`Frame::array_call` in `const_fn.rs`). The spelling without
+            // parentheses (IEEE 1800-2017 §7.10.2) is not read yet.
             if call.is_none() {
-                let gives = if array_method.pops() {
-                    "the element it removes"
-                } else {
-                    "no value"
-                };
-                return self.error(
+                return self.unsupported(
                     name.text_range(),
                     format!(
-                        "call `{}` with parentheses: the method writes the array it is called \
-                         on and gives {gives}",
-                        method.name()
+                        "the `{}` method of {} called without parentheses",
+                        method.name(),
+                        if array_method.pops() {
+                            "a queue"
+                        } else {
+                            "a dynamic array or a queue"
+                        }
                     ),
                 );
             }
@@ -604,7 +603,16 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        Some(evaluated.value.map(|value| value.convert_to(&ty)))
+        // The index of `insert` and of an indexed `delete` keeps an unknown
+        // bit, so that the call leaves the queue as it is rather than
+        // reading the index as zero (IEEE 1800-2017 §7.10.2.2).
+        let keeps = match (method, formal) {
+            (Method::Array(ArrayMethod::Insert | ArrayMethod::Delete), Formal::Int) => {
+                DataType::integer()
+            }
+            _ => ty,
+        };
+        Some(evaluated.value.map(|value| value.convert_to(&keeps)))
     }
 }
 
@@ -1128,11 +1136,11 @@ pub(crate) fn array_written(
         }),
         ArrayMethod::Size => None,
     };
-    if added > 0 {
-        if let Some(capacity) = capacity.filter(|capacity| elements.len() > *capacity) {
-            let cut = elements.split_off(capacity);
-            added -= cut.iter().map(&bits).sum::<u128>() as i128;
-        }
+    // The capacity bounds the number of elements, whatever the bits they
+    // store: an element of no bits still takes a place in the queue.
+    if let Some(capacity) = capacity.filter(|capacity| elements.len() > *capacity) {
+        let cut = elements.split_off(capacity);
+        added -= cut.iter().map(&bits).sum::<u128>() as i128;
     }
     Ok((popped, added))
 }
