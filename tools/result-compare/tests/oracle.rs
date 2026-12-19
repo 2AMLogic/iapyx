@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::scratch;
+use common::Scratch;
 use result_compare::{vcd, waveform, Inputs};
 
 const DESIGN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/designs/counter");
@@ -107,7 +107,9 @@ fn verilator(build: &Path) -> Run {
 fn runs() -> &'static (Run, Run) {
     static RUNS: std::sync::OnceLock<(Run, Run)> = std::sync::OnceLock::new();
     RUNS.get_or_init(|| {
-        let build = scratch("oracle");
+        let build =
+            std::env::temp_dir().join(format!("result-compare-oracle-{}", std::process::id()));
+        std::fs::create_dir_all(&build).expect("a scratch directory");
         (icarus(&build), verilator(&build))
     })
 }
@@ -201,21 +203,23 @@ fn a_perturbed_dump_fails_naming_the_signal_and_the_time() {
 #[test]
 fn a_file_without_the_execute_bit_is_not_a_tool() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("nonexec");
+    let dir = Scratch::new("result-compare", "nonexec");
     for tool in ["iverilog", "vvp", "verilator"] {
-        let file = dir.join(tool);
+        let file = dir.path().join(tool);
         std::fs::write(&file, "").expect("the file is written");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
             .expect("the mode is set");
     }
     assert!(
-        !available(Some(dir.as_os_str())),
+        !available(Some(dir.path().as_os_str())),
         "a file nobody can execute was found on PATH"
     );
     for tool in ["iverilog", "vvp", "verilator"] {
-        std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755))
-            .expect("the mode is set");
+        std::fs::set_permissions(
+            dir.path().join(tool),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("the mode is set");
     }
-    assert!(available(Some(dir.as_os_str())));
-    std::fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    assert!(available(Some(dir.path().as_os_str())));
 }
