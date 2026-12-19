@@ -743,6 +743,7 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
                     Evaluated::new(self.type_reference(reference.syntax()), None)
                 }
+                Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, SELF, false),
             },
         }
