@@ -3181,6 +3181,22 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
     let top = |body: &str| format!("{classes}module top;\n  {body}\nendmodule\n");
     let bare = ["Reference to parameterized class without #()"];
     let reported = ["is a parameterized class; outside the class, `::` needs a specialization"];
+    let nested_call = |qualifier: &str| {
+        format!(
+            "class O; {qualifier}function int f(); return 1; endfunction
+           class I; function int g(); return O::f(); endfunction endclass
+         endclass
+         module top; O::I i = new; initial $display(i.g()); endmodule"
+        )
+    };
+    let specialized_call = |qualifier: &str, n: i32| {
+        format!(
+            "class G #(int N = 1); function int f(); return N; endfunction
+           function int g(); return {qualifier}::f(); endfunction
+         endclass
+         module top; G#({n}) g = new; initial $display(g.g()); endmodule"
+        )
+    };
     let programs: Vec<(&str, String, &[&str], &[&str])> = vec![
         (
             "bare_name_outside_the_class",
@@ -3265,6 +3281,39 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
             top("D::T v; D::N n; Outer::M m;"),
             &[],
             &[],
+        ),
+        (
+            "explicitly_scoped_constructor",
+            "class B; function new(int n); endfunction endclass
+             module top; B b = B::new(5); endmodule"
+                .to_owned(),
+            &[],
+            &[],
+        ),
+        ("static_outer_method", nested_call("static "), &[], &[]),
+        (
+            "outer_method_without_outer_object",
+            nested_call(""),
+            &["Cannot call non-static member function 'f' without object"],
+            &["`f` is a method of the class `O` that is not static"],
+        ),
+        (
+            "current_specialization",
+            specialized_call("G#(N)", 2),
+            &[],
+            &[],
+        ),
+        (
+            "matching_concrete_specialization",
+            specialized_call("G#(3)", 3),
+            &[],
+            &[],
+        ),
+        (
+            "different_specialization",
+            specialized_call("G#(3)", 2),
+            &["Cannot call non-static member function 'f' without object"],
+            &["different specialization of class `G`"],
         ),
         (
             "function_outside_the_class",

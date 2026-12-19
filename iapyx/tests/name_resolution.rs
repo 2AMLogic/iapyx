@@ -12402,6 +12402,120 @@ fn a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qual
     }
 }
 
+// A scoped constructor creates the object (§8.8). An ordinary method called
+// through a class name needs a compatible implicit receiver (§8.10, §8.23).
+#[test]
+fn scoped_constructor_creates_its_receiver() {
+    let design = resolve(concat!(
+        "class B; function new(int n); endfunction endclass\n",
+        "class D; endclass\n",
+        "module top; B b = B::new(5); D d = D::new(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "B::new"),
+        Target::Symbol(design.symbols_of(body(&design, "B"))["new"])
+    );
+    assert_eq!(target(&design, "D::new"), Target::Builtin);
+}
+
+#[test]
+fn scoped_outer_method_needs_an_outer_object() {
+    let program = |qualifier: &str| {
+        format!(
+            "class Outer;
+  {qualifier}function int f(); return 1; endfunction
+  class Inner;
+    function int g(); return Outer::f(); endfunction
+  endclass
+endclass
+module top; Outer::Inner i = new; initial $display(i.g()); endmodule
+"
+        )
+    };
+    error_at(
+        &program(""),
+        4,
+        "f()",
+        &["`f` is a method of the class `Outer` that is not static"],
+    );
+    clean(&resolve(&program("static ")));
+}
+
+#[test]
+fn scoped_instance_method_requires_the_receivers_specialization() {
+    let program = |qualifier: &str, objects: &str| {
+        format!(
+            "class C #(int N = 1);
+  function int f(); return N; endfunction
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; {objects} initial $display(c.g()); endmodule
+"
+        )
+    };
+    let other = ["different specialization of class `C`"];
+    for qualifier in ["C#(3)", "C#(.N(3))", "C#()", "C#(N + 1)"] {
+        error_at(&program(qualifier, "C#(2) c = new;"), 3, "f()", &other);
+    }
+    clean(&resolve(&program("C#(3)", "C#(3) c = new;")));
+    // A scope prefix can use the specialization without declaring a handle.
+    let only_constructor = "class C #(int N = 1);
+  function int f(); return N; endfunction
+  function int g(); return C#(3)::f(); endfunction
+endclass
+module top; initial void'(C#(2)::new()); endmodule";
+    error_at(only_constructor, 3, "f()", &other);
+    error_at(
+        &program("C#(3)", "localparam int M = 2; C#(M) c = new;"),
+        3,
+        "f()",
+        &other,
+    );
+    clean(&resolve(&program("C#()", "C c = new;")));
+    clean(&resolve(&program("C#(N)", "C#(2) c = new; C#(3) d = new;")));
+    error_at(
+        &program("C#(3)", "C#(3) c = new; C#(2) d = new;"),
+        3,
+        "f()",
+        &other,
+    );
+    clean(&resolve(&program("C#(N + 0)", "C#(2) c = new;")));
+    let typed = |qualifier: &str| {
+        format!(
+            "class G #(type T = int); typedef G#(T) Self_t;
+  function int f(); return 1; endfunction
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; G#(bit) c = new; initial $display(c.g()); endmodule"
+        )
+    };
+    clean(&resolve(&typed("G#(T)")));
+    clean(&resolve(&typed("Self_t")));
+    error_at(
+        &typed("G#(int)"),
+        3,
+        "f()",
+        &["different specialization of class `G`"],
+    );
+    let derived = |qualifier: &str| {
+        format!(
+            "class B #(int N = 1); function int f(); return N; endfunction endclass
+class D extends B#(2);
+  function int g(); return {qualifier}::f(); endfunction
+endclass
+module top; D d = new; initial $display(d.g()); endmodule"
+        )
+    };
+    clean(&resolve(&derived("B#(2)")));
+    error_at(
+        &derived("B#(3)"),
+        3,
+        "f()",
+        &["different specialization of class `B`"],
+    );
+}
+
 // Outside the class, `::` after the name of a class reaches a class
 // parameter, a typedef, a nested class and a static property, function or
 // task (§8.7, §8.10). A property or a method that is not static belongs to
