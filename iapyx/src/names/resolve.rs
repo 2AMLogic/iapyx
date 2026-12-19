@@ -5355,7 +5355,11 @@ impl Builder {
                     format!("`{name}` is not a class and cannot be extended"),
                 ),
             },
-            Err(miss) => self.miss(file, path.syntax(), &name, miss),
+            Err(miss) => {
+                let reported = self.diagnostics.len();
+                self.miss(file, path.syntax(), &name, miss);
+                self.base_reported_since(reported);
+            }
         }
     }
 
@@ -5478,11 +5482,7 @@ impl Builder {
         };
         self.typed.truncate(typed);
         self.references.truncate(references);
-        for index in reported..self.diagnostics.len() {
-            let seen = &self.diagnostics[index];
-            self.base_reported
-                .insert((seen.file, seen.range, seen.message.clone()), index);
-        }
+        self.base_reported_since(reported);
         self.elements[element].base = Some(base);
         // `extends C#(D)::Inner` names `Inner` read in the specialization
         // `C#(D)` (§8.25.1), as the declaration spelling of the type does.
@@ -5490,6 +5490,14 @@ impl Builder {
             own.extend(scope_arguments);
             own
         });
+    }
+
+    fn base_reported_since(&mut self, reported: usize) {
+        for index in reported..self.diagnostics.len() {
+            let seen = &self.diagnostics[index];
+            self.base_reported
+                .insert((seen.file, seen.range, seen.message.clone()), index);
+        }
     }
 
     fn resolve_names(&mut self, scope: ScopeId) {
