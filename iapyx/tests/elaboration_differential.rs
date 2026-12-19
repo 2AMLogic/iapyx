@@ -5760,6 +5760,47 @@ endmodule"#;
 }
 
 #[test]
+fn input_port_defaults_drive_a_root_input_as_in_verilator() {
+    let program = r#"module top(input logic [1:0] p = 2'b11);
+  initial #1 $display("p=%b", p);
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    assert!(design.is_complete());
+    let assigns = design
+        .processes()
+        .iter()
+        .find_map(|process| match &process.kind {
+            ProcessKind::Continuous { assigns, .. } => Some(assigns.as_ref()),
+            _ => None,
+        });
+    let Some([assign]) = assigns else {
+        panic!("expected a continuous assignment for the root input");
+    };
+    assert_eq!(design.expr_text(assign.lhs), "p");
+    assert_eq!(
+        design.expr(assign.rhs).kind,
+        iapyx::design::ExprKind::Const(iapyx::design::Const::int(3, 2, false))
+    );
+
+    let work = Scratch::new("iapyx-elab", "root-port-default");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let (expected, output) = if simulator == "iverilog" {
+            ("p=zz", run_iverilog(&source, work.path(), 0))
+        } else {
+            ("p=11", run_verilator(&source, work.path(), 0))
+        };
+        let printed = output.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+    }
+}
+
+#[test]
 fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "port-default-binding");
