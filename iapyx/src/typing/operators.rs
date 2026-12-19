@@ -9,7 +9,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
-use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{
+    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+};
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
@@ -996,22 +998,30 @@ impl Evaluator<'_> {
     /// is their sum and the result unsigned (Table 5-22). An operand of the
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
     /// operand is then converted to a string as an assignment converts it,
-    /// and the characters are joined in order. The one select after it
+    /// and the characters are joined in order. A replication with a count of
+    /// zero stands among the operands as one that is ignored, of no width
+    /// and of no state type, when another operand has a positive size, and
+    /// is an error when none does (§11.4.12.1). The one select after it
     /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
     /// or one byte of a string (§6.16).
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
         let at = Context {
-            zero_replication: ctx.zero_replication,
+            zero_replication: true,
             ..SELF
         };
         let mut read = Vec::new();
         let mut width = 0u32;
+        let mut ignored = false;
         for (i, operand) in operands.iter().enumerate() {
             let evaluated = self.concat_operand(operand, at, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                ignored = true;
+                continue;
             }
             let part = evaluated.ty.bit_width();
             read.push(evaluated);
@@ -1040,6 +1050,13 @@ impl Evaluator<'_> {
             }
             let joined = self.joined(node, read, remaining, at, want);
             return self.selected(joined, node, ctx, want);
+        }
+        if width == 0 && ignored {
+            return self.error(
+                node.text_range(),
+                "a replication with a count of zero shall appear only in a concatenation with \
+                 an operand of a positive size",
+            );
         }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
@@ -1120,6 +1137,9 @@ impl Evaluator<'_> {
         for evaluated in prefix.into_iter().chain(rest) {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                continue;
             }
             let Some(value) = evaluated.value else {
                 known = false;
@@ -1309,6 +1329,11 @@ impl Evaluator<'_> {
             }),
             value,
         );
+        // A count of zero gives no bits: the concatenation that reads the
+        // replication ignores it (IEEE 1800-2017 §11.4.12.1).
+        if count == 0 {
+            return replicated.ignored();
+        }
         self.selected(replicated, node, ctx, want)
     }
 
