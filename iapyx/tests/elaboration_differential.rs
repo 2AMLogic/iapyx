@@ -3906,6 +3906,14 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
             endmodule"#,
         ),
         (
+            "a block label duplicates a module variable",
+            "module top; int x; initial begin : x int v; end endmodule",
+        ),
+        (
+            "a generate variable duplicates a preceding block label",
+            "module top; if (1) begin : g initial begin : x int v; end int x; end endmodule",
+        ),
+        (
             "a loop variable named after its loop",
             concat!(
                 "module top;\n  initial begin\n    for (int j = 0; j < 2; j++) ;\n",
@@ -4178,6 +4186,136 @@ fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segmen
             };
             let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
             assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+}
+
+/// The source order of a variable declaration determines what a range in a
+/// procedural block reads. The references disagree when a generate block
+/// declares a variable after the process that uses its name.
+#[test]
+fn procedural_block_ranges_follow_the_reference_position() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-range-order");
+    for (index, (before, after, expected)) in [
+        ("logic [3:0] x;", "", ["top.g.b 4", "top.g.b 4"]),
+        ("", "logic [3:0] x;", ["top.g.b 16", "top.g.b 4"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!(
+            r#"module top;
+            logic [15:0] x;
+            if (1) begin : g
+                {before}
+                initial begin : b
+                    logic [$bits(x)-1:0] y;
+                    $display("%m %0d", $bits(y));
+                end
+                {after}
+            end
+        endmodule"#
+        );
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            [expected[0]]
+        );
+        let source = work.path().join(format!("range{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), expected[0])
+            } else {
+                (run_verilator(&source, work.path(), index), expected[1])
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+        }
+    }
+}
+
+/// A variable of a nearer block is an invalid disable target, even when an
+/// enclosing block has the same name. The references differ on this case.
+#[test]
+fn disable_and_automatic_block_lifetime_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-disable-lifetime");
+    let escaped = r#"module top;
+        initial begin : work
+            begin : inner_b
+                begin : \work
+                    int v;
+                    disable work;
+                end
+                $display("continued");
+            end
+        end
+    endmodule"#;
+    let shadowed = r#"module top;
+        initial begin : work
+            begin : inner_b
+                int work;
+                disable work;
+            end
+            $display("continued");
+        end
+    endmodule"#;
+    let automatic = r#"module automatic top;
+        initial begin
+            repeat (2) begin : b
+                int n = 5;
+                $display("n=%0d", n);
+                n = n + 1;
+            end
+        end
+    endmodule"#;
+    let diagnostics = |program| {
+        elaborate(
+            vec![SourceFile::new(
+                "top.sv",
+                Language::SystemVerilog.parse(program),
+            )],
+            None,
+        )
+    };
+    assert!(diagnostics(escaped).diagnostics.is_empty());
+    let found = diagnostics(shadowed);
+    assert!(found.has_errors());
+    assert!(found.render().contains("does not name a block or a task"));
+    let found = diagnostics(automatic);
+    assert!(!found.design.is_complete());
+    assert!(found.render().contains("automatic module lifetime"));
+    let static_module = automatic.replace("module automatic", "module static");
+    assert!(diagnostics(&static_module).diagnostics.is_empty());
+    for (index, program) in [escaped, shadowed, automatic, &static_module]
+        .into_iter()
+        .enumerate()
+    {
+        let source = work.path().join(format!("block{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            if index == 1 && *simulator == "verilator" {
+                assert!(
+                    printed.unwrap_err().contains("rejected the program"),
+                    "{simulator} {version}"
+                );
+                continue;
+            }
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            match index {
+                0 => assert_eq!(lines(&printed), ["continued"], "{simulator} {version}"),
+                1 => {} // Icarus accepts a variable as a disable target.
+                2 if *simulator == "verilator" => {
+                    assert_eq!(lines(&printed), ["n=5", "n=5"], "{simulator} {version}")
+                }
+                _ => assert_eq!(lines(&printed), ["n=5", "n=6"], "{simulator} {version}"),
+            }
         }
     }
 }

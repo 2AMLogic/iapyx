@@ -70,7 +70,7 @@ impl Elaborator<'_> {
                 cond: self.condition(ctx, statement.syntax()),
                 body: Some(self.body(ctx, statement.syntax())),
             },
-            WrittenKind::Disable(statement) => self.disable(statement.syntax()),
+            WrittenKind::Disable(statement) => self.disable(ctx, statement.syntax()),
             WrittenKind::Trigger(statement) => StmtKind::Trigger {
                 event: self.trigger(ctx, statement.syntax()),
             },
@@ -155,16 +155,31 @@ impl Elaborator<'_> {
         let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
         if let Some(name) = &name {
-            // The block's name is declared in the scope it stands in, next
-            // to the variables of that scope (IEEE 1800 §6.20, §9.3.4).
-            // Hierarchy elaboration reports a name the module scope holds.
-            if self.block_scopes.contains(&ctx.scope) {
-                if let Some(object) = self.design().lookup(ctx.scope, name) {
-                    self.duplicate_object(name, loc, self.design().object(object).loc);
-                }
+            let name_loc = self.name_loc(node);
+            // The label shares its parent's namespace, regardless of the
+            // order in which hierarchy objects and processes are lowered.
+            let previous = self
+                .design()
+                .lookup(ctx.scope, name)
+                .map(|object| self.design().object(object).loc)
+                .or_else(|| {
+                    if self.block_scopes.contains(&ctx.scope) {
+                        return None;
+                    }
+                    self.hierarchy.scopes[ctx.plan_scope]
+                        .other_declaration(name)
+                        .map(|node| self.loc(&node))
+                });
+            if let Some(previous) = previous {
+                let (later, first) = if previous.start < name_loc.start {
+                    (name_loc, previous)
+                } else {
+                    (previous, name_loc)
+                };
+                self.duplicate_object(name, later, first);
             }
             self.open_block_scope(&mut ctx, name.clone(), node, loc);
-            self.blocks.push((name.clone(), id));
+            self.blocks.push((name_loc, id));
         } else if let Some(first) = items.first() {
             if !node.language().is_systemverilog() {
                 self.error(
@@ -213,7 +228,28 @@ impl Elaborator<'_> {
         match decl.kind() {
             VAR_DECL => {
                 self.declare_var(ctx, None, &decl);
-                self.block_initializers(ctx, &decl);
+                let def = self.design().instance(ctx.instance).def;
+                let automatic = self.modules[def.index()]
+                    .as_ref()
+                    .and_then(ast::ModuleDecl::header)
+                    .is_some_and(|header| {
+                        header
+                            .syntax()
+                            .children_with_tokens()
+                            .any(|part| part.kind() == KW_automatic)
+                    });
+                let explicit_static = decl
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_static);
+                if automatic && !explicit_static {
+                    self.unsupported(
+                        Section::LocalDeclarations,
+                        loc,
+                        "a block variable inheriting an automatic module lifetime",
+                    );
+                } else {
+                    self.block_initializers(ctx, &decl);
+                }
             }
             EVENT_DECL => self.declare_event(ctx, None, &decl),
             PARAM_DECL => self.unsupported(
@@ -236,8 +272,8 @@ impl Elaborator<'_> {
         }
     }
 
-    /// What a variable declaration of a block initializes. A variable of a
-    /// block is static, and its declaration assignment initializes it
+    /// What a static variable declaration of a block initializes. Its
+    /// declaration assignment initializes it
     /// before the processes start, as one at the module level does
     /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
     /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
@@ -437,7 +473,7 @@ impl Elaborator<'_> {
 
     /// A `disable` statement: the named block it disables, when that block
     /// encloses the statement (IEEE 1364-2005 clause 11).
-    fn disable(&mut self, node: &SyntaxNode) -> StmtKind {
+    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         if node
@@ -456,23 +492,34 @@ impl Elaborator<'_> {
             return StmtKind::Unsupported;
         }
         let name = segments[0].clone();
-        let found = self
-            .blocks
-            .iter()
-            .rev()
-            .find(|(block, _)| *block == name)
-            .map(|(_, id)| *id);
-        let target = match found {
-            Some(target) => Some(target),
-            None => {
-                self.unsupported(
-                    Section::Names,
-                    loc,
-                    "a disable of a block or a task that does not enclose it",
+        let (declaration, _) = self.visible_declaration(ctx, &name, loc);
+        let target = match declaration {
+            Some(super::LexicalDeclaration::Block(declared)) => self
+                .blocks
+                .iter()
+                .rev()
+                .find(|(block, _)| *block == declared)
+                .map(|(_, id)| *id),
+            Some(super::LexicalDeclaration::Object(id)) => {
+                self.report(
+                    crate::design::Diagnostic::error(
+                        Code::Undeclared,
+                        loc,
+                        format!("`{name}` does not name a block or a task for `disable`"),
+                    )
+                    .with_note(self.design().object(id).loc, "declared here"),
                 );
-                None
+                return StmtKind::Disable { name, target: None };
             }
+            None => None,
         };
+        if target.is_none() {
+            self.unsupported(
+                Section::Names,
+                loc,
+                "a disable of a block or a task that does not enclose it",
+            );
+        }
         StmtKind::Disable { name, target }
     }
 

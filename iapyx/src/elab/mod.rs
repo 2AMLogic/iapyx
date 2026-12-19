@@ -165,7 +165,7 @@ pub(crate) struct Elaborator<'a> {
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
     /// The named blocks a statement is in, innermost last.
-    blocks: Vec<(String, StmtId)>,
+    blocks: Vec<(Loc, StmtId)>,
     /// The first named procedural block declared under each name in its parent.
     named_blocks: HashMap<ScopeId, HashMap<String, Loc>>,
     /// The scopes a block or a `for` header opens: what a declaration range
@@ -300,7 +300,8 @@ impl Elaborator<'_> {
 
     fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
         if diagnostic.code == Code::Duplicate {
-            // Definition lowering reports duplicates with a note at the first definition.
+            // Lowering reports duplicate definitions and block labels with
+            // a note at the earlier declaration.
             return;
         }
         match (diagnostic.code, diagnostic.section, diagnostic.loc) {
@@ -1287,10 +1288,14 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A block or loop initializer may be lowered after its whole list has
-    /// been declared. A later variable cannot hide an earlier, enclosing
-    /// declaration at the reference position (IEEE 1800 §6.5).
-    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+    /// A later variable cannot hide an earlier, enclosing declaration at
+    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    fn visible_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
         let procedural = self.block_scopes.contains(&ctx.scope);
         let mut later = None;
         let visible = self.declarations_named(ctx, name).find(|&declaration| {
@@ -1308,6 +1313,11 @@ impl Elaborator<'_> {
             }
             true
         });
+        (visible, later)
+    }
+
+    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+        let (visible, later) = self.visible_declaration(ctx, name, loc);
         if let Some(declaration) = visible {
             return self.referenced_object(declaration, name, loc);
         }

@@ -533,7 +533,7 @@ impl Builder {
         scope: ScopeId,
         name: &str,
     ) -> Option<(ScopeId, const_fn::Declaration)> {
-        const_fn::find_declaration(design, scope, name, |id| {
+        const_fn::find_declaration(design, scope, name, None, |id| {
             let state = &self.scopes[id];
             let constant = const_fn::named_constant(
                 name,
@@ -1149,7 +1149,14 @@ impl Builder {
                             state.scope.genvars.push(name);
                         }
                     }
-                    Item::Process(node) => state.scope.processes.push(node.clone()),
+                    Item::Process(node) => {
+                        state.declared_names.extend(
+                            super::block_names(node).iter().filter_map(|label| {
+                                label.first_token_text().map(super::simple_name)
+                            }),
+                        );
+                        state.scope.processes.push(node.clone());
+                    }
                     Item::Instantiation(inst) => {
                         for instance in inst.instances() {
                             if let Some(name) = instance.name() {
@@ -1258,6 +1265,42 @@ impl Builder {
         if specparams.is_empty() {
             return;
         }
+        if let Item::Process(process) = item {
+            // Keep the plan's diagnostic as well as the lowering pass's
+            // namespace check. Lowering supplies its own duplicate note.
+            for label in super::block_names(process) {
+                let Some(name) = label.first_token_text().map(super::simple_name) else {
+                    continue;
+                };
+                let Some(specparam) = specparams.get(&name) else {
+                    continue;
+                };
+                let file = self.file(scope);
+                let [first, later] = {
+                    let mut locations = [
+                        loc(file, label.text_range()),
+                        loc(
+                            file,
+                            specparam
+                                .child_node(NAME)
+                                .unwrap_or_else(|| specparam.clone())
+                                .text_range(),
+                        ),
+                    ];
+                    locations.sort();
+                    locations
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        Code::Duplicate,
+                        later,
+                        format!("`{name}` is declared twice in one scope"),
+                    )
+                    .with_note(first, "it was declared here"),
+                );
+            }
+            return;
+        }
         let mut check = |node: &SyntaxNode| {
             if let Some(name) = node.first_token_text() {
                 self.specparam_name_collision(scope, specparams, name, node);
@@ -1269,12 +1312,8 @@ impl Builder {
                     check(&decl.child_node(NAME).unwrap_or(decl));
                 }
             }
-            Item::Process(process) => {
-                for name in super::block_names(process) {
-                    check(&name);
-                }
-            }
-            Item::Param(_)
+            Item::Process(_)
+            | Item::Param(_)
             | Item::Specparam(_)
             | Item::Net(_)
             | Item::Var(_)
@@ -2378,7 +2417,7 @@ impl Builder {
     }
 }
 
-fn generate_construct(item: &GenerateKind) -> Option<&SyntaxNode> {
+pub(super) fn generate_construct(item: &GenerateKind) -> Option<&SyntaxNode> {
     match item {
         GenerateKind::Block(block) => Some(block.syntax()),
         GenerateKind::If(item) => Some(item.syntax()),
@@ -2391,7 +2430,7 @@ fn generate_construct(item: &GenerateKind) -> Option<&SyntaxNode> {
 
 // Explicit block names are reserved even when their branch is not selected.
 // Stop at the block boundary because declarations beyond it have another scope.
-fn visit_generate_names(node: &SyntaxNode, visit: &mut impl FnMut(&str, &SyntaxNode)) {
+pub(super) fn visit_generate_names(node: &SyntaxNode, visit: &mut impl FnMut(&str, &SyntaxNode)) {
     match node.kind() {
         GENERATE_BLOCK => {
             if let Some(name) = ast::GenerateBlock::from_syntax(node.clone()).name() {

@@ -51,8 +51,8 @@ pub(in crate::elab) enum Declaration {
         base: SyntaxNode,
         declarator: ast::DeclItem,
     },
-    /// A procedural variable whose type was already lowered in the caller.
-    BlockVariable(DataType),
+    /// A visible variable whose type was already lowered in the caller.
+    LoweredVariable(DataType),
     /// A named event or a genvar outside its loop iteration.
     Nonconstant,
     Other,
@@ -187,10 +187,18 @@ pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
     name: &str,
+    reference: Option<Loc>,
     scope_and_constant: impl Fn(ScopeId) -> (&'a Scope, Option<Declaration>),
 ) -> Option<(ScopeId, Declaration)> {
     loop {
         let (scope, constant) = scope_and_constant(id);
+        let visible = |declaration: &Declaration| match (declaration, reference) {
+            (Declaration::Object { declarator, .. }, Some(at)) => {
+                at.unit != scope.file as u32
+                    || declarator.syntax().text_range().start.as_usize() <= at.start as usize
+            }
+            _ => true,
+        };
         if let Some(index) = scope.loop_index(name) {
             return Some((id, Declaration::Index(index)));
         }
@@ -214,20 +222,26 @@ pub(super) fn find_declaration<'a>(
                 }
                 _ => None,
             };
-            let declared = data.or(declared);
-            return declared
-                .or_else(|| {
-                    definition
-                        .ports
-                        .as_ref()
-                        .and_then(|ports| header_declaration(ports, name))
-                })
+            let header = definition
+                .ports
+                .as_ref()
+                .and_then(|ports| header_declaration(ports, name));
+            // A non-ANSI port is visible from the header, even when a later
+            // body declaration supplies its type.
+            let port = definition
+                .port_names
+                .iter()
+                .any(|port| simple_name(port) == name);
+            return data
+                .or(declared)
+                .filter(|declaration| port || visible(declaration))
+                .or(header)
                 .map(|declared| (id, declared));
         }
         if let Some(declared) = scope
             .items
             .iter()
-            .find_map(|item| generate_item_declaration(item, name, true))
+            .find_map(|item| generate_item_declaration(item, name, true).filter(visible))
         {
             return Some((id, declared));
         }
@@ -241,7 +255,16 @@ impl Plan {
         id: ScopeId,
         name: &str,
     ) -> Option<(ScopeId, Declaration)> {
-        find_declaration(self, id, name, |id| {
+        self.declaration_at(id, name, None)
+    }
+
+    fn declaration_at(
+        &self,
+        id: ScopeId,
+        name: &str,
+        reference: Option<Loc>,
+    ) -> Option<(ScopeId, Declaration)> {
+        find_declaration(self, id, name, reference, |id| {
             let scope = &self.scopes[id];
             let constant = named_constant(
                 name,
@@ -262,7 +285,9 @@ struct Scopes<'a, 'b> {
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
-    block_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
+    site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
+    /// Source order is enforced at procedural call and range sites only.
+    reference: Option<Loc>,
     /// Whether the call stands in the expression of a specparam, whose
     /// arguments may read the other specparams of the scope.
     in_specparam: bool,
@@ -309,7 +334,8 @@ impl Scopes<'_, '_> {
         let declared = ScopeView {
             scopes: Self {
                 in_specparam: false,
-                block_declaration: &|_| None,
+                site_declaration: &|_| None,
+                reference: None,
                 ..self
             },
             id: module,
@@ -328,13 +354,13 @@ impl Scopes<'_, '_> {
     }
 
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
-        if let Some(declaration) = (self.block_declaration)(name) {
+        if let Some(declaration) = (self.site_declaration)(name) {
             return Some((id, declaration));
         }
         if let Some(builder) = self.building {
             builder.borrow().declaration(self.plan, id, name)
         } else {
-            self.plan.declaration(id, name)
+            self.plan.declaration_at(id, name, self.reference)
         }
     }
 
@@ -437,7 +463,8 @@ impl ScopeView<'_, '_> {
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView {
             scopes: Scopes {
-                block_declaration: &|_| None,
+                site_declaration: &|_| None,
+                reference: None,
                 ..self.scopes
             },
             id,
@@ -472,7 +499,7 @@ impl Resolver for ScopeView<'_, '_> {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
-            Some((_, Declaration::Object { .. } | Declaration::BlockVariable(_))) => {
+            Some((_, Declaration::Object { .. } | Declaration::LoweredVariable(_))) => {
                 ConstantName::Variable
             }
             _ => ConstantName::Other,
@@ -509,7 +536,7 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
-            Declaration::BlockVariable(ty) => Some(Binding::variable(ty)),
+            Declaration::LoweredVariable(ty) => Some(Binding::variable(ty)),
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
                 name,
@@ -738,7 +765,8 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
-        block_declaration: &|_| None,
+        site_declaration: &|_| None,
+        reference: None,
         in_specparam: cx.in_specparam,
     };
     scopes.with_evaluator(
@@ -771,7 +799,8 @@ pub(super) fn operand_bits(
         Scopes {
             plan: cx.design,
             building: Some(&builder),
-            block_declaration: &|_| None,
+            site_declaration: &|_| None,
+            reference: None,
             in_specparam: cx.in_specparam,
         },
         cx.scope,
@@ -785,13 +814,16 @@ pub(in crate::elab) fn operand_bits_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
     report: impl FnMut(Diagnostic),
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     bits(
         Scopes {
             plan,
             building: None,
-            block_declaration: &|_| None,
+            site_declaration,
+            reference,
             in_specparam: false,
         },
         scope,
@@ -827,7 +859,9 @@ fn bits(
         scopes.declaration(id, &name).is_some_and(|(_, declared)| {
             matches!(
                 declared,
-                Declaration::Specparam { .. } | Declaration::Object { .. }
+                Declaration::Specparam { .. }
+                    | Declaration::Object { .. }
+                    | Declaration::LoweredVariable(_)
             )
         })
     }) {
@@ -876,7 +910,8 @@ pub(super) fn call(
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
-        block_declaration: &|_| None,
+        site_declaration: &|_| None,
+        reference: None,
         in_specparam: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name, want_value);
@@ -893,21 +928,22 @@ pub(super) fn call(
 pub(in crate::elab) fn call_resolved(
     plan: &Plan,
     scope: ScopeId,
-    node: &SyntaxNode,
     call: &ast::Call,
     name: &str,
     want_value: bool,
-    block_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    reference: Option<Loc>,
+    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
 ) -> CallResult {
     run(
         Scopes {
             plan,
             building: None,
-            block_declaration,
+            site_declaration,
+            reference,
             in_specparam: false,
         },
         scope,
-        node,
+        call.syntax(),
         call,
         name,
         want_value,

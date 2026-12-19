@@ -11057,7 +11057,7 @@ fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
         ),
         (
             "module top;\n  initial begin : outer_b\n    int item;\n    begin : item int v; end\n  end\nendmodule\n",
-            "top.sv:4:5: `item` is declared twice in one scope",
+            "top.sv:4:13: `item` is declared twice in one scope",
         ),
     ] {
         let found = systemverilog(text);
@@ -11908,4 +11908,186 @@ fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_co
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
     assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
     assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
+}
+
+#[test]
+fn block_labels_share_the_module_and_generate_declaration_namespace() {
+    for declaration in [
+        "int x;",
+        "wire x;",
+        "event x;",
+        "parameter x = 1;",
+        "specparam x = 1;",
+        "leaf x();",
+        "leaf x[1:0]();",
+        "if (1) begin : x end",
+        "if (0) begin : x end",
+        "genvar x;",
+        r"int \x ;",
+    ] {
+        for (first, second) in [
+            (declaration, "initial begin : x int v; end"),
+            ("initial begin : x int v; end", declaration),
+        ] {
+            for (open, close) in [("", ""), ("if (1) begin : g", "end")] {
+                if !open.is_empty() && declaration.starts_with("specparam") {
+                    continue;
+                }
+                let source = format!("module leaf; endmodule\nmodule top; {open}\n  {first}\n  {second}\n{close} endmodule");
+                let found = systemverilog(&source);
+                let [duplicate] = found.diagnostics.as_slice() else {
+                    panic!("{source}\n{}", found.render());
+                };
+                assert_eq!(duplicate.code, Code::Duplicate, "{source}");
+                assert_eq!(
+                    found.design.position(duplicate.loc.unwrap()).unwrap().line,
+                    4,
+                    "{source}"
+                );
+                assert_eq!(
+                    found.design.position(duplicate.notes[0].loc).unwrap().line,
+                    3,
+                    "{source}"
+                );
+                assert!(found.has_errors());
+            }
+        }
+    }
+    for source in [
+        "module top(input wire x); initial begin : x end endmodule",
+        "module top(x); input x; initial begin : x end endmodule",
+    ] {
+        let found = systemverilog(source);
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render());
+        };
+        assert_eq!(duplicate.code, Code::Duplicate);
+        assert!(duplicate.notes[0].loc.start < duplicate.loc.unwrap().start);
+    }
+    let found = systemverilog("module top; int x; if (1) begin : g initial begin : x int v; end end initial begin : outer_b begin : x int v; end end endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(found.design.object(object(&found, "top.x")).name, "x");
+    assert!(found.design.find("top.g.x.v").is_some());
+    assert!(found.design.find("top.outer_b.x.v").is_some());
+    let found =
+        systemverilog("module top; initial begin : genblk1 end if (1) begin int x; end endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.find("top.genblk01.x").is_some());
+}
+
+#[test]
+fn disable_binds_to_the_nearest_canonical_block_label() {
+    for (outer, inner, target) in [("work", r"\work", "work"), (r"\work", "work", r"\work")] {
+        let source = format!("module top; initial begin : {outer} begin : inner_b begin : {inner} int v; disable {target} ; end end end endmodule");
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let outer = procedural(&found, "top", 0).1;
+        let middle = stmt(&found, outer).children()[0];
+        let inner = stmt(&found, middle).children()[0];
+        let disable = stmt(&found, inner).children()[0];
+        assert!(
+            matches!(stmt(&found, disable).kind, StmtKind::Disable { target: Some(id), .. } if id == inner)
+        );
+    }
+    let source = "module top; initial begin : work begin : inner_b int work; disable work; end end endmodule";
+    let found = systemverilog(source);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(error.code, Code::Undeclared);
+    assert!(error.message.contains("does not name a block or a task"));
+    assert_eq!(
+        error.notes[0].loc.start as usize,
+        source.find("int work").unwrap() + 4
+    );
+    let outer = procedural(&found, "top", 0).1;
+    let inner = stmt(&found, outer).children()[0];
+    assert!(matches!(
+        stmt(&found, stmt(&found, inner).children()[0]).kind,
+        StmtKind::Disable { target: None, .. }
+    ));
+}
+
+#[test]
+fn procedural_ranges_resolve_names_at_the_reference_position() {
+    for (before, after, width) in [("logic [3:0] x;", "", 4), ("", "logic [3:0] x;", 16)] {
+        let source = format!(
+            r#"module top;
+            logic [15:0] x;
+            function automatic int same(input int n); return n; endfunction
+            if (1) begin : g
+                {before}
+                initial begin : b
+                    logic [$bits(x)-1:0] y;
+                    logic [same($bits(x))-1:0] z;
+                    logic [1:0] array [$bits(x)];
+                end
+                {after}
+            end
+        endmodule"#
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for name in ["y", "z"] {
+            let ty = found
+                .design
+                .object(object(&found, &format!("top.g.b.{name}")))
+                .ty;
+            assert_eq!(found.design.r#type(ty).width(), Some(width));
+        }
+        let ty = found.design.object(object(&found, "top.g.b.array")).ty;
+        assert_eq!(found.design.r#type(ty).elements(), Some(width));
+    }
+    let found = systemverilog(
+        r#"module top;
+        parameter x = 16;
+        function automatic int same(input int n); return n; endfunction
+        if (1) begin : g
+            initial begin : b
+                logic [x-1:0] y;
+                logic [same(x)-1:0] z;
+            end
+            logic [3:0] x;
+        end
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["y", "z"] {
+        let ty = found
+            .design
+            .object(object(&found, &format!("top.g.b.{name}")))
+            .ty;
+        assert_eq!(found.design.r#type(ty).width(), Some(16));
+    }
+    let found = systemverilog("module top(q); output [7:0] q; initial begin : b logic [$bits(q)-1:0] y; end reg [7:0] q; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = found.design.object(object(&found, "top.b.y")).ty;
+    assert_eq!(found.design.r#type(ty).width(), Some(8));
+}
+
+#[test]
+fn a_block_variable_in_an_automatic_module_is_reported_before_static_initialization() {
+    let found = systemverilog(
+        r#"module automatic top;
+        initial repeat (2) begin : b
+            int n = 5;
+            n = n + 1;
+        end
+    endmodule"#,
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Unsupported);
+    assert_eq!(diagnostic.section, Some(Section::LocalDeclarations));
+    assert!(diagnostic.message.contains("automatic module lifetime"));
+    assert_eq!(
+        found.design.position(diagnostic.loc.unwrap()).unwrap().line,
+        3
+    );
+    assert!(!found.design.is_complete());
+    let top = found.design.roots()[0];
+    let processes: Vec<_> = found.design.processes_of(top).collect();
+    assert_eq!(processes.len(), 1);
+    assert_eq!(procedural(&found, "top", 0).0, Construct::Initial);
 }

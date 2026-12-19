@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use iapyx_syntax::ast::{AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, PAR_BLOCK, SEQ_BLOCK, VAR_DECL,
 };
@@ -41,6 +42,48 @@ pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
     }
     names.reverse();
     names
+}
+
+impl super::Scope {
+    /// A same-scope declaration that is not lowered to a design object.
+    /// Explicit generate labels reserve names even in unselected branches.
+    pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {
+        let key = simple_name(name);
+        let named = |node: &SyntaxNode| {
+            node.first_token_text()
+                .is_some_and(|name| simple_name(name) == key)
+        };
+        for item in &self.items {
+            if let Some(node) = super::hierarchy::generate_construct(item) {
+                let mut found = None;
+                super::hierarchy::visit_generate_names(node, &mut |name, block| {
+                    if simple_name(name) == key && found.is_none() {
+                        found = block.child_node(NAME);
+                    }
+                });
+                if found.is_some() {
+                    return found;
+                }
+            } else if let GenerateKind::Item(item) = item {
+                let found = match item {
+                    Item::Instantiation(inst) => inst
+                        .instances()
+                        .filter_map(|instance| instance.syntax().child_node(NAME))
+                        .find(named),
+                    Item::Genvar(node) => node
+                        .child_nodes(DECL_ITEM)
+                        .filter_map(|decl| decl.child_node(NAME))
+                        .find(named),
+                    Item::Process(_) => None,
+                    _ => item.syntax().child_node(NAME).filter(named),
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        None
+    }
 }
 
 /// All blocks that would appear immediately under one named hierarchy path.

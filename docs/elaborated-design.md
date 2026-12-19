@@ -456,10 +456,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   block or of a block inside it names the nearest declaration, and the
   names are not names after the block (IEEE 1364-2005 §9.8.1; IEEE 1800
   §9.8.1). `%m` names each named block after the scope of its process, as
-  both references print it. A variable a block declares is static: its
-  declaration assignment initializes it once, before the processes start,
-  as one at the module level does (IEEE 1800 clause 6;
-  [scheduling.md](specs/scheduling.md) §S4). A `for` header that declares
+  both references print it. A block label shares the namespace of its
+  declaring scope; a duplicate is reported at the later declaration with
+  a note at the first. A `disable` uses the nearest declared label and
+  canonical identifier. Range expressions and constant-function arguments
+  in procedural declarations follow the same source-order visibility as
+  ordinary references. A static block variable's declaration assignment
+  initializes it once, before the processes start, as one at the module
+  level does (IEEE 1800 clause 6;
+  [scheduling.md](specs/scheduling.md) §S4). A block variable inheriting an
+  automatic module lifetime is reported as unsupported at its declaration
+  (IEEE 1800 §6.21). A `for` header that declares
   opens a scope without a name for the loop, and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
   on each entry (IEEE 1800 §12.7.1). A variable of a scope without a name, a
