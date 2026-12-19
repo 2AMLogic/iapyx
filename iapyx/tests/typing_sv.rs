@@ -16646,8 +16646,7 @@ fn the_last_element_of_a_queue_is_written_through_a_dollar() {
 
 /// `$` is the last-element index of a queue alone (IEEE 1800-2017 §7.10.1):
 /// on a dynamic array and on a fixed-size array it is an error at the `$`,
-/// and Verilator 5.054 rejects it there too. A slice of a queue, `q[msb:lsb]`,
-/// is not read yet and is unsupported at the select.
+/// and Verilator 5.054 rejects it there too.
 #[test]
 fn a_dollar_names_no_element_of_another_array() {
     for (statements, ty) in [
@@ -16675,23 +16674,358 @@ fn a_dollar_names_no_element_of_another_array() {
     let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
     let (start, end) = diagnostics.all()[0].range.as_usize();
     assert_eq!(&source[start - 1..end], "[$");
-    for (statements, construct) in [
-        (
-            "int q[$] = '{3, 7, 9}; int b[$]; b = q[0:1]; return b.size();",
-            "[0:1]",
-        ),
-        (
-            "int q[$] = '{3, 7, 9}; int b[$]; b = q[1:$]; return b.size();",
-            "[1:$]",
-        ),
+}
+
+const SLICES: &str = r#"localparam int Q[$] = '{3, 7, 9};
+           typedef struct { int x; int y; } slice_rec_t;
+           typedef struct { slice_rec_t r[$]; int z; } slice_holder_t;
+           int w[$];
+           int lo, hi;
+           function automatic int arg(input int q[$]);
+             int b[$];
+             b = q[0:1];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction
+           function automatic int passed();
+             int q[$] = '{4, 5, 6};
+             return arg(q);
+           endfunction
+           function automatic int member();
+             slice_holder_t s;
+             slice_rec_t b[$];
+             s.r = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             b = s.r[1:$];
+             return 1000 * b.size() + 10 * b[1].x + b[0].y;
+           endfunction
+           function automatic int element_of_array();
+             int a[2][$];
+             int b[$];
+             a[0] = '{7, 8, 9};
+             a[1] = '{1, 2};
+             b = a[1][$:$];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             int b[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             b = qq[0:0];
+             return 1000 * b.size() + 100 * b[0].size() + 10 * b[0][1] + b[1].size();
+           endfunction
+           function automatic int bytes();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             bit [7:0] b[$];
+             b = q[1:$];
+             return 100 * b.size() + int'(b[0]) + int'(b[1]);
+           endfunction
+           function automatic int texts();
+             string s[$] = '{"ab", "cde", "f"};
+             string t[$];
+             t = s[1:$];
+             return 100 * t.size() + 10 * t[0].len() + t[1].len() + t[2].len();
+           endfunction
+           function automatic int reals();
+             real r[$] = '{1.5, 2.5, 3.5};
+             real u[$];
+             u = r[0:1];
+             return 100 * u.size() + (u[1] == 2.5) + (u[2] == 0.0);
+           endfunction
+           function automatic int records();
+             slice_rec_t r[$] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             slice_rec_t s[$];
+             s = r[1:$];
+             return 100 * s.size() + 10 * s[1].x + s[0].y;
+           endfunction
+           function automatic int to_dynamic();
+             int q[$] = '{3, 7, 9};
+             int d[];
+             d = q[1:$];
+             return 100 * d.size() + 10 * d[0] + d[1];
+           endfunction
+           function automatic int to_bounded();
+             int q[$] = '{3, 7, 9};
+             int b[$:1];
+             b = q[0:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int copied();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[0:1];
+             b[0] = 5;
+             return 1000 * q.size() + 100 * q[0] + 10 * b.size() + b[0];
+           endfunction
+           function automatic int initialized();
+             int q[$] = '{3, 7, 9};
+             int b[$] = q[1:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int selected();
+             int q[$] = '{3, 7, 9};
+             return 1000 * q[1:$][1] + 100 * q[0:1][0] + 10 * q[2:1][0] + q[$:$][0];
+           endfunction
+           function automatic int grown();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             q.push_back(4);
+             b = q[2:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int popped();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int x = q.pop_back();
+             b = q[1:$];
+             return 1000 * x + 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int bounds(input int n);
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int m = n + 1;
+             b = q[n:m];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int computed();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[1 + 1:2 * 2];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int empty();
+             int e[$];
+             int b[$];
+             b = e[0:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int empty_last();
+             int e[$];
+             int b[$];
+             b = e[$:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int left_of_range();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[-1:$];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction"#;
+
+/// A slice `q[lo:hi]` of a queue gives a queue of the same type with the
+/// elements at the indices from `lo` to `hi` (IEEE 1800-2017 §7.10.1): `$`
+/// in a bound is the index of the last element, a range that names no
+/// element the queue holds gives a queue that holds none, and one that
+/// reaches past the first or the last element gives those it holds. It is
+/// read in a constant function on a local, an argument, a member of a
+/// struct, an element of an array and a queue inside a queue, for integral,
+/// two-state, real, string and struct elements, with computed bounds and
+/// bounds that are locals, after the queue has grown and shrunk, in the
+/// initializer of a declaration and assigned to a queue, to a bounded queue
+/// and to a dynamic array; the slice shares nothing with its queue, and a
+/// select or a method after it reads the slice.
+#[test]
+fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
+    for (statements, expected) in [
+        ("b = q[0:1];", 2370),
+        ("b = q[1:$];", 2790),
+        ("b = q[2:1];", 0),
+        ("b = q[5:9];", 0),
+        ("b = q[-2:1];", 2370),
+        ("b = q[1:9];", 2790),
+        ("b = q[$:$];", 1900),
+        ("b = q[0:$];", 3379),
+        ("b = q[9:1];", 0),
+        ("b = q[-9:-1];", 0),
+        ("b = q[$:1];", 0),
+        ("b = q[1:1];", 1700),
+        ("b = q[1:0];", 0),
+        ("b = q[-1:$];", 3379),
+        ("b = q[0:9];", 3379),
+        ("b = q[2:2];", 1900),
+        ("b = q[3:3];", 0),
+        ("b = q[0:1]; b = q[$:$];", 1900),
     ] {
-        let (found, at) = one_diagnostic(&format!(
-            "function automatic int f(); {statements} endfunction localparam int R = f();"
-        ));
+        let body = format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int b[$]; {statements} \
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2]; endfunction"
+        );
+        let scope = scope_of_sv(&body);
         assert_eq!(
-            found, "a slice of a queue is not supported yet",
+            eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
             "{statements}"
         );
+    }
+    let scope = scope_of_sv(SLICES);
+    for (text, expected) in [
+        ("passed()", 2450),
+        ("member()", 2054),
+        ("element_of_array()", 120),
+        ("nested()", 1220),
+        ("bytes()", 152),
+        ("texts()", 231),
+        ("reals()", 202),
+        ("records()", 254),
+        ("to_dynamic()", 279),
+        ("to_bounded()", 237),
+        ("copied()", 3325),
+        ("initialized()", 279),
+        ("selected()", 9309),
+        ("grown()", 294),
+        ("popped()", 9170),
+        ("bounds(0)", 237),
+        ("bounds(1)", 279),
+        ("bounds(2)", 190),
+        ("bounds(3)", 0),
+        ("computed()", 190),
+        ("empty()", 0),
+        ("empty_last()", 0),
+        ("left_of_range()", 3379),
+        ("Q[1:$].size()", 2),
+        ("Q[1:$][1]", 9),
+        ("Q[0:1][1]", 7),
+        ("Q[2:1][0]", 0),
+        ("Q[5:9][0]", 0),
+        ("Q[$:$][0]", 9),
+        ("Q[-1:$][0]", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of a slice is the type of its queue, and the bounds are
+    // typed where no value is read.
+    let queue = scope.get("w").unwrap().ty().unwrap().clone();
+    for (text, ty) in [
+        ("w[0:1]", queue.clone()),
+        ("w[$:$]", queue.clone()),
+        ("w[lo:hi]", queue.clone()),
+        ("w[lo:hi][0]", DataType::int()),
+        ("w[0:1][lo]", DataType::int()),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(typed_sv_diags(&scope, text, &mut diagnostics), ty, "{text}");
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn dollar_in_a_nested_select_reads_its_own_queue() {
+    let scope = scope_of_sv(
+        "localparam int Q[$] = '{3, 7, 9}; localparam int I[$] = '{0, 1}; \
+         localparam int A[0:2] = '{10, 20, 30};",
+    );
+    for (text, expected) in [
+        ("Q[I[$]]", 7),
+        ("A[I[$] + 1]", 30),
+        ("Q[I[$]:$][0]", 7),
+        ("Q[0:I[$]].size()", 2),
+        ("Q[I[$:$][0]]", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    let high = "129'h1_00000000_00000000_00000000_00000000";
+    let low = "-130'sh1_00000000_00000000_00000000_00000000";
+    for (bounds, expected) in [
+        (format!("0:{high}"), 3),
+        (format!("{high}:$"), 0),
+        (format!("{low}:$"), 3),
+        (format!("0:{low}"), 0),
+        (format!("{low}:{high}"), 3),
+    ] {
+        let text = format!("Q[{bounds}].size()");
+        assert_eq!(eval_sv(&scope, &text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// What breaks the rule of a slice is reported where it is written (IEEE
+/// 1800-2017 §7.10.1, §11.5.1): a bound that is not a known integer at the
+/// bound, the first of the two being read first; a slice of a dynamic array
+/// and an indexed part-select of a queue as errors at the select, as they
+/// were; `$` inside an index that is more than `$`, of a slice or of an
+/// element, as unsupported at the `$`, where the binary operator over it
+/// reported no operands before; and a slice on the left-hand side of an
+/// assignment, by a compound assignment, by `++`, or one a method that
+/// writes the queue is called on, as unsupported at the slice.
+#[test]
+fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
+    let function = |statements: &str| {
+        format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
+             int e[]; int b[$]; {statements} return 1; endfunction localparam int R = f();"
+        )
+    };
+    let written =
+        "a slice of a queue as what a method is called on or an assignment writes is not \
+         supported yet";
+    for (statements, construct, message) in [
+        (
+            "b = q[1'bx:2];",
+            "1'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1:2'bx];",
+            "2'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1'bz:$];",
+            "1'bz",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        ("b = q[1.5:2];", "1.5", "`real` is not an integer"),
+        ("b = q[1:2.5];", "2.5", "`real` is not an integer"),
+        (
+            "b = q[$ - 1:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[q[$ - 1]:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "return q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "e = d[0:1];",
+            "[0:1]",
+            "an element of an array is selected by one index",
+        ),
+        (
+            "b = q[0+:2];",
+            "[0+:2]",
+            "an element of an array is selected by one index",
+        ),
+        ("q[0:1] = q;", "[0:1]", written),
+        ("q[0:1] += q;", "[0:1]", written),
+        ("q[0:1]++;", "[0:1]", written),
+        ("b[0:1] = q;", "[0:1]", written),
+        ("q[0:1].push_back(4);", "[0:1]", written),
+        ("q[0:1].delete();", "[0:1]", written),
+    ] {
+        let (found, at) = one_diagnostic(&function(statements));
+        assert_eq!(found, message, "{statements}");
         assert_eq!(at, construct, "{statements}");
     }
+    // The bounds are read in order, so the first that breaks a rule is the
+    // one reported.
+    let (source, diagnostics) = reported(&function("b = q[1'bx:2'bx];"));
+    let every = diagnostics.all();
+    let [first] = every.as_slice() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    let (start, end) = first.range.as_usize();
+    assert_eq!(&source[start..end], "1'bx");
 }
