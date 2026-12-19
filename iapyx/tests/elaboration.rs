@@ -3092,6 +3092,33 @@ fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values
     }
 }
 
+/// An arm a conditional selects that is reported as illegal gives the
+/// expression around it no value: no operator masks it into data, whether it
+/// reads the conditional as an operand, a comparison operand or a shift or
+/// power operand. A genuine `x` in its place is data and the mask gives 0.
+#[test]
+fn a_failed_conditional_arm_gives_the_expression_around_it_no_value() {
+    for expression in [
+        "0 & (1 ? w : 0)",
+        "(1 ? w : 0) & 0",
+        "(1 ? w : 0)",
+        "~(1 ? w : 0)",
+        "(1 ? w : 0) << 1",
+        "2 ** (1 ? w : 0)",
+        "(1 ? w : 0) == 0",
+        "(1 ? w : 0) + 1",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; wire w; localparam P = {expression}; endmodule"
+        ));
+        assert!(!found.diagnostics.is_empty(), "{expression}: no diagnostic");
+        assert_eq!(top_parameter(&found, "P"), None, "{expression}");
+    }
+    let found = systemverilog("module top; localparam P = 0 & (1 ? 1'bx : 0); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(0, 32, false)));
+}
+
 /// The branches of a conditional may be of one aggregate type, and the
 /// conditional is then that array (IEEE 1800-2017 §11.4.11): a parameter
 /// declared with the array type takes it, whichever arm the condition

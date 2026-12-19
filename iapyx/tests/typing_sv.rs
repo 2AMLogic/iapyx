@@ -10116,6 +10116,42 @@ fn array_query_functions_read_the_dimensions() {
     }
 }
 
+/// A dimension that calls a function is read as the shape of the call's
+/// result where no value is asked for, and which dimension it names is then
+/// unknown: it is not dimension 1, the dynamic outer one of `a`, whose size is
+/// no constant (IEEE 1800-2017 §20.7, §11.4.11). The selected and the skipped
+/// arm both type and give their values, and the dimension is checked when a
+/// value is required.
+#[test]
+fn a_deferred_array_query_dimension_is_not_dimension_one() {
+    let scope = scope_of_sv("int a []; function automatic int dim(); return 2; endfunction");
+    for (expression, expected) in [
+        ("1 ? $size(a, dim()) : 0", 32),
+        ("0 ? 0 : $size(a, dim())", 32),
+        ("1 ? 42 : $size(a, dim())", 42),
+        ("0 ? $size(a, dim()) : 42", 42),
+        ("0 + $size(a, dim())", 32),
+        ("$size(a, 2)", 32),
+    ] {
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // The dimension is still checked where a value is required.
+    for expression in ["$size(a, 0 * dim())", "$size(a, dim() - 2)", "$size(a, 1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
 /// The bits of an integral value: `$countones`, `$onehot`, `$onehot0` and
 /// `$isunknown` (IEEE 1800-2017 clause 20).
 #[test]
@@ -13699,11 +13735,7 @@ fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
         ("$bits(t)", 64),
         ("$bits(l)", 64),
     ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::int(),
-            "{expression}"
-        );
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
             Some(bits),

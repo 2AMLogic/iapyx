@@ -681,7 +681,13 @@ impl Prepared {
             Ok(value) => {
                 let width = value.width.max(width.unwrap_or(0));
                 let sign = value.sign;
-                Value::Int(value.bits(cx, width, sign, two_state), sign)
+                match value.bits(cx, width, sign, two_state) {
+                    Some(bits) => Value::Int(bits, sign),
+                    None => {
+                        *two_state = false;
+                        Value::Error
+                    }
+                }
             }
             Err(value) => {
                 *two_state = false;
@@ -707,13 +713,21 @@ impl Prepared {
 
 impl Integral {
     /// Track unknowns at the width each subexpression is evaluated at,
-    /// including those masked before the final result.
-    fn bits(self, cx: &mut impl Constants, width: u32, sign: Sign, two_state: &mut bool) -> Vec4 {
+    /// including those masked before the final result. `None` when a
+    /// conditional under it failed and was reported: no operator over a
+    /// failed read gives a value, as no four-state data stands for one.
+    fn bits(
+        self,
+        cx: &mut impl Constants,
+        width: u32,
+        sign: Sign,
+        two_state: &mut bool,
+    ) -> Option<Vec4> {
         let bits = match self.kind {
             IntegralKind::Bits(bits) => bits.resized(width, sign),
             IntegralKind::Fill(fill) => Vec4::filled(width, fill),
             IntegralKind::Unary(op, operand) => {
-                let bits = operand.bits(cx, width, sign, two_state);
+                let bits = operand.bits(cx, width, sign, two_state)?;
                 match op {
                     PLUS => bits,
                     DASH => bits.neg(width, sign),
@@ -725,8 +739,8 @@ impl Integral {
                 let (lhs, rhs) = *operands;
                 integral_binary(
                     op,
-                    &lhs.bits(cx, width, sign, two_state),
-                    &rhs.bits(cx, width, sign, two_state),
+                    &lhs.bits(cx, width, sign, two_state)?,
+                    &rhs.bits(cx, width, sign, two_state)?,
                     width,
                     sign,
                     sign,
@@ -739,8 +753,8 @@ impl Integral {
                 let rhs_width = rhs.width;
                 integral_binary(
                     op,
-                    &lhs.bits(cx, width, sign, two_state),
-                    &rhs.bits(cx, rhs_width, rhs_sign, two_state),
+                    &lhs.bits(cx, width, sign, two_state)?,
+                    &rhs.bits(cx, rhs_width, rhs_sign, two_state)?,
                     width,
                     sign,
                     rhs_sign,
@@ -766,7 +780,7 @@ impl Integral {
                 )
                 else {
                     *two_state = false;
-                    return Vec4::filled(width, Bit::X);
+                    return None;
                 };
                 // An unknown bit produced under the arms stays seen under
                 // the expression even when an operator in them masks it.
@@ -775,7 +789,7 @@ impl Integral {
             }
         };
         *two_state = *two_state && bits.is_two_state();
-        bits
+        Some(bits)
     }
 }
 
@@ -1636,8 +1650,13 @@ fn binary_operands(
                 let width = width::binary(lhs.width, rhs.width);
                 let sign = expression_sign([lhs.sign, rhs.sign]);
                 if comparison {
-                    let lhs = Value::Int(lhs.bits(cx, width, sign, &mut state.known), sign);
-                    let rhs = Value::Int(rhs.bits(cx, width, sign, &mut state.known), sign);
+                    let lhs = lhs.bits(cx, width, sign, &mut state.known);
+                    let rhs = rhs.bits(cx, width, sign, &mut state.known);
+                    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+                        *state = State::FOUR_STATE;
+                        return Prepared::Value(Value::Error);
+                    };
+                    let (lhs, rhs) = (Value::Int(lhs, sign), Value::Int(rhs, sign));
                     *state = state.of_operands();
                     return Prepared::Value(binary_value(cx, node, op, lhs, rhs));
                 }

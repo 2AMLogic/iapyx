@@ -874,7 +874,11 @@ impl Evaluator<'_> {
                             )
                         }
                     },
-                    _ if !runs && dimension.ty.is_integral() => None,
+                    // A deferred dimension is not dimension 1: which one it
+                    // names is unknown, and every query has the type `int`.
+                    _ if !runs && dimension.ty.is_integral() => {
+                        return Evaluated::new(DataType::int(), None);
+                    }
                     _ => {
                         return self.error(
                             arg.syntax().text_range(),
