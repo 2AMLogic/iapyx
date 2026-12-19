@@ -12883,6 +12883,775 @@ fn a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_t
     );
 }
 
+// A member declared `local` is available only to methods of the class that
+// declares it, and one declared `protected` also to a class derived from it
+// (§8.18). After `::`, through a handle, after `this` or `super` and by
+// name, `B::s` is read in `B` alone, and `B::t` in `B` and in `D` for
+// `D extends B`. A name is read in the class it is written in, a nested
+// class of that class included, and in the body of a method of it declared
+// outside the class (§8.24). A constructor is a member too.
+#[test]
+fn a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_derived_class() {
+    let base = concat!(
+        "class B;\n",
+        "  local static int s = 1;\n",
+        "  protected static int t = s + B::s + 2;\n",
+        "  local int x = 3;\n",
+        "  protected int y = 4;\n",
+        "  local static function int f(); return 5; endfunction\n",
+        "  protected static function int g(); return 6; endfunction\n",
+        "  extern function int outside();\n",
+        "  function int own();\n",
+        "    B b = new;\n",
+        "    return s + t + x + y + B::s + B::t + B::f() + B::g() + f() + g() + this.x + b.x + b.y;\n",
+        "  endfunction\n",
+        "  class N;\n",
+        "    local static int n = B::s + s + B::t;\n",
+        "    class M; int m = B::s; endclass\n",
+        "  endclass\n",
+        "endclass\n",
+        "function int B::outside(); return B::s + B::t + s + t; endfunction\n",
+    );
+    let classes = format!(
+        "{base}\
+         class D extends B;\n  \
+           function int own();\n    \
+             B b = new;\n    \
+             return t + y + B::t + D::t + B::g() + D::g() + g() + this.y + super.y + b.y + b.g();\n  \
+           endfunction\n  \
+           class N; int q = t + B::t + D::t + B::g(); endclass\n\
+         endclass\n\
+         package pk; class P; local static int s = 1; int u = P::s + s; endclass endpackage\n\
+         class C #(int p = 1); local static int s = 1; int u = C::s + s; endclass\n\
+         class E; protected function new(); endfunction endclass\n\
+         class F extends E; function new(); E e = E::new(); endfunction endclass\n"
+    );
+    let design = resolve(&format!(
+        "{classes}module top;\n  B b = new;\n  D d = new;\n  initial $display(b.own(), d.own());\nendmodule\n"
+    ));
+    clean(&design);
+    let class = |name: &str| {
+        let id = design
+            .elements()
+            .iter()
+            .position(|element| element.name == name)
+            .unwrap_or_else(|| panic!("no class {name:?}"));
+        design.element_by_id(id).scope
+    };
+    let b = class("B");
+    assert_eq!(
+        target(&design, "B::s"),
+        Target::Symbol(design.symbols_of(b)["s"])
+    );
+    assert_eq!(
+        target(&design, "B::t"),
+        Target::Symbol(design.symbols_of(b)["t"])
+    );
+    assert_eq!(
+        target(&design, "b.y"),
+        Target::Member(design.symbols_of(b)["y"])
+    );
+    target(&design, "super.y");
+    let hidden = |member: &str, qualifier: &str, owner: &str, written: &str, text: &str| {
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        format!(
+            "`{member}` is `{qualifier}` in the class `{owner}`, so it is read {allowed}, and this name is written in {written} ({text})"
+        )
+    };
+    let top = classes.lines().count() + 2;
+    for (statement, at, path, member, qualifier, owner) in [
+        ("int v = B::s;", "s;", "B::s", "s", "local", "B"),
+        ("int v = B::t;", "t;", "B::t", "t", "protected", "B"),
+        ("int v = B::f();", "f();", "B::f", "f", "local", "B"),
+        ("int v = B::g();", "g();", "B::g", "g", "protected", "B"),
+        ("int v = B::N::n;", "n;", "B::N::n", "n", "local", "N"),
+        ("B b = new; int v = b.x;", "x;", "b.x", "x", "local", "B"),
+        (
+            "B b = new; int v = b.y;",
+            "y;",
+            "b.y",
+            "y",
+            "protected",
+            "B",
+        ),
+        (
+            "B b = new; int v = b.f();",
+            "f();",
+            "b.f",
+            "f",
+            "local",
+            "B",
+        ),
+        (
+            "B b = new; int v = b.g();",
+            "g();",
+            "b.g",
+            "g",
+            "protected",
+            "B",
+        ),
+        (
+            "typedef B T; int v = T::s;",
+            "s;",
+            "T::s",
+            "s",
+            "local",
+            "B",
+        ),
+        ("int v = pk::P::s;", "s;", "pk::P::s", "s", "local", "P"),
+        ("int v = C#(2)::s;", "s;", "C#(2)::s", "s", "local", "C"),
+        (
+            "class U; function int f(); return B::s; endfunction endclass",
+            "s;",
+            "B::s",
+            "s",
+            "local",
+            "B",
+        ),
+        (
+            "class U; function int f(); B b = new; return b.t; endfunction endclass",
+            "t;",
+            "b.t",
+            "t",
+            "protected",
+            "B",
+        ),
+    ] {
+        let written = if statement.starts_with("class U") {
+            "the class `U`"
+        } else {
+            "module `top`"
+        };
+        error_at(
+            &format!("{classes}module top;\n  {statement}\nendmodule\n"),
+            top,
+            at,
+            &[hidden(member, qualifier, owner, written, path).as_str()],
+        );
+    }
+    // A class derived from the declaring one reads a `protected` member and
+    // does not read a `local` one, whichever name it reaches it by.
+    let line = classes.lines().count() + 3;
+    for (body, at, path, member) in [
+        ("return s;", "s;", "s", "s"),
+        ("return B::s;", "s;", "B::s", "s"),
+        ("return G::s;", "s;", "G::s", "s"),
+        ("return f();", "f();", "f", "f"),
+        ("return B::f();", "f();", "B::f", "f"),
+        ("return super.x;", "x;", "super.x", "x"),
+        ("B b = new; return b.x;", "x;", "b.x", "x"),
+        ("B b = new; return b.f();", "f();", "b.f", "f"),
+    ] {
+        error_at(
+            &format!(
+                "{classes}class G extends B;\n  function int read();\n    {body}\n  endfunction\nendclass\nmodule top; endmodule\n"
+            ),
+            line,
+            at,
+            &[hidden(member, "local", "B", "the class `G`", path).as_str()],
+        );
+    }
+    for (program, line, at, member, qualifier, owner, written, path) in [
+        (
+            concat!(
+                "class B; class N; local static int n = 7; endclass\n",
+                "  function int f(); return N::n; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            2,
+            "n;",
+            "n",
+            "local",
+            "N",
+            "the class `B`",
+            "N::n",
+        ),
+        (
+            concat!(
+                "class B; local static int s = 1; endclass\n",
+                "class U; class N; function int f(); return B::s; endfunction endclass endclass\n",
+                "module top; endmodule\n",
+            ),
+            2,
+            "s;",
+            "s",
+            "local",
+            "B",
+            "the class `N`",
+            "B::s",
+        ),
+        (
+            concat!(
+                "class B; local static int s = 1; endclass\n",
+                "class D extends B; endclass\n",
+                "class E extends D;\n",
+                "  function int f(); return s; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            4,
+            "s;",
+            "s",
+            "local",
+            "B",
+            "the class `E`",
+            "s",
+        ),
+        (
+            concat!(
+                "class B; local static int s = 1; endclass\n",
+                "int v = B::s;\n",
+                "module top; endmodule\n",
+            ),
+            2,
+            "s;",
+            "s",
+            "local",
+            "B",
+            "the compilation unit",
+            "B::s",
+        ),
+        (
+            concat!(
+                "class B; local static int s = 1; endclass\n",
+                "class U; typedef B T; int v = T::s; endclass\n",
+                "module top; endmodule\n",
+            ),
+            2,
+            "s;",
+            "s",
+            "local",
+            "B",
+            "the class `U`",
+            "T::s",
+        ),
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "module top; C c = C::new(); endmodule\n",
+            ),
+            2,
+            "new();",
+            "new",
+            "local",
+            "C",
+            "module `top`",
+            "C::new",
+        ),
+        (
+            concat!(
+                "class C; protected function new(); endfunction endclass\n",
+                "module top; C c = C::new(); endmodule\n",
+            ),
+            2,
+            "new();",
+            "new",
+            "protected",
+            "C",
+            "module `top`",
+            "C::new",
+        ),
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "class D extends C;\n",
+                "  function new();\n",
+                "    C c = C::new();\n",
+                "  endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            4,
+            "new();",
+            "new",
+            "local",
+            "C",
+            "the class `D`",
+            "C::new",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[hidden(member, qualifier, owner, written, path).as_str()],
+        );
+    }
+    // The class that declares a constructor reads it.
+    clean(&resolve(concat!(
+        "class C; local function new(); endfunction\n",
+        "  function C make(); C c = C::new(); return c; endfunction\n",
+        "endclass\nmodule top; initial $display(1); endmodule\n",
+    )));
+}
+
+#[test]
+fn hidden_members_require_the_declaring_specialization() {
+    for visibility in ["local", "protected"] {
+        let hidden = format!("`s` is `{visibility}` in the class `C`");
+        for (parameter, actual, different) in
+            [("int P = 3", "1", "2"), ("type P = int", "bit", "int")]
+        {
+            for (handle, read, arg) in [
+                ("", "C::s", "P"),
+                ("", "C#(ARG)::s", "P"),
+                ("", "C#(ARG)::s", different),
+                ("C#(ARG) other;", "other.s", actual),
+                ("C#(ARG) other;", "other.s", "P"),
+                ("C#(ARG) other;", "other.s", different),
+            ] {
+                let handle = handle.replace("ARG", arg);
+                let read = read.replace("ARG", arg);
+                let program = format!(
+                    "class C #({parameter}); {visibility} static int s;
+  static function int f(); {handle} return {read}; endfunction
+endclass
+module top; initial $display(C#({actual})::f()); endmodule"
+                );
+                if arg == different {
+                    error_at(&program, 2, "s;", &[&hidden, "different specialization"]);
+                } else {
+                    clean(&resolve(&program));
+                }
+            }
+        }
+    }
+    let chain = |arg| {
+        format!(
+            "class Box #(type Item = int); Item item; endclass
+class C #(type P = int); local int s;
+  function int f(); Box#(C#({arg})) box; return box.item.s; endfunction
+endclass
+module top; C#(bit) c = new; initial $display(c.f()); endmodule"
+        )
+    };
+    clean(&resolve(&chain("P")));
+    error_at(
+        &chain("int"),
+        3,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let derived = |arg| {
+        format!(
+            "class B #(int P); protected static int x; endclass
+class D extends B#(1);
+  static function int f(); return B#({arg})::x; endfunction
+endclass
+module top; initial $display(D::f()); endmodule"
+        )
+    };
+    clean(&resolve(&derived(1)));
+    error_at(
+        &derived(2),
+        3,
+        "x;",
+        &[
+            "`x` is `protected` in the class `B`",
+            "different specialization",
+        ],
+    );
+}
+
+#[test]
+fn recursive_specializations_report_the_member_access_limit() {
+    let text = "class C #(int P = 1); local static int s = 1;
+  C#(P+1) h;
+  function int f(); return C#(P)::s; endfunction
+endclass
+module top; C#(1) c = new; initial $display(c.f()); endmodule";
+    let design = resolve(text);
+    one_error(
+        &design,
+        &[
+            "cannot finish checking member access in class `C`",
+            "recursive class references exceed 256 distinct specializations",
+        ],
+    );
+    let start = design.diagnostics()[0].range.start.as_usize();
+    assert!(text[start..].starts_with("class C"));
+    // Without the recursive qualifier the same read is checked in full.
+    clean(&resolve(
+        "class C #(int P = 1); local static int s = 1;
+  function int f(); return C#(P)::s; endfunction
+endclass
+module top; C#(1) c = new; initial $display(c.f()); endmodule",
+    ));
+}
+
+#[test]
+fn hidden_members_use_the_specialization_forwarded_by_each_caller() {
+    let class = "class C #(int P); local static int s;
+  static function int f(); return C#(2)::s; endfunction
+endclass";
+    let forward =
+        "class Forward #(int Q); static function int go(); return C#(Q)::f(); endfunction endclass";
+    for (caller, matching, mixed) in [
+        (
+            forward,
+            "initial $display(Forward#(2)::go());",
+            "initial $display(Forward#(2)::go(), Forward#(1)::go());",
+        ),
+        (
+            "module leaf #(int Q = 1); initial $display(C#(Q)::f()); endmodule",
+            "leaf #(2) a();",
+            "leaf #(2) a(); leaf #(1) b();",
+        ),
+    ] {
+        let program = |uses: &str| format!("{class}\n{caller}\nmodule top; {uses} endmodule");
+        clean(&resolve(&program(matching)));
+        error_at(
+            &program(mixed),
+            2,
+            "s;",
+            &[
+                "`s` is `local` in the class `C`",
+                "different specialization",
+            ],
+        );
+    }
+    // A parameter can travel through both kinds of caller, with an expression
+    // and an override at different sites along the way.
+    let through_both = |q| {
+        format!("{class}\n{forward}\nmodule leaf #(int Q=0); initial $display(Forward#(Q+1)::go()); endmodule\nmodule top; leaf #(.Q({q})) u(); endmodule")
+    };
+    clean(&resolve(&through_both(1)));
+    error_at(
+        &through_both(0),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let generated = |n| {
+        format!("{class}\nmodule leaf #(int N=1); for (genvar i=0; i<N; i++) begin : g initial $display(C#(2-i)::f()); end endmodule\nmodule top; leaf #({n}) u(); endmodule")
+    };
+    clean(&resolve(&generated(1)));
+    error_at(
+        &generated(2),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    let inherited = |q| {
+        format!("{class}\n{forward}\nclass D extends Forward#({q}); endclass\nmodule top; initial $display(D::go()); endmodule")
+    };
+    clean(&resolve(&inherited(2)));
+    error_at(
+        &inherited(1),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+    // An unused generic caller supplies no receiver for its body.
+    clean(&resolve(&format!(
+        "{class}\n{forward}\nmodule top; endmodule"
+    )));
+}
+
+#[test]
+fn module_type_parameters_forward_the_elaborated_type() {
+    let program = |argument| {
+        format!(
+            "class C #(type T); local static int s;
+  static function int f(); return C#(int)::s; endfunction
+endclass
+module leaf #(type Q = bit); initial $display(C#(Q)::f()); endmodule
+module top; leaf #({argument}) u(); endmodule"
+        )
+    };
+    clean(&resolve(&program("int")));
+    error_at(
+        &program("bit"),
+        2,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+}
+
+// A static method has no object of its class, so a property or a method of
+// the class that is not static is read or called through an object only
+// (§8.10): by name, after `::`, after `this` and after `super`, the member
+// is reported at the name, in a block of the body, in a task and in a
+// method declared outside the class. A static member, a local, an argument,
+// a member of a handle, a constructor after `::` and a name no method
+// encloses are not.
+#[test]
+fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
+    let design = resolve(concat!(
+        "class B; int x = 1; static int w = 6; function int f(); return 2; endfunction endclass\n",
+        "class C extends B;\n",
+        "  int y = x + f();\n",
+        "  static int z = x + 1;\n",
+        "  static int s = 3;\n",
+        "  static function int g();\n",
+        "    int k = 4;\n",
+        "    begin : b int m = s + w + B::w; end\n",
+        "    return k + s + g() + C::s + C::g() + B::w;\n",
+        "  endfunction\n",
+        "  static function int of(C c); return c.x + c.f() + c.y; endfunction\n",
+        "  static function C build(); return C::new(); endfunction\n",
+        "  function int own(); return x + f() + y + this.x + C::x + super.x; endfunction\n",
+        "endclass\n",
+        "class O;\n",
+        "  static int s = 5;\n",
+        "  class N; static function int g(); return s + O::s; endfunction endclass\n",
+        "endclass\n",
+        "module top;\n",
+        "  C c = new;\n",
+        "  initial $display(c.own(), C::g(), C::of(c), C::build(), O::N::g());\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let without = |member: &str, what: &str, owner: &str, method: &str, verb: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `{owner}` that is not static, so the static method `{method}` does not {verb} it without an object ({text})"
+        )
+    };
+    for (program, line, at, member, what, owner, method, verb, text) in [
+        (
+            concat!(
+                "class C;\n  int x = 1;\n",
+                "  static function int g(); return x; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x;",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class C;\n  function int f(); return 2; endfunction\n",
+                "  static function int g(); return f(); endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "f();",
+            "f",
+            "method",
+            "C",
+            "g",
+            "call",
+            "f",
+        ),
+        (
+            concat!(
+                "class B; int x = 1; endclass\n",
+                "class C extends B;\n",
+                "  static function int g(); return x; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x;",
+            "x",
+            "property",
+            "B",
+            "g",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class B; function int f(); return 2; endfunction endclass\n",
+                "class C extends B;\n",
+                "  static function int g(); return f(); endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "f();",
+            "f",
+            "method",
+            "B",
+            "g",
+            "call",
+            "f",
+        ),
+        (
+            concat!(
+                "class C;\n  int x = 1;\n",
+                "  static function int g(); return C::x; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x;",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "C::x",
+        ),
+        (
+            concat!(
+                "class C;\n  int x = 1;\n",
+                "  static function int g(); return this.x; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x;",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "this.x",
+        ),
+        (
+            concat!(
+                "class B; int x = 1; endclass\n",
+                "class C extends B;\n",
+                "  static function int g(); return super.x; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x;",
+            "x",
+            "property",
+            "B",
+            "g",
+            "read",
+            "super.x",
+        ),
+        (
+            concat!(
+                "class C;\n  int x;\n",
+                "  static function void g(); x = 1; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x =",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class C;\n  int x = 1;\n  static function int g();\n",
+                "    int m = 0;\n",
+                "    begin : b m = x; end\n",
+                "    return m;\n",
+                "  endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            5,
+            "x;",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class C;\n  int x = 1;\n",
+                "  static task t(); $display(x); endtask\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "x)",
+            "x",
+            "property",
+            "C",
+            "t",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class C;\n  int x = 1;\n  extern static function int g();\nendclass\n",
+                "function int C::g(); return x; endfunction\n",
+                "module top; endmodule\n",
+            ),
+            5,
+            "x;",
+            "x",
+            "property",
+            "C",
+            "g",
+            "read",
+            "x",
+        ),
+        (
+            concat!(
+                "class C;\n  function int f(); return 2; endfunction\n",
+                "  static function int g(); return this.f(); endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "f();",
+            "f",
+            "method",
+            "C",
+            "g",
+            "call",
+            "this.f",
+        ),
+        (
+            concat!(
+                "class C;\n  function int f(); return 2; endfunction\n",
+                "  static function int g(); return C::f(); endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "f();",
+            "f",
+            "method",
+            "C",
+            "g",
+            "call",
+            "C::f",
+        ),
+        (
+            concat!(
+                "class C;\n  task t(); $display(\"t\"); endtask\n",
+                "  static function int g(); t(); return 1; endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "t();",
+            "t",
+            "method",
+            "C",
+            "g",
+            "call",
+            "t",
+        ),
+        (
+            concat!(
+                "class B; function int f(); return 2; endfunction endclass\n",
+                "class C extends B;\n",
+                "  static function int g(); return super.f(); endfunction\n",
+                "endclass\nmodule top; endmodule\n",
+            ),
+            3,
+            "f();",
+            "f",
+            "method",
+            "B",
+            "g",
+            "call",
+            "super.f",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[without(member, what, owner, method, verb, text).as_str()],
+        );
+    }
+}
+
 // The return type of an out-of-block method is read in the scope of its
 // declaration (§8.24), but the declaration is exempt from the requirement
 // to specialize a parameterized class before `::` (§8.25.1).
