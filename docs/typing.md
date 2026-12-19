@@ -31,7 +31,7 @@ things from here:
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, and `size` of a dynamic array or of a queue. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, and the methods that write one. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -197,7 +197,32 @@ has in the declared range. For a dynamic array or a queue the index counts
 from 0, an index past the elements it holds gives the same default value
 of the element type (§7.5.1, §7.10.1), and a write through it in a constant
 function stores nothing, except at the next queue index of a queue with room,
-which appends an element, also through a select of its bits (§7.10.2). The
+which appends an element, also through a select of its bits (§7.10.2).
+
+The methods that write a dynamic array or a queue are read in a constant
+function alone, where there is a variable to write (§7.10.2; the `delete`
+of a dynamic array, §7.5). `Frame::array_call` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) reads one: the path before
+the method's name names the array, a variable of the function, a member or
+an element of one, and the arguments are read as those of any method are,
+the item in the element's type. `array_written` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) gives the elements the
+method makes the array hold and the element a pop removes, and
+`Frame::write_array` stores them in place and charges what they add to the
+width of the constant, as an appended element is charged. `push_back`,
+`push_front`, `insert` and `delete` give no value, so a constant function
+calls them as statements. A pop gives the element it removes, and is read
+where the pop is the whole of what the function reads for a value: an
+assignment's right-hand side, plain or compound, an initializer, the value
+of a `return` and a condition. `Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop: a write
+at the index equal to the new length appends if there is room, and a write
+at a larger index is dropped. A pop as an operand of a larger expression
+is reported as unsupported at the method. A bounded queue keeps its first elements after an
+insertion (§7.10.3). An index that is negative or past the end changes
+nothing. A pop of a queue that holds no element gives the default value of
+the element type: the standard says nothing of it, and Verilator 5.054
+reads 0 for a four-state element. The
 index `$` of the last element is not read yet. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,

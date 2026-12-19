@@ -340,7 +340,13 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Report an incompatible assignment at its right-hand side.
-    fn cannot_take(&mut self, range: TextRange, text: &str, from: &DataType, target: &DataType) {
+    pub(crate) fn cannot_take(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        from: &DataType,
+        target: &DataType,
+    ) {
         self.diags.error(
             range,
             format!("`{text}` is a value of type `{from}`, and the target has type `{target}`"),

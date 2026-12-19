@@ -7,7 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
-use crate::typing::methods::{dotted_method_name, writing_method, EnumMethod};
+use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 
 pub(super) enum BodyError {
@@ -39,6 +39,10 @@ enum Access {
     /// reference, or a select of a path, whose index has a value only where
     /// the statement runs.
     Names,
+    /// A select of a path outside a type query. Its names need no constant
+    /// value, as with `Names`, but a method in it that writes still writes,
+    /// where the statement runs, so a `const` variable it names is an error.
+    Index,
     /// A value is assigned.
     Write,
 }
@@ -242,10 +246,11 @@ fn walk(
             PATH_EXPR => {
                 // The selects of a path are checked for the names in them.
                 // The value of an index is required only where the statement
-                // runs, which the evaluator checks.
+                // runs, which the evaluator checks. A write in an index is
+                // checked unless a type query leaves the path unevaluated.
                 pending.extend(node.children().map(|child| {
                     let access = if child.kind() == SELECT {
-                        Access::Names
+                        select_access(access)
                     } else {
                         access
                     };
@@ -438,6 +443,17 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     Some(target)
 }
 
+/// The access of a select of a path: its names only, in the operand of a type
+/// query, which is not evaluated, and otherwise an index that is evaluated
+/// where the statement runs.
+fn select_access(path: Access) -> Access {
+    if path == Access::Names {
+        Access::Names
+    } else {
+        Access::Index
+    }
+}
+
 fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
     locals
         .iter()
@@ -464,11 +480,21 @@ fn call_children(
         // precedes it in the callee, as the left-hand side of an assignment
         // does (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Its name
         // alone tells it, whatever the type of the receiver is.
-        let writes = dotted_method_name(&callee)
-            .as_ref()
-            .and_then(writing_method)
-            .is_some();
-        let access = if writes { Access::Write } else { access };
+        // The methods that write a dynamic array or a queue are told the same
+        // way (§7.5, §7.10.2, §7.10.3), so a `const` array is not modified.
+        let method = dotted_method_name(&callee);
+        let writes = method.as_ref().and_then(writing_method).is_some()
+            || method.as_ref().is_some_and(|name| {
+                name.first_token_text()
+                    .is_some_and(|text| ArrayMethod::writes_name(identifier_key(text)))
+            });
+        // The operand of a type query is not evaluated, so a writing method
+        // named there stays a names-only lookup.
+        let access = if writes && access != Access::Names {
+            Access::Write
+        } else {
+            access
+        };
         check_path(callee.syntax(), access, locals, scope)?;
         // A name in an index of the receiver is checked even when the branch
         // is not run; the value of the index is required only where the
@@ -476,7 +502,7 @@ fn call_children(
         pending.extend(
             callee
                 .selects()
-                .map(|node| Visit::Node(node, Access::Names)),
+                .map(|node| Visit::Node(node, select_access(access))),
         );
     } else if callee.is_system() {
         // The name is checked whether or not the statement runs. A constant
