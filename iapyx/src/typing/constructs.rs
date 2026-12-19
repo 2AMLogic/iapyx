@@ -49,6 +49,9 @@ impl Evaluator<'_> {
         if callee.is_system() {
             return self.system_function(&callee, Some(call), want);
         }
+        if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
+            return error;
+        }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let Some(function) = self.scope.function(&names) {
@@ -56,13 +59,6 @@ impl Evaluator<'_> {
                 return error;
             }
             return self.call_function(call, &function, want);
-        }
-        // A call through a hierarchy is no call of a function of this scope
-        // either: its callee is a hierarchical name.
-        if let Some(error) =
-            self.hierarchical_receiver(callee.syntax(), names.first().copied().unwrap_or_default())
-        {
-            return error;
         }
         match self.scope.lookup_type(&names) {
             Some(Binding::Value { ty, .. }) => self.error(

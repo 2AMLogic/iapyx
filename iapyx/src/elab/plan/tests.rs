@@ -3001,6 +3001,53 @@ fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
     );
 }
 
+/// A bit-vector query and `$countbits` read from a finished plan, as name
+/// resolution reads a constant index and a range bound: through the typing
+/// layer's evaluator, over the parameters and the functions of the scope
+/// (IEEE 1800-2017 §20.9; #522).
+#[test]
+fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator() {
+    let design = design(concat!(
+        "module top; localparam [7:0] A = 8'hAB; localparam X = 4'bx010;\n",
+        "  function automatic integer f(input integer n); f = n * 2; endfunction\n",
+        "  function automatic integer g(input integer n); if (n == 0) return 0; return 1 + g(n - 1); endfunction\n",
+        "endmodule",
+    ));
+    let scope = design.find("top").expect("the scope `top`");
+    let source = parse_systemverilog(concat!(
+        "module top; localparam P = $countones(A), Q = $onehot(X), R = $isunknown(f(1)),\n",
+        "  S = $countbits(A, '0, 'x), T = $countbits(A), U = $countones(g(70)), V = $countones(.x(A));\n",
+        "endmodule",
+    ));
+    let calls: Vec<_> = source
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::CALL)
+        .collect();
+    // In the order of the tree, the call of `f` inside `$isunknown` comes
+    // after it: this reader runs a constant function only there, inside a
+    // call the typing layer reads itself. `$countones(g(70))` runs `g` past
+    // the depth constant functions may call one another, `$countbits(A)` has
+    // no control bit, and a named argument is refused (Annex A.8.2).
+    assert_eq!(
+        calls
+            .iter()
+            .map(|node| design.constant(scope, node))
+            .collect::<Vec<_>>(),
+        [
+            Some(5),
+            Some(1),
+            Some(0),
+            None,
+            Some(3),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}
+
 #[test]
 fn a_named_cast_width_uses_the_nearest_declaration() {
     // The name is the typing layer's to read: a variable gives the typing

@@ -11,11 +11,31 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
-use iapyx_syntax::TextRange;
+use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 use crate::typing::data_type::DataType;
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
+
+/// A dot after a name with no value binding crosses a scope boundary
+/// (§23.7). Keep the complete path, including selects, in the diagnostic.
+pub(crate) fn hierarchical_name_error(
+    path: &SyntaxNode,
+    is_hierarchical_receiver: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if !path
+        .children_with_tokens()
+        .any(|child| child.kind() == SyntaxKind::DOT)
+        || !is_hierarchical_receiver(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
+    {
+        return None;
+    }
+    let name: String = path.text().split_whitespace().collect();
+    Some(format!(
+        "`{name}` is a hierarchical name: a constant expression reads none \
+         (IEEE 1800-2017 §6.20.2, §11.2.1)"
+    ))
+}
 
 /// The name an identifier is compared by. An escaped identifier whose
 /// characters are those of a simple identifier is that identifier (IEEE
@@ -162,13 +182,10 @@ pub trait Resolver {
         }
     }
 
-    /// Whether a member select on `name` reads through the hierarchy rather
-    /// than from a value of the scope (IEEE 1800-2017 §23.7): `name` is no
-    /// value of the scope, as an instance or a block is, or a name the
-    /// scope does not know. No constant expression reads a hierarchical
-    /// name (§6.20.2, §11.2.1), so the evaluator reports the name where it
-    /// stands. A scope that reads no hierarchy answers `false` and leaves
-    /// the name to the evaluator's own words.
+    /// Whether a dot after this identifier crosses a scope boundary (§23.7).
+    /// The caller normalizes equivalent escaped and plain names. Elaboration
+    /// distinguishes instance and block names from local value bindings.
+    /// Flat scopes leave dotted names to ordinary lookup.
     fn is_hierarchical_receiver(&self, _name: &str) -> bool {
         false
     }

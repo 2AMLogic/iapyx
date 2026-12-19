@@ -94,38 +94,26 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check the calls in an untaken expression, including their transitively
-/// referenced bodies and any defaults they use, without running a body.
-/// Each function is visited once, even through mutual recursion.
-pub(super) fn call_tree(
-    call: &ast::Call,
-    site: &dyn Resolver,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    expression_calls(call.syntax(), site, Access::Read)
-}
-
-/// Check constant reads as well as referenced calls in an untaken expression.
-pub(super) fn constant_expression_calls(
+/// Check a constant expression's operands. For a call that will not execute,
+/// also check its referenced bodies and defaults without running them.
+pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    expression_calls(node, site, Access::Constant)
-}
-
-fn expression_calls(
-    node: &SyntaxNode,
-    site: &dyn Resolver,
-    access: Access,
+    check_bodies: bool,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
-        vec![Visit::Node(node.clone(), access)],
+        vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
         true,
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, site)
+    if check_bodies {
+        referenced_bodies(calls, site)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -667,7 +655,7 @@ fn check_path(
                 // is no read of the function. Where the scope knows the
                 // hierarchy, the evaluator reports the name where it stands,
                 // as it does whether or not the arm is taken.
-                if at_site && scope.is_hierarchical_receiver(name) {
+                if at_site && scope.is_hierarchical_receiver(identifier_key(name)) {
                     return Ok(());
                 }
                 "a constant function shall not read a hierarchical name".into()

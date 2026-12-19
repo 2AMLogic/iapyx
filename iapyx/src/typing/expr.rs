@@ -302,16 +302,6 @@ pub(crate) fn specparam_read(name: &str) -> String {
     format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
 
-/// The rule a hierarchical name breaks in a constant expression (IEEE
-/// 1800-2017 §6.20.2, §11.2.1). The elaborator's own reader reports the
-/// same words for a name it reads in an operand.
-pub(crate) fn hierarchical_name(name: &str) -> String {
-    format!(
-        "`{name}` is a hierarchical name: a constant expression reads none \
-         (IEEE 1800-2017 §6.20.2, §11.2.1)"
-    )
-}
-
 impl Evaluator<'_> {
     /// Types `node`, and evaluates it when `want` is set, in the `ctx` its
     /// context gives it. The depth is bounded: a deeper expression is
@@ -894,28 +884,19 @@ impl Evaluator<'_> {
         })
     }
 
-    /// The report of a path whose first name the scope reads through the
-    /// hierarchy, as a member of an instance or of a block is read (IEEE
-    /// 1800-2017 §23.7): no constant expression reads a hierarchical name
-    /// (§6.20.2, §11.2.1), so the name is an error where it stands, in a
-    /// taken arm and in an untaken one. `None` for any other path.
-    pub(super) fn hierarchical_receiver(
+    /// Check a dotted value or callee before looking up a binding for the
+    /// whole path. A type reference has its own diagnostic (§6.23).
+    pub(super) fn hierarchical_constant_reference(
         &mut self,
         path: &SyntaxNode,
-        name: &str,
     ) -> Option<Evaluated> {
-        if !path
-            .children_with_tokens()
-            .any(|child| child.kind() == SyntaxKind::DOT)
-            || !self.scope.is_hierarchical_receiver(name)
-        {
-            return None;
-        }
-        if let Some(error) = self.hierarchical_type_reference(path) {
-            return Some(error);
-        }
-        let text: String = path.text().split_whitespace().collect();
-        Some(self.error(path.text_range(), hierarchical_name(&text)))
+        let message = super::scope::hierarchical_name_error(path, |name| {
+            self.scope.is_hierarchical_receiver(name)
+        })?;
+        Some(
+            self.hierarchical_type_reference(path)
+                .unwrap_or_else(|| self.error(path.text_range(), message)),
+        )
     }
 
     /// A path: a name with its scope, its member selects and its bit, part
@@ -997,9 +978,7 @@ impl Evaluator<'_> {
         {
             return self.error(node.text_range(), message);
         }
-        if let Some(error) =
-            self.hierarchical_receiver(node, names.first().copied().unwrap_or_default())
-        {
+        if let Some(error) = self.hierarchical_constant_reference(node) {
             return error;
         }
         let mut found = None;

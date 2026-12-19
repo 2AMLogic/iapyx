@@ -368,9 +368,10 @@ the file still parses.
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
   tokens, so an element never scans the rest of the file.
-- A member or a method may be named by a keyword, `arr.unique`,
-  `arr.sum`: the names of the built-in array methods are reserved words
-  (§7.12), and after a `.` any keyword is read as a name.
+- The built-in array methods `unique`, `and`, `or` and `xor` take keyword
+  spellings after a dot (§7.12, A.8.2). Other method names such as `sum`
+  are identifiers. A user-defined member whose name is a reserved word
+  uses an escaped identifier, as in `obj.\if ()`.
 - A `;` alone is an item of a body, as tools read a `;` after `end`
   (`initial begin ... end;`).
 - `typedef name;` and `typedef struct name;` are forward declarations
@@ -387,6 +388,36 @@ the file still parses.
   5.054 diagnoses these brackets. Icarus Verilog 13.0 reports a syntax
   error at every select after a concatenation. An empty concatenation `{}`
   is the empty queue or string (§5.11).
+- A member, a method call or a select may follow the argument list of a
+  call, `make().x`, `u.f(1).g()` and `f()[3:0]` (Annex A.8.1). Each is a
+  node whose first child is the expression it applies to, the call or the
+  suffix before it, so a chain nests to the left: a `MEMBER_EXPR` holds the
+  receiver, the `.` and the `PATH_NAME` of the member, with an `ARG_LIST`
+  and a `with` clause when the member is called, and a `SELECT_EXPR` holds
+  the receiver and its `SELECT`. In `u.f(1).g()` the receiver is the `CALL`
+  of `u.f(1)`, so the result of the call is the object of `g()`, and
+  `f(1)[3:0].x` is a member of a select of a call. `MemberExpr::receiver`,
+  `MemberExpr::name`, `MemberExpr::args`, `SelectExpr::receiver` and
+  `SelectExpr::select` read them. A call result and a select of that
+  result are values. A write through a returned handle can target a
+  property, as in `make().x[0] = 1`. An attribute instance may stand
+  before the argument list of a method (A.8.2), and the chain goes on
+  after a `with` clause. A repetition of a sequence, `f(1)[*2]`, is not
+  a select. In a sequence, a method called on the result of a call is a
+  match item,
+  `SequenceMatchItem::Member`, and a select of the result is not one. A
+  suffix is read after an argument list that closed: the `[` an argument
+  left open is not a select of the result. IEEE 1364-2005 has none of the
+  readings: read as Verilog-2005, the `.` and the `[` are errors where
+  they stand. The references part on the forms: Verilator 5.054 lints each
+  probe of `POST_CALL_PROBES` in
+  [`tests/conformance.rs`](../iapyx-syntax/tests/conformance.rs) without
+  an error, and Icarus Verilog 13.0 reports a syntax error at each, so
+  Verilator is the reference for them, and
+  `tests/conformance.rs::every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part`
+  holds both to that verdict. The member of the result of a call is not
+  resolved, and the typing and the elaboration report the expression as
+  one they do not read.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
