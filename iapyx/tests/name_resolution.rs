@@ -19679,6 +19679,118 @@ fn parentheses_preserve_the_specialization_of_a_dotted_name() {
 }
 
 #[test]
+fn parentheses_preserve_module_instance_bindings_of_a_dotted_name() {
+    let source = concat!(
+        "typedef struct packed { int x; } DefaultT;\n",
+        "typedef struct packed { int x; } ActualT;\n",
+        "class Box #(type E=int); E value; endclass\n",
+        "module leaf #(parameter type T=DefaultT); Box#(T) b;\n",
+        "  initial $display((b).value.x, (b.value).x); endmodule\n",
+        "module top; leaf#(ActualT) u(); initial $display((u.b.value).x); endmodule\n",
+    );
+    for default in ["DefaultT", "int"] {
+        let program = source.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "ActualT")["x"]));
+        for chain in ["(b).value.x", "(b.value).x", "(u.b.value).x"] {
+            assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+        }
+    }
+    let program = source.replace("leaf#(ActualT) u();", "leaf#(ActualT) u(); leaf v();");
+    for default in ["DefaultT", "int"] {
+        let program = program.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        if default == "DefaultT" {
+            clean(&design);
+        } else {
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        }
+        for chain in ["(b).value.x", "(b.value).x"] {
+            let start = program.find(chain).unwrap() + chain.len() - 1;
+            let member = design
+                .references()
+                .iter()
+                .find(|reference| reference.node.text_range().as_usize().0 == start)
+                .unwrap();
+            assert_eq!(member.sites.len(), 2);
+            for (instance, ty) in [("top.u", "ActualT"), ("top.v", default)] {
+                let field = (ty != "int").then(|| Target::Member(members_of(&design, ty)["x"]));
+                assert!(
+                    member.sites.iter().any(|site| {
+                        site.instance == instance_at(&design, instance) && site.target == field
+                    }),
+                    "{chain} in {instance}"
+                );
+            }
+            if default == "int" {
+                assert!(design.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.range == member.node.text_range()
+                        && diagnostic.message.contains("has no member `x`")
+                        && diagnostic.message.contains("in the instance `top.v`")
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays() {
+    let head = concat!(
+        "typedef struct packed { int k; } K; typedef int Map[K];\n",
+        "module top; Map map; int q[$]; int k;\n",
+    );
+    for receiver in ["map", "Map'(map)", "(Map'(map))"] {
+        for suffix in [
+            "(item.index).k",
+            "(item.index()).k",
+            "(item).index().k",
+            "((item).index()).k",
+        ] {
+            let program =
+                format!("{head}  initial q = {receiver}.find() with ({suffix} > 0); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                after_call(&program, &design, suffix),
+                Some(Target::Member(members_of(&design, "K")["k"])),
+                "{receiver}: {suffix}"
+            );
+            one_error_at(
+                &program.replace(".k >", ".missing >"),
+                3,
+                "missing",
+                &["the iterator index has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn casts_preserve_specialized_iterator_key_types() {
+    let head = concat!(
+        "typedef struct packed { int k; } K;\n",
+        "class G #(type T=int); typedef int Map[T];\n",
+        "  Map map; int q[$]; function void f();\n",
+        "    q = Map'(map).find() with ((item.index()).k > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(K) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    assert_eq!(
+        after_call(head, &design, "(item.index()).k"),
+        Some(Target::Member(members_of(&design, "K")["k"]))
+    );
+    one_error_at(
+        &head.replace("G#(K)", "G#(int)"),
+        4,
+        "k >",
+        &["the iterator index has no member `k`".into()],
+    );
+}
+
+#[test]
 fn parentheses_preserve_array_iterator_element_and_key_types() {
     let head = concat!(
         "typedef struct packed { int x; } S; typedef S Queue[$];\n",

@@ -377,7 +377,7 @@ impl Builder {
             .and_then(|path| self.handle_specialization(path, enclosing));
         let receiver = selected.as_ref().unwrap_or(enclosing);
         let ty = match &member.cast_type {
-            Some(ty) => self.cast_type_members(ty, receiver),
+            Some(ty) => self.cast_type_members(ty, receiver, member.selects.index_dimension),
             None => self.value_members(member.handle, receiver, member.selects.index_dimension),
         };
         // A range select of the bits of the value leaves a vector, which has
@@ -760,7 +760,7 @@ impl Builder {
         results
     }
 
-    fn scope_outside_classes(&self, scope: ScopeId) -> ScopeId {
+    pub(super) fn scope_outside_classes(&self, scope: ScopeId) -> ScopeId {
         self.lexical_classes(scope)
             .last()
             .and_then(|class| self.scopes[self.elements[class].scope].parent)
