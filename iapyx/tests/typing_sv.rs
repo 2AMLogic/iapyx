@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    typed_sv, typed_sv_diags,
+    typed_diags, typed_sv, typed_sv_diags,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -10713,6 +10713,360 @@ fn array_query_functions_read_the_dimensions() {
     }
 }
 
+/// `$bits` and the array query functions read a type named with packed
+/// dimensions after its name, `T [1:0]` for a type parameter and `[3:0]`
+/// after a typedef, as a packed array of that type (IEEE 1800-2017 A.2.2.1,
+/// §7.4.1), as Verilator 5.054 reads it: `$bits(T [1:0])` is 8 for
+/// `logic [3:0]`, `$size` 2 and `$left` 1. A select of a type that is no
+/// range writes no data type (#523).
+#[test]
+fn a_type_named_with_packed_dimensions_is_a_packed_array_of_it() {
+    let scope =
+        scope_of_sv("parameter type T = logic [3:0]; typedef bit [1:0] pair_t; logic [7:0] V;");
+    for (expression, expected) in [
+        ("$bits(T [1:0])", 8),
+        ("$size(T [1:0])", 2),
+        ("$left(T [1:0])", 1),
+        ("$right(T [1:0])", 0),
+        ("$dimensions(T [1:0])", 2),
+        ("$unpacked_dimensions(T [1:0])", 0),
+        ("$bits(T [1:0][0:3])", 32),
+        ("$bits(pair_t [3:0])", 8),
+        ("$size(pair_t [3:0])", 4),
+        ("$left(pair_t [3:0])", 3),
+        // A type alone, and a value with a select, read as before.
+        ("$bits(T)", 4),
+        ("$size(V[3:0])", 4),
+        ("$bits(V[3:0])", 4),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // A bit select of a type is no data type.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "$bits(T [1])", &mut diagnostics),
+        None
+    );
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("a range is `[msb:lsb]`")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A string has no dimension of its type (IEEE 1800-2017 §20.7). A string
+/// value stands as the packed constant of its characters, one byte each and
+/// one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9),
+/// which is how Icarus Verilog 13.0 reads it in the array query functions:
+/// `$size` 24 and `$left` 23 for `"abc"`, where Verilator 5.054 answers 24
+/// to each. The value gives the dimension, read only where a value is asked
+/// for; a string variable has none, and the call is then of type `int`
+/// with no value, as `$bits` of it is (#523).
+#[test]
+fn array_queries_of_a_string_value_read_its_bytes() {
+    let scope = scope_of_sv(
+        "localparam string S = \"abc\"; localparam string E = \"\"; localparam string A[2] = '{\"ab\", \"cdef\"}; string v;\
+         function automatic int string_size(input string s); return $size(s); endfunction",
+    );
+    for (expression, expected) in [
+        ("$size(S)", 24),
+        ("$left(S)", 23),
+        ("$right(S)", 0),
+        ("$high(S)", 23),
+        ("$low(S)", 0),
+        ("$increment(S)", 1),
+        ("$dimensions(S)", 1),
+        ("$unpacked_dimensions(S)", 0),
+        ("$size(S, 1)", 24),
+        ("$left(S, 1)", 23),
+        // A string of no character is one NUL byte.
+        ("$size(E)", 8),
+        ("$left(E)", 7),
+        ("$dimensions(E)", 1),
+        // A string literal is the packed constant it stands for.
+        ("$size(\"AB\")", 16),
+        ("$left(\"AB\")", 15),
+        // An array of strings keeps its unpacked dimension first, and its
+        // element's bytes after it.
+        ("$size(A)", 2),
+        ("$left(A)", 0),
+        ("$unpacked_dimensions(A)", 1),
+        ("$dimensions(A)", 2),
+        ("$size(A, 2)", 16),
+        ("$left(A, 2)", 15),
+        ("$size(A[1])", 32),
+        ("$left(A[1])", 31),
+        ("$dimensions(A[1])", 1),
+        // A character of a string is a byte.
+        ("$size(S[1])", 8),
+        ("string_size(S)", 24),
+        ("string_size(E)", 8),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(24));
+    assert_eq!(eval_sv(&scope, "$bits(E)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "$size(S) == $bits(S)").to_i128(), Some(1));
+    // The type `string` alone has no dimension: one element, as `$size`
+    // reads a type with none.
+    assert_eq!(eval_sv(&scope, "$size(string)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$dimensions(string)").to_i128(), Some(0));
+    // A dimension past the one the string gives is an error.
+    for expression in ["$size(S, 2)", "$size(S, 0)", "$size(S, 4'bx)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+    // A string variable has no value to read: the call is typed `int`
+    // without a value, a variable's initializer type-checks, and a constant
+    // expression reports the variable.
+    assert_eq!(typed_sv(&scope, "$size(v)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$dimensions(v)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$size(v)", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`v` is a variable")),
+        "{:?}",
+        diagnostics.messages()
+    );
+    // In a branch a known condition leaves, the call is typed and not
+    // evaluated.
+    for expression in ["1 ? 4 : $size(S, 1)", "1 ? 4 : $size(v)"] {
+        let mut diagnostics = Diagnostics::new();
+        let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert_eq!(ty.bit_width(), Some(32), "{expression}: {ty}");
+        assert!(diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
+/// The container's own bounds, counts and length of an array of strings are
+/// read from its type, not from the first string: a fixed array that is a
+/// variable and an empty queue still answer, and a skipped arm still checks
+/// the dimension it names without reading the string (#523).
+#[test]
+fn array_queries_of_strings_read_the_container_without_its_contents() {
+    let scope = scope_of_sv(
+        r#"string words[2:4], s;
+           localparam string Q[$] = '{}, R[$] = '{"abc"};
+           localparam string S = "abc";
+           function automatic int f();
+               return $size(words)*100 + $left(words)*10 + $unpacked_dimensions(words);
+           endfunction"#,
+    );
+    for (expression, expected) in [
+        ("$size(Q)", 0),
+        ("$dimensions(Q)", 2),
+        ("$unpacked_dimensions(Q)", 1),
+        ("$size(R)", 1),
+        ("$dimensions(R)", 2),
+        ("$unpacked_dimensions(R)", 1),
+        ("$dimensions(words)", 2),
+        ("$unpacked_dimensions(words)", 1),
+        ("$dimensions(s)", 1),
+        ("$unpacked_dimensions(s)", 0),
+        ("$right(s)", 0),
+        ("$low(words, 2)", 0),
+        ("$increment(Q, 2)", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(321));
+    for expression in ["1 ? 4 : $size(S, 2)", "0 ? 4 : $size(S, 2)"] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("dimension")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// `$bits`, `$clog2` and the array query functions take positional
+/// arguments, none named and none omitted, and a bare identifier with no
+/// `with` clause (IEEE 1800-2017 Annex A.8.2). Icarus Verilog 13.0 reports
+/// `` The system function `$size` has no argument called `v`. `` and
+/// `` The function $onehot0 has been called with missing/empty parameters.
+/// `` and Verilator 5.054 a syntax error. The typing layer read a named
+/// argument and a trailing comma silently; it refuses each as elaboration
+/// does, the named argument where it is written and the rest at the call
+/// (#523).
+#[test]
+fn size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'h12; localparam int A[2] = '{1, 2};");
+    for (expression, named, name) in [
+        ("$clog2(.x(1))", ".x(1)", "clog2"),
+        ("$bits(.x(V))", ".x(V)", "bits"),
+        ("$size(.v(V))", ".v(V)", "size"),
+        ("$size(V, .d(1))", ".d(1)", "size"),
+        ("$dimensions(.x(A))", ".x(A)", "dimensions"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert_eq!(
+            diagnostics
+                .errors()
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            [format!("`${name}` takes no named argument")],
+            "{expression}"
+        );
+        // The report is at the named argument alone.
+        let node = expr_sv(expression);
+        let error = &diagnostics.errors()[0];
+        let offset = node.text_range().start.as_usize();
+        let text = node.text()
+            [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset]
+            .to_string();
+        assert_eq!(text, named, "{expression}");
+    }
+    for (expression, message) in [
+        ("$bits(V,)", "`$bits` takes one argument"),
+        ("$bits(,)", "`$bits` takes one argument"),
+        ("$bits(V, V)", "`$bits` takes one argument"),
+        ("$clog2(V,)", "`$clog2` takes one argument"),
+        ("$clog2(V, 2)", "`$clog2` takes one argument"),
+        ("$size(V,)", "`$size` takes one or two arguments"),
+        ("$size(,)", "`$size` takes one or two arguments"),
+        ("$size()", "`$size` takes one or two arguments"),
+        ("$size(V, 1, 2)", "`$size` takes one or two arguments"),
+        ("$dimensions(V, 1)", "`$dimensions` takes one argument"),
+        (
+            "$unpacked_dimensions(V,)",
+            "`$unpacked_dimensions` takes one argument",
+        ),
+        (
+            "$size(V) with (0)",
+            "`$size` does not accept a `with` clause",
+        ),
+        (
+            "$bits(V) with (0)",
+            "`$bits` does not accept a `with` clause",
+        ),
+        (
+            "$clog2(V) with (0)",
+            "`$clog2` does not accept a `with` clause",
+        ),
+        (
+            "$size.extra(V)",
+            "`$size` requires a bare system function identifier",
+        ),
+        (
+            "$bits.extra(V)",
+            "`$bits` requires a bare system function identifier",
+        ),
+        (
+            "$clog2[0](V)",
+            "`$clog2` requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let messages: Vec<_> = diagnostics
+            .errors()
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(messages, [message], "{expression}");
+    }
+    // A call with no argument list at all takes none it may use.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "$bits", &mut diagnostics), None);
+    assert_eq!(
+        diagnostics.errors()[0].message,
+        "`$bits` takes one argument"
+    );
+    // The forms the functions take.
+    for expression in [
+        "$bits(V)",
+        "$clog2(V)",
+        "$size(V)",
+        "$size(V, 1)",
+        "$size(A, 2)",
+        "$dimensions(A)",
+        "$unpacked_dimensions(A)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_some(),
+            "{expression}"
+        );
+        assert!(diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
+/// The array query functions are of IEEE 1800 alone (§20.7): in Verilog-2005
+/// each is an error at the call, as elaboration reports one.
+#[test]
+fn array_queries_require_systemverilog() {
+    let scope = scope_of("reg [7:0] r;");
+    for name in [
+        "$size",
+        "$left",
+        "$right",
+        "$high",
+        "$low",
+        "$increment",
+        "$dimensions",
+        "$unpacked_dimensions",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_diags(&scope, &format!("{name}(r)"), &mut diagnostics),
+            DataType::Error,
+            "{name}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!("`{name}` requires SystemVerilog"))),
+            "{name}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 /// A dimension that calls a function is read as the shape of the call's
 /// result where no value is asked for, and which dimension it names is then
 /// unknown: it is not dimension 1, the dynamic outer one of `a`, whose size is
@@ -19003,6 +19357,116 @@ fn array_queries_read_values_only_for_length_dependent_results() {
             "{text}: {diagnostics:?}"
         );
     }
+}
+
+/// A type named with packed dimensions meets the use-site checks of the
+/// name, and a qualified name reads as the type it names (IEEE 1800-2017
+/// A.2.2.1, §7.4.1, §26.3): `T [1:0]` is the error `T` is, and `p::T [1:0]`
+/// the packed array `type(p::T [1:0])` is (#523).
+#[test]
+fn a_type_with_packed_dimensions_keeps_the_checks_of_its_name() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["T"] | ["p", "T"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+        fn reference_error(&self, name: &str, _: iapyx_syntax::TextRange) -> Option<String> {
+            (name == "T").then(|| "`T` used before its declaration".to_owned())
+        }
+    }
+    for expression in [
+        "$bits(T)",
+        "$bits(T [1:0])",
+        "$size(T [1:0])",
+        "$left(T [1:0])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(value, None, "{expression}");
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("used before its declaration")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    for (expression, expected) in [
+        ("$bits(p::T [1:0])", 8),
+        ("$bits(type(p::T [1:0]))", 8),
+        ("$size(p::T [1:0])", 2),
+        ("$left(p::T [1:0])", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// A named type in a size query follows ordinary path resolution, so
+/// a hierarchical receiver cannot be hidden by a packed dimension
+/// (IEEE 1800-2017 §6.20.2, §11.2.1).
+#[test]
+fn a_size_query_rejects_a_hierarchical_named_type_with_packed_dimensions() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["inst", "T"] | ["T"] | ["T", "member"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+
+        fn is_hierarchical_receiver(&self, name: &str) -> bool {
+            name == "inst"
+        }
+    }
+
+    for query in [
+        "$bits",
+        "$size",
+        "$left",
+        "$right",
+        "$high",
+        "$low",
+        "$increment",
+        "$dimensions",
+        "$unpacked_dimensions",
+    ] {
+        for operand in ["inst.T", "inst.T [1:0]", "inst[1:0].T"] {
+            let expression = format!("{query}({operand})");
+            let mut diagnostics = Diagnostics::new();
+            let value =
+                Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(&expression), None);
+            assert_eq!(value, None, "{expression}");
+            assert_eq!(
+                diagnostics.errors().len(),
+                1,
+                "{expression}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics.messages()[0].contains("hierarchical name"),
+                "{expression}: {diagnostics:?}"
+            );
+        }
+    }
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(T[1:0].member)"), None);
+    assert_eq!(value, None);
+    assert!(diagnostics.messages()[0].contains("complete type name"));
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(inst::T [1:0])"), None);
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(8));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 // ---- associative arrays (IEEE 1800-2017 §7.8) --------------------------------------

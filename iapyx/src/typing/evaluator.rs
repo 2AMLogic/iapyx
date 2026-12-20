@@ -280,21 +280,22 @@ pub(crate) trait StandaloneOperands {
 
     /// A self-determined leaf encountered inside a construct that typing evaluates.
     fn read_leaf(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
-
-    /// The caller checked this operand and its children in their original scope.
-    fn checked_operand(&self, range: TextRange) -> bool;
 }
 
 /// A standalone caller's literal reader, including its scope's time scale.
 pub(crate) type LiteralReader<'a> = &'a dyn Fn(&SyntaxElement, Option<&DataType>) -> Option<Value>;
 
-/// Operations a standalone elaboration scope provides without a function
-/// declaration or a typed binding for the operand of `$bits`.
+/// Operations a standalone elaboration scope provides without a function declaration.
 pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
-    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>>;
+    /// The caller checked this operand and its children in their original scope.
+    fn checked_operand(&self, range: TextRange) -> bool;
+    /// Read a time literal in the caller's scale of time.
+    fn time_literal(&self, node: &SyntaxNode) -> Option<f64>;
+    /// Validate a callback at the expression site without executing its body.
+    fn check_call(&self, call: &ast::Call, name: &str) -> bool;
     /// Missing return types collected during a speculative type read.
     fn pending_calls(&self) -> usize;
     fn discard_pending_calls(&self, from: usize);
@@ -312,8 +313,8 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
-    /// Typing an operand reached by a conditional's value evaluation.
-    pub(super) call_value_for_type: bool,
+    /// A reached operand may use a value-only callback to obtain its return type.
+    pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,

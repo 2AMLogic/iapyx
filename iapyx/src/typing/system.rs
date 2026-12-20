@@ -301,6 +301,62 @@ pub(crate) fn is_array_query(name: &str) -> bool {
     )
 }
 
+/// `$bits`, `$clog2` and the array query functions (IEEE 1800-2017 §20.6,
+/// §20.7, §20.8): the system functions that read the type of an expression
+/// or of a data type and give an `int`. `name` is the function's without
+/// its `$`.
+pub(crate) fn is_size_query(name: &str) -> bool {
+    matches!(name, "bits" | "clog2") || is_array_query(name)
+}
+
+/// Whether `$bits`, `$clog2` and the array query functions are called with
+/// the arguments they take (IEEE 1800-2017 Annex A.8.2): positional, none
+/// named and none omitted; `$size` and the like take one or two, the others
+/// one. Icarus Verilog 13.0 and Verilator 5.054 refuse another form, at the
+/// call or at the named argument. `name` is the function's without its `$`.
+fn size_query_arguments(
+    name: &str,
+    call: Option<&ast::Call>,
+    args: &[ast::Arg],
+    range: TextRange,
+) -> Result<(), Diagnostic> {
+    // The comma of `(v,)` is an omitted argument the parser holds as a
+    // token alone, without an `ARG` node.
+    let omitted = call
+        .and_then(ast::Call::args)
+        .is_some_and(|list| list.has_trailing_comma())
+        || args.iter().any(ast::Arg::is_empty);
+    let two = matches!(
+        name,
+        "size" | "left" | "right" | "high" | "low" | "increment"
+    );
+    let count = if two {
+        args.is_empty() || args.len() > 2
+    } else {
+        args.len() != 1
+    };
+    if omitted || count {
+        return Err(Diagnostic::error(
+            range,
+            format!(
+                "`${name}` takes {}",
+                if two {
+                    "one or two arguments"
+                } else {
+                    "one argument"
+                }
+            ),
+        ));
+    }
+    if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
+        return Err(Diagnostic::error(
+            named.syntax().text_range(),
+            format!("`${name}` takes no named argument"),
+        ));
+    }
+    Ok(())
+}
+
 /// The bits a value of `ty` holds: an integral type's width, an array's
 /// elements all together, an unpacked struct's members all together (IEEE
 /// 1800-2017 §20.6.2, `$bits`). `None` when the size is not fixed or the
@@ -635,21 +691,6 @@ fn query_dimensions(mut ty: &DataType, is_expression: bool) -> (Vec<Dimension>, 
     (dimensions, unpacked)
 }
 
-/// The fixed dimensions an array query reads of `ty`, as `(left, right)`
-/// bounds with the unpacked ones first, and how many are unpacked; `None`
-/// when a dimension has no fixed bounds.
-pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
-    let (dimensions, unpacked) = query_dimensions(ty, false);
-    let ranges = dimensions
-        .iter()
-        .map(|dimension| match dimension {
-            Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Dynamic(_) | Dimension::Unbounded | Dimension::PackedString => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((ranges, unpacked))
-}
-
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -701,7 +742,7 @@ impl Evaluator<'_> {
             })
             .unwrap_or_else(|diagnostic| self.error(diagnostic.range, diagnostic.message))
         } else {
-            self.dispatch(name, &args, range, want)
+            self.dispatch(callee, call, name, &args, range, want)
         };
         if want {
             result
@@ -757,11 +798,29 @@ impl Evaluator<'_> {
 
     fn dispatch(
         &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if is_size_query(name) {
+            // A bare identifier and no `with` clause, and the array query
+            // functions of IEEE 1800 alone (Annex A.2.2.1, A.8.2): checked
+            // before any argument is read.
+            let written_name = callee.name().unwrap_or_default();
+            let form = if is_array_query(name) {
+                BitQuery::validate_call(callee, call, written_name)
+            } else {
+                BitQuery::validate_bare(callee, call, written_name)
+            };
+            if let Err(diagnostic) =
+                form.and_then(|()| size_query_arguments(name, call, args, range))
+            {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+        }
         match name {
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
@@ -862,6 +921,36 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
                     Evaluated::new(self.type_reference(reference.syntax()), None)
                 }
+                // A type named with packed dimensions after its name,
+                // `T [1:0]` for a type parameter `T` (IEEE 1800-2017
+                // A.2.2.1, §7.4.1): the type of a packed array of it, as
+                // Verilator 5.054 reads `$bits(T [1:0])`.
+                Some(ast::Expr::Node(ast::ExprKind::Path(path)))
+                    if path.selects().next().is_some() =>
+                {
+                    let node = path.syntax();
+                    let mut evaluated = self.type_query_operand(node);
+                    if evaluated.is_type && !self.in_type_reference {
+                        // The ordinary path reader resolves the name and checks
+                        // hierarchy first. Additional dimensions belong after
+                        // the complete, scope-qualified type name.
+                        if node
+                            .children_with_tokens()
+                            .any(|child| child.kind() == SyntaxKind::DOT)
+                            || node
+                                .children_with_tokens()
+                                .skip_while(|child| child.kind() != SyntaxKind::SELECT)
+                                .any(|child| child.kind() == SyntaxKind::PATH_NAME)
+                        {
+                            return self.error(
+                                node.text_range(),
+                                "a packed dimension must follow the complete type name qualified with `::`",
+                            );
+                        }
+                        evaluated.ty = self.referenced_named_type(evaluated.ty, &path);
+                    }
+                    evaluated
+                }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, SELF, false),
             },
@@ -897,15 +986,6 @@ impl Evaluator<'_> {
         let [arg] = args else {
             return self.error(range, "`$bits` takes one argument");
         };
-        if let Some(bits) = arg
-            .expr()
-            .and_then(|expr| self.constant_operands?.operand_bits(expr.node()?))
-        {
-            return match bits {
-                Ok(width) => int(i128::from(width)),
-                Err(diagnostic) => self.error(diagnostic.range, diagnostic.message),
-            };
-        }
         let evaluated = self.type_or_expression(arg);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
@@ -1009,7 +1089,9 @@ impl Evaluator<'_> {
     /// dynamically sized outermost dimension can be typed without a value,
     /// as `size` is. A type operand must have fixed dimensions (§20.7).
     /// An expression may select a variable-sized dimension only if it is
-    /// the outermost (§20.7.1).
+    /// the outermost (§20.7.1). A string value stands as the packed constant
+    /// of its characters (IEEE 1364-2005 §2.6.1), which gives the packed
+    /// dimension its value reads.
     fn array_query(
         &mut self,
         name: &str,
@@ -1166,7 +1248,11 @@ impl Evaluator<'_> {
         let saved = std::mem::take(self.diags);
         let read = self.argument(arg, SELF, true);
         let trial = std::mem::replace(self.diags, saved);
-        if trial.failed_constant_probe() {
+        // A packed string bound needs the actual bytes. Keep the operand's
+        // diagnostic when a constant read cannot supply them.
+        if trial.failed_constant_probe()
+            || (matches!(dimension, Dimension::PackedString) && trial.has_errors())
+        {
             self.diags.extend(trial);
             return Err(Self::poison());
         }

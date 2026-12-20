@@ -1308,8 +1308,8 @@ struct RangeConstants<'a, 'plan> {
 }
 
 /// The parameter an object is, as a constant expression reads it: its
-/// value, whether its type is two-state, and the dimensions the array
-/// queries read of its type. `None` for an object that is not a parameter.
+/// value, whether its type is two-state, and the type a query of it reads.
+/// `None` for an object that is not a parameter.
 pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
@@ -1319,7 +1319,7 @@ pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Optio
     let value = constant_value(design, ty, value.as_ref());
     Some(eval::Constant {
         two_state: !ty.element.is_four_state(),
-        dimensions: declared_dimensions(ty, &value),
+        ty: Some(super::plan::data_type(ty)),
         value,
     })
 }
@@ -1444,7 +1444,7 @@ impl RangeConstants<'_, '_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
-            dimensions: result.dimensions,
+            ty: None,
         }
     }
 
@@ -1466,28 +1466,6 @@ impl RangeConstants<'_, '_> {
             .visible_declaration(self.ctx, name, self.at)
             .0
     }
-}
-
-/// The dimensions the array queries read of a parameter's type: the type's
-/// own, and for a string, the bytes of its value after them.
-fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
-    let mut dimensions = eval::Dimensions::of_type(ty);
-    if ty.element == Element::String {
-        let mut current = value;
-        for _ in 0..ty.unpacked.len() {
-            match current {
-                Value::Array { elements, .. } => match elements.first() {
-                    Some(first) => current = first,
-                    None => return dimensions,
-                },
-                _ => return dimensions,
-            }
-        }
-        dimensions
-            .ranges
-            .extend(eval::Dimensions::of_value(current).ranges);
-    }
-    dimensions
 }
 
 impl eval::Constants for RangeConstants<'_, '_> {
@@ -1539,25 +1517,6 @@ impl eval::Constants for RangeConstants<'_, '_> {
     fn has_value_name(&self, name: &str) -> bool {
         self.is_defining(name)
             || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
-    }
-
-    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let mut diagnostics = Vec::new();
-        let result = super::plan::operand_bits_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            self.reference_position(),
-            // The evaluator uses the already lowered types of visible
-            // objects. It reports literals after the lookup is finished.
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-            |diagnostic| diagnostics.push(diagnostic),
-        );
-        for diagnostic in diagnostics {
-            self.elaborator.report(diagnostic);
-        }
-        result
     }
 
     fn evaluate_literal(
@@ -1656,7 +1615,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 want_value,
                 site,
             )
-        })?;
+        });
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);

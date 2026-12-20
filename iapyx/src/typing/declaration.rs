@@ -264,7 +264,13 @@ impl Evaluator<'_> {
         };
         let evaluated = match prepared {
             Some(operand) => (operand.read)(None),
-            None => self.in_constant_scope().value_of_element(size, SELF, true),
+            None => {
+                // The width needs a value even when only the cast's type was
+                // requested. A reached call can supply its own return type.
+                let mut declaration = self.in_constant_scope();
+                declaration.call_value_for_type = declaration.constant_operands.is_some();
+                declaration.value_of_element(size, SELF, true)
+            }
         };
         if evaluated.ty == DataType::Error {
             return Err(Self::poison());
