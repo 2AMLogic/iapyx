@@ -7163,7 +7163,8 @@ impl Builder {
     /// The return type the header of `function` writes before its name (IEEE
     /// 1800 A.2.7), for a diagnostic: whether it is `void`, and how the
     /// type is written. A header that writes none returns the implicit
-    /// one-bit type.
+    /// one-bit type. The lifetime the header writes (§13.4.1) is that of
+    /// the function's variables, not of its result, and is left out.
     fn return_type(&self, function: SymbolId) -> ReturnType {
         let elements: Vec<SyntaxElement> = self.symbols[function]
             .node
@@ -7172,6 +7173,7 @@ impl Builder {
             .skip_while(|element| element.kind() != KW_function)
             .skip(1)
             .take_while(|element| element.kind() != NAME)
+            .filter(|element| !element.kind().is_lifetime())
             .collect();
         let data_type = elements.iter().find_map(|element| match element {
             SyntaxElement::Node(node) if node.kind() == DATA_TYPE => Some(node),
