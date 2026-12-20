@@ -13232,6 +13232,61 @@ fn standalone_casts_keep_the_callers_declared_function_dimensions() {
 }
 
 #[test]
+fn standalone_casts_keep_the_packed_bounds_of_selected_array_elements() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Scope;
+
+    impl Constants for Scope {
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "A"
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            assert_eq!(name, "A");
+            let element = Value::Int(Vec4::from_u128(4, 3), Sign::Unsigned);
+            Some(Constant {
+                value: Value::Array {
+                    left: 1,
+                    right: 2,
+                    elements: vec![element; 2],
+                },
+                two_state: false,
+                dimensions: Dimensions {
+                    ranges: vec![(1, 2), (1, 4)],
+                    unpacked: 1,
+                },
+            })
+        }
+
+        fn selection(&mut self, _: &SyntaxNode, path: &SyntaxNode, want: bool) -> (Value, bool) {
+            assert_eq!(path.text(), "A[1]");
+            assert!(!want, "a fixed-size bounds query only needs the type");
+            (Value::Int(Vec4::from_u128(4, 3), Sign::Unsigned), false)
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected) in [
+        ("$left(A[1])", 1),
+        ("int'($left(A[1]))", 1),
+        ("$unsigned($right((A[1])))", 4),
+        ("int'($increment(A[1]))", -1),
+        ("int'($unpacked_dimensions(A[1]))", 0),
+        ("$left(A[1])'(8'hAB)", 1),
+    ] {
+        let result = eval(&mut Scope, &typing::expr_sv(expression));
+        assert_eq!(result.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+#[test]
 fn standalone_casts_use_the_callers_operand_callbacks() {
     use iapyx::elab::eval::{eval, Called, Concatenated, Constant, Constants, Dimensions};
     use iapyx::elab::Value;
@@ -14241,6 +14296,44 @@ fn array_queries_of_a_string_parameter_agree_across_contexts() {
     };
     assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
     assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+#[test]
+fn casts_and_sign_functions_keep_the_byte_bounds_of_strings() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "AB", E = "";
+            localparam string T[0:1] = '{"a", "abcd"};
+            wire [$size(S):0] direct_size;
+            wire [int'($size(S)):0] cast_size;
+            wire [$unsigned($size(S)):0] unsigned_size;
+            wire [$signed($left(S)):0] signed_left;
+            wire [$bits($size(S)'(1)):0] cast_width;
+            wire [int'($size(E, 1)):0] empty_size;
+            wire [int'($size(T[1])):0] element_size;
+            wire [int'($size(T, 2)):0] array_element_size;
+            wire [int'($dimensions(T)):0] array_dimensions;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, left) in [
+        ("direct_size", 16),
+        ("cast_size", 16),
+        ("unsigned_size", 16),
+        ("signed_left", 15),
+        ("cast_width", 16),
+        ("empty_size", 8),
+        ("element_size", 32),
+        ("array_element_size", 8),
+        ("array_dimensions", 2),
+    ] {
+        let wire = found.design.object(object(&found, &format!("top.{name}")));
+        assert_eq!(
+            found.design.r#type(wire.ty).packed,
+            [Dim::new(left, 0)],
+            "{name}"
+        );
+    }
 }
 
 /// The declared bounds of a name survive its parentheses, and an element

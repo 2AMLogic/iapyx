@@ -118,6 +118,15 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
+    fn after_unpacked_selects(mut self, selects: usize) -> Option<Self> {
+        if selects > self.unpacked || selects > self.ranges.len() {
+            return None;
+        }
+        self.ranges.drain(..selects);
+        self.unpacked -= selects;
+        Some(self)
+    }
+
     /// The dimensions of a data type an elaborated design holds.
     pub(crate) fn of_type(ty: &crate::design::Type) -> Self {
         let mut ranges: Vec<_> = ty
@@ -1100,7 +1109,7 @@ fn prepare_expr(
 /// gives them.
 fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
     match node.kind() {
-        PATH_EXPR => name(cx, node),
+        PATH_EXPR => name(cx, node).0,
         CONCAT | REPLICATION => {
             let Concatenated { value, two_state } =
                 cx.scope.concatenated(node, None, cx.want_value);
@@ -1283,32 +1292,44 @@ fn joined_name(
 /// layer's evaluator ([`Constants::selection`]). A system name is the
 /// typing layer's to reject; a path of several names follows
 /// [`joined_name`].
-fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+fn name(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+) -> ((Value, State), Dimensions) {
     if node
         .first_token()
         .is_some_and(|token| token.kind() == SYSTEM_IDENT)
     {
         // A system task or a system function no constant expression reads.
         cx.scope.name(node, None);
-        return (Value::Error, State::FOUR_STATE);
+        return ((Value::Error, State::FOUR_STATE), Dimensions::default());
     }
     let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if names.len() != 1 {
-        return joined_name(cx, node, &names, None);
+        return (joined_name(cx, node, &names, None), Dimensions::default());
     }
     let before = node.child_node(SELECT);
     let Some(Constant {
-        value, two_state, ..
+        value,
+        two_state,
+        dimensions,
     }) = cx.scope.name(node, before.as_ref())
     else {
-        return (Value::Error, State::FOUR_STATE);
+        return ((Value::Error, State::FOUR_STATE), Dimensions::default());
     };
     let mut selects = node.child_nodes(SELECT);
     let Some(select) = selects.next() else {
         let state = State::of_type(two_state, &value);
-        return (value, state);
+        return ((value, state), dimensions);
     };
-    match &value {
+    let dimensions = if matches!(value, Value::Array { .. }) {
+        dimensions
+            .after_unpacked_selects(node.child_nodes(SELECT).count())
+            .unwrap_or_default()
+    } else {
+        Dimensions::default()
+    };
+    let read = match &value {
         Value::Error => (Value::Error, State::FOUR_STATE),
         // A character of a string is a two-state byte.
         Value::Str(_) if selects.next().is_none() => {
@@ -1319,7 +1340,8 @@ fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
             (value, state)
         }
         _ => read_select(cx, &select, node),
-    }
+    };
+    (read, dimensions)
 }
 
 /// A select of a named constant, read by the typing layer's evaluator
@@ -2057,22 +2079,28 @@ impl<C: Constants> ConstantResolver<'_, C> {
             scope: &mut **scope,
             want_value,
         };
-        // A direct function result has a declared shape. Read its callback
-        // once, retaining the dimensions for type queries in the typing layer.
+        // A direct function result or name may carry declared bounds.
+        // Use the dimensions returned alongside the operand for type queries.
         let inner = unwrapped(node);
         let function = ast::Call::cast(inner.clone()).and_then(|call| {
             let callee = call.callee()?;
             let name = callee.name()?.to_owned();
             (!callee.is_system() && callee.segments().count() == 1).then_some((call, name))
         });
-        let (ty, operand, state) = if let Some((call, name)) = function {
+        let declared_operand = if let Some((call, name)) = function {
             let Called {
                 value,
                 two_state,
                 dimensions,
             } = read_function_call(&mut cx, &inner, &call, &name);
             let state = State::of_type(two_state.unwrap_or(false), &value);
-            let dimensions = dimensions.unwrap_or_default();
+            Some(((value, state), dimensions.unwrap_or_default()))
+        } else if inner.kind() == PATH_EXPR {
+            Some(name(&mut cx, &inner))
+        } else {
+            None
+        };
+        let (ty, operand, state) = if let Some(((value, state), dimensions)) = declared_operand {
             let ty = constant_type(
                 &value,
                 &dimensions.ranges,
@@ -2695,11 +2723,8 @@ fn declared_dimensions(cx: &mut impl Constants, node: &SyntaxNode) -> Option<Dim
     if selects == 0 {
         return Some(constant.dimensions);
     }
-    let mut dimensions = constant.dimensions;
-    if !matches!(constant.value, Value::Array { .. }) || selects > dimensions.unpacked {
+    if !matches!(constant.value, Value::Array { .. }) {
         return None;
     }
-    dimensions.ranges.drain(..selects);
-    dimensions.unpacked -= selects;
-    Some(dimensions)
+    constant.dimensions.after_unpacked_selects(selects)
 }

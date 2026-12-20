@@ -586,7 +586,7 @@ pub(crate) fn array_query(
 
 /// Unpacked dimensions come first, followed by the packed dimensions of the
 /// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
-fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
+fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize, &DataType) {
     let mut dimensions = Vec::new();
     while let Some(array) = ty.array() {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
@@ -619,14 +619,14 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     if let Some(width) = implicit_width {
         dimensions.push(Dimension::Fixed(Range::new(i128::from(width) - 1, 0)));
     }
-    (dimensions, unpacked)
+    (dimensions, unpacked, ty)
 }
 
 /// The fixed dimensions an array query reads of `ty`, as `(left, right)`
 /// bounds with the unpacked ones first, and how many are unpacked; `None`
 /// when a dimension has no fixed bounds.
 pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
-    let (dimensions, unpacked) = query_dimensions(ty);
+    let (dimensions, unpacked, _) = query_dimensions(ty);
     let ranges = dimensions
         .iter()
         .map(|dimension| match dimension {
@@ -993,7 +993,7 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
+        let (mut dimensions, unpacked, element) = query_dimensions(&evaluated.ty);
         let is_type = evaluated.is_type
             || Self::written_type(arg).is_some()
             || matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
@@ -1048,9 +1048,33 @@ impl Evaluator<'_> {
 
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        let selected = number.unwrap_or(1) - 1;
+        if !is_type && *element == DataType::String {
+            // A string value contributes the packed bounds of its bytes,
+            // with at least one byte. Only queries of the size or upper
+            // bound of that dimension need the value.
+            let mut width = 8;
+            if selected == unpacked && matches!(name, "size" | "left" | "high") {
+                if !want {
+                    return Evaluated::new(DataType::int(), None);
+                }
+                let read = self.argument(arg, SELF, true);
+                if read.ty == DataType::Error {
+                    return read;
+                }
+                let mut value = read.value.as_ref();
+                while let Some(Value::Array(elements)) = value {
+                    value = elements.first();
+                }
+                let Some(string @ Value::Str(_)) = value else {
+                    return Evaluated::new(DataType::int(), None);
+                };
+                width = string.stored_bits() as i128;
+            }
+            dimensions.push(Dimension::Fixed(Range::new(width - 1, 0)));
+        }
         // A query on an expression may select a dynamic array or queue
         // dimension only at dimension 1 (§20.7.1).
-        let selected = number.unwrap_or(1) - 1;
         if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
             let message = if name == "size" {
                 format!(
