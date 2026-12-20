@@ -20,7 +20,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
-use crate::typing::expr::{contains_call, ReadPath};
+use crate::typing::expr::{contains_call, value_selections, ReadPath};
 use crate::typing::scope::identifier_key;
 use crate::typing::value::Value;
 
@@ -773,7 +773,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The argument of a key iterator names a writable variable or part of one.
+    /// The argument of a key iterator names a writable variable or part of
+    /// one, which takes the key the method finds: a `ref` formal takes a
+    /// variable, a member or an element of one, and no selection of bits
+    /// of a packed value (IEEE 1800-2017 §7.8.2, §13.5.2).
     pub(super) fn iterator_target(
         &mut self,
         method: ArrayMethod,
@@ -785,15 +788,15 @@ impl Evaluator<'_> {
         let Some(expression) = argument.expr() else {
             return Err(());
         };
+        let variable = if self.iterator.is_some() {
+            "a variable of the function"
+        } else {
+            "a variable"
+        };
         let Some(path) = expression
             .node()
             .and_then(|node| ast::PathExpr::cast(node.clone()))
         else {
-            let variable = if self.iterator.is_some() {
-                "a variable of the function"
-            } else {
-                "a variable"
-            };
             self.diags.error(
                 expression.text_range(),
                 format!(
@@ -806,7 +809,62 @@ impl Evaluator<'_> {
         if !self.check_writable(&path) {
             return Err(());
         }
+        if self.packed_selection(&path) {
+            self.diags.error(
+                path.syntax().text_range(),
+                format!(
+                    "the argument of `{}` shall be {variable}, or a member or an element of one, \
+                     which takes the key the method finds, not a bit select or a part select",
+                    Method::Array(method).name()
+                ),
+            );
+            return Err(());
+        }
         Ok(path)
+    }
+
+    /// Whether a selection after the variable's own name takes bits of a
+    /// packed value: a bit-select, a part-select, a dimension of a packed
+    /// array or a member of a packed struct. Each type is read from the
+    /// declarations alone, and a selection they do not resolve ends the
+    /// search: the read of the whole path reports it.
+    fn packed_selection(&self, path: &ast::PathExpr) -> bool {
+        let Some(name) = path.segments().next() else {
+            return false;
+        };
+        let Some(mut ty) = self
+            .scope
+            .lookup_type(&[&name])
+            .and_then(|binding| binding.ty().cloned())
+        else {
+            return false;
+        };
+        for step in value_selections(path.syntax(), 1) {
+            let Ok(step) = step else {
+                return false;
+            };
+            let member = step.kind() == SyntaxKind::PATH_NAME;
+            // A name after a packed struct selects the bits of its member.
+            if ty.is_integral() && (!member || matches!(ty, DataType::Struct(_))) {
+                return true;
+            }
+            // A slice `[lo:hi]` and an indexed part-select name two expressions.
+            let single = !member && ast::exprs(&step).count() < 2;
+            ty = match &ty {
+                DataType::Array(array) if single => array.element_type(),
+                DataType::String if single => {
+                    DataType::Vector(VectorType::scalar(ElementType::Byte))
+                }
+                DataType::Struct(_) if member => {
+                    match ty.member(step.first_token_text().unwrap_or_default()) {
+                        Some(selected) => selected.ty.clone(),
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            };
+        }
+        false
     }
 
     /// The variable must accept the key the iterator writes into it, as

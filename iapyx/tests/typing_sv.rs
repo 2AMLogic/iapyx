@@ -20217,6 +20217,9 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
             ("k + 1", false),
             ("a.num", false),
             ("q[0:1][0]", false),
+            ("k[31:0]", false),
+            ("k[7]", false),
+            ("keys[0][7:0]", false),
             ("k", true),
             ("keys[0]", true),
             ("locked[0]", false),
@@ -20249,6 +20252,97 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
                         || reported.message.contains("cannot assign to const variable"),
                     "{source}: {reported:?}"
                 );
+            }
+        }
+    }
+}
+
+/// A bit-select or a part-select of a packed variable is no argument a
+/// key iterator writes its key into: §7.8.2 declares each of `first`,
+/// `last`, `next` and `prev` with a `ref` formal, which takes a variable,
+/// a member or an element of one and no selection of bits (IEEE 1800-2017
+/// §13.5.2), as Verilator refuses them: 5.054 the part-select, 5.050 each
+/// form here. A dimension of a packed array and a member of a packed
+/// struct select bits too. Each is an error at the argument, in a constant
+/// function that runs and in one whose body is typed where no value is
+/// read, as in the initializer of a runtime variable; a variable, a member
+/// of a struct and an element of an array take the key as before.
+#[test]
+fn associative_array_iterators_report_a_packed_select_as_their_argument() {
+    const TYPES: &str = "typedef struct packed { int x; shortint y; } p_t; \
+                         typedef struct { int x; shortint y; } u_t;";
+    const LOCALS: &str = "int a[int]; logic [63:0] k; p_t p; u_t s; int keys[1]; u_t us[1]; \
+                          logic [3:0][7:0] m;";
+    // The diagnostics of a module and the value its `R` takes.
+    let check = |source: &str| {
+        let parse = Language::SystemVerilog.parse(source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let value = scope.get("R").and_then(Binding::value).cloned();
+        (parse, diagnostics, value)
+    };
+    for method in ["first", "last", "next", "prev"] {
+        let body = |argument: &str| {
+            format!(
+                "function automatic int f(); {LOCALS} int r; a[5] = 5; \
+                 r = a.{method}({argument}); return r; endfunction"
+            )
+        };
+        for argument in [
+            "k[31:0]",
+            "k[7]",
+            "p.x",
+            "p.x[15:8]",
+            "keys[0][7:0]",
+            "us[0].y[7:0]",
+            "m[1]",
+            "m[1][3:0]",
+        ] {
+            for source in [
+                format!(
+                    "module m; {TYPES} {} localparam int R = f(); endmodule",
+                    body(argument)
+                ),
+                format!(
+                    "module m; {TYPES} {} int R = f(); endmodule",
+                    body(argument)
+                ),
+                format!("module m; {TYPES} {LOCALS} int r = a.{method}({argument}); endmodule"),
+            ] {
+                let (parse, diagnostics, value) = check(&source);
+                assert!(value.is_none(), "{source}");
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{source}: {:?}", diagnostics.all());
+                };
+                assert!(
+                    reported
+                        .message
+                        .contains("not a bit select or a part select"),
+                    "{source}: {}",
+                    reported.message
+                );
+                let (start, end) = reported.range.as_usize();
+                assert_eq!(
+                    &parse.source()[start..end],
+                    argument,
+                    "{source}: the range is not `{argument}`"
+                );
+            }
+        }
+        for argument in ["k", "s.x", "keys[0]", "us[0].x"] {
+            for source in [
+                format!(
+                    "module m; {TYPES} {} localparam int R = f(); int Q = f(); endmodule",
+                    body(argument)
+                ),
+                format!("module m; {TYPES} {LOCALS} int r = a.{method}({argument}); endmodule"),
+            ] {
+                let (_, diagnostics, _) = check(&source);
+                assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
             }
         }
     }
