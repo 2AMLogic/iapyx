@@ -44,15 +44,16 @@ evaluators rejected carried the same message.
 table, with its probes, once the typing evaluator reads it for elaboration,
 including literals (#513), selects of named constants (#515), conditional
 expressions (#518), the unary and binary operators (#517), casts and signedness
-functions (#520), the bit-vector queries and `$countbits` (#522), and `$bits`, `$clog2` and the
-array query functions (#523). Every probe that
+functions (#520), the bit-vector queries and `$countbits` (#522), `$bits`, `$clog2` and the
+array query functions (#523), and the `inside` expression, the streaming
+concatenation and `$bits` of `type(...)` (#526). Every probe that
 differs was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
 `tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
-alone. The table now counts 87 probes in the 3 remaining families.
+alone. The table now counts 74 probes in the 2 remaining families.
 
 The harness reaches the private resolver of the plan, so it is not
 committed. What is committed holds every agreeing probe through the public
@@ -69,7 +70,7 @@ cargo test -p iapyx --test elaboration elaboration_and_typing_give_one_parameter
 
 | Entry point | Visibility | Reads | Callers | Consumer risk |
 |---|---|---|---|---|
-| `eval(cx, node)` | `pub`, re-exported as `iapyx::elab::eval::eval` | a constant expression on its own | range bounds, sizes and pattern keys (`plan/param.rs`); generate-case selectors and items, loop initializations, instance array indices, defparam values (`plan/hierarchy.rs`); `$display` probes and `Plan::constant` (`plan/probe.rs`); declaration bounds of the lowering pass (`elab/decl.rs`) | `Value::Error` and a report through `Constants::report_range` for a hierarchical name or a construct of a later stage |
+| `eval(cx, node)` | `pub`, re-exported as `iapyx::elab::eval::eval` | a constant expression on its own | range bounds, sizes and pattern keys (`plan/param.rs`); generate-case selectors and items, loop initializations, instance array indices, defparam values (`plan/hierarchy.rs`); `$display` probes and `Plan::constant` (`plan/probe.rs`); declaration bounds of the lowering pass (`elab/decl.rs`) | `Value::Error` and a report through `Constants::report_range` for a hierarchical name or a construct of a later stage the typing evaluator does not name |
 | `eval_condition(cx, node)` | `pub(super)` | an `if` generate condition | `Builder::generate_truth` | a type parameter or an array as the condition is an error at it; an unknown condition reads false |
 | `eval_with_width(cx, node, width)` | `pub(super)` | a typed parameter's value in its declared width; a leaf of an assignment pattern | `plan/param.rs` | the same `Value::Error` rule |
 | `eval_with_state(cx, node)` | `pub(super)` | an untyped parameter's value, with the state of its type | `plan/param.rs`, into `ResolvedType::Inferred { two_state }` | the two-state tracking of [risk 2](#risk-2-the-state-type-of-an-untyped-parameter) |
@@ -93,8 +94,9 @@ has moved, as [#514](https://github.com/2AMLogic/iapyx/issues/514),
 [#520](https://github.com/2AMLogic/iapyx/issues/520),
 [#522](https://github.com/2AMLogic/iapyx/issues/522),
 [#523](https://github.com/2AMLogic/iapyx/issues/523),
-[#524](https://github.com/2AMLogic/iapyx/issues/524) and
-[#525](https://github.com/2AMLogic/iapyx/issues/525) did: elaboration reads a
+[#524](https://github.com/2AMLogic/iapyx/issues/524),
+[#525](https://github.com/2AMLogic/iapyx/issues/525) and
+[#526](https://github.com/2AMLogic/iapyx/issues/526) did: elaboration reads a
 moved family through the typing `Evaluator` over the scope of the instance,
 so a parameter and a constant function give it one value
 (`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`).
@@ -102,9 +104,8 @@ so a parameter and a constant function give it one value
 | Family | Read by `eval.rs` with | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
 |---|---|---|---|---|---|---|---|---|
 | Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
-| Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_in` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **3 families** | | **87** | **62** | **17** | **8** | t 8 | 2 families agree, 1 differs | |
+| **2 families** | | **74** | **61** | **13** | **0** | | 2 families agree | |
 
 Sixteen families have left the table after moving to the typing evaluator.
 Their counts are excluded from the totals.
@@ -191,7 +192,10 @@ are `tests/elaboration.rs::size_queries_read_the_declared_type_in_each_place_a_c
 and `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`,
 in a parameter initializer and in a constant function.
 
-The eight remaining differences are later-stage constructs read by the typing evaluator alone.
+No difference remains in the table. The later-stage constructs the typing
+evaluator reads alone, `inside`, the streaming concatenation and `$bits`
+of `type(...)`, moved in [#526](https://github.com/2AMLogic/iapyx/issues/526),
+which also settled the words of the three it refuses.
 
 The evidence of an agreeing row is the probe test named under "How it was
 measured", which holds its probes through the public API, and the tests
@@ -200,7 +204,7 @@ each layer already pins against its reference:
 | Family | Tests that already pin the value |
 |---|---|
 | Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
-| What only the typing evaluator reads | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
+| `inside` and streaming concatenation (#526) | `tests/elaboration.rs::inside_and_streaming_concatenation_are_read_where_a_constant_is_read`, `tests/elaboration.rs::a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function`, `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
 
 ## What the probe did not read
 
@@ -229,10 +233,12 @@ them, which the operator and the cast rows shared.
 ### Risk 1: `Value::Error` for a hierarchical name or a construct of a later stage
 
 The elaborator reports a name in another scope and every construct of a
-later stage where it stands, gives `Value::Error`, and leaves the design
-incomplete (IEEE 1800-2017 §23.9: a constant expression reads names of its
-own scope). The typing evaluator reports the same names with other words,
-but reads four of the constructs.
+later stage the typing evaluator does not name where it stands, gives
+`Value::Error`, and leaves the design incomplete (IEEE 1800-2017 §23.9: a
+constant expression reads names of its own scope). The typing evaluator
+reports the same names with other words, and reads `inside` and a streaming
+concatenation, which elaboration reads through it since
+[#526](https://github.com/2AMLogic/iapyx/issues/526).
 
 A name of one segment that a constant expression rejects — a system task,
 a name the scope does not know, a net or a variable, a function — is read
@@ -262,19 +268,20 @@ own, an instance or a block, which the elaborator reports as what it names.
 | `u` alone, an instance | an error of the design at the name: "`u` does not name a parameter or a loop index variable in this scope" | "`u` is a variable: a constant expression may only read parameters, ..." | rejects | IEEE 1800-2017 §6.20.2 | the typing evaluator's words, in a concatenation and in an argument; an open difference |
 | `$display`, an unknown name, `w`, `v`, `f` | read through the typing evaluator since [#514](https://github.com/2AMLogic/iapyx/issues/514): "`$display` is not a constant system function", "`missing` is not a name this scope knows", "`w` is a variable: a constant expression may only read parameters, ...", "`f` names a function: call it with parentheses" | the same words | rejects | IEEE 1800-2017 §6.20.2, §21, §23.9 | settled on the typing evaluator's words |
 | `T` as a value | the name read hands the data type on, and the parameter reports "`T` is a type parameter and is not a value" | no value and no diagnostic at the top of an expression | rejects | IEEE 1800-2017 §6.20.3 | settled on elaboration's rule: a diagnostic is required |
-| `P matches 8`, `'{1, 2}` | `Value::Error`: "not supported yet" | no value: "not supported yet", in other words | rejects | IEEE 1800-2017 §11.4.12, §10.9 | neither |
-| `type(P)` as a value | `Value::Error`: "not supported yet" | no value: "a type, not a value" | rejects | IEEE 1800-2017 §6.23 | neither |
-| `P inside {1, 2}`, `8 inside {1, [7:9]}`, `1'b1 inside {1'b1}` | `Value::Error`: "an `inside` expression" | 0, 1, 1 | prints 0, 1, 1 | IEEE 1800-2017 §11.4.13 | elaboration |
-| `{>>{V}}`, `{<<4{V}}` | `Value::Error`: "a streaming concatenation" | `8'hA5`, `8'h5A` | prints 165, 90 | IEEE 1800-2017 §11.4.14 | elaboration |
-| `$bits(type(P))` | `Value::Error`: "a `type(...)` expression" | 32 | prints 32 | IEEE 1800-2017 §6.23, §20.6 | elaboration |
+| `P matches 8`, `'{1, 2}` | `Value::Error`: "not supported yet" | no value: "not supported yet", in other words | rejects | IEEE 1800-2017 §11.4.12, §10.9 | settled on the typing evaluator's words (#526) |
+| `type(P)` as a value | `Value::Error`: "not supported yet" | no value: "a type, not a value" | rejects | IEEE 1800-2017 §6.23 | settled on the typing evaluator's words (#526) |
 
-A family that moves changes the design from incomplete to complete for
-each construct of the last three rows. The coverage row "Casts, `inside`,
-`matches`, patterns, streaming concatenation, `new`, tagged unions,
-postfix and `dist`" of [elaboration-coverage.md](elaboration-coverage.md)
-moves with it, and the test
+The rows of `inside`, of the streaming concatenation and of `$bits` of
+`type(...)` left the table in [#526](https://github.com/2AMLogic/iapyx/issues/526):
+elaboration reads each through the typing evaluator where a constant
+stands, so the design is complete for them in a parameter initializer, a
+range bound, a generate condition, a case selector, a loop limit and a
+defparam value. The coverage row "Casts, `inside`, `matches`, patterns,
+streaming concatenation, `new`, tagged unions, postfix and `dist`" of
+[elaboration-coverage.md](elaboration-coverage.md) counts the process
+expressions the lowering pass reports, and the test
 `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
-loses those constructs.
+keeps its statements.
 
 The typing evaluator rejects named arguments to `$signed` and `$unsigned` (#520) and the bit-vector queries (#522). The parser rejects the measured scoped system name `$signed.with(1)` (#547).
 The mathematical
@@ -336,8 +343,9 @@ whose `selects` probes each also run inside a constant function, and
 1. **Calls of constant functions** (#521): nothing differs, and nothing
    to move but the pass-through, once no other family calls it.
 2. **Parentheses, min:typ:max, attribute instances and the entry points**
-   (#526): last, with the constructs the typing evaluator reads and
-   elaboration reports today.
+   (#526): last. The constructs the typing evaluator reads and the words of
+   the ones it refuses moved first; the row stays for the parentheses, the
+   min:typ:max and the attribute instances, and for the entry points.
 
 The index of a string (#516) had no difference to settle: #472 had
 already aligned the two evaluators with one shared function.
@@ -349,7 +357,8 @@ moved the conditional expression. Elaboration reads a unary and a binary
 operator whole through the typing evaluator, so a real operand of `!` and
 a string literal operand read as the standard gives them. Casts (#520) and size
 queries (#523) also use the typing evaluator both at the top level and
-inside operators. #526 tracks the remaining later-stage constructs.
+inside operators. #526 moved `inside` and the streaming concatenation the
+same way.
 
 Moved since the measurement: the string methods ([#525](https://github.com/2AMLogic/iapyx/issues/525)).
 Elaboration reads `len`, `getc`, `tolower`, `toupper`, `compare`,
