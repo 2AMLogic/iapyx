@@ -16991,6 +16991,13 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
         ),
         (Some(32), 0)
     );
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{0}; int a[1]; \
+             return $bits(a[q.pop_front()]); endfunction int R = f(); endmodule"
+        ),
+        (None, 0)
+    );
     // A pop as an operand of a larger expression gives an argument its value.
     assert_eq!(
         value(
@@ -17170,9 +17177,9 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             true,
         ),
         (
-            "a.delete();",
-            "the `delete` method of an associative array, which writes it, in a constant \
-             function is not supported yet",
+            "a.delete;",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
             true,
         ),
         (
@@ -17818,11 +17825,6 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
             "{200{1'b1}}",
             // The low 64 bits are all ones: the `longint` is -1.
             "the size of `new` shall not be negative",
-        ),
-        (
-            "int d[][string]; d = new[2];",
-            "new[2]",
-            "`new` gives no value to an element of type `int $ [string]`",
         ),
     ] {
         let (found, at) = one_diagnostic(&format!(
@@ -19090,5 +19092,1193 @@ fn a_type_with_packed_dimensions_keeps_the_checks_of_its_name() {
             "{expression}: {:?}",
             diagnostics.messages()
         );
+    }
+}
+
+// ---- associative arrays (IEEE 1800-2017 §7.8) --------------------------------------
+
+/// The functions that give an associative array of a constant function its
+/// entries by their keys and read them back.
+const ASSOCIATIVE: &str = r#"typedef struct { int x; int y; } rec_t;
+  typedef struct { int a[string]; int z; } holder_t;
+  typedef enum int { E0, E1, E2 } e_t;
+  function automatic int strings();
+    int a[string];
+    int n = a.num();
+    a["x"] = 1; a["y"] = 2; a["x"] = 5;
+    return n * 1000 + a.num() * 100 + a["x"] * 10 + a["y"];
+  endfunction
+  function automatic int by_int();
+    int a[int];
+    a[5] = 50; a[-3] = 7; a[5] += 5;
+    return a.num() * 1000 + a[5] * 10 + a[-3];
+  endfunction
+  function automatic int any_key();
+    int a[*];
+    int r = 0;
+    a[8'd200] = 5;
+    r = a[200];
+    a[-1] = 7;
+    r = r * 100 + a[32'd4294967295];
+    a[3] = 3;
+    r = r * 10 + a[8'd3];
+    return r * 10 + a.num();
+  endfunction
+  function automatic int any_key_widths();
+    int a[*];
+    int r;
+    a[64'd1] = 1;
+    r = a[1];
+    a[8'sd255] = 2;
+    r = r * 100 + a[-1];
+    return r * 10 + a.num();
+  endfunction
+  function automatic int byte_key();
+    int a[byte];
+    a[200] = 5;
+    return a[-56] * 10 + a.num();
+  endfunction
+  function automatic int wide_keys();
+    int a[shortint]; int b[longint]; int c[time];
+    int r = 0;
+    a[70000] = 4464; b[8686834585868686868] = 7; c[8686834585868686868] = 9;
+    r = a[4464] * 100 + b[8686834585868686868] * 10 + c[8686834585868686868];
+    return r * 100 + a.num() * 10 + b.num() + c.num();
+  endfunction
+  function automatic int enum_key();
+    int a[e_t];
+    a[E1] = 5;
+    return a[E1] * 10 + a[E0] + a.num() * 100;
+  endfunction
+  function automatic int integral_key_of_a_string_index();
+    int a[string];
+    a[65] = 1;
+    return a["A"] * 10 + a.num();
+  endfunction
+  function automatic int missing();
+    int a[string];
+    return a["none"] * 10 + a.num();
+  endfunction
+  function automatic int defaults();
+    bit b[string]; logic l[string]; real r[string]; string s[string]; rec_t c[string];
+    int n = b["k"];
+    n = n * 10 + (l["k"] === 'x);
+    n = n * 10 + (r["k"] == 0.0);
+    n = n * 10 + s["k"].len();
+    n = n * 10 + c["k"].x + c["k"].y;
+    return n * 10 + b.num() + l.num() + r.num() + s.num() + c.num();
+  endfunction
+  function automatic int converted();
+    byte a[string];
+    a["k"] = 300;
+    return a["k"] * 10 + a.num();
+  endfunction
+  function automatic int real_value();
+    real a[string];
+    a["x"] = 1.5; a["x"] += 0.25;
+    return int'(a["x"] * 10) * 10 + a.num();
+  endfunction
+  function automatic int string_value();
+    string a[string];
+    a["k"] = "val"; a["k"] = {a["k"], "ue"};
+    return a["k"].len() * 10 + a["none"].len();
+  endfunction
+  function automatic int struct_value();
+    rec_t a[string];
+    a["k"].y = 7;
+    return a["k"].x * 100 + a["k"].y * 10 + a.num();
+  endfunction
+  function automatic int part_select();
+    logic [7:0] a[string];
+    a["k"][3:0] = 4'h5;
+    return a.num() * 100 + (a["k"] & 8'h0F) * 10 + (a["k"] === 8'hx5);
+  endfunction
+  function automatic int array_value();
+    int a[string][2];
+    a["k"][1] = 7;
+    return a.num() * 100 + a["k"][0] * 10 + a["k"][1];
+  endfunction
+  function automatic int queue_value();
+    int q[string][$];
+    q["x"].push_back(3);
+    return q["x"].size() * 10 + q["x"][0];
+  endfunction
+  function automatic int dynamic_value();
+    int d[string][];
+    d["x"] = new[2];
+    d["x"][1] = 4;
+    return d["x"].size() * 10 + d["x"][1];
+  endfunction
+  function automatic int nested();
+    int a[2][string];
+    a[0]["x"] = 1; a[1]["y"] = 2;
+    return a[0].num() * 100 + a[1].num() * 10 + a[0]["x"] + a[1]["y"];
+  endfunction
+  function automatic int member();
+    holder_t h;
+    h.a["x"] = 3;
+    return h.a["x"] * 10 + h.a.num();
+  endfunction
+  function automatic int copied();
+    int a[string]; int b[string];
+    a["x"] = 1; b = a; b["x"] = 2; b["y"] = 3;
+    return a.num() * 100 + a["x"] * 10 + b["x"] + b.num();
+  endfunction
+  function automatic int in_loop();
+    int a[int]; int n = 0;
+    for (int i = 0; i < 5; i++) a[i] = i * i;
+    for (int i = 0; i < 5; i++) n = n * 10 + a[i];
+    return a.num() * 100000 + n;
+  endfunction
+  function automatic int built_key(input string p);
+    int a[string];
+    a[{p, "b"}] = 1; a[{p, "c"}] = 2;
+    return a.num() * 100 + a[{p, "b"}] * 10 + a[{p, "c"}];
+  endfunction
+  function automatic int compound();
+    int a[string];
+    a["x"] = 1; a["x"] += 5; a["y"]++;
+    return a["x"] * 100 + a["y"] * 10 + a.num();
+  endfunction
+  function automatic int decremented();
+    int a[string];
+    a["x"] = 5; a["x"]--; --a["x"]; a["y"]--;
+    return a["x"] * 100 + a["y"] * 10 + a.num();
+  endfunction
+  function automatic int in_branch(input int k);
+    int a[string];
+    if (k) a["x"] = 1; else a["y"] = 2;
+    return a.num() * 10 + a["x"] + a["y"] * 5;
+  endfunction
+  function automatic int through(input int a[string], input string k);
+    return a.num() * 100 + a[k] * 10 + a["z"];
+  endfunction
+  function automatic int writes(input int a[string]);
+    a["w"] = 9;
+    return a.num();
+  endfunction
+  function automatic int through_argument();
+    int a[string];
+    a["x"] = 4;
+    return through(a, "x") * 100 + writes(a) * 10 + a.num();
+  endfunction
+  function automatic int unknown_key();
+    int a[integer];
+    a['x] = 5; a[2] = 2;
+    return a.num() * 100 + a[0] * 10 + a.exists('x);
+  endfunction
+  function automatic int unknown_key_of_two_states();
+    int a[int];
+    a['x] = 5;
+    return a.num() * 10 + a[0];
+  endfunction
+  function automatic int new_of_assoc();
+    int d[][string];
+    d = new[2]; d[1]["k"] = 3;
+    return d.size() * 100 + d[0].num() * 10 + d[1]["k"];
+  endfunction
+  function automatic int unknown_four_state();
+    logic a[string];
+    a["k"] = 'x;
+    return (a["k"] === 'x) * 10 + a.num();
+  endfunction
+  function automatic int in_expression();
+    int a[string];
+    a["x"] = 7;
+    return (a["x"] + 1) * 10 + a["x"] % 3;
+  endfunction
+  function automatic int string_element_method();
+    string a[string];
+    a["k"] = "ab";
+    a["k"].putc(0, "X");
+    void'(a["k"].itoa(5));
+    return a["k"].len() * 10 + a["k"][0];
+  endfunction
+  function automatic int queue_element_from_a_pattern();
+    int a[string][$];
+    a["k"] = '{7, 8};
+    a["k"].push_back(9);
+    return a.num() * 100 + a["k"].size() * 10 + a["k"][2];
+  endfunction"#;
+
+/// An associative array of a constant function holds the entries a write
+/// gives it by key, each converted to the element type, and starts with
+/// none (IEEE 1800-2017 §7.8): a local, an argument, a member of a struct
+/// and an element of an array, indexed by a string, by an integral type
+/// and by the wildcard `*`; a key is read in the index type, and two
+/// integral keys of a wildcard array name one entry when their unsigned
+/// bit patterns agree after zero extension. A missing key reads the default
+/// value of the element type and adds no entry. A write replaces the element of its
+/// key; a compound assignment and `++` read the element first, the default
+/// where the array holds none for the key; a select inside the element and
+/// a member of a struct element give the entry its element, the rest of it
+/// the default, and an array an entry holds takes a pattern, the methods
+/// that write it and a `new`; a string element takes the methods that
+/// write it. A whole array assigned to another is a copy that shares
+/// nothing, and so is an argument a function receives. A key that is not
+/// known names no element: a read takes the default and a write gives none
+/// a value; a key converted to a two-state index type takes its `x` as 0,
+/// as any conversion to a two-state type does (§6.3.2).
+#[test]
+fn associative_arrays_hold_the_entries_written_by_key() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE} \
+         int v[string]; int w[*]; int z[byte]; int i; string s; byte k;"
+    ));
+    for (text, expected) in [
+        ("strings()", 252),
+        ("by_int()", 2557),
+        ("any_key()", 50733),
+        ("any_key_widths()", 1002),
+        ("byte_key()", 51),
+        ("wide_keys()", 44647912),
+        ("enum_key()", 150),
+        ("integral_key_of_a_string_index()", 11),
+        ("missing()", 0),
+        ("defaults()", 11000),
+        ("converted()", 441),
+        ("real_value()", 181),
+        ("string_value()", 50),
+        ("struct_value()", 71),
+        ("part_select()", 151),
+        ("array_value()", 107),
+        ("queue_value()", 13),
+        ("dynamic_value()", 24),
+        ("nested()", 113),
+        ("member()", 31),
+        ("copied()", 114),
+        ("in_loop()", 501506),
+        ("built_key(\"a\")", 212),
+        ("compound()", 612),
+        ("decremented()", 292),
+        ("in_branch(1)", 11),
+        ("in_branch(0)", 20),
+        ("through_argument()", 14021),
+        ("unknown_key()", 100),
+        ("unknown_key_of_two_states()", 15),
+        ("new_of_assoc()", 203),
+        ("unknown_four_state()", 11),
+        ("in_expression()", 81),
+        ("string_element_method()", 63),
+        ("queue_element_from_a_pattern()", 139),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of an element and of the methods is read without a value.
+    assert_eq!(typed_sv(&scope, "v[s]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v[\"k\"]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.num()"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.exists(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "w[i]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "z[k]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v[s].foo()"), DataType::Error);
+}
+
+/// The functions that call `num`, `exists` and `delete` of an associative
+/// array of a constant function.
+const ASSOCIATIVE_METHODS: &str = r#"typedef struct { int x; int y; } rec_t;
+  function automatic int nums();
+    int a[string];
+    int r = a.num;
+    a["x"] = 1; r = r * 10 + a.num();
+    a["y"] = 2; r = r * 10 + a.num();
+    a["x"] = 3; r = r * 10 + a.num();
+    return r * 10 + a.num();
+  endfunction
+  function automatic int exists_strings();
+    int a[string];
+    int r;
+    a["x"] = 1;
+    r = a.exists("x") * 100 + a.exists("y") * 10;
+    a["y"] = 2;
+    return r + a.exists("y");
+  endfunction
+  function automatic int exists_ints();
+    int a[int];
+    a[200] = 1;
+    return a.exists(8'd200) * 100 + a.exists(8'd201) * 10 + a.exists(64'sd200);
+  endfunction
+  function automatic int exists_wildcard();
+    int a[*];
+    a[8'd3] = 1;
+    return a.exists(3) * 100 + a.exists(8'd4) * 10 + a.exists(-1);
+  endfunction
+  function automatic int deleted();
+    int a[string];
+    a["x"] = 1; a["y"] = 2; a.delete("x");
+    return a.num() * 100 + a.exists("x") * 10 + a["y"];
+  endfunction
+  function automatic int deleted_all();
+    int a[string];
+    a["x"] = 1; a["y"] = 2; a.delete();
+    return a.num() * 10 + a["y"];
+  endfunction
+  function automatic int delete_missing();
+    int a[string];
+    a["x"] = 1; a.delete("y"); a.delete("x"); a.delete("x");
+    return a.num();
+  endfunction
+  function automatic int cast_to_void();
+    int a[string];
+    a["x"] = 1;
+    void'(a.delete("x"));
+    return a.num();
+  endfunction
+  function automatic int deleted_then_written();
+    int a[string];
+    a["x"] = 1; a.delete(); a["y"] = 4;
+    return a.num() * 10 + a["y"];
+  endfunction
+  function automatic int deleted_entry();
+    rec_t a[string];
+    a["k"].y = 7; a.delete("k");
+    return a.num() * 10 + a["k"].y;
+  endfunction
+  function automatic int deleted_whole_struct_entry();
+    rec_t a[string];
+    a["k"].y = 7; a.delete();
+    a["k"].x = 2;
+    return a.num() * 100 + a["k"].x * 10 + a["k"].y;
+  endfunction
+  function automatic int deleted_key_of_another_width();
+    int a[byte];
+    a[200] = 5; a.delete(200);
+    return a.num();
+  endfunction
+  function automatic int nested_entry();
+    int a[2][string];
+    a[0]["x"] = 1; a[0]["y"] = 2; a[1]["z"] = 3;
+    a[0].delete("x"); a[1].delete();
+    return a[0].num() * 100 + a[0]["y"] * 10 + a[1].num();
+  endfunction
+  function automatic int unknown_key();
+    int a[int];
+    a['x] = 1; a[1] = 2;
+    a.delete('x);
+    return a.num() * 10 + a.exists('x);
+  endfunction"#;
+
+/// `num` gives the number of entries an associative array holds, with and
+/// without its parentheses, `exists` whether a key names an entry, the key
+/// read in the index type as an index is, and `delete` removes the entry
+/// its key names or, without one, every entry (IEEE 1800-2017 §7.8): as a
+/// statement and as `void'( ... )`, on a local, a member of a struct and
+/// an element of an array. A key that is not known names no entry.
+#[test]
+fn num_exists_and_delete_read_and_write_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_METHODS} \
+         typedef struct {{ int a[string]; int z; }} holder_t; \
+         function automatic int member_deleted(); \
+           holder_t h; h.a[\"x\"] = 1; h.a.delete(); return h.a.num(); \
+         endfunction"
+    ));
+    for (text, expected) in [
+        ("nums()", 1222),
+        ("exists_strings()", 101),
+        ("exists_ints()", 101),
+        ("exists_wildcard()", 100),
+        ("deleted()", 102),
+        ("deleted_all()", 0),
+        ("delete_missing()", 0),
+        ("cast_to_void()", 0),
+        ("deleted_then_written()", 14),
+        ("deleted_entry()", 0),
+        ("deleted_whole_struct_entry()", 120),
+        ("deleted_key_of_another_width()", 0),
+        ("member_deleted()", 0),
+        ("nested_entry()", 120),
+        ("unknown_key()", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A call of a method of an associative array that breaks a rule is an
+/// error where it is written (IEEE 1800-2017 §7.8): a method that gives no
+/// value where a value is read, a wrong number of arguments, an empty or a
+/// named argument, a key of another type than the index type, a key that is
+/// not integral for the wildcard `*`, an index of another type, a method of
+/// another kind of array, and a write to a `const` array. What is not read
+/// is unsupported where it is written: `first`, `last`, `next` and `prev`,
+/// `size`, a `delete` without parentheses, a `foreach` and an assignment
+/// pattern.
+#[test]
+fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
+    for (body, construct, message, unsupported) in [
+        (
+            "int x; x = a.delete(\"k\");",
+            "delete",
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
+        ),
+        (
+            "int x; x = a.delete();",
+            "delete",
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
+        ),
+        (
+            "return a.exists();",
+            "a.exists()",
+            "the `exists` method of an associative array takes 1 argument, not 0",
+            false,
+        ),
+        (
+            "return a.exists;",
+            "exists",
+            "`exists` is a method of an associative array: call it with parentheses and its required arguments",
+            false,
+        ),
+        (
+            "return a.exists(\"a\", \"b\");",
+            "a.exists(\"a\", \"b\")",
+            "the `exists` method of an associative array takes 1 argument, not 2",
+            false,
+        ),
+        (
+            "return a.num(1);",
+            "a.num(1)",
+            "the `num` method of an associative array takes no arguments, not 1",
+            false,
+        ),
+        (
+            "a.delete(\"k\", \"l\");",
+            "a.delete(\"k\", \"l\")",
+            "the `delete` method of an associative array takes 0 or 1 arguments, not 2",
+            false,
+        ),
+        (
+            "return a.exists(.k(\"a\"));",
+            ".k(\"a\")",
+            "the `exists` method takes no named argument",
+            false,
+        ),
+        (
+            "string s = \"a\"; int b[int]; return b.exists(s);",
+            "s",
+            "the argument of `exists` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; int b[int]; int x; x = b[s];",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; int b[int]; b.delete(s);",
+            "s",
+            "the argument of `delete` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; int w[*]; return w.exists(s);",
+            "s",
+            "the argument of `exists` is a value of type `string`, and the method takes an \
+             integral index",
+            false,
+        ),
+        (
+            "int w[*]; return w.exists(1.5);",
+            "1.5",
+            "the argument of `exists` is a value of type `real`, and the method takes an \
+             integral index",
+            false,
+        ),
+        (
+            "string s = \"a\"; int w[*]; return w[s];",
+            "s",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+            false,
+        ),
+        (
+            "int w[*]; w[2.5] = 1;",
+            "2.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+            false,
+        ),
+        (
+            "q.num();",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
+            "d.exists(0);",
+            "exists",
+            "`exists` is not a method of a value of type `int $ []`",
+            false,
+        ),
+        (
+            "a.push_back(1);",
+            "push_back",
+            "`push_back` is not a method of a value of type `int $ [string]`",
+            false,
+        ),
+        (
+            "int x; x = b[1:2];",
+            "[1:2]",
+            "an element of an array is selected by one index",
+            false,
+        ),
+        (
+            "int x; x = b[$];",
+            "$",
+            "`$` selects the last element of a queue, and `int $ [int]` is not a queue",
+            false,
+        ),
+        (
+            "c[\"k\"] = 1;",
+            "c[\"k\"]",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "c.delete();",
+            "c.delete",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "string s; a.first(s);",
+            "first",
+            "the `first` method of an associative array in a constant function is not \
+             supported yet",
+            true,
+        ),
+        (
+            "a.size();",
+            "size",
+            "the `size` method of an associative array in a constant function is not \
+             supported yet",
+            true,
+        ),
+        (
+            "a.delete;",
+            "delete",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
+            true,
+        ),
+        (
+            "int n = 0; foreach (a[i]) n++;",
+            "i",
+            "`foreach` over an associative array in a constant function is not supported yet",
+            true,
+        ),
+        (
+            "int n = 0; foreach (b[i]) n++;",
+            "i",
+            "`foreach` over an associative array in a constant function is not supported yet",
+            true,
+        ),
+        (
+            "int n = 0; foreach (w[i]) n++;",
+            "i",
+            "`foreach` over an associative array in a constant function is not supported yet",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int b[int]; int w[*]; \
+             int q[$]; int d[]; const int c[string]; {body} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {:?}",
+            reported
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(
+            &parse.source()[start..end],
+            construct,
+            "{body}: the range is not `{construct}`"
+        );
+    }
+    // An assignment pattern for an associative array is not read.
+    for (declarations, construct, message) in [(
+        "int a[string] = '{\"x\": 1};",
+        "'{\"x\": 1}",
+        "an assignment pattern for an associative array",
+    )] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{declarations}: {:?}", diagnostics.all());
+        };
+        assert!(
+            reported.message.contains(message),
+            "{declarations}: {}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(
+            &source[start..end],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// A write to an element of an associative array is typed where no value is
+/// read: in an untaken call and in the initializer of a variable, its index
+/// is read in the index type, and one of another type is an error at the
+/// index, as where the function runs.
+#[test]
+fn associative_array_writes_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; a[\"x\"] = 1; a[\"x\"]++; \
+             a[\"y\"] += a[\"x\"]; a.delete(\"y\"); return a.num() + a.exists(\"x\"); endfunction \
+             {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, statement, construct, message) in [
+        (
+            "int a[string];",
+            "a[1.5] = 1;",
+            "1.5",
+            "`1.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "int a[int]; string s = \"a\";",
+            "a[s] = 1;",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "int a[int]; string s = \"bad\";",
+            "a[1] = s;",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1] += a[2];",
+            "a[1] += a[2]",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "++a[1];",
+            "++a[1];",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1]--;",
+            "a[1]--;",
+            "`-` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "for (int i = 0; i == 0; a[1]++) ;",
+            "a[1]++",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "int a[*];",
+            "int x = a[2.5];",
+            "2.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+        ),
+    ] {
+        for item in [
+            "localparam int R = 1 ? 0 : f();",
+            "localparam int R = f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {statement} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all())
+            };
+            assert!(
+                error.message.contains(message),
+                "{source}: {}",
+                error.message
+            );
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                &parse.source()[start..end],
+                construct,
+                "{source}: the range is not `{construct}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_runtime_initializer_can_call_a_function_with_hierarchical_reads() {
+    let source = "module m; int state = 3; \
+                  function automatic int f(); return m.state; endfunction \
+                  int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for element in common::module_items(&parse) {
+        scope.add_item(&element, &mut diagnostics);
+    }
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(scope.get("R").and_then(Binding::ty), Some(&DataType::int()));
+}
+
+#[test]
+fn a_runtime_initializer_rejects_writes_to_a_const_associative_array() {
+    for (statement, target) in [
+        ("a[1] = 7;", "a[1]"),
+        ("a[1] += 2;", "a[1]"),
+        ("++a[1];", "a[1]"),
+        ("a[1]--;", "a[1]"),
+        ("a.delete();", "a.delete"),
+        ("void'(a.delete(1));", "a.delete"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); const int a[int]; {statement} \
+             return 0; endfunction int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(error.message, "cannot assign to const variable `a`");
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], target, "{source}");
+    }
+}
+
+/// A `return` of a value that is not an `int` is an error where the function
+/// runs, in an untaken call and in the initializer of a variable alike: a
+/// `delete` gives no value, and a `string` is no `int`.
+#[test]
+fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
+    for (body, construct) in [
+        ("int a[int]; return a.delete(0);", "a.delete(0)"),
+        ("int a[int]; string s = \"bad\"; return s;", "s"),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 17 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {body} endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all())
+            };
+            let (start, end) = error.range.as_usize();
+            let found = &parse.source()[start..end];
+            // The running call reports a `delete` at its method name.
+            assert!(
+                found == construct || (construct == "a.delete(0)" && found == "delete"),
+                "{source}: `{found}`: {}",
+                error.message
+            );
+        }
+    }
+}
+
+#[test]
+fn variable_initializers_check_reachable_function_bodies_once() {
+    let declarations = r#"
+        int n;
+        function automatic int leaf();
+            int a[int];
+            string s = "bad";
+            a[0] = s;
+            return 0;
+        endfunction
+        function automatic int recur(input int i);
+            begin : done
+                if (i == 0) disable done;
+                return recur(i - 1);
+            end
+            return n + leaf() + leaf();
+        endfunction
+    "#;
+    for (initializer, errors) in [("type(leaf()) == type(int)", 0), ("recur(n)", 1)] {
+        let source = format!("module m; {declarations} int v = {initializer}; endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{diagnostics:?}"
+        );
+        assert_eq!(diagnostics.errors().len(), errors, "{diagnostics:?}");
+        if let Some(error) = diagnostics.errors().first() {
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], "s");
+            assert!(error.message.contains("the target has type `int`"));
+        }
+    }
+}
+
+/// Each entry an associative array holds counts against the constant width
+/// limit by the bits of its key and of its element, as an element appended
+/// to a queue does, and a `delete` gives them back: 8192 entries of a
+/// `longint` key and a `longint` element, 128 bits each, fill the limit, and
+/// one more is reported.
+#[test]
+fn associative_arrays_count_their_entries_against_the_width_limit() {
+    let source = "module m; function automatic int f(); longint a[longint]; \
+                  for (longint i = 0; i < 8193; i++) a[i] = i; return a.num(); endfunction \
+                  localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        scope.get("R").and_then(Binding::value).is_none(),
+        "{source}"
+    );
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+    let scope = scope_of_sv(
+        "function automatic int again();
+           longint a[longint];
+           for (longint i = 0; i < 8192; i++) a[i] = i;
+           a.delete(5);
+           a[16383] = 7;
+           return a.num();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "again()").to_i128(), Some(8192));
+}
+
+#[test]
+fn associative_array_missing_row_reports_its_width_at_the_select() {
+    for (body, expected) in [
+        ("return KEY;", 0),
+        ("return present.exists(KEY);", 1),
+        ("return present[KEY];", 7),
+        ("present[KEY] = 9; return present[0];", 9),
+        ("present.delete(KEY); return present.num();", 0),
+    ] {
+        for length in [32768, 32769] {
+            // A failed function call still has its declared return type.
+            for (key, select) in [
+                ("rows[5][0]", "[5]"),
+                ("read_key()", "[5]"),
+                ("queues[5][2][0]", "[2]"),
+                ("queues[5][$][0]", "[$]"),
+            ] {
+                let source = format!(
+                    "module m;
+                       function automatic int read_key();
+                         bit [31:0] rows[int][{length}]; return rows[5][0];
+                       endfunction
+                       function automatic int f();
+                         bit [31:0] rows[int][{length}];
+                         bit [31:0] queues[int][$][{length}];
+                         int present[int];
+                         present[0] = 7; {}
+                       endfunction
+                       localparam int R = f();
+                     endmodule",
+                    body.replace("KEY", key)
+                );
+                let parse = Language::SystemVerilog.parse(&source);
+                assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+                let mut scope = MapScope::new();
+                let mut diagnostics = Diagnostics::new();
+                for item in common::module_items(&parse) {
+                    scope.add_item(&item, &mut diagnostics);
+                }
+                let result = scope.get("R").and_then(Binding::value);
+                if length == 32768 {
+                    assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+                    assert_eq!(result.and_then(Value::to_i128), Some(expected), "{source}");
+                } else {
+                    assert!(result.is_none(), "{source}: {result:?}");
+                    let errors = diagnostics.all();
+                    let [error] = errors.as_slice() else {
+                        panic!("{source}: {errors:?}");
+                    };
+                    assert_eq!(error.message, "the default value would be 1048608 bits wide: the widest a value may be is 1048576", "{source}");
+                    let (start, end) = error.range.as_usize();
+                    assert_eq!(&source[start..end], select, "{source}");
+                }
+            }
+        }
+    }
+}
+
+/// The index type an associative array declares is the keyword or the
+/// typedef name in brackets (IEEE 1800-2017 §7.8), and shall be an integral
+/// type or `string`: another is an error at the dimension.
+#[test]
+fn associative_array_index_types_are_integral_or_a_string() {
+    let scope = scope_of_sv(
+        "typedef int key_t; typedef enum int { E0, E1 } e_t; \
+         int a[key_t]; int b[e_t]; int c[byte]; int d[*]; int e[string]; byte f[time];",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a").to_string(), "int $ [int]");
+    assert_eq!(ty("b").to_string(), "int $ [enum int { E0, E1 }]");
+    assert_eq!(ty("c").to_string(), "int $ [byte]");
+    assert_eq!(ty("d").to_string(), "int $ [*]");
+    assert_eq!(ty("e").to_string(), "int $ [string]");
+    assert_eq!(ty("f").to_string(), "byte $ [time]");
+    for (declarations, construct, message) in [
+        (
+            "int a[real];",
+            "[real]",
+            "the index type of an associative array shall be an integral type or `string`, not \
+             `real`",
+        ),
+        (
+            "typedef struct { int x; } s_t; int a[s_t];",
+            "[s_t]",
+            "the index type of an associative array shall be an integral type or `string`, not \
+             `struct { int x }`",
+        ),
+    ] {
+        assert_eq!(
+            one_diagnostic(declarations),
+            (message.to_owned(), construct.to_owned())
+        );
+    }
+}
+
+#[test]
+fn associative_array_packed_keys_use_the_declared_width_and_sign() {
+    let scope = scope_of_sv(
+        "typedef bit signed [1:0][3:0] key_t;
+         int a[bit signed [1:0][3:0]]; int b[key_t];
+         typedef bit [3:0] nibble_t; int c[nibble_t [1:0]]; int d[bit [1:0][3:0]];
+         function automatic int packed_keys();
+           int a[bit [7:0]]; a[2] = 4; a[4] = 7;
+           return 100*a.num() + 10*a[2] + a[4];
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "packed_keys()").to_i128(), Some(247));
+    assert_eq!(scope.get("a").unwrap().ty(), scope.get("b").unwrap().ty());
+    assert_eq!(scope.get("c").unwrap().ty(), scope.get("d").unwrap().ty());
+}
+
+#[test]
+fn associative_array_queue_entries_append_at_the_first_index() {
+    let scope = scope_of_sv(
+        r#"function automatic int first_write();
+             int a[string][$]; a["k"][0] = 5;
+             return 10*a["k"].size() + a["k"][0];
+           endfunction
+           function automatic int indexed_writes();
+             int a[string][$]; a["k"][0]++; a["k"][1] = 3;
+             a["k"][0] += 1;
+             return 100*a["k"].size() + 10*a["k"][0] + a["k"][1];
+           endfunction
+           function automatic int past_end();
+             int a[string][$]; a["k"][2] = 9;
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "first_write()").to_i128(), Some(15));
+    assert_eq!(eval_sv(&scope, "indexed_writes()").to_i128(), Some(223));
+    assert_eq!(eval_sv(&scope, "past_end()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_create_missing_entries_along_the_receiver() {
+    let scope = scope_of_sv(
+        r#"function automatic int nested_push();
+             int a[string][string][$]; a["x"]["y"].push_back(3);
+             return 10*a.num() + a["x"]["y"].size();
+           endfunction
+           typedef struct { int q[$]; } record_t;
+           function automatic int member_push();
+             record_t a[string]; a["k"].q.push_back(4);
+             return 10*a.num() + a["k"].q[0];
+           endfunction
+           function automatic int nested_delete();
+             int a[string][string]; a["x"].delete("y");
+             return 10*a.num() + a["x"].num();
+           endfunction
+           function automatic int missing_queue();
+             int a[string][$][$][$]; a["k"][3][0].push_back(5);
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "nested_push()").to_i128(), Some(11));
+    assert_eq!(eval_sv(&scope, "member_push()").to_i128(), Some(14));
+    assert_eq!(eval_sv(&scope, "nested_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "missing_queue()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_reach_the_last_queue_element() {
+    let scope = scope_of_sv(
+        r#"typedef int assoc_t[string];
+           function automatic int last_delete();
+             assoc_t q[$]; assoc_t a; a["k"] = 5;
+             q.push_back(a); q.push_back(a); q[$].delete("k");
+             return 10*q[0].exists("k") + q[$].exists("k");
+           endfunction
+           typedef int queues_t[string][$];
+           function automatic int last_push();
+             queues_t q[$]; queues_t a; q.push_back(a);
+             q[$]["k"].push_back(4);
+             return 10*q[$].num() + q[$]["k"][0];
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "last_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "last_push()").to_i128(), Some(14));
+}
+
+#[test]
+fn associative_array_delete_refunds_the_declared_element_width() {
+    let scope = scope_of_sv(
+        "function automatic int delete_one();
+           shortreal a[int]; a[1] = 1.0; a.delete(1); return a.num();
+         endfunction
+         function automatic int delete_all();
+           shortreal a[int]; a[1] = 1.0; a[2] = 2.0; a.delete(); return a.num();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "delete_one()").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "delete_all()").to_i128(), Some(0));
+}
+
+#[test]
+fn associative_array_wildcard_keys_have_one_identity_in_either_write_order() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_KEYS);
+    for call in ["wildcard_key(0)", "wildcard_key(1)"] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(1), "{call}");
+    }
+}
+
+#[test]
+fn associative_array_num_evaluates_its_receiver_once() {
+    for method in ["num()", "num"] {
+        for (index, expected) in [("keys.pop_front()", 11), ("pick()", 12)] {
+            let scope = scope_of_sv(&format!(
+                "function automatic int pick(); return 1; endfunction
+                 function automatic int count();
+                   int a[2][int]; int keys[$] = '{{1, 0}}; int n;
+                   a[1][3] = 7;
+                   n = a[{index}].{method};
+                   return 10*n + keys.size();
+                 endfunction"
+            ));
+            assert_eq!(
+                eval_sv(&scope, "count()").to_i128(),
+                Some(expected),
+                "a[{index}].{method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn associative_array_exists_observes_its_argument_side_effects() {
+    let scope = scope_of_sv(
+        &[
+            common::ASSOCIATIVE_KEYS,
+            "function automatic int selected_receiver();
+           int a[2][int][$]; int receivers[$] = '{1, 0}; int keys[$] = '{0, 7}; int found;
+           found = a[receivers.pop_front()].exists(a[1][keys.pop_front()].pop_back());
+           return 1000*found + 100*a[1].num() + 10*receivers.size() + keys.size();
+         endfunction",
+        ]
+        .concat(),
+    );
+    for (call, expected) in [
+        ("temporary_key()", 11),
+        ("inline_key()", 11),
+        ("selected_receiver()", 1111),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
     }
 }
