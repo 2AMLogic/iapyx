@@ -1466,8 +1466,11 @@ fn read_typed(
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
+            // A read in the type of the target is a constant expression of
+            // elaboration too: it records the functions its type queries name.
             let value = match target {
-                Some(_) => evaluator.evaluate(node, target),
+                Some(_) => evaluator
+                    .with_elaboration_constant(|evaluator| evaluator.evaluate(node, target)),
                 None => {
                     evaluator
                         .with_elaboration_constant(|evaluator| {
