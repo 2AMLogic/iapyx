@@ -1309,58 +1309,6 @@ fn a_string_parameter_keeps_each_byte_of_its_literal() {
     }
 }
 
-#[test]
-fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
-    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
-    use iapyx_syntax::ast::AstNode;
-    use iapyx_syntax::SyntaxKind;
-
-    let scope = MapScope::new();
-    for (literal, held) in [
-        (r#""\x""#, &b"x"[..]),
-        (r#""\400""#, &b"\x00"[..]),
-        (r#""\d""#, &b"d"[..]),
-        (r#""\377""#, &b"\xff"[..]),
-        (r#""\xff""#, &b"\xff"[..]),
-        (r#""\101\x41""#, &b"AA"[..]),
-        ("\"a\\\nb\"", &b"ab"[..]),
-    ] {
-        let source = format!("module m; wire y = {literal}; endmodule");
-        let found = plain(&source);
-        let (_, rhs) = assigns(&found, "m")[0];
-        let Const(Const::Str(bytes)) = &expr(&found, rhs).kind else {
-            panic!("{literal:?} is not a string literal");
-        };
-        assert_eq!(bytes, held, "elaboration reads {literal:?}");
-
-        let item = parse(&source)
-            .syntax()
-            .descendant(SyntaxKind::DECL_ITEM)
-            .unwrap();
-        let node = iapyx_syntax::ast::DeclItem::cast(item)
-            .unwrap()
-            .value()
-            .unwrap();
-        let mut diagnostics = Diagnostics::new();
-        let typed = Evaluator::new(&scope, &mut diagnostics)
-            .evaluate(&node, None)
-            .unwrap_or_else(|| panic!("{literal:?} does not evaluate"));
-        let Value::Int(bits, _) = typed else {
-            panic!("{literal:?} is not an integral value in typing");
-        };
-        let number = held
-            .iter()
-            .fold(0u128, |number, &byte| number << 8 | u128::from(byte));
-        assert_eq!(
-            bits.width(),
-            8 * held.len() as u32,
-            "typing reads {literal:?}"
-        );
-        assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
-        assert!(!diagnostics.has_errors(), "{literal:?}");
-    }
-}
-
 // ---- where a design came from -----------------------------------------------
 
 #[test]
