@@ -186,6 +186,10 @@ pub(crate) struct Elaborator<'a> {
     /// What a net or variable declaration of a body says about a port, by
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
+    /// The `[ ... ]` a non-ANSI header writes after the object of a port,
+    /// `bus[1]` (IEEE 1364-2005 §12.3.2), by definition and by the index of
+    /// the port among the definition's ports.
+    port_selects: HashMap<(DefId, usize), Vec<SyntaxNode>>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
@@ -235,6 +239,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         units: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
+        port_selects: HashMap::new(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -542,7 +547,7 @@ impl Elaborator<'_> {
             self.report(diagnostic);
             return;
         }
-        let ports = self.header_ports(&module);
+        let (ports, selects) = self.header_ports(&module);
         let params = self.header_params(&module);
         let kind = match node.kind() {
             INTERFACE_DECL => DefKind::Interface,
@@ -559,6 +564,11 @@ impl Elaborator<'_> {
         });
         self.defs.insert(name.to_owned(), def);
         self.modules.push(Some(module));
+        self.port_selects.extend(
+            selects
+                .into_iter()
+                .map(|(index, selects)| ((def, index), selects)),
+        );
     }
 
     /// Check each written body, including nested declarations and bodies
@@ -727,13 +737,17 @@ impl Elaborator<'_> {
         );
     }
 
-    /// The ports a module's header lists, in order. A port of a list of
-    /// port declarations has its direction there; a port of a list of
-    /// names has the direction its declaration in the body gives it.
-    fn header_ports(&mut self, module: &ModuleDecl) -> Vec<Port> {
+    /// The ports a module's header lists, in order, and, for each port a
+    /// select of a non-ANSI header binds to part of its object, the
+    /// `[ ... ]` it writes (IEEE 1364-2005 §12.3.2), by the index of the
+    /// port. A port of a list of port declarations has its direction there;
+    /// a port of a list of names has the direction its declaration in the
+    /// body gives it.
+    fn header_ports(&mut self, module: &ModuleDecl) -> (Vec<Port>, Vec<(usize, Vec<SyntaxNode>)>) {
         let mut ports: Vec<Port> = Vec::new();
+        let mut selects: Vec<(usize, Vec<SyntaxNode>)> = Vec::new();
         let Some(list) = module.header().and_then(|header| header.ports()) else {
-            return ports;
+            return (ports, selects);
         };
         let nodes: Vec<SyntaxNode> = list.ports().collect();
         // A header of port declarations may list several names for one
@@ -784,8 +798,8 @@ impl Elaborator<'_> {
                     // object it binds (IEEE 1364-2005 §12.3.2): an instance
                     // connects the port as `external`, and the object is
                     // the one the body declares as `internal`. A select or
-                    // a concatenation in the parentheses is reported as it
-                    // is in a port that is a plain name.
+                    // a concatenation in the parentheses is read as it is
+                    // in a port that is a plain name.
                     let loc = self.loc(&node);
                     let name = node.child_text(NAME).unwrap_or_default().to_owned();
                     let mut port = Port {
@@ -800,13 +814,10 @@ impl Elaborator<'_> {
                                 port.object = Some(object);
                             }
                         }
-                        PortObject::Select(object) => {
+                        // `.SEL(bus[1])` binds that bit of `bus`.
+                        PortObject::Select { name: object, path } => {
                             port.object = Some(object);
-                            self.unsupported(
-                                Section::Ports,
-                                loc,
-                                "a bit or part select in a port of the header",
-                            );
+                            selects.push((ports.len(), path.child_nodes(SELECT).collect()));
                         }
                         PortObject::Concatenation => {
                             self.unsupported(Section::Ports, loc, "a concatenated port expression");
@@ -836,30 +847,44 @@ impl Elaborator<'_> {
                     });
                 }
                 PORT => {
-                    // A name, or a concatenation of names that are ports of
-                    // their own; elaboration reports the concatenation.
-                    // `bus[1]` binds one bit of `bus`; the design keeps only
-                    // the name, so the select is reported (IEEE 1364-2005
-                    // §12.3.2).
-                    if node
-                        .descendant_tokens()
-                        .any(|token| token.kind() == LBRACKET)
-                    {
-                        let loc = self.loc(&node);
-                        self.unsupported(
-                            Section::Ports,
-                            loc,
-                            "a bit or part select in a port of the header",
-                        );
-                    }
-                    for name in node.descendants().filter(|found| found.kind() == PATH_NAME) {
-                        let name = name.first_token_text().unwrap_or_default().to_owned();
-                        ports.push(Port {
-                            name,
-                            object: None,
-                            direction: None,
-                            loc: self.loc(&node),
-                        });
+                    // `bus` is a port for the object, and `bus[1]` a port
+                    // for that bit of it (IEEE 1364-2005 §12.3.2). A select
+                    // gives the port no name, so an instance connects it by
+                    // position, as Icarus Verilog reads it. A concatenation
+                    // of names, `{a, b}`, makes a port of each name, and
+                    // elaboration reports the concatenation.
+                    match selected_path(&node) {
+                        Some((name, path)) => {
+                            let written = path.child_nodes(SELECT).collect::<Vec<_>>();
+                            if written.is_empty() {
+                                ports.push(Port {
+                                    name,
+                                    object: None,
+                                    direction: None,
+                                    loc: self.loc(&node),
+                                });
+                            } else {
+                                selects.push((ports.len(), written));
+                                ports.push(Port {
+                                    name: String::new(),
+                                    object: Some(name),
+                                    direction: None,
+                                    loc: self.loc(&node),
+                                });
+                            }
+                        }
+                        None => {
+                            for name in node.descendants().filter(|found| found.kind() == PATH_NAME)
+                            {
+                                let name = name.first_token_text().unwrap_or_default().to_owned();
+                                ports.push(Port {
+                                    name,
+                                    object: None,
+                                    direction: None,
+                                    loc: self.loc(&node),
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -887,7 +912,7 @@ impl Elaborator<'_> {
                 }
             }
         }
-        ports
+        (ports, selects)
     }
 
     /// The parameters a module header's `#( ... )` lists, in order.
@@ -2013,8 +2038,9 @@ fn interface_port(decl: &ast::PortDecl) -> bool {
 enum PortObject {
     /// A plain identifier, which names the object the port binds.
     Name(String),
-    /// A bit or part select of a plain identifier.
-    Select(String),
+    /// A bit or part select of a plain identifier: the identifier, and the
+    /// path the select follows.
+    Select { name: String, path: SyntaxNode },
     /// A concatenation, `{a, b}`.
     Concatenation,
     /// Nothing, `.EXT()`.
@@ -2044,9 +2070,11 @@ fn port_object(port: &SyntaxNode) -> PortObject {
     if written.child_node(CONCAT).is_some() {
         return PortObject::Concatenation;
     }
-    match selected_name(written) {
-        Some((name, true)) => PortObject::Select(name),
-        Some((name, false)) => PortObject::Name(name),
+    match selected_path(written) {
+        Some((name, path)) if path.child_nodes(SELECT).next().is_some() => {
+            PortObject::Select { name, path }
+        }
+        Some((name, _)) => PortObject::Name(name),
         None => PortObject::Other,
     }
 }
@@ -2054,6 +2082,14 @@ fn port_object(port: &SyntaxNode) -> PortObject {
 /// The identifier a port expression names, and whether a select follows
 /// it: `sig`, or `bus[1]`. `None` for any other expression.
 fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
+    let (name, path) = selected_path(written)?;
+    Some((name, path.child_nodes(SELECT).next().is_some()))
+}
+
+/// The identifier a port expression names and the path it begins, `sig`
+/// or `bus[3:0]`: one identifier that selects alone may follow. `None` for
+/// any other expression.
+fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
     let children = written.children().collect::<Vec<_>>();
     let [path] = children.as_slice() else {
         return None;
@@ -2066,14 +2102,10 @@ fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
         return None;
     }
     let name = path.child_text(PATH_NAME)?.to_owned();
-    let mut selected = false;
-    for part in parts {
-        if part.kind() != SELECT {
-            return None;
-        }
-        selected = true;
+    if parts.any(|part| part.kind() != SELECT) {
+        return None;
     }
-    Some((name, selected))
+    Some((name, path.clone()))
 }
 
 /// A direction keyword.

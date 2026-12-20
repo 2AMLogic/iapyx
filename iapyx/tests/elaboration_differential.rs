@@ -76,7 +76,11 @@
 //! A twentieth pins a port of a non-ANSI header written `.EXT(sig)`: Icarus
 //! Verilog 13.0 reads it and binds the `sig` the body declares, Verilator
 //! refuses the form (`Unsupported: complex ports`), and elaboration binds the
-//! object as Icarus Verilog does.
+//! object as Icarus Verilog does. A twenty-first pins a select in a port of
+//! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
+//! binds the whole object of a plain select port and refuses the alias form,
+//! and elaboration binds the bits with Icarus Verilog; an indexed part select
+//! in a port is a syntax error in both references and an error here.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -6333,4 +6337,253 @@ fn instance_of(found: &iapyx::elab::Elaborated, path: &str) -> iapyx::design::In
         Some(Found::Instance(instance)) => instance,
         other => panic!("`{path}` is {other:?}, not an instance"),
     }
+}
+
+/// The part of its object each port of an instance binds, as Verilog writes
+/// it.
+fn port_selects(found: &iapyx::elab::Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    let instance = instance_of(found, path);
+    (0..design.def(design.instance(instance).def).ports.len())
+        .map(|index| {
+            let select = design
+                .port_select(instance, index)
+                .unwrap_or_else(|| panic!("`{path}` port {index} binds no select"));
+            design.expr_text(select)
+        })
+        .collect()
+}
+
+/// A bit or part select in a port of a non-ANSI header binds that part of
+/// the object (IEEE 1364-2005 §12.3.2), as Icarus Verilog 13.0 reads it: a
+/// plain select port `bus[1]` has no name and connects by position, and a
+/// select in the parentheses of a port, `.SEL(bus[3:2])`, connects by its
+/// name. Verilator refuses the alias form with `Unsupported: complex ports`,
+/// so no reference compares values with elaboration; what Icarus Verilog
+/// prints is pinned beside the parts elaboration binds, which are the parts
+/// the printed values go through.
+#[test]
+fn a_select_in_a_port_of_the_header_binds_the_bits_icarus_binds() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-select");
+    let program = r#"module leaf(bus[1], .SEL(bus[3:2]), .OUT(y[1]), .IO(io[2:1]));
+  input [3:0] bus;
+  output reg [3:0] y;
+  inout wire [3:0] io;
+  always @* y = bus;
+  assign io[0] = 1'b1;
+  initial #1 $display("%m bus=%b y=%b io=%b", bus, y, io);
+endmodule
+
+module top;
+  reg [3:0] x;
+  wire [3:0] w;
+  wire [1:0] t, s;
+  assign t = 2'b01;
+  assign s = 2'b10;
+  leaf u(x[0], x, w, t);
+  leaf v(1'b1, 4'bzz01, , s);
+  initial begin
+    x = 4'b1010;
+    #1 $display("%m x=%b w=%b t=%b s=%b", x, w, t, s);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // `top.u bus=100z` is `x[0]` in bit 1 of `bus` and `x[1:0]` in bits 3
+    // to 2, and `top.u io=z011` is `t` in bits 2 to 1 of `io`.
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            port_selects(&found, path),
+            ["bus[1]", "bus[3:2]", "y[1]", "io[2:1]"],
+            "{path}"
+        );
+    }
+    let connected = |path: &str| -> Vec<Option<String>> {
+        found
+            .design
+            .instance(instance_of(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+            .collect()
+    };
+    let text = |written: [&str; 4]| written.map(|part| Some(part.to_owned()));
+    assert_eq!(connected("top.u"), text(["x[0]", "x", "w", "t"]));
+    assert_eq!(
+        connected("top.v"),
+        [
+            Some("1'd1".to_owned()),
+            Some("4'bzz01".to_owned()),
+            None,
+            Some("s".to_owned()),
+        ]
+    );
+
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 0).unwrap_or_else(|error| {
+                panic!("Icarus Verilog {version} reads the selects: {error}")
+            });
+            assert_eq!(
+                lines(&printed),
+                [
+                    "top x=1010 w=0000 t=01 s=10",
+                    "top.u bus=100z y=100z io=z011",
+                    "top.v bus=011z y=011z io=z101",
+                ],
+                "Icarus Verilog {version} binds a select in a port of the header otherwise; \
+                 make the record in docs/elaboration-coverage.md again"
+            );
+        } else {
+            let refused = run_verilator(&source, work.path(), 0)
+                .expect_err("Verilator refuses a select in the parentheses of a port");
+            assert!(
+                refused.contains("Unsupported: complex ports"),
+                "Verilator {version} reads the form otherwise; make the record in \
+                 docs/elaboration-coverage.md again: {refused}"
+            );
+        }
+    }
+}
+
+/// A plain select port `bus[1]` binds one bit of the object in Icarus
+/// Verilog 13.0, `top.u bus=zz0z`, and the whole object in Verilator 5.050,
+/// `top.u bus=0000`, which reads no select of a non-ANSI header. Both are
+/// pinned, and elaboration binds the bit with Icarus Verilog.
+#[test]
+fn a_plain_select_port_binds_one_bit_in_icarus_and_the_whole_object_in_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-select-plain");
+    let program = r#"module leaf(bus[1], y[1]);
+  input [3:0] bus;
+  output reg [3:0] y;
+  always @* y = bus;
+  initial #1 $display("%m bus=%b", bus);
+endmodule
+
+module top;
+  reg [3:0] x;
+  wire [3:0] w;
+  leaf u(x[0], w);
+  initial begin
+    x = 4'b1010;
+    #1 $display("%m w=%b", w);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(port_selects(&found, "top.u"), ["bus[1]", "y[1]"]);
+
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        let icarus = *simulator == "iverilog";
+        let printed = if icarus {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} reads the program: {error}"));
+        let bus = if icarus { "zz0z" } else { "0000" };
+        assert_eq!(
+            lines(&printed),
+            ["top w=0000", &format!("top.u bus={bus}")],
+            "{simulator} {version} binds a plain select port of the header otherwise; \
+             make the record in docs/elaboration-coverage.md again"
+        );
+    }
+}
+
+/// A select in a port of a non-ANSI header that the grammar does not give a
+/// port reference, or that selects outside the object, is refused where it
+/// stands. An indexed part select `d[1+:2]` is a syntax error in Icarus
+/// Verilog 13.0 and in Verilator 5.050, and elaboration refuses it as the
+/// grammar does (IEEE 1364-2005 §12.3.2). A second select `m[1][0]`, an
+/// index out of range and a reversed part select are refused by Icarus
+/// Verilog 13.0 alone, Verilator binding the whole object whatever the
+/// header selects, and elaboration refuses each with Icarus Verilog.
+#[test]
+fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-select-refused");
+    // The select of the header, the object it names, what elaboration
+    // reports and what Icarus Verilog 13.0 prints.
+    let programs = [
+        (
+            "d[1+:2]",
+            "d",
+            "an indexed part select in the port of the header for `d`: a port reference takes a bit select or a part select",
+            "Invalid port bit select",
+        ),
+        (
+            "m[1][0]",
+            "m",
+            "a second select in the port of the header for `m`: a port reference takes one",
+            "syntax error",
+        ),
+        (
+            "a[7]",
+            "a",
+            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "Index a[7] is out of range.",
+        ),
+        (
+            "u[0:1]",
+            "u",
+            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "Part select u[0:1] indices reversed.",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (select, name, rule, icarus)) in programs.into_iter().enumerate() {
+        let program = format!(
+            "module leaf({select});\n  input [3:0] {name};\nendmodule\nmodule top; reg r; leaf x(r); endmodule\n"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error) if error.contains(&format!("error: {rule}")) => {}
+            Err(error) => failures.push(format!(
+                "port select case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "port select case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _, version) in &references {
+            let (flags, expected): (&[&str], Option<&str>) = match *simulator {
+                "iverilog" => (["-g2012", "-s", "top"].as_slice(), Some(icarus)),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    (select == "d[1+:2]").then_some("syntax error, unexpected +:"),
+                ),
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let refused = !accepted && printed.contains(expected.unwrap_or(""));
+            if refused != expected.is_some() {
+                failures.push(format!(
+                    "port select case {index}: {simulator} {version} reads the program otherwise \
+                     than docs/elaboration-coverage.md records; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -260,11 +260,14 @@ impl GateKind {
 /// A port of a definition, as its header lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
-    /// The name an instance connects, empty for a blank slot in a non-ANSI
-    /// header.
+    /// The name an instance connects: empty for a blank slot in a non-ANSI
+    /// header, and for a port a header binds to a select of its object,
+    /// `bus[1]`, which has no name and connects by position alone (IEEE
+    /// 1364-2005 §12.3.2). `.SEL(bus[1])` names the port `SEL`.
     pub name: String,
     /// The object the port binds when a non-ANSI header names it apart from
-    /// the port, `.EXT(sig)` (IEEE 1364-2005 §12.3.2): `sig`.
+    /// the port, `.EXT(sig)` (IEEE 1364-2005 §12.3.2): `sig`; the object a
+    /// select of a plain port names, `bus[1]`: `bus`.
     pub object: Option<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
@@ -273,7 +276,9 @@ pub struct Port {
 
 impl Port {
     /// The name of the object the port binds: its own, or the one its
-    /// header names apart from it.
+    /// header names apart from it. A port bound to a select of the object
+    /// binds part of it; [`Design::port_select`] gives the part, per
+    /// instance.
     pub fn object_name(&self) -> &str {
         self.object.as_deref().unwrap_or(&self.name)
     }
@@ -501,6 +506,11 @@ pub struct Design {
     names: HashMap<(ScopeId, Box<str>), ObjectId>,
     /// Bound ref port declarations, each mapped to the ultimate variable.
     ref_bindings: HashMap<ObjectId, ObjectId>,
+    /// The select of each port a non-ANSI header binds to part of its
+    /// object, `bus[1]` (IEEE 1364-2005 §12.3.2), by instance and by the
+    /// index of the port in the ports of its definition: the select as an
+    /// lvalue in the scope of the instance.
+    port_selects: HashMap<(InstanceId, u32), ExprId>,
 }
 
 /// Puts a design together, table by table.
@@ -527,6 +537,7 @@ impl Builder {
                 unread: Vec::new(),
                 names: HashMap::new(),
                 ref_bindings: HashMap::new(),
+                port_selects: HashMap::new(),
             },
         }
     }
@@ -642,6 +653,14 @@ impl Builder {
         }
     }
 
+    /// Gives a port of one instance the part of its object the header's
+    /// select binds (IEEE 1364-2005 §12.3.2).
+    pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: ExprId) {
+        self.design
+            .port_selects
+            .insert((instance, port as u32), select);
+    }
+
     /// Gives an instance the time scale its delays are read in.
     pub fn set_time_scale(&mut self, instance: InstanceId, scale: Option<TimeScale>) {
         self.design.instances[instance.index()].time_scale = scale;
@@ -713,6 +732,16 @@ impl Design {
         } else {
             Some(id)
         }
+    }
+
+    /// The bits of its object a port of the definition binds in this
+    /// instance, when a select in a non-ANSI header binds the port to part
+    /// of it, `bus[1]` or `bus[3:0]` (IEEE 1364-2005 §12.3.2): the select
+    /// as an lvalue in the scope of the instance, read with the parameters
+    /// of the instance. `None` for a port that binds the whole object
+    /// `Port::object_name` names.
+    pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
+        self.port_selects.get(&(instance, port as u32)).copied()
     }
 
     pub fn types(&self) -> &[Type] {

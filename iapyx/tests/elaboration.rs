@@ -9585,34 +9585,24 @@ fn port_aliases_reject_a_comma_between_the_parentheses() {
 }
 
 #[test]
-fn a_port_bound_to_a_select_a_concatenation_or_another_expression_is_reported() {
+fn a_port_bound_to_a_concatenation_an_empty_pair_of_parentheses_or_an_expression_is_reported() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-19: it reads the
+    // concatenation, and refuses an empty pair of parentheses.
     let found = plain(concat!(
-        "module leaf(.SEL(bus[1]), .CX({p, q}), .E(), .X(p + q), .IN(i));\n",
-        "  input [1:0] bus;\n",
+        "module leaf(.CX({p, q}), .E(), .X(p + q), .IN(i));\n",
         "  input p, q, i;\n",
         "endmodule\n",
     ));
     assert!(!found.design.is_complete(), "{}", found.render());
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 4]);
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 3]);
     let reported = problems(&found, Severity::Error);
     for message in [
-        "a bit or part select in a port of the header",
         "a concatenated port expression",
         "the port `.E` with an empty pair of parentheses",
         "the port `.X` bound to an expression",
     ] {
         assert!(has(&reported, message), "{message} in {reported:#?}");
     }
-    // A select keeps the object it selects from, as a port `bus[1]` does.
-    let leaf = found
-        .design
-        .def(found.design.instance(instance(&found, "leaf")).def);
-    let select = &leaf.ports[0];
-    assert_eq!(
-        (select.name.as_str(), select.object.as_deref()),
-        ("SEL", Some("bus"))
-    );
-    assert_eq!(names(&found, "leaf"), ["bus", "i"]);
 }
 
 #[test]
@@ -9736,15 +9726,475 @@ fn unsized_decimals_keep_a_clear_sign_bit_on_both_sides_of_the_boundary() {
     );
 }
 
+/// The part of its object each port of an instance binds, as Verilog
+/// writes it; `None` for a port that binds the whole object.
+fn selects(found: &Elaborated, path: &str) -> Vec<Option<String>> {
+    let design = &found.design;
+    let id = instance(found, path);
+    (0..design.def(design.instance(id).def).ports.len())
+        .map(|index| {
+            design
+                .port_select(id, index)
+                .map(|expr| design.expr_text(expr))
+        })
+        .collect()
+}
+
+/// The value of the index or of a bound of a select of a port, which the
+/// header writes as a parameter of the instance.
+fn select_values(found: &Elaborated, path: &str, port: usize) -> Vec<i64> {
+    let design = &found.design;
+    let Some(select) = design.port_select(instance(found, path), port) else {
+        panic!("`{path}` port {port} binds no select");
+    };
+    let ExprKind::Select { select, .. } = &design.expr(select).kind else {
+        panic!("`{path}` port {port} binds no select");
+    };
+    let operands: Vec<ExprId> = match select {
+        Select::Bit(index) => vec![*index],
+        Select::Part { left, right } => vec![*left, *right],
+        _ => panic!("`{path}` port {port} selects otherwise"),
+    };
+    let value = |value: &iapyx_value::Vec4| {
+        i64::try_from(value.to_u128().expect("a known index")).expect("a small index")
+    };
+    operands
+        .into_iter()
+        .map(|operand| match &design.expr(operand).kind {
+            ExprKind::Const(Const::Int { value: bits, .. }) => value(bits),
+            Ref(parameter) => match &design.object(*parameter).kind {
+                ObjKind::Param {
+                    value: Some(Const::Int { value: bits, .. }),
+                    ..
+                } => value(bits),
+                kind => panic!("{kind:?} is no integer parameter"),
+            },
+            kind => panic!("{kind:?} is no index of a select"),
+        })
+        .collect()
+}
+
 #[test]
-fn a_select_in_a_non_ansi_port_header_is_reported() {
-    for select in ["bus[1]", "bus[0]"] {
-        let found = plain(&format!(
-            "module child({select}); input [1:0] bus; endmodule\nmodule top; child u(1'b1); endmodule"
-        ));
-        assert!(!found.design.is_complete(), "{select}");
-        assert!(found.render().contains("select"), "{}", found.render());
+fn a_select_in_a_port_of_the_header_binds_the_selected_bits() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-20. It reads a
+    // plain select port `bus[1]` without a name, connected by position
+    // alone, and an alias select port `.SEL(v[3:0])` by its name. Verilator
+    // 5.050 binds the whole object of a plain select and refuses the alias
+    // form with `Unsupported: complex ports`.
+    let found = plain(concat!(
+        "module leaf(bus[1], bus[3:2], .SEL(v[3:0]), .OUT(y[1]), .IO(io[2:1]));\n",
+        "  input [3:0] bus;\n",
+        "  input [7:0] v;\n",
+        "  output reg [3:0] y;\n",
+        "  inout wire [3:0] io;\n",
+        "  always @* y = bus;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [3:0] x;\n",
+        "  reg [7:0] w;\n",
+        "  wire z;\n",
+        "  wire [1:0] t;\n",
+        "  leaf u(x[0], x[3:2], .SEL(w), .OUT(z), .IO(t));\n",
+        "  leaf v(1'b1, 2'b10, .SEL(8'h55), .OUT(), .IO());\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    let leaf = design.def(design.instance(instance(&found, "top.u")).def);
+    // A plain select port has no name and names the object it selects
+    // from; an alias select port keeps its name and names the object apart.
+    fn ports(
+        leaf: &iapyx::design::Def,
+    ) -> Vec<(String, Option<String>, String, Option<Direction>)> {
+        leaf.ports
+            .iter()
+            .map(|port| {
+                (
+                    port.name.clone(),
+                    port.object.clone(),
+                    port.object_name().to_owned(),
+                    port.direction,
+                )
+            })
+            .collect()
     }
+    assert_eq!(
+        ports(leaf),
+        [
+            (
+                "".to_owned(),
+                Some("bus".to_owned()),
+                "bus".to_owned(),
+                Some(Direction::Input)
+            ),
+            (
+                "".to_owned(),
+                Some("bus".to_owned()),
+                "bus".to_owned(),
+                Some(Direction::Input)
+            ),
+            (
+                "SEL".to_owned(),
+                Some("v".to_owned()),
+                "v".to_owned(),
+                Some(Direction::Input)
+            ),
+            (
+                "OUT".to_owned(),
+                Some("y".to_owned()),
+                "y".to_owned(),
+                Some(Direction::Output)
+            ),
+            (
+                "IO".to_owned(),
+                Some("io".to_owned()),
+                "io".to_owned(),
+                Some(Direction::Inout)
+            ),
+        ]
+    );
+    // Each object is declared once, whole, with the type and the direction
+    // of its declarations.
+    assert_eq!(names(&found, "top.u"), ["bus", "v", "y", "io"]);
+    for (path, kind, ty, direction) in [
+        (
+            "top.u.bus",
+            ObjKind::Net(NetType::Wire),
+            "logic [3:0]",
+            Direction::Input,
+        ),
+        (
+            "top.u.v",
+            ObjKind::Net(NetType::Wire),
+            "logic [7:0]",
+            Direction::Input,
+        ),
+        ("top.u.y", ObjKind::Var, "logic [3:0]", Direction::Output),
+        (
+            "top.u.io",
+            ObjKind::Net(NetType::Wire),
+            "logic [3:0]",
+            Direction::Inout,
+        ),
+    ] {
+        let object = design.object(object(&found, path));
+        assert_eq!(
+            (&object.kind, object.port),
+            (&kind, Some(direction)),
+            "{path}"
+        );
+        assert_eq!(design.r#type(object.ty).to_string(), ty, "{path}");
+    }
+    // The part of the object each port binds, as an lvalue in the scope of
+    // the instance.
+    let bound = [
+        Some("bus[1]".to_owned()),
+        Some("bus[3:2]".to_owned()),
+        Some("v[3:0]".to_owned()),
+        Some("y[1]".to_owned()),
+        Some("io[2:1]".to_owned()),
+    ];
+    assert_eq!(selects(&found, "top.u"), bound);
+    assert_eq!(selects(&found, "top.v"), bound);
+    for path in ["top.u", "top.v"] {
+        let id = instance(&found, path);
+        let ExprKind::Select { base, .. } = &design.expr(design.port_select(id, 1).unwrap()).kind
+        else {
+            panic!("{path} binds no select");
+        };
+        assert_eq!(
+            design.expr(*base).kind,
+            ExprKind::Ref(object(&found, &format!("{path}.bus"))),
+            "the select is of the object of {path}"
+        );
+    }
+    // A port the header does not select binds its whole object.
+    let whole = plain(
+        "module leaf(a, b); input a, b; endmodule module top; reg x, y; leaf u(x, y); endmodule",
+    );
+    assert_eq!(selects(&whole, "top.u"), [None, None]);
+    // An instance connects a plain select port by position, and an alias
+    // select port by its name.
+    assert_eq!(
+        connections(&found, "top.u"),
+        [
+            Some("x[0]".to_owned()),
+            Some("x[3:2]".to_owned()),
+            Some("w".to_owned()),
+            Some("z".to_owned()),
+            Some("t".to_owned()),
+        ]
+    );
+    let again = connections(&found, "top.v");
+    assert_eq!(
+        (
+            again[0].is_some(),
+            again[1].is_some(),
+            again[2].is_some(),
+            again[3].clone(),
+            again[4].clone()
+        ),
+        (true, true, true, None, None),
+        "{again:#?}"
+    );
+    // The name of an alias select port names no object; the object of a
+    // plain select port is the one the body declares.
+    for external in ["top.u.SEL", "top.u.OUT", "top.u.IO"] {
+        assert!(design.find(external).is_none(), "{external}");
+    }
+    for internal in ["top.u.bus", "top.u.v", "top.u.y", "top.u.io"] {
+        assert!(
+            matches!(design.find(internal), Some(Found::Object(_))),
+            "{internal}"
+        );
+    }
+    // The top-level instance binds its select ports too.
+    let root =
+        plain("module top(bus[1], .OUT(y[3:0])); input [3:0] bus; output [3:0] y; endmodule");
+    assert!(root.diagnostics.is_empty(), "{}", root.render());
+    assert_eq!(
+        selects(&root, "top"),
+        [Some("bus[1]".to_owned()), Some("y[3:0]".to_owned())]
+    );
+}
+
+#[test]
+fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-20: it reads the
+    // index and the bounds with the parameters each instance is given, and
+    // refuses an index beyond the range in the instance that makes it so.
+    let found = plain(concat!(
+        "module leaf #(parameter I = 1, W = 2)(bus[I], v[W:1], w[W]);\n",
+        "  input [3:0] bus, v, w;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [3:0] x, y, z;\n",
+        "  leaf #(2, 3) u(x, y, z);\n",
+        "  leaf v(x, y, z);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (path, values) in [
+        ("top.u", [vec![2], vec![3, 1], vec![3]]),
+        ("top.v", [vec![1], vec![2, 1], vec![2]]),
+    ] {
+        let written = ["bus[I]".to_owned(), "v[W:1]".to_owned(), "w[W]".to_owned()];
+        assert_eq!(selects(&found, path), written.map(Some), "{path}");
+        for (port, value) in values.into_iter().enumerate() {
+            assert_eq!(
+                select_values(&found, path, port),
+                value,
+                "{path} port {port}"
+            );
+        }
+    }
+    // An index a parameter of one instance puts beyond the range is
+    // reported in that instance alone, at the index.
+    let found = plain(concat!(
+        "module leaf #(parameter I = 1)(bus[I]);\n",
+        "  input [3:0] bus;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg x, y;\n",
+        "  leaf u(x);\n",
+        "  leaf #(7) v(y);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:1:36: index 7 of the port reference `bus` is out of range: 3 to 0".to_owned()],
+        "{errors:#?}"
+    );
+    assert_eq!(selects(&found, "top.u"), [Some("bus[I]".to_owned())]);
+    assert_eq!(selects(&found, "top.v"), [None]);
+}
+
+#[test]
+fn a_plain_select_port_connects_by_position_alone() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-20: a named
+    // connection to a plain select port is `port ``bus'' is not a port of
+    // u`, and a connection by `.*` is refused by a fault of the tool, so
+    // nothing is connected here. An alias select port connects by name.
+    let found = plain(concat!(
+        "module leaf(bus[1], .SEL(v[1]));\n",
+        "  input [3:0] bus, v;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [3:0] bus, v, a, b;\n",
+        "  reg SEL;\n",
+        "  leaf u(.bus(bus), .SEL(v));\n",
+        "  leaf w(.*);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:7:10: the module `leaf` has no port `bus`".to_owned()],
+        "{errors:#?}"
+    );
+    // `.*` finds no port of the name of the object of a plain select port,
+    // and connects the alias select port to the net of its name.
+    assert_eq!(connections(&found, "top.w"), [None, Some("SEL".to_owned())]);
+    assert_eq!(
+        selects(&found, "top.w"),
+        [Some("bus[1]".to_owned()), Some("v[1]".to_owned())]
+    );
+}
+
+#[test]
+fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-20: it refuses a
+    // reversed part select, an index and a part select out of range, and
+    // an indexed part select and a second select as syntax errors; on a
+    // select of a scalar, of an unknown index and of a negative index it
+    // stops with a fault of the tool, so the standard decides. Verilator
+    // 5.050 binds the whole object and refuses an indexed part select as
+    // a syntax error.
+    for (module, message) in [
+        (
+            "module leaf(u[0:1]); input [3:0] u; endmodule",
+            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+        ),
+        (
+            "module leaf(u[3:2]); input [0:3] u; endmodule",
+            "the part select `u[3:2]` of the header is reversed: `u` is declared `0:3`",
+        ),
+        (
+            "module leaf(a[7]); input [3:0] a; endmodule",
+            "index 7 of the port reference `a` is out of range: 3 to 0",
+        ),
+        (
+            "module leaf(.SEL(a[-1])); input [3:0] a; endmodule",
+            "index -1 of the port reference `a` is out of range: 3 to 0",
+        ),
+        (
+            "module leaf(a[5:0]); input [3:0] a; endmodule",
+            "the part select `a[5:0]` of the header is out of range: 3 to 0",
+        ),
+        (
+            "module leaf(a[0:4]); input [3:0] a; endmodule",
+            "the part select `a[0:4]` of the header is out of range: 3 to 0",
+        ),
+        (
+            "module leaf(y[32]); output y; integer y; endmodule",
+            "index 32 of the port reference `y` is out of range: 31 to 0",
+        ),
+        (
+            "module leaf(s[0]); input s; endmodule",
+            "the port of the header selects a bit of `s`, which its declaration gives no range",
+        ),
+        (
+            "module leaf(r[1]); input real r; endmodule",
+            "the port of the header selects a bit of `r`, which its declaration gives no range",
+        ),
+        (
+            "module leaf(m[0]); input [3:0] m [0:1]; endmodule",
+            "the port of the header selects an element of the array `m`: a port reference selects a bit or a part of a vector",
+        ),
+        (
+            "module leaf(a[1'bx]); input [3:0] a; endmodule",
+            "the index of a select in a port of the header must be a known 64-bit integer",
+        ),
+        (
+            "module leaf(a[2.5]); input [3:0] a; endmodule",
+            "the index of a select in a port of the header must be a known 64-bit integer",
+        ),
+        (
+            "module leaf(a[w]); input [3:0] a; wire w = 1; endmodule",
+            "`w` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
+        ),
+        (
+            "module leaf(a[S]); input [3:0] a; specparam S = 1; endmodule",
+            "`S` is used before its specparam declaration",
+        ),
+        (
+            "module leaf(d[1+:2]); input [3:0] d; endmodule",
+            "an indexed part select in the port of the header for `d`: a port reference takes a bit select or a part select",
+        ),
+        (
+            "module leaf(d[2-:2]); input [3:0] d; endmodule",
+            "an indexed part select in the port of the header for `d`: a port reference takes a bit select or a part select",
+        ),
+        (
+            "module leaf(m[1][0]); input [3:0] m; endmodule",
+            "a second select in the port of the header for `m`: a port reference takes one",
+        ),
+    ] {
+        let found = plain(&format!("{module} module top; reg r; leaf u(r); endmodule\n"));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error.ends_with(&format!(": {message}"))),
+            "{module}: wanted {message:?} in {errors:#?}"
+        );
+        assert!(found.has_errors(), "{module}");
+    }
+    // The error stands where the select is written, once for every
+    // instance of the definition.
+    let found = plain(concat!(
+        "module leaf(a[7], m[1][0]);\n",
+        "  input [3:0] a, m;\n",
+        "endmodule\n",
+        "module top; reg r, s; leaf u(r, s), v(r, s); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        [
+            "top.v:1:15: index 7 of the port reference `a` is out of range: 3 to 0".to_owned(),
+            "top.v:1:23: a second select in the port of the header for `m`: a port reference takes one".to_owned(),
+        ],
+        "{errors:#?}"
+    );
+    // A select the range admits binds its part in each instance: as the
+    // range runs, of one bit, and of an atom type, whose range is its bits.
+    let found = plain(concat!(
+        "module leaf(u[0:1], w[2:1], w[1:1], y[5], z[31], t[63]);\n",
+        "  input [0:3] u;\n",
+        "  input [3:0] w;\n",
+        "  output y, z, t;\n",
+        "  integer y, z;\n",
+        "  time t;\n",
+        "endmodule\n",
+        "module top; reg [1:0] r; wire a, b, c; leaf u(r, r, r, a, b, c); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        selects(&found, "top.u"),
+        [
+            Some("u[0:1]".to_owned()),
+            Some("w[2:1]".to_owned()),
+            Some("w[1:1]".to_owned()),
+            Some("y[5]".to_owned()),
+            Some("z[31]".to_owned()),
+            Some("t[63]".to_owned()),
+        ]
+    );
+    // A parameter or a localparam of the body gives the index its value as
+    // it gives a range bound one. Icarus Verilog 13.0 refuses a name
+    // declared after the header, `Unable to bind parameter `P'`.
+    let found = plain(concat!(
+        "module leaf(a[P], b[L]);\n",
+        "  input [3:0] a, b;\n",
+        "  parameter P = 1;\n",
+        "  localparam L = 2;\n",
+        "endmodule\n",
+        "module top; reg r, s; leaf u(r, s); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(select_values(&found, "top.u", 0), [1]);
+    assert_eq!(select_values(&found, "top.u", 1), [2]);
+    // A port nothing gives a direction is reported by the name of its object.
+    let found = plain("module leaf(bus[1]); wire [3:0] bus; endmodule");
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:1:33: the port `bus` has no input, output or inout declaration".to_owned()],
+        "{errors:#?}"
+    );
 }
 
 #[test]

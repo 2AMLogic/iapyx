@@ -19,8 +19,9 @@ use super::{
     direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
 };
 use crate::design::{
-    Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
-    Object, ParameterOrigin, Port, Section, Type, TypeId,
+    Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Type,
+    TypeId,
 };
 use crate::typing::scope::identifier_key;
 use iapyx_value::Sign;
@@ -411,13 +412,16 @@ impl Elaborator<'_> {
             let data = self.port_data.remove(&key);
             let Some(direction) = port.direction else {
                 let loc = data.as_ref().map_or(port.loc, |data| data.loc);
+                // A port bound to a select has no name of its own.
+                let called = if port.name.is_empty() {
+                    name
+                } else {
+                    port.name.as_str()
+                };
                 self.error(
                     Code::Port,
                     loc,
-                    format!(
-                        "the port `{}` has no input, output or inout declaration",
-                        port.name
-                    ),
+                    format!("the port `{called}` has no input, output or inout declaration"),
                 );
                 if let Some(data) = data {
                     let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
@@ -438,8 +442,167 @@ impl Elaborator<'_> {
                 self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
             self.declare(object);
         }
+        // The ports a select of the header binds to part of their object
+        // (IEEE 1364-2005 §12.3.2), read with the parameters of the
+        // instance once the object is declared.
+        for (index, port) in ports.iter().enumerate() {
+            let Some(selects) = self.port_selects.get(&(def, index)).cloned() else {
+                continue;
+            };
+            let name = port.object_name().to_owned();
+            let Some(object) = self.design().lookup(ctx.scope, &name) else {
+                continue;
+            };
+            if let Some(select) = self.port_select(ctx, &name, object, &selects, port.loc) {
+                self.builder.bind_port_select(ctx.instance, index, select);
+            }
+        }
         self.bind_ref_ports(ctx, &ports);
         self.builder.sort_scope(ctx.scope);
+    }
+
+    /// The part of `object` a select in a non-ANSI header binds its port
+    /// to, `bus[1]` or `bus[3:0]` (IEEE 1364-2005 §12.3.2), as an lvalue in
+    /// the scope of the instance. The index or the bounds are constant
+    /// expressions the instance reads; they shall be known integers within
+    /// the range the declaration gives the object, and a part select shall
+    /// run as that range does, as Icarus Verilog refuses each. `None` when
+    /// the select is reported.
+    fn port_select(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        object: ObjectId,
+        selects: &[SyntaxNode],
+        loc: Loc,
+    ) -> Option<ExprId> {
+        const WHAT: &str = "the index of a select in a port of the header";
+        let ty = self.design().object(object).ty;
+        let ty = self.design().r#type(ty).clone();
+        let [select] = selects else {
+            self.error(
+                Code::Port,
+                self.loc(&selects[1]),
+                format!("a second select in the port of the header for `{name}`: a port reference takes one"),
+            );
+            return None;
+        };
+        let select_loc = self.loc(select);
+        if select
+            .children_with_tokens()
+            .any(|part| matches!(part.kind(), PLUS_COLON | DASH_COLON))
+        {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "an indexed part select in the port of the header for `{name}`: a port reference takes a bit select or a part select"
+                ),
+            );
+            return None;
+        }
+        if ty.is_error() {
+            return None;
+        }
+        if !ty.unpacked.is_empty() {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "the port of the header selects an element of the array `{name}`: a port reference selects a bit or a part of a vector"
+                ),
+            );
+            return None;
+        }
+        // The select reads the range the declaration gives the object: its
+        // packed range, or the bits of an atom type.
+        let range = ty
+            .packed
+            .first()
+            .copied()
+            .or_else(|| match ty.element.bits() {
+                Some(bits) if !matches!(ty.element, Element::Logic | Element::Bit) => {
+                    Some(Dim::new(i64::from(bits) - 1, 0))
+                }
+                _ => None,
+            });
+        let Some(range) = range else {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "the port of the header selects a bit of `{name}`, which its declaration gives no range"
+                ),
+            );
+            return None;
+        };
+        let bounds: Vec<SyntaxNode> = ast::exprs(select).collect();
+        let kind = match bounds.as_slice() {
+            [index] => {
+                let value = self.bound_as(ctx, index, ConstantSite::PortSelect, WHAT)?;
+                if !range.range().contains(&value) {
+                    self.error(
+                        Code::Port,
+                        self.loc(index),
+                        format!(
+                            "index {value} of the port reference `{name}` is out of range: {} to {}",
+                            range.left, range.right
+                        ),
+                    );
+                    return None;
+                }
+                Select::Bit(self.lower_expr(ctx, index))
+            }
+            [first, last] => {
+                let (left, right) = (
+                    self.bound_as(ctx, first, ConstantSite::PortSelect, WHAT)?,
+                    self.bound_as(ctx, last, ConstantSite::PortSelect, WHAT)?,
+                );
+                if !range.range().contains(&left) || !range.range().contains(&right) {
+                    self.error(
+                        Code::Port,
+                        select_loc,
+                        format!(
+                            "the part select `{name}[{left}:{right}]` of the header is out of range: {} to {}",
+                            range.left, range.right
+                        ),
+                    );
+                    return None;
+                }
+                // A part select of one bit, `[1:1]`, runs as either range does.
+                if left != right && range.is_ascending() != (left < right) {
+                    self.error(
+                        Code::Port,
+                        select_loc,
+                        format!(
+                            "the part select `{name}[{left}:{right}]` of the header is reversed: `{name}` is declared `{}:{}`",
+                            range.left, range.right
+                        ),
+                    );
+                    return None;
+                }
+                Select::Part {
+                    left: self.lower_expr(ctx, first),
+                    right: self.lower_expr(ctx, last),
+                }
+            }
+            _ => {
+                self.unsupported(
+                    Section::Ports,
+                    select_loc,
+                    "a select in a port of the header",
+                );
+                return None;
+            }
+        };
+        let base = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc,
+        });
+        Some(self.builder.add_expr(Expr {
+            kind: ExprKind::Select { base, select: kind },
+            loc,
+        }))
     }
 
     /// Declares what a net, variable or event declaration names, or keeps
@@ -933,11 +1096,23 @@ impl Elaborator<'_> {
 
     /// The value of a range bound in the declaring scope.
     fn bound(&mut self, ctx: Ctx, expr: &SyntaxNode) -> Option<i64> {
+        self.bound_as(ctx, expr, ConstantSite::Range, "a range bound")
+    }
+
+    /// The value of a range bound, or of the index or of a bound of the
+    /// select a non-ANSI header writes in a port, in the declaring scope.
+    fn bound_as(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        site: ConstantSite,
+        what: &str,
+    ) -> Option<i64> {
         if expr.kind() == EXPR {
             return expr
                 .children()
                 .next()
-                .and_then(|inner| self.bound(ctx, &inner));
+                .and_then(|inner| self.bound_as(ctx, &inner, site, what));
         }
         let loc = self.loc(expr);
         let value = match expr.kind() {
@@ -956,16 +1131,16 @@ impl Elaborator<'_> {
         if value.is_some() {
             return value;
         }
-        match self.declaration_constant(ctx, expr, ConstantSite::Range) {
+        match self.declaration_constant(ctx, expr, site) {
             Value::Error => None,
             value => value
                 .to_i128()
                 .and_then(|integer| i64::try_from(integer).ok())
                 .or_else(|| {
                     self.error(
-                        Code::Range,
+                        site.code(),
                         loc,
-                        "a range bound must be a known 64-bit integer".to_owned(),
+                        format!("{what} must be a known 64-bit integer"),
                     );
                     None
                 }),
@@ -1055,6 +1230,7 @@ pub(super) enum ConstantSite {
     BlockParameter,
     InputDefault,
     OutputInitializer,
+    PortSelect,
 }
 
 impl ConstantSite {
@@ -1062,7 +1238,7 @@ impl ConstantSite {
         match self {
             Self::Range => Code::Range,
             Self::BlockParameter => Code::Parameter,
-            Self::InputDefault | Self::OutputInitializer => Code::Port,
+            Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
         }
     }
 
