@@ -8769,6 +8769,33 @@ fn a_non_ansi_output_variable_initializer_requires_a_constant_in_verilog_2005() 
 }
 
 #[test]
+fn a_non_ansi_output_initializer_can_read_an_earlier_specparam_in_verilog_2005() {
+    for rhs in ["D", "D + 1", "1 ? D : 0", "{D{1'b1}}"] {
+        let source = format!(
+            "module leaf(y); specparam D = 5; output reg [3:0] y = {rhs}; endmodule\n\
+             module top; wire [3:0] z; leaf u(z); endmodule"
+        );
+        let found = plain(&source);
+        assert!(!found.has_errors(), "{source}\n{}", found.render());
+        let (kind, body) = procedural(&found, "top.u", 0);
+        assert_eq!(kind, Construct::VariableInit);
+        let mut objects = Vec::new();
+        references(&found, body, &mut objects);
+        assert_eq!(
+            objects,
+            [object(&found, "top.u.y"), object(&found, "top.u.D")],
+            "{rhs}"
+        );
+    }
+
+    let forward = plain("module m(y); output reg y = D; specparam D = 1; endmodule");
+    assert_eq!(
+        problems(&forward, Severity::Error),
+        ["top.v:1:29: `D` is used before its specparam declaration"]
+    );
+}
+
+#[test]
 fn a_single_pull_strength_is_kept() {
     let found = plain("module m(inout a, inout b); pullup (strong1) u(a); pullup v(b); endmodule");
     assert!(found.diagnostics.is_empty(), "{}", found.render());

@@ -148,7 +148,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the unconnected input retains its default assignment.
   In a module whose header lists port names, an output variable declared
   in the body can have an initializer. Verilog-2005 requires a constant
-  expression (IEEE 1364-2005 A.2.1.2). SystemVerilog also permits a signal
+  expression (IEEE 1364-2005 A.2.1.2), which can read an earlier
+  module-body specparam. SystemVerilog also permits a signal
   reference such as `output reg y = a;`. An initializer on an input, an
   `inout` or an output net is an error at the initializer.
 - **Connections.** Connections bind by order or by name; `.name` stands

@@ -1655,7 +1655,11 @@ impl Elaborator<'_> {
                 // variable's initializer (A.2.1.2, list_of_variable_port_identifiers).
                 if !node.language().is_systemverilog()
                     && matches!(
-                        self.declaration_constant(ctx, &value, Code::Port),
+                        self.declaration_constant(
+                            ctx,
+                            &value,
+                            decl::ConstantSite::OutputInitializer
+                        ),
                         Value::Error
                     )
                 {
