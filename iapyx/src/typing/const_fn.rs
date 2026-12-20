@@ -210,6 +210,26 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Type-check select bounds in either arm. Only a selected operand
+    /// needs a value for a variable-position index (IEEE 1800-2017 §11.4.11).
+    pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
+        let mut selected = self
+            .with_elaboration_constant(|evaluator| evaluator.value_of_node(path, SELF, want_value));
+        if selected.ty == DataType::Error {
+            return selected;
+        }
+        if want_value {
+            if !self.check_constant_expression(path) {
+                return Self::poison();
+            }
+        } else if self.check_untaken_expression(&SyntaxElement::Node(path.clone())) {
+            selected.value = Value::initial(&selected.ty);
+        } else {
+            return Self::poison();
+        }
+        selected
+    }
+
     /// The conditional has already typed both operands. Check the skipped
     /// operand's referenced function bodies without evaluating it.
     pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
@@ -2430,8 +2450,19 @@ impl Frame {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
         let mut in_new_element = false;
+        // A bit select leaves one bit, which no select writes again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
+        let mut bit = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
+            if bit && !member {
+                return report(
+                    evaluator,
+                    step.text_range(),
+                    "a bit select reads one bit, which no select writes again",
+                );
+            }
+            bit = false;
             if !member
                 && ty.array().is_some_and(|array| {
                     matches!(
@@ -2449,6 +2480,7 @@ impl Frame {
                 );
                 return Err(());
             }
+            let packed = ty.is_integral() && !member;
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
@@ -2460,6 +2492,9 @@ impl Frame {
                 .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
+                    bit = packed
+                        && selected_type.bit_width() == Some(1)
+                        && selected_type.packed_dims().is_empty();
                     path.bits.push(selection);
                     ty = selected_type;
                 }

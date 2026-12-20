@@ -362,7 +362,7 @@ impl Elaborator<'_> {
                 continue;
             };
             let loc = self.name_loc(item.syntax());
-            let key = (ctx.instance, name.to_owned());
+            let key = (ctx.instance, identifier_key(name).to_owned());
             if !self.is_port(def, name) {
                 self.error(
                     Code::Port,
@@ -390,18 +390,23 @@ impl Elaborator<'_> {
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
-            let name = port.name.as_str();
+            // A port a non-ANSI header names apart from its object binds
+            // that object (IEEE 1364-2005 §12.3.2).
+            let name = port.object_name();
             if name.is_empty() {
                 continue;
             }
-            if let Some(id) = self.lookup(ctx, name) {
+            if let Some(id) = self.design().lookup(ctx.scope, name) {
                 let object = self.design().object(id);
-                if matches!(object.kind, ObjKind::Specparam { .. }) {
-                    self.duplicate_object(name, object.loc, port.loc);
+                if object.port.is_some() {
+                    continue;
                 }
-                continue;
+                if port.direction.is_some() || matches!(object.kind, ObjKind::Specparam { .. }) {
+                    self.duplicate_object(name, object.loc, port.loc);
+                    continue;
+                }
             }
-            let key = (ctx.instance, port.name.clone());
+            let key = (ctx.instance, identifier_key(name).to_owned());
             let view = self.port_views.remove(&key);
             let data = self.port_data.remove(&key);
             let Some(direction) = port.direction else {
@@ -409,12 +414,15 @@ impl Elaborator<'_> {
                 self.error(
                     Code::Port,
                     loc,
-                    format!("the port `{name}` has no input, output or inout declaration"),
+                    format!(
+                        "the port `{}` has no input, output or inout declaration",
+                        port.name
+                    ),
                 );
                 if let Some(data) = data {
                     let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
                     self.declare(Object {
-                        name: port.name.clone(),
+                        name: name.to_owned(),
                         scope: ctx.scope,
                         kind,
                         ty: data.ty,
@@ -447,7 +455,8 @@ impl Elaborator<'_> {
         view: View,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-            self.port_data.insert((ctx.instance, name.to_owned()), view);
+            self.port_data
+                .insert((ctx.instance, identifier_key(name).to_owned()), view);
         } else {
             self.declare(Object {
                 name: name.to_owned(),
@@ -757,11 +766,12 @@ impl Elaborator<'_> {
     }
 
     fn is_port(&self, def: DefId, name: &str) -> bool {
+        let key = identifier_key(name);
         self.design()
             .def(def)
             .ports
             .iter()
-            .any(|port| port.name == name)
+            .any(|port| identifier_key(port.object_name()) == key)
     }
 
     /// Reads the tokens of a declaration before its names.
@@ -1076,9 +1086,8 @@ struct RangeConstants<'a, 'plan> {
 }
 
 /// The parameter an object is, as a constant expression reads it: its
-/// value, its declared packed bounds, whether its type is two-state, and
-/// the dimensions the array queries read of its type. `None` for an
-/// object that is not a parameter.
+/// value, whether its type is two-state, and the dimensions the array
+/// queries read of its type. `None` for an object that is not a parameter.
 pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
@@ -1087,10 +1096,6 @@ pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Optio
     let ty = design.r#type(object.ty);
     let value = constant_value(design, ty, value.as_ref());
     Some(eval::Constant {
-        range: ty
-            .packed
-            .first()
-            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
         two_state: !ty.element.is_four_state(),
         dimensions: declared_dimensions(ty, &value),
         value,
@@ -1225,6 +1230,15 @@ impl RangeConstants<'_, '_> {
         self.ctx.in_process.then_some(self.at)
     }
 
+    /// Reads a constant expression through the typing layer at its declaration site.
+    fn typed<T>(&self, read: impl FnOnce(super::plan::Site<'_>) -> T) -> T {
+        read(super::plan::Site {
+            reference: self.reference_position(),
+            in_specparam: self.site.allows_specparam_values(),
+            declaration: &|name| self.site_declaration(name),
+        })
+    }
+
     fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
         self.elaborator
             .visible_declaration(self.ctx, name, self.at)
@@ -1343,15 +1357,15 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        let result = super::plan::conditional_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            read,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        );
+        let result = self.typed(|site| {
+            super::plan::conditional_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                read,
+                site,
+            )
+        });
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
@@ -1382,16 +1396,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<eval::TypedExpression> {
-        let result = super::plan::expression_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            target,
-            want_value,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        )?;
+        let result = self.typed(|site| {
+            super::plan::expression_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                target,
+                want_value,
+                site,
+            )
+        })?;
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
@@ -1400,6 +1414,29 @@ impl eval::Constants for RangeConstants<'_, '_> {
             value: result.value,
             two_state: result.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let result = self.typed(|site| {
+            super::plan::selection_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                path,
+                want_value,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        (result.value, result.two_state)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

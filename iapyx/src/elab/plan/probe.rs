@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use super::eval::{self, Constant, Constants, TypedExpression};
 use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
-use super::{expression_resolved, render_path, Plan, ScopeId};
+use super::{expression_resolved, render_path, selection_resolved, Plan, ScopeId, Site};
 use crate::typing::data_type::DataType;
 
 impl Plan {
@@ -496,6 +496,17 @@ struct ScopeConstants<'a> {
     scope: ScopeId,
 }
 
+impl ScopeConstants<'_> {
+    /// Read an expression of the scope over the finished plan.
+    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
+        read(Site {
+            reference: None,
+            in_specparam: false,
+            declaration: &|_| None,
+        })
+    }
+}
+
 impl Constants for ScopeConstants<'_> {
     fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
         const_fn::name_resolved(
@@ -529,7 +540,7 @@ impl Constants for ScopeConstants<'_> {
     }
 
     fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        super::conditional_resolved(self.design, self.scope, node, read, None, &|_| None, false)
+        self.typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site))
             .read
     }
 
@@ -576,20 +587,26 @@ impl Constants for ScopeConstants<'_> {
         // The plan's reports are dropped here, as its `report_range` drops
         // them: the caller asks only for a value, as a range bound does,
         // which reads no specparam either.
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            target,
-            want_value,
-            None,
-            &|_| None,
-            false,
-        )?;
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        })?;
         Some(TypedExpression {
             value: read.value,
             two_state: read.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        // The reader reports nothing, as it reports no name.
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -603,6 +620,19 @@ impl Probe<'_> {
     /// an event gives its declared type.
     fn site(&self, name: &str) -> Option<Declaration> {
         self.local_declaration(name, self.reference.start as usize)
+    }
+}
+
+impl Probe<'_> {
+    /// Reads an expression of the probe through the typing layer over the
+    /// finished plan: a probe is a process expression, which reads the value
+    /// of a specparam (IEEE 1364-2005 §17.1.1.2).
+    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
+        read(Site {
+            reference: Some(self.reference),
+            in_specparam: true,
+            declaration: &|name| self.site(name),
+        })
     }
 }
 
@@ -661,15 +691,8 @@ impl Constants for Probe<'_> {
     }
 
     fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        let result = super::conditional_resolved(
-            self.design,
-            self.scope,
-            node,
-            read,
-            Some(self.reference),
-            &|name| self.site(name),
-            true,
-        );
+        let result = self
+            .typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site));
         self.errors.extend(
             result
                 .diagnostics
@@ -732,17 +755,9 @@ impl Constants for Probe<'_> {
         target: Option<&DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            target,
-            want_value,
-            Some(self.reference),
-            &|name| self.site(name),
-            // A probe is a process expression: it reads the value of a specparam.
-            true,
-        )?;
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        })?;
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }
@@ -750,6 +765,21 @@ impl Constants for Probe<'_> {
             value: read.value,
             two_state: read.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
