@@ -297,8 +297,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
   §28.3.6, numbered as Verilator 5.054 cites them). Splitting an indexed
-  part select with a variable base takes each share from the selected
-  vector and preserves the base expression. The width of a port is
+  part select on an input preserves the base expression. A driven indexed
+  part select requires a known constant base. With a variable base, the
+  elaborator reports the select and leaves the destination unconnected for
+  every element. The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
   another width is an error at the connection, reported once for the
   array, and the port or the terminal is left unconnected. Both references

@@ -80,6 +80,23 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A driven indexed part select must identify its destination before the
+    /// connection is distributed. Follow the written objects through selects
+    /// and concatenations. An index expression itself is only read.
+    pub(super) fn unresolved_destination_select(&self, expr: ExprId) -> Option<ExprId> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Select {
+                select: Select::Up { base, .. } | Select::Down { base, .. },
+                ..
+            } if self.design_constant(*base).is_none() => Some(expr),
+            ExprKind::Select { base, .. } => self.unresolved_destination_select(*base),
+            ExprKind::Concat(parts) => parts
+                .iter()
+                .find_map(|part| self.unresolved_destination_select(*part)),
+            _ => None,
+        }
+    }
+
     /// An explicit select requires an indexable declaration, including when
     /// the select is nested in a concatenation, index or replication count.
     fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {

@@ -7472,3 +7472,77 @@ fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
         }
     }
 }
+
+/// Icarus requires a constant base on a driven net select (IEEE 1800 Annex
+/// A.8.3). Verilator also accepts a variable base. Both accept the same
+/// variable-base select as an input and a constant-base output.
+#[test]
+fn instance_array_driven_indexed_selects_follow_icarus() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-driven-select");
+    for (connection, variable_destination) in [
+        ("buf g[1:0](x[k +: 2], a[1:0]);", true),
+        ("src u[1:0](x[k -: 2]);", true),
+        ("bidir u[1:0](x[k +: 2]);", true),
+        ("buf g[1:0](x[1 +: 2], a[k +: 2]);", false),
+    ] {
+        let program = format!(
+            "module src(output p); assign p = 1'b0; endmodule\n\
+             module bidir(inout p); endmodule\n\
+             module top(input [2:0] k, input [5:0] a, output wire [5:0] x);\n\
+               {connection}\n\
+             endmodule\n"
+        );
+        let source = work.path().join("top.v");
+        fs::write(&source, &program).expect("the source");
+        for (language, iv, vl) in [
+            (Language::Verilog2005, "-g2005", "1364-2005"),
+            (Language::SystemVerilog, "-g2012", "1800-2012"),
+        ] {
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            if variable_destination {
+                assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+                let diagnostic = &found.diagnostics[0];
+                assert_eq!(diagnostic.severity, Severity::Error);
+                assert_eq!(diagnostic.code, Code::Connection);
+                assert!(
+                    diagnostic.message.contains("constant base"),
+                    "{}",
+                    found.render()
+                );
+            } else {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            }
+
+            for (simulator, _, version) in &references {
+                let icarus = *simulator == "iverilog";
+                let flags: &[&str] = if icarus {
+                    &[iv, "-s", "top"]
+                } else {
+                    &[
+                        "--lint-only",
+                        "--language",
+                        vl,
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                };
+                let (ok, log) =
+                    reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+                if icarus && variable_destination {
+                    assert!(
+                        !ok && log.contains(
+                            "Indexed part select base expression must be a constant integral value"
+                        ),
+                        "{simulator} {version} {vl} {connection}: {log}"
+                    );
+                } else {
+                    assert!(ok, "{simulator} {version} {vl} {connection}: {log}");
+                }
+            }
+        }
+    }
+}

@@ -2705,6 +2705,40 @@ fn instance_arrays_split_indexed_part_selects_with_variable_bases() {
 }
 
 #[test]
+fn instance_arrays_leave_variable_base_destinations_unconnected() {
+    let found = plain(concat!(
+        "module leaf(output p, inout [1:0] io); endmodule\n",
+        "module top(input [5:0] a, input [2:0] k, output wire [5:0] x, y, z);\n",
+        "  localparam P = 2;\n",
+        "  leaf u[1:0](.p(x[k +: 2]), .io(y[k -: 2]));\n",
+        "  buf g[1:0](z[P+1 +: 2], {x[k -: 1], x[0]}, a[k +: 2]);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    for (error, select) in errors.iter().zip(["x[k +: 2]", "y[k -: 2]", "x[k -: 1]"]) {
+        assert!(
+            error.contains(select) && error.contains("constant base"),
+            "{error}"
+        );
+    }
+    for i in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.u[{i}]")),
+            ["<unconnected>", "<unconnected>"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.g[{i}]")),
+            [
+                format!("z[{}]", 3 + i),
+                "<unconnected>".to_owned(),
+                format!("a[k +: 2][{i}]")
+            ]
+        );
+    }
+}
+
+#[test]
 fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope() {
     let found = systemverilog(
         "module leaf(input a); endmodule

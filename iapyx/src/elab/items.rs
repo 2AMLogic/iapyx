@@ -243,11 +243,24 @@ impl Elaborator<'_> {
 
     /// A bare name in a connection can declare an implicit net. Literal
     /// tokens have no syntax node and lower directly to their expression.
-    fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr) -> ExprId {
-        match written.node() {
+    fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr, driven: bool) -> Option<ExprId> {
+        let expr = match written.node() {
             Some(node) => self.lvalue(ctx, node, true),
             None => self.written(ctx, written),
+        };
+        if driven && ctx.array_actual {
+            if let Some(select) = self.unresolved_destination_select(expr) {
+                let loc = self.design().expr(select).loc;
+                let text = self.design().expr_text(select);
+                self.error(
+                    Code::Connection,
+                    loc,
+                    format!("indexed part-select `{text}` driven by an instance array requires a known constant base"),
+                );
+                return None;
+            }
         }
+        Some(expr)
     }
 
     /// The terminals of an instance of a user-defined primitive, in
@@ -260,12 +273,12 @@ impl Elaborator<'_> {
             .enumerate()
             .map(|(index, connection)| {
                 let node = connection.syntax();
-                let expr = connection.expr().map(|written| {
-                    let expr = self.connection_expr(ctx, &written);
+                let expr = connection.expr().and_then(|written| {
+                    let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
                         self.check_writable_target(expr);
                     }
-                    expr
+                    Some(expr)
                 });
                 Connection {
                     port: Some(index as u32),
@@ -382,7 +395,7 @@ impl Elaborator<'_> {
                 .direction
                 .is_some_and(|direction| direction.is_driven());
             let expr = match connection.expr() {
-                Some(written) => Some(self.connection_expr(ctx, &written)),
+                Some(written) => self.connection_expr(ctx, &written, driven),
                 None if connection.is_named() && node.child_node(ARG_LIST).is_none() => {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
@@ -686,7 +699,7 @@ impl Elaborator<'_> {
         let problem = if connection.is_named() {
             "requires positional terminals"
         } else if let Some(written) = connection.expr() {
-            let expr = self.connection_expr(ctx, &written);
+            let expr = self.connection_expr(ctx, &written, driven)?;
             if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(
