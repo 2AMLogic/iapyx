@@ -1406,14 +1406,6 @@ impl eval::Constants for RangeConstants<'_, '_> {
         })
     }
 
-    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = self.read_expression(node, None, want_value);
-        eval::Called::from(eval::Concatenated {
-            value: result.value,
-            two_state: result.two_state,
-        })
-    }
-
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
             .error(self.site.code(), self.elaborator.range(range), message);

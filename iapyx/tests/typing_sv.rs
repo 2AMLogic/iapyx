@@ -1369,6 +1369,44 @@ fn a_cast_to_a_string_takes_no_unknown_bit() {
     }
 }
 
+/// A real is neither string-assignment-compatible nor cast-compatible
+/// with string (IEEE 1800-2017 §6.16, §6.22.4, §6.24.1). The operand is an
+/// error even when only its type is needed.
+#[test]
+fn a_real_cannot_be_cast_to_a_string() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5; localparam shortreal SR = 2.5; typedef string text_t;",
+    );
+    for (expression, operand) in [
+        ("string'(R)", "R"),
+        ("string'(2.5)", "2.5"),
+        ("text_t'(R)", "R"),
+        ("string'(SR)", "SR"),
+        ("1 ? string'(65) : string'(R)", "R"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.starts_with(
+                "the operand of a cast to `string` shall be an integral value or a string"
+            ),
+            "{expression}: {}",
+            error.message
+        );
+        assert_eq!(
+            reported_text(expression, error.range),
+            operand,
+            "{expression}"
+        );
+    }
+}
+
 /// `$signed` and `$unsigned` are called by a bare system identifier, take
 /// one argument, given by position, and no `with` clause (IEEE 1364-2005
 /// §5.5.2; IEEE 1800-2017 §11.7, Annex A.8.2). Icarus Verilog 13.0 reports

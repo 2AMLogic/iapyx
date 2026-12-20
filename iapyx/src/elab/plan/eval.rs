@@ -498,15 +498,12 @@ pub trait Constants {
     /// evaluator over this scope. `node` is the whole expression. Where it
     /// stands in a branch a known condition leaves, `want_value` is clear:
     /// the expression is typed and not evaluated, and gives the initial
-    /// value of its type (§11.4.11). A scope that reads no typing layer
-    /// reports the expression and gives an error value of no read type.
-    fn cast_expression(&mut self, node: &SyntaxNode, _want_value: bool) -> Called {
-        self.unsupported(node, "a cast, `$signed` or `$unsigned`");
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+    /// value of its type (§11.4.11). Standalone scopes are adapted to a
+    /// typing resolver using their constant bindings.
+    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        self.typed_expression(node, None, want_value)
+            .unwrap_or_else(|| read_standalone_expression(self, node, want_value))
+            .into()
     }
 
     /// Reports an error at `node`.
@@ -2164,12 +2161,12 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 
 /// Adapt the public constant evaluator's standalone scopes to the typing
 /// evaluator. Full elaboration scopes supply `typed_expression` directly.
-struct ConstantResolver<'a, C> {
+struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
 }
 
-impl<C: Constants> Resolver for ConstantResolver<'_, C> {
+impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
         !self.scope.borrow().has_value_name(name)
     }
@@ -2263,20 +2260,28 @@ fn constant_type(
     })
 }
 
-fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
+/// Read a delegated expression for callers of the standalone evaluator.
+fn read_standalone_expression(
+    scope: &mut (impl Constants + ?Sized),
+    node: &SyntaxNode,
+    want_value: bool,
+) -> TypedExpression {
     let mut diagnostics = Diagnostics::new();
-    let value = {
+    let (ty, value) = {
         let resolver = ConstantResolver {
             scope: RefCell::new(scope),
             expression: node,
         };
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-        if want {
-            let value = evaluator.evaluate(node, None);
-            value.filter(|_| evaluator.check_constant_expression(node, false))
+        let evaluated = evaluator.evaluate_with_type(node, want_value);
+        let value = if want_value {
+            evaluated
+                .value
+                .filter(|_| evaluator.check_constant_expression(node, false))
         } else {
-            crate::typing::Value::initial(&evaluator.type_of_untaken(node))
-        }
+            Typed::initial(&evaluated.ty)
+        };
+        (evaluated.ty, value)
     };
     for diagnostic in diagnostics
         .errors()
@@ -2285,9 +2290,15 @@ fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> 
     {
         scope.report_range(diagnostic.range, diagnostic.message.clone());
     }
-    match value {
-        Some(crate::typing::Value::Int(bits, sign)) => Value::Int(bits, sign),
+    let value = match value {
+        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
+        Some(Typed::Real(real)) => Value::Real(real),
+        Some(Typed::Str(bytes)) => Value::Str(bytes),
         _ => Value::Error,
+    };
+    TypedExpression {
+        value,
+        two_state: ty.is_integral() && ty.is_two_state(),
     }
 }
 
@@ -2314,7 +2325,7 @@ fn system_call(
             .scope
             .typed_expression(call.syntax(), None, cx.want_value)
             .map(|read| read.value)
-            .unwrap_or_else(|| read_bit_query(cx.scope, node, cx.want_value));
+            .unwrap_or_else(|| read_standalone_expression(cx.scope, node, cx.want_value).value);
     }
     let bare = &name[1..];
     if is_array_query(bare) {

@@ -3405,6 +3405,59 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
     }
 }
 
+/// Static casts use the target's assignment conversion (IEEE 1800-2017
+/// §6.24.1). A real is neither assignment- nor cast-compatible with string
+/// (§6.16, §6.22.4). Icarus Verilog rejects the cast, while Verilator
+/// interprets the bytes of the binary64 representation as characters.
+#[test]
+fn a_real_to_string_cast_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "real-string-cast");
+    let program = concat!(
+        "module top;\n",
+        "  localparam real R = 2.5;\n",
+        "  localparam string S = string'(R);\n",
+        "  localparam int L = S.len(), B0 = S.getc(0), B1 = S.getc(1), B2 = S.getc(2);\n",
+        "endmodule\n",
+    );
+    let reference_program = program.replace(
+        "endmodule",
+        "  $info(\"L=%0d B0=%0d B1=%0d B2=%0d\", L, B0, B1, B2);\nendmodule",
+    );
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, &reference_program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a real cast to string");
+    };
+    assert!(
+        error.contains("the operand of a cast to `string` shall be an integral value or a string, and this is real"),
+        "{error}"
+    );
+    for (simulator, _, version) in &references {
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (&["-g2012", "-s", "top"], false, "cast"),
+            _ => (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+                true,
+                "L=2 B0=64 B1=4 B2=0",
+            ),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            accepted == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
 /// `$signed` and `$unsigned` take an integral argument (IEEE 1364-2005
 /// §5.5.2; IEEE 1800-2017 §11.7), and a parameter of the `string` type is
 /// none. Icarus Verilog 13.0 refuses the call and Verilator 5.054 reads 0,

@@ -422,10 +422,6 @@ impl Constants for Context<'_> {
         Some(const_fn::expression(self, node, target, want_value))
     }
 
-    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        const_fn::expression(self, node, None, want_value).into()
-    }
-
     fn report_range(&mut self, range: TextRange, message: String) {
         let file = self.builder.file(self.scope);
         self.builder.diagnostics.push(Diagnostic::error(

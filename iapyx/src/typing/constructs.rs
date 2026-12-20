@@ -162,13 +162,27 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
+        // Static casts convert as an assignment to the target type does
+        // (IEEE 1800-2017 §6.24.1). A string can be assigned a string or
+        // integral value (§6.16), and real and string are not cast-compatible
+        // types (§6.22.4).
+        if cast_type == DataType::String && !typed.ty.is_integral() && typed.ty != DataType::String
+        {
+            return self.error(
+                inner.text_range(),
+                format!(
+                    "the operand of a cast to `string` shall be an integral value or a string, and this is {}",
+                    typed.ty
+                ),
+            );
+        }
         if typed.ty.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
             // it would otherwise keep its aggregate value under the scalar
-            // type. A real type and the string type take no aggregate
+            // type. A real type takes no aggregate
             // (IEEE 1800-2017 §6.24), as Verilator 5.054 refuses the cast:
             // an error at the operand.
-            if cast_type.is_real() || cast_type == DataType::String {
+            if cast_type.is_real() {
                 return self.error(
                     inner.text_range(),
                     format!(

@@ -23,7 +23,7 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
-use super::eval::{self, Called, Constant, Constants, TypedExpression};
+use super::eval::{self, Constant, Constants, TypedExpression};
 use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
 use super::{expression_resolved, render_path, Plan, ScopeId};
@@ -594,26 +594,6 @@ impl Constants for ScopeConstants<'_> {
         })
     }
 
-    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        // The plan's reports are dropped here, as its `report_range` drops
-        // them: the caller asks only for a value, as a range bound does,
-        // which reads no specparam either.
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            None,
-            want_value,
-            None,
-            &|_| None,
-            false,
-        );
-        Called::from(TypedExpression {
-            value: read.value,
-            two_state: read.two_state,
-        })
-    }
-
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
@@ -750,27 +730,6 @@ impl Constants for Probe<'_> {
             self.errors.push(diagnostic.message);
         }
         Some(TypedExpression {
-            value: read.value,
-            two_state: read.two_state,
-        })
-    }
-
-    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            None,
-            want_value,
-            Some(self.reference),
-            &|name| self.site(name),
-            // A probe is a process expression: it reads the value of a specparam.
-            true,
-        );
-        for diagnostic in read.diagnostics {
-            self.errors.push(diagnostic.message);
-        }
-        Called::from(TypedExpression {
             value: read.value,
             two_state: read.two_state,
         })

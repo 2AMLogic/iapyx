@@ -332,10 +332,8 @@ impl Value {
             }
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
-                Value::Str(_) => self.clone(),
-                Value::Real(real) => Value::Str(real.to_string().into_bytes()),
                 Value::Int(bits, _) => Value::Str(bytes_of(bits)),
-                Value::Array(_) | Value::Struct(_) => self.clone(),
+                Value::Str(_) | Value::Real(_) | Value::Array(_) | Value::Struct(_) => self.clone(),
             },
             DataType::Chandle
             | DataType::Event

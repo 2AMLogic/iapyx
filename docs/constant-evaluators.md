@@ -310,8 +310,8 @@ of a size cast, an unknown bit in a cast to `string`, and a named argument
 or a scoped name for `$signed`; it reads a cast to a real by the known bits
 of an integral value and by the bytes of a string; and elaboration reads the
 whole family through the typing layer's evaluator, which reads a cast to an
-integer type of a string literal, a `shortreal'`, a `realtime'`, `const'` and a
-`string'` of a real.
+integer type of a string literal, a `shortreal'`, a `realtime'` and `const'`. It
+reports a `string'` of a real at the operand (IEEE 1800-2017 §6.16, §6.22.4, §6.24.1).
 
 ## Order of retirement
 

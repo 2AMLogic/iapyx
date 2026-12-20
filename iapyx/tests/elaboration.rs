@@ -10614,12 +10614,147 @@ fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
         [
             "top.sv:3:24: the operand of a cast to `real` shall be an integral value, a real \
              or a string, and this is real $ [0:1]",
-            "top.sv:4:26: the operand of a cast to `string` shall be an integral value, a real \
-             or a string, and this is real $ [0:1]",
+            "top.sv:4:26: the operand of a cast to `string` shall be an integral value or a string, \
+             and this is real $ [0:1]",
         ],
         "{}",
         found.render()
     );
+}
+
+/// The static cast and string assignment rules (IEEE 1800-2017 §6.16,
+/// §6.22.4, §6.24.1) do not allow a real to be cast to a string.
+#[test]
+fn a_real_to_string_cast_is_reported_at_the_operand() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real R = 2.5;\n",
+        "  localparam string S = string'(R);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:33: the operand of a cast to `string` shall be an integral value or a string, and this is real"],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn casts_preserve_the_public_elaboration_evaluator() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+
+    impl Constants for Scope {
+        fn lookup(&mut self, name: &str) -> Option<Value> {
+            (name == "T")
+                .then(|| Value::Type(iapyx::design::Type::of(iapyx::design::Element::Byte)))
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            (name == "P").then(|| Constant {
+                value: Value::int32(4),
+                range: None,
+                two_state: true,
+                dimensions: Dimensions::default(),
+            })
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "P"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    let mut scope = Scope::default();
+    for (expression, expected) in [
+        (
+            "4'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+        ),
+        (
+            "$signed(4'hF)",
+            Value::Int(Vec4::from_u128(4, 15), Sign::Signed),
+        ),
+        (
+            "$unsigned(-1)",
+            Value::Int(Vec4::from_u128(32, u32::MAX.into()), Sign::Unsigned),
+        ),
+        (
+            "(P + 1)'(8'hAB)",
+            Value::Int(Vec4::from_u128(5, 11), Sign::Unsigned),
+        ),
+        (
+            "$signed(P'(8'hFF))",
+            Value::Int(Vec4::from_u128(4, 15), Sign::Signed),
+        ),
+        ("int'(2.5)", Value::int32(3)),
+        ("T'(300)", Value::Int(Vec4::from_u128(8, 44), Sign::Signed)),
+        ("real'(P)", Value::Real(4.0)),
+        ("string'(65)", Value::Str(b"A".to_vec())),
+        ("1 ? 7 : int'(1 / 0)", Value::int32(7)),
+    ] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+    let expr = typing::expr_sv("0'(NOPE)");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0);
+    };
+    assert_eq!(expr.text_at(*range), "0");
+    assert!(message.contains("the size of a cast shall be a positive constant integer"));
+
+    // A caller with its own typing hook must receive casts, as it receives
+    // the other delegated expression families.
+    struct DelegatingScope(Vec<bool>);
+    impl Constants for DelegatingScope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+
+        fn typed_expression(
+            &mut self,
+            _: &SyntaxNode,
+            target: Option<&iapyx::typing::DataType>,
+            want_value: bool,
+        ) -> Option<TypedExpression> {
+            assert!(target.is_none());
+            self.0.push(want_value);
+            Some(TypedExpression {
+                value: Value::int32(5),
+                two_state: true,
+            })
+        }
+    }
+    let mut scope = DelegatingScope(Vec::new());
+    for expression in ["4'(8'hAB)", "$signed(4'hF)", "$unsigned(-1)"] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::int32(5)
+        );
+    }
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv("1 ? 7 : 4'(0)")),
+        Value::int32(7)
+    );
+    assert_eq!(scope.0, [true, true, true, false]);
 }
 
 #[test]
