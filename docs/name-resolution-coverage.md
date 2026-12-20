@@ -133,31 +133,34 @@ These probes used Icarus Verilog 13.0 (`-g2012 -s top`) and Verilator 5.054
 (`--lint-only --timing -Wno-fatal --top-module top`), the versions in
 `tools/oracle/pins.toml`. A parameterless array method may omit its
 argument list (IEEE 1800-2017 A.8.2), and the array answers it before a
-member of its element (§7.9, §7.10, §7.12), the element being a class or a
-struct.
+member of its element (§7.9, §7.10, §7.12). For class elements the
+automated differential test compares the resolver with Verilator. The
+Icarus results for classes come from manual probes. For packed structs
+the test runs both simulators on each spelling separately.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
 | `C q[$]; q.size` and `q.size()`, `C` a class | Accept | Reject, `Queue of type ... is not yet supported` | Accept |
 | `C d[]; d.size`, `C a[int]; a.num`, each with and without parentheses | Accept | Reject, `Dynamic array of type ... is not yet supported`; `Type names are not valid expressions here` for the associative array | Accept |
 | `C f[2]; f.reverse;` and `f.reverse();`, as statements (§7.12.2: the method returns `void`) | Accept | Reject, `Can't find task reverse in class C`: it reads the method as the element class's | Accept |
-| `Item q[$]; q.size`, `Item` declaring `local int size` | Accept | Reject, `Queue of type ... is not yet supported` | Accept; `q[0].size` is reported as `local` (§8.18), as Verilator reports it |
+| `Item q[$]` with `local int size` in `Item` | Accepts `q.size` and `q.size()`. Rejects `q[0].size` as local (§8.18) | Reject, unsupported queue element type | Same as Verilator |
 | `S q[$]; q.size` and `S d[]; d.size`, `S` a packed struct | Accept | Reject, `Queue of type ... is not yet supported` and `Dynamic array of type ... is not yet supported` | Accept |
 | `S a[int]; a.num` | Accept | Reject, `Type names are not valid expressions here`: it reads no associative array whose index type is written as a type | Accept |
-| `S f[2]; f.sum` and `f.reverse`, each with and without parentheses | Accept | Reject, `Member sum is not a member of struct type` | Accept |
+| `S f[2]; f.sum` and `f.sum()` in an expression | Accept | `f.sum` gives `Member sum is not a member of struct type`. `f.sum()` gives `Object top.f has no method "sum(...)"` | Accept |
+| `S f[2]; f.reverse;` and `f.reverse();` as statements | Accept | Both report `Enable of unknown task` for `f.reverse` | Accept |
 | `int f[2]; r = f.sum;` and `r = f.sum();` | Accept | Reject, `Variable f does not have a field named: sum` and `Object top.f has no method "sum(...)"` | Accept |
 | `int q[$]; q.size` and `int d[]; d.size`, each with and without parentheses | Accept | Accept | Accept |
-| `q.sizee` and `f.summ`, each with and without parentheses | Reject, `Unsupported/unknown built-in queue method 'sizee'` and `Unknown built-in array method 'summ'` | Reject for `S f[2]`, `Member summ is not a member of struct type` | Reject at the member |
+| `C q[$]; q.sizee` and `q.sizee()` | Reject, `Unsupported/unknown built-in queue method 'sizee'` | Reject, unsupported queue element type | Reject at `sizee` |
+| `C f[2]; f.summ` and `f.summ()` | Reject, `Unknown built-in array method 'summ'` | `f.summ` gives `Class C has no property summ`. `f.summ()` gives `summ is not a method of class C` | Reject at `summ` |
+| `S f[2]; f.summ` and `f.summ()` | Reject, `Unknown built-in array method 'summ'` | `f.summ` gives `Member summ is not a member of struct type`. `f.summ()` gives `Object top.f has no method "summ(...)"` | Reject at `summ` |
 
-Icarus Verilog 13.0 reads no array method on a fixed-size array and
-reports the method as a member the element lacks, a built-in element type
-included and with parentheses or without. The argument list is optional
-(A.8.2) and the methods belong to the array (§7.12), so the resolver follows
-the standard with Verilator:
-`array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees`
-holds both references and the resolver to the verdicts above and
-`array_methods_of_class_arrays_agree_with_verilator` holds Verilator and
-the resolver to those of the first three rows.
+On a fixed array of packed structs, Icarus treats a bare reduction as a
+field read, a parenthesized reduction as a method call, and either spelling
+of the ordering statement as a task call. On a fixed array of classes,
+Icarus looked for `reverse` in the element class. A manual control with
+`$size(f)` on the same declaration compiled and printed `2` under `vvp`. IEEE 1800 A.8.2 permits
+both spellings, and §7.12 gives these methods to the array. Verilator and
+the resolver accept the valid calls and reject the misspellings.
 
 ## Upward reference probes against the pinned simulators
 
@@ -1260,10 +1263,12 @@ top for elaboration and no liblist or use clause reaches an instance.
   a rule that starts to be resolved moves out of the `not started` rows.
 - The package probes use both versions in `tools/oracle/pins.toml`.
   Other simulator observations in this table identify the version probed.
-- The array method probes are checked against Verilator alone for a class
-  element, Icarus Verilog reading no class, and against both references for
-  a packed struct element, each to its own verdict, as Icarus Verilog
-  refuses those programs.
+- `array_methods_of_class_arrays_agree_with_verilator` compares class-array
+  methods with Verilator. The manual Icarus probes above distinguish
+  unsupported queue and dynamic array element types, a rejected associative
+  index type, and a lookup of `reverse` in the fixed array's element class.
+  `array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees`
+  checks each packed-struct spelling against both simulators.
 - `iapyx/tests/name_resolution_differential.rs` runs programs the pinned
   references accept, and programs they refuse, through name resolution and
   through both simulators in the `pinned-oracles` job of

@@ -257,8 +257,11 @@
 //! and they disagree: Verilator reads the methods as the array's, while
 //! Icarus Verilog 13.0 reads no queue and no dynamic array of a struct and
 //! no associative array whose index type is written as a type, and on a
-//! fixed array it reports each array method as a member the element lacks,
-//! with a built-in element type as well and with parentheses or without.
+//! fixed array of packed structs it reports a missing field for `f.sum`,
+//! a missing method for `f.sum()`, and an unknown task for either spelling
+//! of the `reverse` statement. The misspelling `summ` produces the same
+//! field and method diagnostics. A fixed array of integers also produces
+//! different field and method diagnostics for the two spellings of `sum`.
 //! The argument list is optional (A.8.2) and the methods are the array's
 //! (§7.12), so the resolver follows the standard with Verilator, and
 //! `array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees`
@@ -8760,168 +8763,171 @@ fn array_methods_of_class_arrays_agree_with_verilator() {
                 &["`size` is `local` in the class `Item`"],
             ),
             (
-                "misspelled_method_of_a_queue_of_classes",
+                "misspelled_method_of_a_queue_of_classes_without_parentheses",
                 concat!(
                     "class C; int x; endclass\n",
-                    "module top; C q[$]; initial $display(q.sizee, q.sizee()); endmodule\n",
+                    "module top; C q[$]; initial $display(q.sizee); endmodule\n",
                 ),
                 &["Unsupported/unknown built-in queue method 'sizee'"],
-                &["has no member `sizee`", "has no member `sizee`"],
+                &["has no member `sizee`"],
             ),
             (
-                "misspelled_method_of_a_fixed_array_of_classes",
+                "misspelled_method_of_a_queue_of_classes_with_parentheses",
                 concat!(
                     "class C; int x; endclass\n",
-                    "module top; C f[2]; initial $display(f.summ, f.summ()); endmodule\n",
+                    "module top; C q[$]; initial $display(q.sizee()); endmodule\n",
+                ),
+                &["Unsupported/unknown built-in queue method 'sizee'"],
+                &["has no member `sizee`"],
+            ),
+            (
+                "misspelled_method_of_a_fixed_array_of_classes_without_parentheses",
+                concat!(
+                    "class C; int x; endclass\n",
+                    "module top; C f[2]; initial $display(f.summ); endmodule\n",
                 ),
                 &["Unknown built-in array method 'summ'"],
-                &["has no member `summ`", "has no member `summ`"],
+                &["has no member `summ`"],
+            ),
+            (
+                "misspelled_method_of_a_fixed_array_of_classes_with_parentheses",
+                concat!(
+                    "class C; int x; endclass\n",
+                    "module top; C f[2]; initial $display(f.summ()); endmodule\n",
+                ),
+                &["Unknown built-in array method 'summ'"],
+                &["has no member `summ`"],
             ),
         ],
     );
 }
 
-/// A program with an array of packed structs, and what each reference and
-/// name resolution say of it: a fragment of the diagnostic of each, or
-/// nothing when it accepts the program.
-struct StructArray<'a> {
-    name: &'a str,
-    program: &'a str,
-    verilator: &'a str,
-    iverilog: &'a str,
+/// Each statement is compiled on its own with the same declarations. Icarus
+/// rejects each one with the paired diagnostic. Verilator and the resolver
+/// accept all statements in a group or report the indicated diagnostics.
+struct ArrayMethodProbes<'a> {
+    declarations: &'a str,
+    statements: &'a [(&'a str, &'a [&'a str])],
+    verilator: &'a [&'a str],
     ours: &'a [&'a str],
 }
 
-/// A parameterless array method written on an array variable of packed
-/// structs with or without parentheses (IEEE 1800 A.8.2, §7.12). Verilator
-/// 5.054 reads the methods as the array's, as the resolver does. Icarus
-/// Verilog 13.0 reads no queue and no dynamic array of a struct and no
-/// associative array whose index type is written as a type, and on a fixed
-/// array it reports each array method as a member the element lacks, a
-/// built-in element type included and with parentheses or without; the
-/// standard makes the argument list optional and gives the methods to the
-/// array, so the resolver follows the standard with Verilator and
-/// `array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees`
-/// holds each reference to its own verdict.
+/// A parameterless array method may omit its parentheses (IEEE 1800 A.8.2,
+/// §7.12). Icarus Verilog 13.0 rejects the queue, dynamic and associative
+/// array declarations. On a fixed packed-struct array it reports a missing
+/// field for a bare reduction, a missing method for a parenthesized call,
+/// and an unknown task for either spelling of an ordering statement.
 #[test]
 fn array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees() {
-    let unsupported = "not yet supported";
-    let not_a_member = "is not a member of struct type";
-    let programs = [
-        StructArray {
-            name: "queue_of_packed_structs",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "module top; S q[$]; initial $display(q.size, q.size(), q.sum, q.sum()); endmodule\n",
-            ),
-            verilator: "",
-            iverilog: unsupported,
+    let fixed = "typedef struct packed { int x; } S;\nmodule top; S f[2];";
+    let queue_error: &[&str] = &["Queue of type", "is not yet supported"];
+    let dynamic_error: &[&str] = &["Dynamic array of type", "is not yet supported"];
+    let index_error: &[&str] = &["Type names are not valid expressions here"];
+    let unknown_task: &[&str] = &["Enable of unknown task ``f.reverse''"];
+    let probes = [
+        ArrayMethodProbes {
+            declarations: "typedef struct packed { int x; } S;\nmodule top; S q[$];",
+            statements: &[
+                ("$display(q.size);", queue_error),
+                ("$display(q.size());", queue_error),
+                ("$display(q.sum);", queue_error),
+                ("$display(q.sum());", queue_error),
+            ],
+            verilator: &[],
             ours: &[],
         },
-        StructArray {
-            name: "dynamic_array_of_packed_structs",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "module top; S d[]; initial $display(d.size, d.size()); endmodule\n",
-            ),
-            verilator: "",
-            iverilog: unsupported,
+        ArrayMethodProbes {
+            declarations: "typedef struct packed { int x; } S;\nmodule top; S d[];",
+            statements: &[
+                ("$display(d.size);", dynamic_error),
+                ("$display(d.size());", dynamic_error),
+            ],
+            verilator: &[],
             ours: &[],
         },
-        StructArray {
-            name: "associative_array_of_packed_structs",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "module top; S a[int]; initial $display(a.num, a.num()); endmodule\n",
-            ),
-            verilator: "",
-            iverilog: "Type names are not valid expressions here",
+        ArrayMethodProbes {
+            declarations: "typedef struct packed { int x; } S;\nmodule top; S a[int];",
+            statements: &[
+                ("$display(a.num);", index_error),
+                ("$display(a.num());", index_error),
+            ],
+            verilator: &[],
             ours: &[],
         },
-        StructArray {
-            name: "fixed_array_of_packed_structs",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "module top; S f[2]; initial begin $display(f.sum, f.sum()); f.reverse; f.reverse(); end endmodule\n",
-            ),
-            verilator: "",
-            iverilog: not_a_member,
+        ArrayMethodProbes {
+            declarations: fixed,
+            statements: &[
+                (
+                    "$display(f.sum);",
+                    &["Member sum is not a member of struct type"],
+                ),
+                (
+                    "$display(f.sum());",
+                    &[r#"Object top.f has no method "sum(...)""#],
+                ),
+                ("f.reverse;", unknown_task),
+                ("f.reverse();", unknown_task),
+            ],
+            verilator: &[],
             ours: &[],
         },
-        StructArray {
-            name: "fixed_array_of_packed_structs_through_a_typedef",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "typedef S A[2];\n",
-                "module top; A a; int r; initial r = a.sum; endmodule\n",
-            ),
-            verilator: "",
-            iverilog: not_a_member,
+        ArrayMethodProbes {
+            declarations:
+                "typedef struct packed { int x; } S;\ntypedef S A[2];\nmodule top; A a; int r;",
+            statements: &[("r = a.sum;", &["Member sum is not a member of struct type"])],
+            verilator: &[],
             ours: &[],
         },
-        StructArray {
-            name: "misspelled_method_of_a_fixed_array_of_packed_structs",
-            program: concat!(
-                "typedef struct packed { int x; } S;\n",
-                "module top; S f[2]; initial $display(f.summ, f.summ()); endmodule\n",
-            ),
-            verilator: "Unknown built-in array method 'summ'",
-            iverilog: not_a_member,
-            ours: &["has no member `summ`", "has no member `summ`"],
+        ArrayMethodProbes {
+            declarations: fixed,
+            statements: &[
+                (
+                    "$display(f.summ);",
+                    &["Member summ is not a member of struct type"],
+                ),
+                (
+                    "$display(f.summ());",
+                    &[r#"Object top.f has no method "summ(...)""#],
+                ),
+            ],
+            verilator: &["Unknown built-in array method 'summ'"],
+            ours: &["has no member `summ`"],
         },
-        // A built-in element type: Icarus Verilog 13.0 reads no array
-        // method on a fixed-size array, with parentheses or without.
-        StructArray {
-            name: "array_method_of_a_fixed_array_without_parentheses",
-            program: concat!(
-                "module top; int f[2]; int r;\n",
-                "  initial begin f[0] = 1; f[1] = 2; r = f.sum; end endmodule\n",
-            ),
-            verilator: "",
-            iverilog: "does not have a field named: sum",
-            ours: &[],
-        },
-        StructArray {
-            name: "array_method_of_a_fixed_array_with_parentheses",
-            program: concat!(
-                "module top; int f[2]; int r;\n",
-                "  initial begin f[0] = 1; f[1] = 2; r = f.sum(); end endmodule\n",
-            ),
-            verilator: "",
-            iverilog: "has no method \"sum(...)\"",
+        ArrayMethodProbes {
+            declarations: "module top; int f[2]; int r;",
+            statements: &[
+                ("r = f.sum;", &["does not have a field named: sum"]),
+                (
+                    "r = f.sum();",
+                    &[r#"Object top.f has no method "sum(...)""#],
+                ),
+            ],
+            verilator: &[],
             ours: &[],
         },
     ];
     let references = references();
     let work = Scratch::new("iapyx-names", "struct-array-methods");
     let mut failures = Vec::new();
-    for (index, probe) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, probe.program).expect("the source");
-        let ours = ours(probe.program);
-        eprintln!("case {index} ({}): {ours:?}", probe.name);
-        if !ours_as_expected(&ours, probe.ours) {
-            failures.push(format!("case {index} ({}): iapyx {ours:?}", probe.name));
-        }
-        for (simulator, _path, version) in &references {
-            let reference = match *simulator {
-                "iverilog" => iverilog(&source, work.path(), index),
-                _ => verilator(&source),
-            };
-            let expected = match *simulator {
-                "iverilog" => probe.iverilog,
-                _ => probe.verilator,
-            };
-            let as_expected = match (&reference, expected.is_empty()) {
-                (Ok(()), true) => true,
-                (Err(error), false) => error.contains(expected),
-                _ => false,
-            };
-            if !as_expected {
-                failures.push(format!(
-                    "case {index} ({}): {simulator} {version} {reference:?}",
-                    probe.name
-                ));
+    for (index, probe) in probes.iter().enumerate() {
+        for &(statement, icarus_errors) in probe.statements {
+            let program = format!("{} initial {statement} endmodule\n", probe.declarations);
+            let source = work.path().join(format!("case{index}.sv"));
+            fs::write(&source, &program).expect("the source");
+            let ours = ours(&program);
+            if !ours_as_expected(&ours, probe.ours) {
+                failures.push(format!("{program}iapyx {ours:?}"));
+            }
+            for (simulator, _path, version) in &references {
+                let (reference, expected) = match *simulator {
+                    "iverilog" => (iverilog(&source, work.path(), index), icarus_errors),
+                    _ => (verilator(&source), probe.verilator),
+                };
+                if !verdict_as_expected(&reference, expected) {
+                    failures.push(format!(
+                        "{program}{simulator} {version} expected {expected:?}, got {reference:?}"
+                    ));
+                }
             }
         }
     }
