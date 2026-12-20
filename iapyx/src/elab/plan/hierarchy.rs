@@ -441,6 +441,16 @@ impl Constants for Context<'_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
+        self.typed_expression_with_state(node, target, want_value)
+            .map(|(read, _)| read)
+    }
+
+    fn typed_expression_with_state(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Option<(TypedExpression, bool)> {
         Some(const_fn::expression(self, node, target, want_value))
     }
 

@@ -1594,6 +1594,7 @@ fn expressions_of_ieee_1800() {
         "    a = signed'(b);\n",
         "    a = pkg::t'(b);\n",
         "    a = my_t'(b);\n",
+        "    a = (a + 1)'(b);\n",
         "    a = type(b)'(c);\n",
         "    if (type(a) == type(int)) a = $bits(logic [7:0]);\n",
         "    pkt = new[5](0);\n",
@@ -1673,6 +1674,11 @@ fn expressions_of_ieee_1800() {
             .type_text(),
         Some("type(b)")
     );
+    // A size in parentheses is one expression before the apostrophe; the
+    // operand is the parenthesized expression after it (IEEE 1800-2017 A.8.5).
+    let sized = ast::CastExpr::cast(expr("(a + 1)'(b)")).unwrap();
+    assert_eq!(sized.type_text(), Some("(a + 1)"));
+    assert_eq!(sized.expression().unwrap().text(), "(b)");
     let type_expression = ast::TypeExpr::cast(expr("type(a + b)")).unwrap();
     assert_eq!(type_expression.operand().unwrap().text(), "a + b");
     let declared = ast::VarDecl::cast(expr("var type(a + b) v;")).unwrap();
