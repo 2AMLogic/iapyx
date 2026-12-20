@@ -11525,6 +11525,81 @@ fn size_casts_report_invalid_sizes_and_operands_at_the_source() {
     );
 }
 
+/// The size of a size cast is a constant expression (IEEE 1800 §6.24.1,
+/// §11.2.1), so an input of a constant function is a variable in it,
+/// whatever value the call supplied. Icarus Verilog 13.0 refuses
+/// `n'(8'hAB)` and `(n + 1)'(8'hAB)` in the body of `nibble` at `n`, `A
+/// reference to a net or variable (`n') is not allowed in a constant
+/// expression.`, and Verilator 5.050 refuses both at `n`, `Expecting
+/// expression to be constant, but variable isn't const: 'n'`. The input is
+/// the one error, at the input, and no parameter takes a value from the
+/// call. A module localparam is a constant in the same place, and a
+/// function input stays legal as the operand of a size cast: both
+/// references give `Q = 11` and `w` of 11 bits for `N'(8'hAB)` with
+/// `N = 4` and for `(N + 1)'(8'hAB)` with `N = 3`, and `Q = -5` and `w`
+/// of 7 bits for `4'(n)` called with `8'hAB`.
+#[test]
+fn a_function_input_is_no_size_of_a_size_cast() {
+    const VARIABLE: &str =
+        "is a variable: a constant expression may only read parameters, localparams, specparams, \
+         genvars and the members of enums";
+    let source = |constant: &str, body: &str, argument: &str| {
+        format!(
+            "module top;\n  \
+             {constant}\n  \
+             function automatic int nibble(input int n);\n    return {body};\n  endfunction\n  \
+             localparam Q = nibble({argument});\n  \
+             wire [Q-1:0] w;\n\
+             endmodule\n"
+        )
+    };
+    for (body, argument, column) in [("n'(8'hAB)", "4", 12), ("(n + 1)'(8'hAB)", "3", 13)] {
+        let found = systemverilog(&source("localparam int N = 4;", body, argument));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:{column}: `n` {VARIABLE}")],
+            "{body}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "Q"), None, "{body}");
+    }
+    for (constant, body, argument, value, range) in [
+        (
+            "localparam int N = 4;",
+            "N'(8'hAB)",
+            "0",
+            Const::int(11, 32, true),
+            Dim::new(10, 0),
+        ),
+        (
+            "localparam int N = 3;",
+            "(N + 1)'(8'hAB)",
+            "0",
+            Const::int(11, 32, true),
+            Dim::new(10, 0),
+        ),
+        (
+            "",
+            "4'(n)",
+            "8'hAB",
+            Const::int(-5i64 as u64, 32, true),
+            Dim::new(-6, 0),
+        ),
+    ] {
+        let found = systemverilog(&source(constant, body, argument));
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(top_parameter(&found, "Q"), Some(value), "{body}");
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(object(&found, "top.w")).ty)
+                .packed,
+            vec![range],
+            "{body}"
+        );
+    }
+}
+
 /// `$signed(x)` and `$unsigned(x)` give the bits of `x` at the width of
 /// `x`, read with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
 /// §11.7), in either language, in a parameter, in a declaration range, as
