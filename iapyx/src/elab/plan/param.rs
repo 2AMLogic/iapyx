@@ -324,16 +324,6 @@ impl ResolvedType {
         }
     }
 
-    /// The packed range a declared one gives; the tests of the specparams
-    /// read it.
-    #[cfg(test)]
-    pub(crate) fn range(&self) -> Option<(i128, i128)> {
-        match self {
-            Self::Integral { range, .. } => *range,
-            _ => None,
-        }
-    }
-
     /// Whether the parameter's bits are two-state, and its element's for an
     /// array: a select of it reads `0` where a four-state type reads `x`
     /// (IEEE 1800-2017 §11.5.1).

@@ -19,6 +19,11 @@
 //! refusing the program or Icarus Verilog accepting it and printing what it
 //! holds for the literal.
 //!
+//! An ANSI-style port written `input .EXT(sig)` is one both references
+//! refuse, Icarus Verilog with a syntax error and Verilator as a complex
+//! port. Its test pins each refusal beside the report elaboration makes at
+//! the declaration, which leaves the design incomplete.
+//!
 //! Two sets hold the programs one reference does not read: `ICARUS_ONLY`,
 //! compared with Icarus Verilog, and `VERILATOR_ONLY`, compared with
 //! Verilator. Each program names the disagreement, which is recorded in
@@ -73,6 +78,14 @@
 //! rejects it for an input, an output net and an inout and reads it for an
 //! output variable, Verilator 5.054 drives each but refuses an inout, and
 //! elaboration follows Icarus Verilog.
+//! A twentieth pins a port of a non-ANSI header written `.EXT(sig)`: Icarus
+//! Verilog 13.0 reads it and binds the `sig` the body declares, Verilator
+//! refuses the form (`Unsupported: complex ports`), and elaboration binds the
+//! object as Icarus Verilog does.
+//! A twenty-first pins an output of an `integer` or a `time` type declared in
+//! the body of a module whose header lists names: Icarus Verilog 13.0 reads
+//! it under `-g2005` and Verilator 5.054 as 1364-2005, and read as
+//! Verilog-2005, elaboration declares it an output variable of that type.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -83,7 +96,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use iapyx::design::{Code, Found, ProcessKind, Section, Severity};
+use iapyx::design::{Code, Direction, Element, Found, ObjKind, ProcessKind, Section, Severity};
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
@@ -1670,9 +1683,20 @@ fn ours(source: &str, language: Language, gate_array: bool) -> Result<Vec<String
 }
 
 fn run_iverilog(source: &Path, work: &Path, index: usize) -> Result<String, String> {
+    run_iverilog_as("-g2012", source, work, index)
+}
+
+/// The compile-and-run sequence of `run_iverilog` under one generation,
+/// `-g2012` or `-g2005`.
+fn run_iverilog_as(
+    generation: &str,
+    source: &Path,
+    work: &Path,
+    index: usize,
+) -> Result<String, String> {
     let output = work.join(format!("case{index}.vvp"));
     let compiled = Command::new("iverilog")
-        .args(["-g2012", "-s", "top", "-o"])
+        .args([generation, "-s", "top", "-o"])
         .arg(&output)
         .arg(source)
         .output()
@@ -1697,21 +1721,32 @@ fn run_iverilog(source: &Path, work: &Path, index: usize) -> Result<String, Stri
 }
 
 fn run_verilator(source: &Path, work: &Path, index: usize) -> Result<String, String> {
+    run_verilator_as(None, source, work, index)
+}
+
+/// The build-and-run sequence of `run_verilator`, reading the source as
+/// `language`, `1364-2005`, in place of the language of its extension.
+fn run_verilator_as(
+    language: Option<&str>,
+    source: &Path,
+    work: &Path,
+    index: usize,
+) -> Result<String, String> {
     let obj = work.join(format!("obj{index}"));
     let _ = fs::remove_dir_all(&obj);
-    let compiled = Command::new("verilator")
-        .args([
-            "--binary",
-            "--timing",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--top-module",
-            "top",
-            "-o",
-            "sim",
-            "--Mdir",
-        ])
+    let mut verilator = Command::new("verilator");
+    verilator.args([
+        "--binary",
+        "--timing",
+        "-Wno-fatal",
+        "-Wno-lint",
+        "-Wno-style",
+    ]);
+    if let Some(language) = language {
+        verilator.args(["--default-language", language]);
+    }
+    let compiled = verilator
+        .args(["--top-module", "top", "-o", "sim", "--Mdir"])
         .arg(&obj)
         .arg(source)
         .output()
@@ -1878,6 +1913,60 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An ANSI-style header may write a port as `direction .name(expr)`, which
+/// names the port apart from the object it binds (IEEE 1800 §23.2.2.1/2).
+/// Icarus Verilog 13.0 refuses the form with a syntax error in the port
+/// declarations and Verilator 5.054 with `Unsupported: complex ports`.
+/// Elaboration reads no such binding either: it reports the port at its
+/// declaration, and the design is incomplete. `elaboration-coverage.md`
+/// records the three.
+#[test]
+fn an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ansi-port-apart");
+    let program = "module leaf(input .EXT(sig));\nendmodule\n";
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, program).expect("the source");
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let changed = "reads an ANSI-style port written `input .EXT(sig)` otherwise than \
+                  docs/elaboration-coverage.md records; make the record again";
+    assert_eq!(
+        elaborated.render(),
+        "top.sv:1:13: error: the ANSI-style port `input .EXT( ... )` with a name apart \
+         from its object (IEEE 1364-2005 §12.3; IEEE 1800 clause 23) is not elaborated \
+         yet\n",
+        "iapyx {changed}"
+    );
+    assert!(!elaborated.design.is_complete(), "iapyx {changed}");
+    for (simulator, _path, version) in &references {
+        let (flags, expected): (&[&str], &[&str]) = if *simulator == "iverilog" {
+            (
+                &["-g2012"],
+                &["syntax error", "Errors in port declarations."],
+            )
+        } else {
+            (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "leaf",
+                ],
+                &[":1:19: Unsupported: complex ports"],
+            )
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            !accepted && expected.iter().all(|text| printed.contains(text)),
+            "{simulator} {version} {changed}: {printed}"
+        );
+    }
 }
 
 /// Elaborates `program` read as IEEE 1800 and fails unless its only errors
@@ -2485,7 +2574,7 @@ endmodule"#;
 /// (IEEE 1800-2017 §11.5.1). Verilator 5.054 rejects a negative width and
 /// Icarus Verilog 13.0 accepts the select and gives it a value, which is the
 /// disagreement `elaboration-coverage.md` records. Elaboration rejects it at
-/// the width.
+/// the select, as the typing layer reads it.
 #[test]
 fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
     let references = references();
@@ -2503,9 +2592,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         panic!("iapyx accepted an indexed part select whose width is negative");
     };
     assert!(
-        error.contains(
-            "top.sv:3:23: error: the width of an indexed part select shall be a positive constant integer"
-        ),
+        error.contains("top.sv:3:19: error: the width of an indexed part-select shall be positive"),
         "{error}"
     );
     for (simulator, _path, version) in &references {
@@ -6186,6 +6273,241 @@ fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A port of a non-ANSI header written `.EXT(sig)` names the port apart from
+/// the object it binds (IEEE 1364-2005 §12.3.2): an instance connects the port
+/// as `EXT`, and the object is the `sig` the body declares. Icarus Verilog
+/// 13.0 reads it so, and refuses the name `sig` in a connection, a
+/// declaration of `EXT` in the body and a hierarchical reference to
+/// `top.u.EXT`. Verilator reports `Unsupported: complex ports` for each
+/// port of the form, so no reference compares values with elaboration;
+/// what Icarus Verilog prints is pinned beside the connections elaboration
+/// lowers, which are those of the header that repeats the names of the
+/// objects.
+#[test]
+fn a_port_named_apart_from_its_object_binds_it_as_icarus_binds_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-alias");
+    let program = r#"module leaf ( .EXT (sig), .OUT (reg_o), .DATA (w2) );
+  input sig;
+  output reg reg_o;
+  input [3:0] w2;
+  always @* reg_o = sig ^ w2[0] ^ w2[3];
+  initial #1 $display("%m sig=%b reg_o=%b", sig, reg_o);
+endmodule
+
+module mid ( .UP (down_sig), .DN (up_sig) );
+  input down_sig;
+  output up_sig;
+  assign up_sig = ~down_sig;
+  initial #1 $display("%m down_sig=%b up_sig=%b", down_sig, up_sig);
+endmodule
+
+module top;
+  reg [3:0] w;
+  reg src;
+  reg [3:0] d;
+  leaf u ( .EXT (src), .OUT (w), .DATA (d) );
+  leaf v ( .DATA (4'b0110), .EXT (1'b0), .OUT () );
+  mid m ( .UP (w[0]), .DN () );
+  initial begin
+    src = 1; d = 4'b1001;
+    #2 $display("%m w=%b", w);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // The same design with a header that repeats the names of the objects.
+    let repeated = program
+        .replacen(".EXT (sig), .OUT (reg_o), .DATA (w2)", "sig, reg_o, w2", 1)
+        .replacen(".UP (down_sig), .DN (up_sig)", "down_sig, up_sig", 1)
+        .replacen(".EXT (src), .OUT (w), .DATA (d)", "src, w, d", 1)
+        .replacen(
+            ".DATA (4'b0110), .EXT (1'b0), .OUT ()",
+            "1'b0, , 4'b0110",
+            1,
+        )
+        .replacen(".UP (w[0]), .DN ()", "w[0], ", 1);
+    let parsed = Language::SystemVerilog.parse(&repeated);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let again = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    let lowered = |found: &iapyx::elab::Elaborated, path: &str| -> Vec<String> {
+        let instance = found.design.instance(instance_of(found, path));
+        let mut lines: Vec<String> = instance
+            .connections
+            .iter()
+            .map(|connection| {
+                format!(
+                    "{}={}",
+                    connection.port.unwrap_or(u32::MAX),
+                    connection
+                        .expr
+                        .map_or("_".to_owned(), |expr| { found.design.expr_text(expr) })
+                )
+            })
+            .collect();
+        for object in found.design.objects_of(instance_of(found, path)) {
+            let object = found.design.object(*object);
+            lines.push(format!(
+                "{} {:?} {} {:?}",
+                object.name,
+                object.kind,
+                found.design.r#type(object.ty),
+                object.port
+            ));
+        }
+        lines
+    };
+    for path in ["top.u", "top.v", "top.m"] {
+        assert_eq!(lowered(&found, path), lowered(&again, path), "{path}");
+    }
+    assert_eq!(
+        found
+            .design
+            .instance(instance_of(&found, "top.u"))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+            .collect::<Vec<_>>(),
+        [
+            Some("src".to_owned()),
+            Some("w".to_owned()),
+            Some("d".to_owned())
+        ]
+    );
+
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 0)
+                .unwrap_or_else(|error| panic!("Icarus Verilog {version} reads the form: {error}"));
+            assert_eq!(
+                lines(&printed),
+                [
+                    "top w=0001",
+                    "top.m down_sig=1 up_sig=0",
+                    "top.u sig=1 reg_o=1",
+                    "top.v sig=0 reg_o=0",
+                ],
+                "Icarus Verilog {version} binds a port named apart from its object otherwise; \
+                 make the record in docs/elaboration-coverage.md again"
+            );
+        } else {
+            let refused = run_verilator(&source, work.path(), 0)
+                .expect_err("Verilator refuses a port named apart from its object");
+            assert!(
+                refused.contains("Unsupported: complex ports"),
+                "Verilator {version} reads the form otherwise; make the record in \
+                 docs/elaboration-coverage.md again: {refused}"
+            );
+        }
+    }
+}
+
+/// The instance at `path`.
+fn instance_of(found: &iapyx::elab::Elaborated, path: &str) -> iapyx::design::InstanceId {
+    match found.design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
+    }
+}
+
+/// A program with an output of a variable type, its output ports by name
+/// and element, and the line the references print.
+type VariableOutput<'a> = (&'a str, &'a [(&'a str, Element)], &'a str);
+
+/// An output whose type is `integer` or `time`, declared in the body of a
+/// module whose header lists names (IEEE 1364-2005 A.2.1.2 `output
+/// output_variable_type list_of_variable_port_identifiers ;`, A.2.2.1
+/// `output_variable_type ::= integer | time`). Icarus Verilog 13.0 reads it
+/// under `-g2005` and Verilator 5.054 as 1364-2005, each driving the nets
+/// connected to the ports as an output variable of that type does; read as
+/// Verilog-2005, elaboration declares each port an output variable of its
+/// type. Measured on 2026-12-20.
+#[test]
+fn an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "output-variable-type");
+    let cases: [VariableOutput<'_>; 2] = [
+        (
+            concat!(
+                "module leaf(y, t);\n",
+                "  output integer y;\n",
+                "  output time t;\n",
+                "  initial begin y = -5; t = 7; end\n",
+                "endmodule\n",
+                "module top;\n",
+                "  wire [63:0] z, w;\n",
+                "  leaf u(z, w);\n",
+                "  initial #1 $display(\"z=%0d w=%0d\", $signed(z), w);\n",
+                "endmodule\n",
+            ),
+            &[("y", Element::Integer), ("t", Element::Time)],
+            "z=-5 w=7",
+        ),
+        (
+            concat!(
+                "module leaf(y, t, a, b);\n",
+                "  output integer y, a;\n",
+                "  output time t, b;\n",
+                "  initial begin y = -5; t = 7; a = 2; b = 3; end\n",
+                "endmodule\n",
+                "module top;\n",
+                "  wire [63:0] z, w, p, q;\n",
+                "  leaf u(z, w, p, q);\n",
+                "  initial #1 $display(\"z=%0d w=%0d p=%0d q=%0d\", $signed(z), w, $signed(p), q);\n",
+                "endmodule\n",
+            ),
+            &[
+                ("y", Element::Integer),
+                ("a", Element::Integer),
+                ("t", Element::Time),
+                ("b", Element::Time),
+            ],
+            "z=-5 w=7 p=2 q=3",
+        ),
+    ];
+    for (index, (program, ports, printed)) in cases.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        let parsed = Language::Verilog2005.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(!elaborated.has_errors(), "{}", elaborated.render());
+        for (name, element) in ports.iter() {
+            let Some(Found::Object(object)) = elaborated.design.find(&format!("top.u.{name}"))
+            else {
+                panic!("`top.u.{name}` is not an object: {}", elaborated.render());
+            };
+            let object = elaborated.design.object(object);
+            assert_eq!(object.kind, ObjKind::Var, "top.u.{name}");
+            assert_eq!(object.port, Some(Direction::Output), "top.u.{name}");
+            assert_eq!(
+                elaborated.design.r#type(object.ty).element,
+                *element,
+                "top.u.{name}"
+            );
+        }
+        for (simulator, _path, version) in &references {
+            let read = match *simulator {
+                "iverilog" => run_iverilog_as("-g2005", &source, work.path(), index),
+                _ => run_verilator_as(Some("1364-2005"), &source, work.path(), index),
+            };
+            let output = read.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&output),
+                [printed.to_string()],
+                "{simulator} {version} reads an output of a variable type as 1364-2005 \
+                 otherwise"
+            );
         }
     }
 }

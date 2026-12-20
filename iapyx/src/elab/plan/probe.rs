@@ -19,14 +19,17 @@ use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
     PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
-use iapyx_syntax::{SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use super::eval::{self, Constant, Constants, TypedExpression};
 use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
-use super::{expression_resolved, render_path, Plan, ScopeId};
+use super::{
+    evaluate_literal_resolved, expression_resolved, render_path, selection_resolved,
+    ExpressionResult, Plan, ScopeId, Site,
+};
 use crate::typing::data_type::DataType;
 
 impl Plan {
@@ -107,7 +110,7 @@ impl Plan {
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
-                        argument.string().map(|token| cx.string(token.text()))
+                        argument.string().map(|token| cx.format(token.text()))
                     }) else {
                         continue;
                     };
@@ -117,7 +120,7 @@ impl Plan {
                     if !format.contains("%m") {
                         continue;
                     }
-                    let line = expand(&mut cx, &format, arguments);
+                    let line = expand(&mut cx, call.syntax(), &format, arguments);
                     if let Some(error) = cx.errors.into_iter().next() {
                         return Err(error);
                     }
@@ -134,6 +137,7 @@ impl Plan {
 /// Reads a format of `%m`, `%0d`, `%%` and text.
 fn expand(
     cx: &mut Probe<'_>,
+    call: &SyntaxNode,
     format: &str,
     mut arguments: impl Iterator<Item = iapyx_syntax::ast::Expr>,
 ) -> Option<String> {
@@ -147,7 +151,7 @@ fn expand(
         match characters.next() {
             Some('m') => out.push_str(&cx.display_path()),
             Some('0') if characters.next() == Some('d') => match arguments.next() {
-                Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
+                Some(argument) => out.push_str(&cx.value(call, argument)?.format_decimal()),
                 None => {
                     cx.errors
                         .push("a probe format with more `%0d` than arguments".to_owned());
@@ -446,16 +450,20 @@ impl Probe<'_> {
         path
     }
 
-    fn string(&mut self, literal: &str) -> Vec<u8> {
+    /// The bytes of a `$display` format, which is text and not a constant
+    /// expression; an escape it does not define is an error of the probe.
+    fn format(&mut self, literal: &str) -> Vec<u8> {
         let read = iapyx_syntax::string::unescape(literal);
         self.errors
             .extend(read.undefined.iter().map(|escape| escape.message()));
         read.bytes
     }
 
-    fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
+    /// A `%0d` argument has its own type, so a string literal supplies the
+    /// packed value of its bytes (IEEE 1800-2017 §5.9).
+    fn value(&mut self, call: &SyntaxNode, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return Some(Value::Str(self.string(token.text())));
+            return self.evaluate_literal(call, Some(token), None);
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);
@@ -496,6 +504,17 @@ struct ScopeConstants<'a> {
     scope: ScopeId,
 }
 
+impl ScopeConstants<'_> {
+    /// Read an expression of the scope over the finished plan.
+    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+        read(Site {
+            reference: None,
+            in_specparam: false,
+            declaration: &|_| None,
+        })
+    }
+}
+
 impl Constants for ScopeConstants<'_> {
     fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
         const_fn::name_resolved(
@@ -526,6 +545,16 @@ impl Constants for ScopeConstants<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
@@ -571,20 +600,26 @@ impl Constants for ScopeConstants<'_> {
         // The plan's reports are dropped here, as its `report_range` drops
         // them: the caller asks only for a value, as a range bound does,
         // which reads no specparam either.
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            target,
-            want_value,
-            None,
-            &|_| None,
-            false,
-        );
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        });
         Some(TypedExpression {
             value: read.value,
             two_state: read.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        // The reader reports nothing, as it reports no name.
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -598,6 +633,19 @@ impl Probe<'_> {
     /// an event gives its declared type.
     fn site(&self, name: &str) -> Option<Declaration> {
         self.local_declaration(name, self.reference.start as usize)
+    }
+}
+
+impl Probe<'_> {
+    /// Reads an expression of the probe through the typing layer over the
+    /// finished plan: a probe is a process expression, which reads the value
+    /// of a specparam (IEEE 1364-2005 §17.1.1.2).
+    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+        read(Site {
+            reference: Some(self.reference),
+            in_specparam: true,
+            declaration: &|name| self.site(name),
+        })
     }
 }
 
@@ -655,6 +703,19 @@ impl Constants for Probe<'_> {
         self.local_bits(node)
     }
 
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        (!matches!(read.value, Value::Error)).then_some(read.value)
+    }
+
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
         let result = super::string_index_resolved(
             self.design,
@@ -708,17 +769,9 @@ impl Constants for Probe<'_> {
         target: Option<&DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
-        let read = expression_resolved(
-            self.design,
-            self.scope,
-            node,
-            target,
-            want_value,
-            Some(self.reference),
-            &|name| self.site(name),
-            // A probe is a process expression: it reads the value of a specparam.
-            true,
-        );
+        let read = self.typed(|site| {
+            expression_resolved(self.design, self.scope, node, target, want_value, site)
+        });
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }
@@ -726,6 +779,21 @@ impl Constants for Probe<'_> {
             value: read.value,
             two_state: read.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let read = self.typed(|site| {
+            selection_resolved(self.design, self.scope, node, path, want_value, site)
+        });
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        (read.value, read.two_state)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

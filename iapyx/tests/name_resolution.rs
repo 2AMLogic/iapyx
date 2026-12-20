@@ -1808,6 +1808,22 @@ fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
     );
 }
 
+/// The index of a hierarchical name is a constant expression that a
+/// finished plan reads, and a select of a parameter in it is read there by
+/// the typing layer's evaluator as everywhere else (#515): `b[V[3:0]]` of
+/// `localparam [7:0] V = 8'hA5` names `b[5]`, which selects nothing, and a
+/// bit select of a parameter names a block of the array.
+#[test]
+fn an_index_of_a_loop_generate_block_is_read_through_a_select_of_a_parameter() {
+    one_error_at(
+        "module top; localparam [7:0] V = 8'hA5, N = 2; for (genvar i = 0; i < 2; i++) begin : b wire x; end\n\
+         initial $display(b[V[1]].x, b[N[2] * V[1]].x, b[V[3:0]].x); endmodule",
+        2,
+        "[V[3:0]].x",
+        &[selects_nothing("5", "loop generate block `b`", "its blocks are indexed from 0 to 1", "b[V[3:0]].x")],
+    );
+}
+
 #[test]
 fn an_index_of_a_loop_generate_block_is_compared_through_another_instance() {
     // The index is read in the caller, and the bounds come from the

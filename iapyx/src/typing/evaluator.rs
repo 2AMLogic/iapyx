@@ -253,6 +253,14 @@ pub(super) struct SelectorRead {
 
 pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
 
+/// A path lookup shared with a lazy elaboration resolver for the duration
+/// of the lookup. The resolver can report a cycle at the name and signal
+/// that an unavailable binding already has a diagnostic.
+pub(crate) struct LookupSite {
+    pub name: SyntaxNode,
+    pub diagnosed: bool,
+}
+
 /// The pop of a queue a variable of a constant function holds, written as
 /// an operand of a larger expression (IEEE 1800-2017 §7.10.2): the element
 /// the method removes, in its type. `Ok(None)` when the call is no such
@@ -275,6 +283,8 @@ pub struct Evaluator<'a> {
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
+    /// The name currently being resolved, for diagnostics from lazy elaboration.
+    pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
     /// Set only while the body of a constant function is read: it removes
@@ -310,6 +320,7 @@ impl<'a> Evaluator<'a> {
             in_elaboration_constant: false,
             in_type_reference: false,
             diags,
+            lookup_site: None,
             on_undefined_escape: None,
             pops: None,
             spendings: Rc::new(Spendings::default()),
@@ -359,6 +370,27 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
+    /// [`Self::evaluate`] of a string literal, which stands as a token in
+    /// the expression that holds it: an unsigned constant of eight bits a
+    /// character (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), converted to
+    /// `target` as an assignment converts it.
+    pub(crate) fn evaluate_token(
+        &mut self,
+        token: &SyntaxToken,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let context = target.map_or(SELF, Context::of_target);
+        let result = self.token(token, context);
+        let Some(target) = target else {
+            return result.value;
+        };
+        if result.incompatible_assignment(target, true) {
+            self.cannot_take(token.text_range(), token.text(), &result.ty, target);
+            return None;
+        }
+        result.value.map(|value| value.convert_to(target))
+    }
+
     /// [`Self::evaluate`] of `expr` with no target, and the type the
     /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
     /// what elaboration asks for a construct family it reads through this
@@ -366,14 +398,25 @@ impl<'a> Evaluator<'a> {
     /// Check types, constant operands and referenced function bodies in
     /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
+        self.with_elaboration_constant(|evaluator| {
+            if want {
+                evaluator
+                    .assignment_pattern(expr, None, true)
+                    .or_else(|| evaluator.new_array(expr, None, true))
+                    .unwrap_or_else(|| evaluator.eval(expr, SELF, true))
+            } else {
+                Evaluated::new(evaluator.type_of_untaken(expr), None)
+            }
+        })
+    }
+
+    /// Keep elaboration's constant-read and function checks active while reading an operand.
+    pub(super) fn with_elaboration_constant(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Evaluated,
+    ) -> Evaluated {
         let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
-        let evaluated = if want {
-            self.assignment_pattern(expr, None, true)
-                .or_else(|| self.new_array(expr, None, true))
-                .unwrap_or_else(|| self.eval(expr, SELF, true))
-        } else {
-            Evaluated::new(self.type_of_untaken(expr), None)
-        };
+        let evaluated = read(self);
         self.in_elaboration_constant = saved;
         evaluated
     }
@@ -461,6 +504,7 @@ impl<'a> Evaluator<'a> {
             in_elaboration_constant: false,
             in_type_reference: false,
             diags: self.diags,
+            lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
@@ -479,9 +523,11 @@ impl<'a> Evaluator<'a> {
 
     /// Read a declaration-time constant in the current type-reference context.
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
+        let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
         let mut inner = self.in_scope(self.constant_scope);
+        inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner

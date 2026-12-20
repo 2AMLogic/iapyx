@@ -1,6 +1,8 @@
 //! The items of a body that do something: processes, continuous
 //! assignments and instantiations.
 
+use std::collections::HashMap;
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
@@ -11,6 +13,7 @@ use crate::design::{
     GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
     Section, StmtId, Strength,
 };
+use crate::typing::scope::identifier_key;
 
 impl Elaborator<'_> {
     /// A continuous assignment: a process with one assignment per `lvalue
@@ -314,7 +317,10 @@ impl Elaborator<'_> {
                     continue;
                 }
                 match connection.name() {
-                    Some(name) => match ports.iter().position(|port| port.name == name) {
+                    Some(name) => match ports
+                        .iter()
+                        .position(|port| identifier_key(&port.name) == identifier_key(name))
+                    {
                         Some(index) => index,
                         None => {
                             let module = self.design().def(def).name.clone();
@@ -428,8 +434,12 @@ impl Elaborator<'_> {
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ref_ports(&mut self, ctx: Ctx, ports: &[Port]) {
+        // Several slots can bind one formal. Publish their bindings only
+        // after comparing the ultimate storage owners of all valid actuals.
+        let mut owners = HashMap::new();
+        let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
-            if port.direction != Some(Direction::Ref) {
+            if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
                 continue;
             }
             let instance = self.design().instance(ctx.instance);
@@ -454,11 +464,32 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            if let Some(formal) = self.design().lookup(ctx.scope, &port.name) {
-                let storage = self.ref_actual(formal, expr);
-                self.builder
-                    .bind_ref_port(ctx.instance, index, formal, storage);
+            if let Some(formal) = self.design().lookup(ctx.scope, port.object_name()) {
+                let loc = connection.loc;
+                if let Some(storage) = self.ref_actual(formal, expr) {
+                    let owner = owners.entry(formal).or_insert(Some(storage));
+                    if owner.is_some_and(|previous| previous != storage) {
+                        *owner = None;
+                        self.error(
+                            Code::Connection,
+                            loc,
+                            format!(
+                                "ref ports for `{}` must connect to the same variable (conflicting port `{}`)",
+                                port.object_name(),
+                                port.name
+                            ),
+                        );
+                    }
+                    slots.push((index, formal));
+                } else {
+                    self.builder
+                        .bind_ref_port(ctx.instance, index, formal, None);
+                }
             }
+        }
+        for (index, formal) in slots {
+            self.builder
+                .bind_ref_port(ctx.instance, index, formal, owners[&formal]);
         }
     }
 
