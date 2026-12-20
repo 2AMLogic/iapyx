@@ -20348,6 +20348,65 @@ fn associative_array_iterators_report_a_packed_select_as_their_argument() {
     }
 }
 
+/// A qualified variable's binding can span more than one path segment.
+/// Only selects after that binding select from its value (§7.8.2, §13.5.2).
+#[test]
+fn associative_array_iterators_report_packed_selects_of_qualified_variables() {
+    struct Scope(MapScope);
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            match path {
+                ["p", name] | ["shadow", name] | [name] => self.0.lookup(&[name]),
+                _ => None,
+            }
+        }
+    }
+    // A full binding of `shadow.k` takes precedence over the packed member of `shadow`.
+    let scope = Scope(scope_of_sv(
+        "int a[int]; int k; int keys[2]; struct { int x; } s; struct packed { int x; } packed_s; \
+         struct packed { int k; } shadow;",
+    ));
+    for method in ["first", "last", "next", "prev"] {
+        for (argument, valid) in [
+            ("k", true),
+            ("k[7:0]", false),
+            ("p::k", true),
+            ("p::k[7:0]", false),
+            ("p::k[7]", false),
+            ("p::keys[0]", true),
+            ("p::keys[0][7:0]", false),
+            ("p::s.x", true),
+            ("p::s.x[7:0]", false),
+            ("p::packed_s.x", false),
+            ("p.k", true),
+            ("p.k[7:0]", false),
+            ("shadow.k", true),
+            ("shadow.k[7:0]", false),
+        ] {
+            let expr = expr_sv(&format!("a.{method}({argument})"));
+            let mut diagnostics = Diagnostics::new();
+            Evaluator::new(&scope, &mut diagnostics).check_assignment(&expr, &DataType::int());
+            if valid {
+                assert!(
+                    diagnostics.is_empty(),
+                    "{method}({argument}): {diagnostics:?}"
+                );
+            } else {
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{method}({argument}): {diagnostics:?}");
+                };
+                assert_eq!(expr.text_at(reported.range), argument);
+                assert!(
+                    reported
+                        .message
+                        .contains("not a bit select or a part select"),
+                    "{method}({argument}): {reported:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A wildcard-indexed associative array has no one key type, so a key
 /// iterator in a runtime initializer is unsupported at the method name,
 /// as it is in a constant function (IEEE 1800-2017 §7.8.1).

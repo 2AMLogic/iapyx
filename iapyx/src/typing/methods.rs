@@ -21,7 +21,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{contains_call, value_selections, ReadPath};
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
 
 /// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.15).
@@ -829,17 +829,12 @@ impl Evaluator<'_> {
     /// declarations alone, and a selection they do not resolve ends the
     /// search: the read of the whole path reports it.
     fn packed_selection(&self, path: &ast::PathExpr) -> bool {
-        let Some(name) = path.segments().next() else {
-            return false;
-        };
-        let Some(mut ty) = self
-            .scope
-            .lookup_type(&[&name])
-            .and_then(|binding| binding.ty().cloned())
+        let names = self.path_binding_names(path.syntax());
+        let Some((len, Binding::Value { mut ty, .. })) = self.lookup_path_binding(&names, false)
         else {
             return false;
         };
-        for step in value_selections(path.syntax(), 1) {
+        for step in value_selections(path.syntax(), len) {
             let Ok(step) = step else {
                 return false;
             };
