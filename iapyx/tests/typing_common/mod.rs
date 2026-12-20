@@ -716,3 +716,208 @@ pub const NESTED_ROWS: &str = r#"localparam int A[][] = '{'{1, 2}, '{3}};
              foreach (d[i, j, k]) n++;
              return n;
            endfunction"#;
+
+/// An associative array in a dimension after the first the loop variables
+/// of a `foreach` name, and the functions that iterate its keys (IEEE
+/// 1800-2017 §12.7.5, §7.8). A function that reads the elements gives
+/// their digits in the order their keys are visited, or `10 * i + j` for
+/// each; `passes` counts them. `negative_keys`, `negative_bytes` and
+/// `deleted` are compared with nothing: Verilator orders the negative keys
+/// of an associative array after its other keys, and ends a loop over the
+/// keys after a pass that deletes an entry.
+pub const NESTED_KEYS: &str = r#"typedef enum { E1, E2, E3 } e_t;
+           typedef struct { int a[2][string]; } keys_t;
+           typedef int row_t[string];
+           function automatic int passes();
+             int a[2][string]; int n = 0;
+             a[0]["x"] = 1; a[0]["y"] = 2; a[1]["z"] = 3;
+             foreach (a[i, j]) n++;
+             return n;
+           endfunction
+           function automatic int read();
+             int a[2][string]; int n = 0;
+             a[0]["x"] = 1; a[0]["y"] = 2; a[1]["z"] = 3;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int written();
+             int a[2][string]; int n = 0;
+             a[0]["x"] = 1; a[0]["y"] = 2; a[1]["z"] = 3;
+             foreach (a[i, j]) a[i][j] = 10 * i + a[i][j];
+             foreach (a[i, j]) n = n * 100 + a[i][j];
+             return n;
+           endfunction
+           function automatic int fixed_offset();
+             int a[4:5][string]; int n = 0;
+             a[4]["y"] = 2; a[5]["x"] = 1;
+             foreach (a[i, j]) n = n * 100 + 10 * i + a[i][j];
+             return n;
+           endfunction
+           function automatic int queue_rows();
+             int a[$][string]; int r[string]; int n = 0;
+             r["x"] = 1; r["y"] = 2; a.push_back(r);
+             r.delete(); r["z"] = 3; a.push_back(r);
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int dynamic_rows();
+             int a[][string]; int r[string]; int n = 0;
+             a = new[2];
+             r["z"] = 9; a[1] = r;
+             r.delete(); r["a"] = 1; r["b"] = 2; a[0] = r;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int keyed_outer();
+             int a[string][string]; int n = 0;
+             a["k"]["b"] = 2; a["k"]["a"] = 1; a["m"]["c"] = 3;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int three_levels();
+             int a[2][2][string]; int n = 0;
+             a[1][0]["z"] = 9; a[0][1]["a"] = 1; a[0][1]["b"] = 2;
+             foreach (a[i, j, k]) n = n * 10 + a[i][j][k];
+             return n;
+           endfunction
+           function automatic int middle();
+             int a[string][2][int]; int n = 0;
+             a["k"][0][5] = 5; a["k"][1][2] = 2; a["k"][1][7] = 7;
+             foreach (a[i, j, k]) n = n * 10 + a[i][j][k];
+             return n;
+           endfunction
+           function automatic int packed_after();
+             logic [3:0] a[2][string]; int n = 0;
+             a[1]["z"] = 4'b1010;
+             foreach (a[i, j, k]) n = n * 10 + a[i][j][k];
+             return n;
+           endfunction
+           function automatic int string_keys();
+             int a[2][string]; int n = 0; string t = "";
+             a[0]["yy"] = 2; a[0]["a"] = 1;
+             foreach (a[i, j]) begin n = n * 10 + j.len(); t = {t, j}; end
+             return n * 10 + t.len();
+           endfunction
+           function automatic int int_keys();
+             int a[2][int]; int n = 0;
+             a[0][30] = 3; a[0][3] = 1; a[1][100] = 5; a[1][7] = 7;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int byte_keys();
+             int a[2][byte]; int n = 0;
+             a[1][100] = 5; a[1][7] = 7; a[1][2] = 2;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int enum_keys();
+             int a[2][e_t]; int n = 0;
+             a[1][E3] = 3; a[1][E1] = 1;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int negative_keys();
+             int a[2][int]; int n = 0;
+             a[0][-9] = 9; a[0][-1] = 1; a[0][7] = 7; a[1][0] = 0; a[1][-5] = 5;
+             foreach (a[i, j]) n = n * 100 + j + 10;
+             return n;
+           endfunction
+           function automatic int negative_bytes();
+             int a[2][byte]; int n = 0;
+             a[1][-56] = 5; a[1][7] = 7; a[1][2] = 2;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int of_member();
+             keys_t s; int n = 0;
+             s.a[0]["x"] = 1; s.a[1]["y"] = 2;
+             foreach (s.a[i, j]) n = n * 10 + s.a[i][j];
+             return n;
+           endfunction
+           function automatic int over_argument(input int a[2][string]);
+             int n = 0;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int through_call();
+             int a[2][string];
+             a[1]["z"] = 3; a[0]["x"] = 1;
+             return over_argument(a) * 10 + a[1].num();
+           endfunction
+           function automatic int of_element();
+             int holder[2][2][string]; int n = 0;
+             holder[1][0]["z"] = 9; holder[1][1]["a"] = 1; holder[1][1]["b"] = 2;
+             foreach (holder[1][i, j]) n = n * 10 + holder[1][i][j];
+             return n;
+           endfunction
+           function automatic int through_typedef();
+             row_t a[2]; int n = 0;
+             a[0]["y"] = 2; a[0]["x"] = 1; a[1]["z"] = 3;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int none();
+             int a[2][string]; int n = 7;
+             foreach (a[i, j]) n++;
+             return n;
+           endfunction
+           function automatic int some_empty();
+             int a[3][string]; int n = 0;
+             a[0]["z"] = 3; a[2]["a"] = 1;
+             foreach (a[i, j]) n = n * 10 + a[i][j];
+             return n;
+           endfunction
+           function automatic int leaves();
+             int a[2][int]; int n = 0;
+             a[0][1] = 1; a[0][2] = 2; a[0][3] = 3; a[1][1] = 11; a[1][2] = 12; a[1][3] = 13;
+             foreach (a[i, j]) begin
+               if (j == 2) continue;
+               if (i == 1) break;
+               n = n * 10 + a[i][j];
+             end
+             return n;
+           endfunction
+           function automatic int leaves_with_return();
+             int a[2][int]; int n = 0;
+             a[0][1] = 1; a[0][2] = 2; a[1][3] = 3;
+             foreach (a[i, j]) begin
+               n++;
+               if (10 * i + j == 13) return 100 + n;
+             end
+             return n;
+           endfunction
+           function automatic int assigned_variable();
+             int a[2][int]; int n = 0;
+             a[0][1] = 1; a[0][2] = 2; a[1][3] = 3;
+             foreach (a[i, j]) begin n = n * 10 + j; if (j == 1) j = 5; end
+             return n;
+           endfunction
+           function automatic int shadowed();
+             int a[2][int]; int j = 7; int n = 0;
+             a[0][1] = 1; a[1][2] = 2;
+             foreach (a[i, j]) n = n * 10 + j;
+             return n * 10 + j;
+           endfunction
+           function automatic int deleted();
+             int a[1][int]; int n = 0;
+             a[0][1] = 1; a[0][2] = 2; a[0][3] = 3; a[0][4] = 4;
+             foreach (a[i, j]) begin if (j == 2) a[i].delete(3); n = n * 100 + j * 10 + a[i][j]; end
+             return n;
+           endfunction
+           function automatic int added_before();
+             int a[2][int]; int n = 0;
+             a[0][1] = 1;
+             foreach (a[i, j]) begin n = n * 10 + a[i][j]; if (i == 0) a[1][j + 5] = 9; end
+             return n;
+           endfunction
+           function automatic int added_inside();
+             int a[1][int]; int n = 0;
+             a[0][1] = 1;
+             foreach (a[i, j]) begin n = n * 10 + a[i][j]; if (j == 1) a[i][2] = 9; end
+             return n * 10 + a[0].num();
+           endfunction
+           function automatic int untaken(input int c);
+             int a[2][string]; int n = 0;
+             if (c) foreach (a[i, j]) n += a[i][j];
+             return n;
+           endfunction"#;

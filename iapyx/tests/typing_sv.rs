@@ -4917,12 +4917,12 @@ fn a_constant_function_iterates_with_foreach() {
     }
 
     // The values of an associative array with the wildcard index type are
-    // not iterated, and an associative array nested in another dimension
-    // is not gone into for each pass of the loop over it: a loop variable
-    // for such a dimension is reported where it is written. A dynamic array
-    // or a queue nested after an empty loop variable is reported too: the
-    // empty slot names no index of the dimension before it to select the
-    // elements of the nested one.
+    // not iterated, in the first dimension the loop variables name or in
+    // one nested in another: a loop variable for such a dimension is
+    // reported where it is written. A dynamic array or a queue nested
+    // after an empty loop variable is reported too: the empty slot names
+    // no index of the dimension before it to select the elements of the
+    // nested one.
     for (locals, statement, context, construct, nested) in [
         (
             "int a[*]; int n = 0;",
@@ -4932,11 +4932,11 @@ fn a_constant_function_iterates_with_foreach() {
             "",
         ),
         (
-            "int a[2][string]; int n = 0;",
+            "int a[2][*]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
-            "an associative array",
-            ", nested in another dimension of its array,",
+            "an associative array with the index type `*`",
+            "",
         ),
         (
             "int a[2][]; int n = 0;",
@@ -16659,6 +16659,84 @@ fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
     assert_eq!(at, "missing");
 }
 
+/// A `foreach` over an associative array nested in another dimension whose
+/// body names a name the function does not declare, on a branch a call may
+/// leave untaken.
+const MISWRITTEN_KEYS: &str = "function automatic int miswritten(input int c);
+           int a[2][string]; int n = 0;
+           a[0][\"k\"] = 1;
+           if (c) foreach (a[i, j]) n = a[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the keys of an associative array
+/// in a dimension after the first the loop variables of its array name
+/// (IEEE 1800-2017 §12.7.5, §7.8): the inner loop runs its body once for
+/// each key the array holds when that loop starts, at the element the loop
+/// variables before it select, in the order of the index type, and the
+/// loop variable has that type and belongs to the loop alone, whatever the
+/// dimension before it is, above it and for as many levels as the array
+/// has. The body writes and reads the entries; `break`, `continue`,
+/// `return` and an assigned loop variable act as in any `foreach`, and an
+/// array that holds no entry runs no pass. The keys are taken when the loop
+/// starts: an entry the loop before gives a later element is visited, one
+/// the loop over it gives its own array is not, and an entry the body
+/// deletes is still visited, where Verilator ends the loop.
+#[test]
+fn a_foreach_iterates_an_associative_array_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_KEYS);
+    for (text, expected) in [
+        ("passes()", 3),
+        ("read()", 123),
+        ("written()", 10_213),
+        ("fixed_offset()", 4251),
+        ("queue_rows()", 123),
+        ("dynamic_rows()", 129),
+        ("keyed_outer()", 123),
+        ("three_levels()", 129),
+        ("middle()", 527),
+        ("packed_after()", 1010),
+        ("string_keys()", 123),
+        ("int_keys()", 1375),
+        ("byte_keys()", 275),
+        ("enum_keys()", 13),
+        ("negative_keys()", 109_170_510),
+        ("negative_bytes()", 527),
+        ("of_member()", 12),
+        ("through_call()", 131),
+        ("of_element()", 912),
+        ("through_typedef()", 123),
+        ("none()", 7),
+        ("some_empty()", 31),
+        ("leaves()", 13),
+        ("leaves_with_return()", 103),
+        ("assigned_variable()", 123),
+        ("shadowed()", 127),
+        ("deleted()", 11_223_044),
+        ("added_before()", 19),
+        ("added_inside()", 12),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_KEYS} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+}
+
 #[test]
 fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
     // The header must be valid even when the loop or the whole call is
@@ -16684,9 +16762,9 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
             "k",
         ),
         (
-            "int a[2][string];",
+            "int a[2][*];",
             "a[i, j]",
-            "nested in another dimension",
+            "associative array with the index type `*`",
             "j",
         ),
         (
@@ -21256,6 +21334,41 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
     );
     let (start, end) = reported.range.as_usize();
     assert_eq!(&parse.source()[start..end], "n + i");
+    // So is the loop variable over the keys of an associative array nested
+    // in another dimension, through a typedef as through a dimension.
+    for (locals, header) in [
+        (
+            "int a[2][string]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+        (
+            "typedef int row_t[string]; row_t a[2]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {header} return 1; endfunction \
+             int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{source}: {:?}", diagnostics.all())
+        };
+        assert!(
+            reported
+                .message
+                .contains("`+` needs integral or real operands"),
+            "{}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], "n + j", "{source}");
+    }
 }
 
 /// A call of a method of an associative array that breaks a rule is an

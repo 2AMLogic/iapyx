@@ -1671,14 +1671,9 @@ impl Frame {
                 continue;
             }
             let unsupported = match dimension {
-                Iterated::Values(Values::Associative) if index != 0 => {
-                    "`foreach` over an associative array, nested in another dimension of \
-                     its array, in a constant function"
-                        .to_owned()
-                }
                 Iterated::Values(Values::Associative)
                     if !matches!(
-                        ty.array().and_then(|array| array.dims.first()),
+                        unpacked_dimensions(ty).get(index),
                         Some(ArrayDimension::Associative(_))
                     ) =>
                 {
@@ -1730,24 +1725,15 @@ impl Frame {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
                 Some(Iterated::Values(Values::Associative)) => {
                     // The keys of an associative array are read from its
-                    // value when the loop starts, in the order of its index
-                    // type, and the loop variable has that type (IEEE
-                    // 1800-2017 §12.7.5, §7.8). The header has already been
-                    // checked for the supported associative dimensions.
-                    let index_type = match ty.array().and_then(|array| array.dims.first()) {
+                    // value when the loop over its dimension starts, in the
+                    // order of its index type, and the loop variable has
+                    // that type (IEEE 1800-2017 §12.7.5, §7.8). The header
+                    // has already been checked for the wildcard index type.
+                    let index_type = match unpacked_dimensions(&ty).get(index) {
                         Some(ArrayDimension::Associative(index)) => (**index).clone(),
                         _ => return Err(()),
                     };
-                    let value = self.value_of(evaluator, path.syntax(), None).ok();
-                    let Some(Value::Assoc(entries)) = value else {
-                        return Err(());
-                    };
-                    if entries.is_empty() {
-                        holds_none = true;
-                        slots.push(Slot::Skipped);
-                        continue;
-                    }
-                    slots.push(Slot::Key(variable, index_type, sorted_keys(&entries)));
+                    slots.push(Slot::Key(variable, index_type));
                 }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
@@ -1862,20 +1848,38 @@ impl Frame {
         }
     }
 
-    /// The range of the loop variable of a slot whose dimension is a
-    /// dynamic array or a queue nested in another dimension of the array of
-    /// the `foreach` (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): the elements
-    /// the array holds when the loop over it starts, read from 0, at the
-    /// element the loop variables of the slots before it select at that
-    /// time. The bound is kept for the loop, as the one of the first
-    /// dimension is. `Ok(None)` when it holds none, or when a loop variable
-    /// before it selects no element, so that the body runs not at all.
+    /// The elements of a dynamic array or a queue in a later dimension
+    /// (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): as many as the array
+    /// holds at the element the loop variables of the slots before `level`
+    /// select when the loop over it starts, read from 0, the bound kept for
+    /// the loop as the one of the first dimension is. `Ok(None)` when it
+    /// holds none, or when a loop variable before it selects no element, so
+    /// that the body runs not at all.
     fn foreach_elements(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         loops: &Loops<'_>,
         level: usize,
     ) -> Result<Option<Range>, ()> {
+        match self.foreach_selected(evaluator, loops, level)? {
+            Some(Value::Array(elements)) if !elements.is_empty() => {
+                Ok(Some(Range::new(0, elements.len() as i128 - 1)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The value, in the array of the `foreach`, at the element the loop
+    /// variables of the slots before `level` select: the array itself for
+    /// the first slot, and below it one select for each slot. `Ok(None)`
+    /// when one of them selects no element, as a dimension whose array
+    /// holds none is not gone into.
+    fn foreach_selected(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Result<Option<Value>, ()> {
         let Some(mut value) = self.value_of(evaluator, &loops.array, None).ok() else {
             return Err(());
         };
@@ -1906,33 +1910,35 @@ impl Frame {
             };
             value = selected;
         }
-        match value {
-            Value::Array(elements) if !elements.is_empty() => {
-                Ok(Some(Range::new(0, elements.len() as i128 - 1)))
-            }
-            _ => Ok(None),
-        }
+        Ok(Some(value))
     }
 
     /// One slot of a `foreach` whose loop variable takes the keys of an
     /// associative array, in the order of its index type, each read when
-    /// the loop starts (IEEE 1800-2017 §12.7.5, §7.8): the body runs once
-    /// for each key in that order, whatever the body assigns the loop
-    /// variable, as Verilator reads it, and an entry the body deletes is
-    /// still visited.
+    /// the loop over that dimension starts, at the element the loop
+    /// variables of the slots before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.8): the body runs once for each key in that order, whatever the
+    /// body assigns the loop variable, as Verilator reads it, and an entry
+    /// the body deletes is still visited. An array that holds no entry,
+    /// and one a loop variable before it selects no element of, run no pass.
     fn foreach_keys(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         loops: &Loops<'_>,
         level: usize,
     ) -> Ran {
-        let Some(Slot::Key(variable, ty, keys)) = loops.slots.get(level) else {
+        let Some(Slot::Key(variable, ty)) = loops.slots.get(level) else {
             return Err(());
         };
+        let name = variable.text();
         let ty = ty.clone();
+        let keys = match self.foreach_selected(evaluator, loops, level)? {
+            Some(Value::Assoc(entries)) => sorted_keys(&entries),
+            _ => return Ok(Flow::Next),
+        };
         for key in keys {
             self.bind(
-                variable.text(),
+                name,
                 Local::Variable(
                     Binding::Value {
                         ty: ty.clone(),
@@ -3652,10 +3658,12 @@ enum Slot {
     /// §7.5.1, §7.10.1).
     Elements(SyntaxNode),
     /// The name of a loop variable over the keys of an associative array,
-    /// the index type it has, and the keys in the order of that type, as
-    /// the array holds them when the loop starts (IEEE 1800-2017 §12.7.5,
-    /// §7.8).
-    Key(SyntaxNode, DataType, Vec<Value>),
+    /// and the index type it has. The keys are read in the order of that
+    /// type when the loop over that dimension starts: once for the first
+    /// dimension the loop variables name, and at each pass of the loop
+    /// before for a later one, from the element the loop variables before
+    /// it select, and are kept for the loop (IEEE 1800-2017 §12.7.5, §7.8).
+    Key(SyntaxNode, DataType),
 }
 
 /// A loop variable of a `foreach`, an `int` that holds `index`.
@@ -3674,10 +3682,23 @@ fn loop_variable(index: i128) -> Local {
 /// of an associative array, and `int` for every other dimension; the
 /// wildcard `*` is not iterated.
 fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
-    match ty.array().and_then(|array| array.dims.get(dimension)) {
+    match unpacked_dimensions(ty).get(dimension) {
         Some(ArrayDimension::Associative(index)) => (**index).clone(),
         _ => DataType::int(),
     }
+}
+
+/// The unpacked dimensions of a value of type `ty`, outermost first,
+/// through an array type that is the element of another, in the order
+/// `foreach_dimensions` iterates them.
+fn unpacked_dimensions(ty: &DataType) -> Vec<&ArrayDimension> {
+    let mut dimensions = Vec::new();
+    let mut base = ty;
+    while let DataType::Array(array) = base {
+        dimensions.extend(array.dims.iter());
+        base = &array.element;
+    }
+    dimensions
 }
 
 /// The slots between the brackets of the header of a `foreach`, in order:

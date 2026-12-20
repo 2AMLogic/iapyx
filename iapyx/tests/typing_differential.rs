@@ -31,7 +31,7 @@ use iapyx::typing::{
 };
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
-use typing_common::{ASSOCIATIVE_KEYS, NESTED_ROWS, POP_OPERANDS};
+use typing_common::{ASSOCIATIVE_KEYS, NESTED_KEYS, NESTED_ROWS, POP_OPERANDS};
 
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
@@ -6583,6 +6583,85 @@ fn foreach_over_associative_arrays_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that iterate an associative array, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// A `foreach` whose loop variable takes the keys of an associative array
+/// in a dimension after the first the loop variables of its array name, in
+/// a constant function (IEEE 1800-2017 §12.7.5, §7.8): under a fixed-size
+/// array with the bounds [4:5], a queue, a dynamic array and an associative
+/// array, above a fixed-size and a packed dimension, at three levels, over
+/// a member of a struct, an element of an array, an argument and a type
+/// named by a typedef, with a string, an `int`, a `byte` and an enum index
+/// type, over arrays that hold no entry, with a loop variable the body
+/// assigns and with `break`, `continue` and `return`, and an entry the loop
+/// before gives a later element and one the loop over it gives its own.
+/// Verilator 5.054 reads the same function bodies at run time. It orders
+/// the negative keys of an associative array after its other keys, and
+/// ends a loop over the keys after a pass that deletes an entry, so those
+/// calls are in `tests/typing_sv.rs` alone.
+#[test]
+fn foreach_over_nested_associative_arrays_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare a foreach over a nested associative array",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: NESTED_KEYS,
+    };
+    let cases = cases_of(&[
+        "passes()",
+        "read()",
+        "written()",
+        "fixed_offset()",
+        "queue_rows()",
+        "dynamic_rows()",
+        "keyed_outer()",
+        "three_levels()",
+        "middle()",
+        "packed_after()",
+        "string_keys()",
+        "int_keys()",
+        "byte_keys()",
+        "enum_keys()",
+        "of_member()",
+        "through_call()",
+        "of_element()",
+        "through_typedef()",
+        "none()",
+        "some_empty()",
+        "leaves()",
+        "leaves_with_return()",
+        "assigned_variable()",
+        "shadowed()",
+        "added_before()",
+        "added_inside()",
+        "untaken(0)",
+        "untaken(1)",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "foreach-nested-associative");
+    let output = run_verilator(&dir, "foreach_nested_associative", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that iterate an associative array nested in another dimension, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {
