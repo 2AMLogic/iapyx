@@ -39,6 +39,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
     TypeId,
 };
+use crate::typing::scope::identifier_key;
 
 /// One parsed compilation unit and the information needed to locate its text.
 #[derive(Clone)]
@@ -185,9 +186,6 @@ pub(crate) struct Elaborator<'a> {
     /// What a net or variable declaration of a body says about a port, by
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
-    /// ANSI `direction .name(expr)` slots participate in connections only.
-    /// Their declaration locations identify them across instances.
-    explicit_ansi_ports: std::collections::HashSet<Loc>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
@@ -237,7 +235,6 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         units: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
-        explicit_ansi_ports: Default::default(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -763,7 +760,6 @@ impl Elaborator<'_> {
                         // instance connects it without another report.
                         let loc = self.loc(&node);
                         let name = decl.syntax().child_text(NAME).unwrap_or_default();
-                        self.explicit_ansi_ports.insert(loc);
                         self.unsupported(
                             Section::Ports,
                             loc,
@@ -775,6 +771,7 @@ impl Elaborator<'_> {
                         );
                         ports.push(Port {
                             name: name.to_owned(),
+                            object: Some(String::new()),
                             direction,
                             loc,
                         });
@@ -786,6 +783,7 @@ impl Elaborator<'_> {
                         };
                         ports.push(Port {
                             name: name.to_owned(),
+                            object: None,
                             direction,
                             loc: self.name_loc(item.syntax()),
                         });
@@ -801,34 +799,63 @@ impl Elaborator<'_> {
                     let loc = path.map_or_else(|| self.loc(&node), |path| self.loc(&path));
                     ports.push(Port {
                         name,
+                        object: None,
                         direction,
                         loc,
                     });
                 }
                 PORT if node.children_with_tokens().any(|part| part.kind() == DOT) => {
                     // `.external(internal)` names the port apart from the
-                    // object it binds; the binding is not kept, so the
-                    // design is incomplete (IEEE 1364-2005 §12.3.2).
+                    // object it binds (IEEE 1364-2005 §12.3.2): an instance
+                    // connects the port as `external`, and the object is
+                    // the one the body declares as `internal`. A select or
+                    // a concatenation in the parentheses is reported as it
+                    // is in a port that is a plain name.
                     let loc = self.loc(&node);
-                    let name = node
-                        .descendant_tokens()
-                        .find(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
-                        .map(|token| token.text().to_owned())
-                        .unwrap_or_default();
-                    self.unsupported(
-                        Section::Ports,
-                        loc,
-                        &format!("the port `.{name}( ... )` with a name apart from its object"),
-                    );
-                    ports.push(Port {
+                    let name = node.child_text(NAME).unwrap_or_default().to_owned();
+                    let mut port = Port {
                         name,
+                        object: None,
                         direction: None,
                         loc,
-                    });
+                    };
+                    match port_object(&node) {
+                        PortObject::Name(object) => {
+                            if identifier_key(&object) != identifier_key(&port.name) {
+                                port.object = Some(object);
+                            }
+                        }
+                        PortObject::Select(object) => {
+                            port.object = Some(object);
+                            self.unsupported(
+                                Section::Ports,
+                                loc,
+                                "a bit or part select in a port of the header",
+                            );
+                        }
+                        PortObject::Concatenation => {
+                            self.unsupported(Section::Ports, loc, "a concatenated port expression");
+                        }
+                        PortObject::Empty => self.unsupported(
+                            Section::Ports,
+                            loc,
+                            &format!(
+                                "the port `.{}` with an empty pair of parentheses",
+                                port.name
+                            ),
+                        ),
+                        PortObject::Other => self.unsupported(
+                            Section::Ports,
+                            loc,
+                            &format!("the port `.{}` bound to an expression", port.name),
+                        ),
+                    }
+                    ports.push(port);
                 }
                 PORT if node.first_token().is_none() => {
                     ports.push(Port {
                         name: String::new(),
+                        object: None,
                         direction: None,
                         loc: self.loc(&node),
                     });
@@ -854,6 +881,7 @@ impl Elaborator<'_> {
                         let name = name.first_token_text().unwrap_or_default().to_owned();
                         ports.push(Port {
                             name,
+                            object: None,
                             direction: None,
                             loc: self.loc(&node),
                         });
@@ -873,19 +901,18 @@ impl Elaborator<'_> {
                 let Some(name) = item.name() else {
                     continue;
                 };
-                if let Some(port) = ports
+                // Two ports may bind one object, `.A(sig), .B(sig)`, and
+                // take the direction of its declaration together.
+                let key = identifier_key(name);
+                for port in ports
                     .iter_mut()
-                    .find(|port| port.name == name && self.port_names_local_object(port))
+                    .filter(|port| identifier_key(port.object_name()) == key)
                 {
                     port.direction = Some(found);
                 }
             }
         }
         ports
-    }
-
-    fn port_names_local_object(&self, port: &Port) -> bool {
-        !port.name.is_empty() && !self.explicit_ansi_ports.contains(&port.loc)
     }
 
     /// The parameters a module header's `#( ... )` lists, in order.
@@ -1342,7 +1369,7 @@ impl Elaborator<'_> {
         name: &'s str,
     ) -> impl Iterator<Item = LexicalDeclaration> + 's {
         let design = self.design();
-        let key = crate::typing::scope::identifier_key(name);
+        let key = identifier_key(name);
         std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
             move |scope| {
                 design
@@ -1446,7 +1473,7 @@ impl Elaborator<'_> {
                 || self
                     .non_value_names
                     .get(&id)
-                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    .and_then(|names| names.get(identifier_key(name)))
                     == Some(&NonValueName::Instance)
             {
                 return true;
@@ -2015,6 +2042,74 @@ fn explicit_port(decl: &ast::PortDecl) -> bool {
             .syntax()
             .children_with_tokens()
             .any(|part| part.kind() == DOT)
+}
+
+/// What the parentheses of a port of a non-ANSI header hold, `.EXT(sig)`
+/// (IEEE 1364-2005 §12.3.2).
+enum PortObject {
+    /// A plain identifier, which names the object the port binds.
+    Name(String),
+    /// A bit or part select of a plain identifier.
+    Select(String),
+    /// A concatenation, `{a, b}`.
+    Concatenation,
+    /// Nothing, `.EXT()`.
+    Empty,
+    /// Any other expression.
+    Other,
+}
+
+/// The object a port of a non-ANSI header written `.external(expression)`
+/// names, by the form of its expression.
+fn port_object(port: &SyntaxNode) -> PortObject {
+    let arguments = port
+        .child_node(ARG_LIST)
+        .map(|list| list.child_nodes(ARG).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let [argument] = arguments.as_slice() else {
+        return if arguments.is_empty() {
+            PortObject::Empty
+        } else {
+            PortObject::Other
+        };
+    };
+    let expressions = ast::exprs(argument).collect::<Vec<_>>();
+    let [written] = expressions.as_slice() else {
+        return PortObject::Other;
+    };
+    if written.child_node(CONCAT).is_some() {
+        return PortObject::Concatenation;
+    }
+    match selected_name(written) {
+        Some((name, true)) => PortObject::Select(name),
+        Some((name, false)) => PortObject::Name(name),
+        None => PortObject::Other,
+    }
+}
+
+/// The identifier a port expression names, and whether a select follows
+/// it: `sig`, or `bus[1]`. `None` for any other expression.
+fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
+    let children = written.children().collect::<Vec<_>>();
+    let [path] = children.as_slice() else {
+        return None;
+    };
+    if path.kind() != PATH_EXPR {
+        return None;
+    }
+    let mut parts = path.children();
+    if parts.next()?.kind() != PATH_NAME {
+        return None;
+    }
+    let name = path.child_text(PATH_NAME)?.to_owned();
+    let mut selected = false;
+    for part in parts {
+        if part.kind() != SELECT {
+            return None;
+        }
+        selected = true;
+    }
+    Some((name, selected))
 }
 
 /// A direction keyword.

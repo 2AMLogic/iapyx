@@ -20,7 +20,7 @@ syntax, so running one never looks at the text it came from.
 
 | Table | What it holds | Key fields |
 |---|---|---|
-| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
+| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
@@ -143,6 +143,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A rejected reference connection has no storage owner. A port of the
   header that nothing declares is reported. A concatenated port
   expression is reported as unread.
+  A port of a header of names may be written `.EXT(sig)`, which names the
+  port apart from the object it binds (IEEE 1364-2005 §12.3.2): the
+  definition's port is `EXT`, `Port::object_name` is `sig`, and the body
+  declares `sig` as any port of a header of names, with its direction
+  and its net or variable declaration. Two ports may bind one object.
+  The port's own name names no object, inside the module or below it.
+  A select, a concatenation, an empty pair of parentheses or another
+  expression in place of `sig` is reported as unread.
   An input declared in an ANSI-style module header can have a default,
   such as `input logic [7:0] a = D` (IEEE 1800 §23.2.2.4). An instance
   that leaves the input unconnected takes that default. Elaboration
