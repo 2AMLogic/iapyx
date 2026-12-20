@@ -271,10 +271,13 @@ pub(super) type QueuePop<'a> =
 /// Operations a standalone elaboration scope provides without a function
 /// declaration or a typed binding for the operand of `$bits`.
 pub(crate) trait ConstantOperands {
-    /// `selected` is set where `want` is clear but the call stands in the arm
-    /// a known condition selects, whose value the conditional goes on to read.
+    /// `selected` allows a reached call's value to supply its return type,
+    /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
     fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>>;
+    /// Missing return types collected during a speculative type read.
+    fn pending_calls(&self) -> usize;
+    fn discard_pending_calls(&self, from: usize);
 }
 
 /// Types and evaluates expressions in a scope.
@@ -289,8 +292,8 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
-    /// Typing the arm of a conditional whose known condition selects it.
-    pub(super) in_selected_arm: bool,
+    /// Typing an operand reached by a conditional's value evaluation.
+    pub(super) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -331,7 +334,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
-            in_selected_arm: false,
+            call_value_for_type: false,
             in_type_reference: false,
             diags,
             lookup_site: None,
@@ -517,7 +520,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
-            in_selected_arm: false,
+            call_value_for_type: false,
             in_type_reference: false,
             diags: self.diags,
             lookup_site: self.lookup_site,

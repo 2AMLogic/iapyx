@@ -865,31 +865,47 @@ impl Evaluator<'_> {
                 "the conditional operator needs a condition and two branches",
             );
         };
-        let condition_operand = self.value_of_element(condition, SELF, false);
-        // A scope that runs a call but gives no return type reads the type of
-        // a call by running it, which only the arm a known condition selects
-        // may do (§11.4.11): read the condition first to know it.
-        let early = (want && self.constant_operands.is_some())
-            .then(|| self.eval_element(condition, SELF, want));
-        let early_truth = early
-            .as_ref()
-            .and_then(|read| read.value.as_ref())
-            .and_then(truth_of);
-        let saved = self.in_selected_arm;
-        self.in_selected_arm = early_truth == Some(true);
+        // A reached operand can still need only its type (for example, a
+        // conditional inside `$bits`). Try that read without running any
+        // call before falling back to values for unavailable return types.
+        if !want && self.call_value_for_type {
+            if let Some(operands) = self.constant_operands {
+                let pending = operands.pending_calls();
+                let diagnostics = self.diags.error_count();
+                self.call_value_for_type = false;
+                let typed = self.conditional(conditional, ctx, false);
+                self.call_value_for_type = true;
+                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
+                    return typed;
+                }
+                operands.discard_pending_calls(pending);
+            }
+        }
+        // Standalone elaboration scopes may only supply a call's type by
+        // running it. When this conditional is reached, read its predicate
+        // before typing the arms, including a predicate within a reached
+        // arm's type pass. An ambiguous predicate reaches both branches.
+        let saved = self.call_value_for_type;
+        let fallback = self.constant_operands.is_some() && (want || saved);
+        self.call_value_for_type = fallback;
+        let condition_operand = self.value_of_element(condition, SELF, fallback);
+        let early_truth = condition_operand.value.as_ref().and_then(truth_of);
+        let reached =
+            fallback && truthful(&condition_operand.ty) && condition_operand.value.is_some();
+        self.call_value_for_type = reached && early_truth != Some(false);
         let true_operand = self.value_of_element(if_true, SELF, false);
-        self.in_selected_arm = early_truth == Some(false);
+        self.call_value_for_type = reached && early_truth != Some(true);
         let false_operand = self.value_of_element(if_false, SELF, false);
-        self.in_selected_arm = saved;
+        self.call_value_for_type = saved;
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
         let (condition_type, true_type, false_type) =
-            (condition_operand.ty, true_operand.ty, false_operand.ty);
-        if [&condition_type, &true_type, &false_type].contains(&&DataType::Error) {
+            (&condition_operand.ty, true_operand.ty, false_operand.ty);
+        if [condition_type, &true_type, &false_type].contains(&&DataType::Error) {
             return Self::poison();
         }
-        if !truthful(&condition_type) {
+        if !truthful(condition_type) {
             return self.error(
                 condition.text_range(),
                 format!("the condition of `?:` shall be integral, real or a string, not `{condition_type}`"),
@@ -914,7 +930,11 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
-        let condition = early.unwrap_or_else(|| self.eval_element(condition, SELF, want));
+        let condition = if fallback {
+            condition_operand
+        } else {
+            self.eval_element(condition, SELF, want)
+        };
         if condition.ty == DataType::Error {
             return Self::poison();
         }
@@ -936,7 +956,7 @@ impl Evaluator<'_> {
                     );
                 }
             };
-            let branch = self.value_of_element(selected, SELF, true);
+            let branch = self.branch(selected, SELF, true, true);
             return if branch.ty == DataType::Error {
                 branch
             } else {
@@ -1072,7 +1092,11 @@ impl Evaluator<'_> {
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
     /// branch the condition does not select is never evaluated.
     fn branch(&mut self, node: &SyntaxElement, ctx: Context, want: bool, run: bool) -> Evaluated {
-        self.eval_element(node, ctx, want && run)
+        let saved = self.call_value_for_type;
+        self.call_value_for_type = self.constant_operands.is_some() && want && run;
+        let result = self.eval_element(node, ctx, want && run);
+        self.call_value_for_type = saved;
+        result
     }
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----

@@ -65,7 +65,9 @@
 //! typing layer over the scope ([`Constants::string_method`]), as a call of
 //! a constant function is.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
@@ -369,7 +371,8 @@ pub trait Constants {
             matches!(read, ConditionalRead::Type { .. }).then_some(&report as &dyn Fn(_, _));
         let pending;
         let evaluated = {
-            let resolver = ConstantResolver::new(&mut *self, node);
+            let calls = conditional_memo(self, node);
+            let resolver = ConstantResolver::new(&mut *self, node, calls);
             let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
             evaluator.on_undefined_escape = on_escape;
             evaluator.constant_operands = Some(&resolver);
@@ -524,10 +527,20 @@ pub trait Constants {
         _call: &iapyx_syntax::ast::Call,
         name: &str,
     ) -> Called {
-        // No report here: `ConstantResolver` sees the flag and either reads the
-        // selected call through `constant_function`, once, or reports.
-        let _ = (node, name);
-        TYPE_HOOK_MISSING.with(|missing| missing.set(true));
+        // The standalone conditional adapter can obtain the type of a
+        // reached call from its value. Other type-only reads need a diagnostic.
+        let scope = std::ptr::from_ref(self).cast();
+        let probing = TYPE_HOOK_MISSING.with(|probe| {
+            if probe.get().is_some_and(|(target, _)| target == scope) {
+                probe.set(Some((scope, true)));
+                true
+            } else {
+                false
+            }
+        });
+        if !probing {
+            self.unsupported(node, &format!("the return type of the function `{name}`"));
+        }
         Called::error()
     }
 
@@ -745,10 +758,7 @@ impl<'a, C: Constants> Preparation<'a, C> {
 
 /// Evaluates `node` as a constant expression.
 pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    CALL_MEMO.with(|memo| memo.borrow_mut().clear());
-    let value = eval_with_width(cx, node, None);
-    CALL_MEMO.with(|memo| memo.borrow_mut().clear());
-    value
+    eval_with_width(cx, node, None)
 }
 
 /// A condition may have unknown bits. An invalid operand is an error at
@@ -984,7 +994,7 @@ enum IntegralKind {
     ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
     /// A conditional expression, which the scope reads through the typing
     /// layer's evaluator when the expression is evaluated.
-    Conditional(SyntaxNode),
+    Conditional(SyntaxNode, CallMemo),
 }
 
 impl Prepared {
@@ -1097,17 +1107,19 @@ impl Integral {
             // expression the conditional stands in, its context-determined
             // operands (IEEE 1800-2017 §11.8.2, Table 11-21), and only the
             // arm a known condition selects is evaluated (§11.4.11).
-            IntegralKind::Conditional(node) => {
+            IntegralKind::Conditional(node, calls) => {
                 let Conditional {
                     value: Some(Value::Int(bits, _)),
                     operand_two_state,
                     ..
-                } = cx.conditional(
+                } = read_conditional(
+                    cx,
                     &node,
                     ConditionalRead::Value {
                         width: Some(width),
                         sign: Some(sign),
                     },
+                    &calls,
                 )
                 else {
                     *two_state = false;
@@ -1737,15 +1749,18 @@ fn real_comparison(truth: bool) -> Value {
 /// context-determined operands of the conditional (§11.8.2, Table 11-21).
 /// A real, a string or an aggregate is read when the value is asked for.
 fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
+    let calls = CallMemo::default();
     let Conditional {
         ty,
         operand_two_state,
         ..
-    } = cx.scope.conditional(
+    } = read_conditional(
+        cx.scope,
         node,
         ConditionalRead::Type {
             check_calls: !cx.want_value,
         },
+        &calls,
     );
     let state = State {
         of_type: ty.is_integral() && ty.is_two_state(),
@@ -1764,24 +1779,24 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         return (Prepared::Value(value), state);
     }
     let (Some(width), Some(sign)) = (ty.bit_width(), ty.sign()) else {
-        let value = cx
-            .scope
-            .conditional(
-                node,
-                ConditionalRead::Value {
-                    width: None,
-                    sign: None,
-                },
-            )
-            .value
-            .unwrap_or(Value::Error);
+        let value = read_conditional(
+            cx.scope,
+            node,
+            ConditionalRead::Value {
+                width: None,
+                sign: None,
+            },
+            &calls,
+        )
+        .value
+        .unwrap_or(Value::Error);
         return (Prepared::Value(value), state);
     };
     (
         Prepared::Integral(Integral {
             width,
             sign,
-            kind: IntegralKind::Conditional(node.clone()),
+            kind: IntegralKind::Conditional(node.clone(), calls),
         }),
         state,
     )
@@ -2167,7 +2182,7 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         } = if cx.want_value {
             cx.scope.constant_function(node, &call, name)
         } else {
-            cx.scope.constant_function_type(node, &call, name)
+            read_call_type(cx.scope, node, &call, name)
         };
         return (
             value.clone(),
@@ -2201,39 +2216,118 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     (value.clone(), State::of_type(two_state, &value))
 }
 
+/// The values a standalone scope supplied for one conditional expression.
+type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
+
+/// Carry a memo across the two trait calls for one prepared conditional.
+/// The default implementation takes the memo before invoking any scope hooks,
+/// so a reentrant evaluation has its own memo. A direct trait call also owns
+/// its own memo, and a scope overriding the trait method need not use it.
+struct ConditionalMemo {
+    scope: *const (),
+    node: SyntaxNode,
+    calls: CallMemo,
+}
+
+thread_local! {
+    static NEXT_CALL_MEMO: RefCell<Option<ConditionalMemo>> = const { RefCell::new(None) };
+    static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
+}
+
+fn read_conditional(
+    scope: &mut impl Constants,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+    calls: &CallMemo,
+) -> Conditional {
+    struct Restore(Option<ConditionalMemo>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT_CALL_MEMO.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let memo = ConditionalMemo {
+        scope: std::ptr::from_ref(scope).cast(),
+        node: node.clone(),
+        calls: Rc::clone(calls),
+    };
+    let _restore = Restore(NEXT_CALL_MEMO.with(|slot| slot.replace(Some(memo))));
+    scope.conditional(node, read)
+}
+
+fn conditional_memo(scope: &(impl Constants + ?Sized), node: &SyntaxNode) -> CallMemo {
+    NEXT_CALL_MEMO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|memo| {
+            memo.scope == std::ptr::from_ref(scope).cast() && memo.node == *node
+        }) {
+            slot.take().unwrap().calls
+        } else {
+            CallMemo::default()
+        }
+    })
+}
+
+/// Probe the return type without reporting a missing type hook. Preserve the
+/// probe state if a caller reenters the evaluator from its own hook.
+fn probe_call_type(
+    scope: &mut (impl Constants + ?Sized),
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+) -> Option<Called> {
+    struct Restore(Option<(*const (), bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TYPE_HOOK_MISSING.with(|missing| missing.set(self.0));
+        }
+    }
+    let target = std::ptr::from_ref(scope).cast();
+    let _restore = Restore(TYPE_HOOK_MISSING.with(|probe| probe.replace(Some((target, false)))));
+    let called = scope.constant_function_type(node, call, name);
+    (!TYPE_HOOK_MISSING.with(|probe| probe.get().is_some_and(|(_, missing)| missing)))
+        .then_some(called)
+}
+
+/// A type-only read outside the conditional adapter cannot run the function.
+fn read_call_type(
+    scope: &mut (impl Constants + ?Sized),
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+) -> Called {
+    probe_call_type(scope, node, call, name).unwrap_or_else(|| {
+        scope.unsupported(node, &format!("the return type of the function `{name}`"));
+        Called::error()
+    })
+}
+
 /// Adapt the public constant evaluator's standalone scopes to the typing
 /// evaluator. Full elaboration scopes supply `typed_expression` directly.
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
+    calls: CallMemo,
     /// Calls whose return type the scope has no hook to read, in a read
     /// that runs nothing.
     pending: RefCell<Vec<(SyntaxNode, String)>>,
 }
 
-thread_local! {
-    /// Set by the default `constant_function_type`: the scope reads the
-    /// value of a call, not its type alone.
-    static TYPE_HOOK_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The calls the public evaluator has run for a scope that supplies only
-    /// `constant_function`, by call range and name, so the type pass and the
-    /// value pass of a selected call run it once.
-    static CALL_MEMO: RefCell<std::collections::HashMap<(TextRange, String), Called>> =
-        RefCell::new(std::collections::HashMap::new());
-}
-
 impl<'a, C: ?Sized> ConstantResolver<'a, C> {
-    fn new(scope: &'a mut C, expression: &'a SyntaxNode) -> Self {
+    fn new(scope: &'a mut C, expression: &'a SyntaxNode, calls: CallMemo) -> Self {
         Self {
             scope: RefCell::new(scope),
             expression,
+            calls,
             pending: RefCell::new(Vec::new()),
         }
     }
 }
 
 /// Report each call whose return type no hook reads.
-fn report_pending(scope: &mut (impl Constants + ?Sized), pending: Vec<(SyntaxNode, String)>) {
+fn report_pending(scope: &mut (impl Constants + ?Sized), mut pending: Vec<(SyntaxNode, String)>) {
+    pending.sort_by_key(|(node, _)| node.text_range().start);
+    pending.dedup();
     for (node, name) in pending {
         scope.unsupported(&node, &format!("the return type of the function `{name}`"));
     }
@@ -2250,32 +2344,29 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         let mut scope = self.scope.borrow_mut();
         let run = |scope: &mut C| {
             let key = (call.syntax().text_range(), name.to_string());
-            match CALL_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
+            let cached = self.calls.borrow().get(&key).cloned();
+            match cached {
                 Some(called) => called,
                 None => {
                     let called = scope.constant_function(call.syntax(), call, name);
-                    CALL_MEMO.with(|memo| memo.borrow_mut().insert(key, called.clone()));
+                    self.calls.borrow_mut().insert(key, called.clone());
                     called
                 }
             }
         };
         let called = if want {
             run(&mut scope)
+        } else if let Some(called) = probe_call_type(&mut **scope, call.syntax(), call, name) {
+            called
+        } else if selected {
+            // No hook gives the return type: the reached call runs once,
+            // and its value pass finds the result.
+            run(&mut scope)
         } else {
-            TYPE_HOOK_MISSING.with(|missing| missing.set(false));
-            let called = scope.constant_function_type(call.syntax(), call, name);
-            if !TYPE_HOOK_MISSING.with(|missing| missing.replace(false)) {
-                called
-            } else if selected {
-                // No hook gives the return type: the call the selected arm
-                // reads runs once, and its value pass finds the result.
-                run(&mut scope)
-            } else {
-                self.pending
-                    .borrow_mut()
-                    .push((call.syntax().clone(), name.to_string()));
-                return Evaluated::error();
-            }
+            self.pending
+                .borrow_mut()
+                .push((call.syntax().clone(), name.to_string()));
+            return Evaluated::error();
         };
         let dimensions = called.dimensions.unwrap_or_default();
         let Some(ty) = constant_type(
@@ -2296,6 +2387,14 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
 
     fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.scope.borrow_mut().operand_bits(operand)
+    }
+
+    fn pending_calls(&self) -> usize {
+        self.pending.borrow().len()
+    }
+
+    fn discard_pending_calls(&self, from: usize) {
+        self.pending.borrow_mut().truncate(from);
     }
 }
 
@@ -2395,7 +2494,7 @@ fn constant_type(
 fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
     let mut diagnostics = Diagnostics::new();
     let value = {
-        let resolver = ConstantResolver::new(scope, node);
+        let resolver = ConstantResolver::new(scope, node, CallMemo::default());
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
         let value = if want {
             let value = evaluator.evaluate(node, None);
@@ -2823,9 +2922,7 @@ fn call_dimensions(
     let name = callee.name()?;
     // A call that reported an error gave `Value::Error` and never reaches
     // here, so reading its type again reports nothing a second time.
-    cx.scope
-        .constant_function_type(&node, &call, name)
-        .dimensions
+    read_call_type(cx.scope, &node, &call, name).dimensions
 }
 
 /// The declared dimensions of the type a conditional gives (IEEE 1800-2017

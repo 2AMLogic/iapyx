@@ -12673,6 +12673,7 @@ fn conditionals_use_the_callers_constant_functions_and_operand_widths() {
         ("$bits(v)", 13, 0, false),
         ("1 ? $bits(v) : 0", 13, 0, false),
         ("0 ? 0 : $bits(f())", 32, 0, true),
+        ("1 ? $bits(f() ? 1 : 2) : 0", 32, 0, true),
     ] {
         let mut scope = Scope::default();
         assert_eq!(
@@ -12702,22 +12703,48 @@ fn conditionals_use_the_callers_constant_functions_and_operand_widths() {
 /// not at all (IEEE 1800-2017 §11.4.11).
 #[test]
 fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
-    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::eval::{eval, Called, ConditionalRead, Constants};
     use iapyx::elab::Value;
     use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
 
-    #[derive(Default)]
     struct Scope {
+        result: i128,
         runs: usize,
         reports: Vec<(TextRange, String)>,
     }
 
+    impl Scope {
+        fn new(result: i128) -> Self {
+            Self {
+                result,
+                runs: 0,
+                reports: Vec::new(),
+            }
+        }
+    }
+
     impl Constants for Scope {
         fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
-            assert_eq!(name, "f");
+            assert!(matches!(name, "f" | "g"));
             self.runs += 1;
+            if name == "g" {
+                // Reenter eval and the direct conditional hook with another
+                // scope while the outer evaluation retains its call results.
+                let mut inner = Scope::new(9);
+                assert_eq!(eval(&mut inner, &typing::expr_sv("1")), Value::int32(1));
+                let nested = inner.conditional(
+                    &typing::expr_sv("1 ? f() : 0"),
+                    ConditionalRead::Value {
+                        width: None,
+                        sign: None,
+                    },
+                );
+                assert_eq!(nested.value, Some(Value::int32(9)));
+                assert_eq!(inner.runs, 1);
+                assert!(inner.reports.is_empty());
+            }
             Called {
-                value: Value::int32(7),
+                value: Value::int32(self.result),
                 two_state: Some(true),
                 dimensions: None,
             }
@@ -12737,8 +12764,19 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         ("1 ? f() : 0", 7, 1),
         ("0 ? 0 : f()", 7, 1),
         ("(1 ? f() : 0) + 1", 8, 1),
+        ("f() ? 1 : 2", 1, 1),
+        ("(f() + 1) ? 1 : 2", 1, 1),
+        ("1 ? f() + 5 : 0", 12, 1),
+        ("1 ? (1 ? f() : 0) : 0", 7, 1),
+        ("1 ? (f() ? f() : 0) : 0", 7, 2),
+        ("1'bx ? f() : 7", 7, 1),
+        ("1'bx ? f() : f()", 7, 2),
+        ("1 ? $bits(f()) : 5", 32, 1),
+        ("1 ? $bits(f() ? 1 : 2) : 0", 32, 1),
+        ("(1 ? f() : 0) + (1 ? g() : 0)", 14, 2),
+        ("1 ? f() + g() : 0", 14, 2),
     ] {
-        let mut scope = Scope::default();
+        let mut scope = Scope::new(7);
         assert_eq!(
             eval(&mut scope, &typing::expr_sv(expr)),
             Value::int32(expected),
@@ -12749,21 +12787,74 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
     }
 
-    // A skipped call is never run. With no hook for its return type it
-    // cannot be typed either, and the caller is told so.
-    let mut scope = Scope::default();
-    assert_eq!(
-        eval(&mut scope, &typing::expr_sv("0 ? f() : 5")),
-        Value::Error
-    );
-    assert_eq!(scope.runs, 0);
-    let [(_, message)] = scope.reports.as_slice() else {
-        panic!("{:?}", scope.reports);
+    // Direct reads and later evaluations must use their own scope, even
+    // when the syntax node and thread are the same.
+    let node = typing::expr_sv("1 ? f() : 0");
+    let read = ConditionalRead::Value {
+        width: None,
+        sign: None,
     };
-    assert!(
-        message.contains("the return type of the function `f`"),
-        "{message}"
-    );
+    let mut first = Scope::new(7);
+    let mut second = Scope::new(9);
+    for scope in [&mut first, &mut second] {
+        assert_eq!(
+            scope.conditional(&node, read).value,
+            Some(Value::int32(scope.result))
+        );
+        assert_eq!(scope.runs, 1);
+        assert!(scope.reports.is_empty());
+    }
+    first.result = 11;
+    assert_eq!(first.conditional(&node, read).value, Some(Value::int32(11)));
+    assert_eq!(first.runs, 2);
+    assert_eq!(eval(&mut first, &node), Value::int32(11));
+    assert_eq!(first.runs, 3);
+
+    for (expr, expected, runs) in [
+        ("f() ? 1 : 2", 1, 1),
+        ("1 ? f() + g() : 0", 14, 2),
+        ("1 ? (1 ? f() : 0) : 0", 7, 1),
+        ("1'bx ? f() : 7", 7, 1),
+        ("1 ? $bits(f()) : 5", 32, 1),
+    ] {
+        let mut scope = Scope::new(7);
+        let found = scope.conditional(&typing::expr_sv(expr), read);
+        assert_eq!(found.value, Some(Value::int32(expected)), "{expr}");
+        assert_eq!(scope.runs, runs, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    // A skipped call is never run. With no hook for its return type it
+    // cannot be typed either, and the caller is told so at the call site.
+    for expr in [
+        "0 ? f() : 5",
+        "0 ? (1 ? f() : 0) : 5",
+        "0 ? f() + 1 : 5",
+        "0 ? $bits(f()) : 5",
+        "$size(f())",
+        "$left(f())",
+        "$right(f())",
+        "$high(f())",
+        "$low(f())",
+        "$increment(f())",
+        "$dimensions(f())",
+        "$unpacked_dimensions(f())",
+        "1 ? $size(f()) : 5",
+        "0 ? $size(f()) : 5",
+    ] {
+        let mut scope = Scope::new(7);
+        let node = typing::expr_sv(expr);
+        assert_eq!(eval(&mut scope, &node), Value::Error, "{expr}");
+        assert_eq!(scope.runs, 0, "{expr}");
+        let [(range, message)] = scope.reports.as_slice() else {
+            panic!("{expr}: {:?}", scope.reports)
+        };
+        assert_eq!(node.text_at(*range), "f()", "{expr}");
+        assert!(
+            message.contains("the return type of the function `f`"),
+            "{expr}: {message}"
+        );
+    }
 }
 
 /// The shared literal reader keeps the low 32 bits of a plain decimal,
