@@ -16491,6 +16491,13 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
         ),
         (Some(32), 0)
     );
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{0}; int a[1]; \
+             return $bits(a[q.pop_front()]); endfunction int R = f(); endmodule"
+        ),
+        (None, 0)
+    );
     // A pop as an operand of a larger expression gives an argument its value.
     assert_eq!(
         value(
@@ -19248,6 +19255,30 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
             "`s` is a value of type `string`, and the target has type `int`",
         ),
         (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1] += a[2];",
+            "a[1] += a[2]",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "++a[1];",
+            "++a[1];",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1]--;",
+            "a[1]--;",
+            "`-` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "for (int i = 0; i == 0; a[1]++) ;",
+            "a[1]++",
+            "`+` needs integral or real operands",
+        ),
+        (
             "int a[*];",
             "int x = a[2.5];",
             "2.5",
@@ -19286,6 +19317,53 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
                 "{source}: the range is not `{construct}`"
             );
         }
+    }
+}
+
+#[test]
+fn a_runtime_initializer_can_call_a_function_with_hierarchical_reads() {
+    let source = "module m; int state = 3; \
+                  function automatic int f(); return m.state; endfunction \
+                  int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for element in common::module_items(&parse) {
+        scope.add_item(&element, &mut diagnostics);
+    }
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(scope.get("R").and_then(Binding::ty), Some(&DataType::int()));
+}
+
+#[test]
+fn a_runtime_initializer_rejects_writes_to_a_const_associative_array() {
+    for (statement, target) in [
+        ("a[1] = 7;", "a[1]"),
+        ("a[1] += 2;", "a[1]"),
+        ("++a[1];", "a[1]"),
+        ("a[1]--;", "a[1]"),
+        ("a.delete();", "a.delete"),
+        ("void'(a.delete(1));", "a.delete"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); const int a[int]; {statement} \
+             return 0; endfunction int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(error.message, "cannot assign to const variable `a`");
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], target, "{source}");
     }
 }
 

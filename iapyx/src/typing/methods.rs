@@ -1114,6 +1114,15 @@ impl Evaluator<'_> {
             return None;
         }
         Some(match method_of(&receiver.ty, text) {
+            Some(found)
+                if !want
+                    && self.initializer_calls.is_some()
+                    && !self.scope.is_constant_function()
+                    && (found.writes().is_some() || found.array_write().is_some())
+                    && !self.check_writable(callee) =>
+            {
+                Self::poison()
+            }
             Some(found) => self.method_call(
                 receiver,
                 found,

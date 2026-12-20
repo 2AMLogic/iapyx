@@ -54,7 +54,14 @@ enum Flow {
     Disabled(TextRange),
 }
 
-/// The bindings of one call of a constant function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    Execute,
+    CheckConstant,
+    CheckRuntime,
+}
+
+/// The bindings of a function body.
 struct Frame {
     /// The function's name, which holds its result.
     name: String,
@@ -64,6 +71,7 @@ struct Frame {
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
     disable_targets: validate::DisableTargets,
+    constant_function: bool,
 }
 
 enum Local {
@@ -88,12 +96,13 @@ impl Local {
 }
 
 /// The scope of a call: the frame's bindings, above the scope where the
-/// function was declared. One name is read in the frame; a path of several names is
-/// not read at all (§10.3.5: no hierarchical reference).
+/// function was declared. Locals shadow bindings in that scope. A runtime
+/// function can also look up hierarchical names in the declaring scope.
 struct Locals<'a> {
     parent: &'a dyn Resolver,
     bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
+    constant_function: bool,
 }
 
 impl Resolver for Locals<'_> {
@@ -106,18 +115,18 @@ impl Resolver for Locals<'_> {
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        let [name] = path else {
-            return None;
-        };
+        let (name, rest) = path.split_first()?;
         let bindings = self.bindings.borrow();
         match bindings.get(identifier_key(name)) {
+            Some(_) if !rest.is_empty() => None,
             Some(
                 Local::Variable(binding, _)
                 | Local::FunctionResult(binding, _)
                 | Local::ReadOnly(binding),
             ) if !self.read_values => binding.ty().cloned().map(Binding::variable),
             Some(local) => Some(local.binding().clone()),
-            None => self.parent.lookup(path),
+            None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
+            None => None,
         }
     }
 
@@ -126,15 +135,23 @@ impl Resolver for Locals<'_> {
     }
 
     fn is_constant_function(&self) -> bool {
-        true
+        self.constant_function
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            Some(Local::ReadOnly(_))
+        )
     }
 
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        let [name] = path else {
+        let (name, rest) = path.split_first()?;
+        if self.constant_function && !rest.is_empty() {
             return None;
-        };
+        }
         let is_result = matches!(
             self.bindings.borrow().get(identifier_key(name)),
             None | Some(Local::FunctionResult(..))
@@ -283,7 +300,60 @@ impl Evaluator<'_> {
         for index in 0.. {
             let function = calls.borrow().get(index).cloned();
             let Some(function) = function else { break };
-            inner.check_body_types(&function);
+            inner.check_body_types(&function, FrameMode::CheckRuntime);
+        }
+    }
+
+    pub(super) fn check_writable(&mut self, path: &ast::PathExpr) -> bool {
+        if let Some(name) = path.segments().next() {
+            if self.scope.is_const_variable(&name) {
+                self.diags.error(
+                    path.syntax().text_range(),
+                    format!("cannot assign to const variable `{name}`"),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check a write and its operator in a function body without running it.
+    fn check_update(&mut self, node: &SyntaxNode) {
+        use SyntaxKind::*;
+        let Some(target) = node
+            .child_node(LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
+        else {
+            return;
+        };
+        if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
+            return;
+        }
+        let ty = self.type_of(&target);
+        if ty == DataType::Error {
+            return;
+        }
+        let operator = node
+            .children_with_tokens()
+            .find_map(|child| match child.kind() {
+                PLUS2 => Some(PLUS),
+                DASH2 => Some(DASH),
+                kind => kind.compound_assignment_operator(),
+            });
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        match (operator, value) {
+            (Some(operator), Some(value)) => {
+                let rhs = SyntaxElement::Node(value);
+                let lhs = Operand::Value(&ty, None, target.text_range());
+                let _ =
+                    self.assignment_operator(operator, lhs, Operand::Expression(&rhs), &ty, false);
+            }
+            (Some(operator), None) => {
+                let operand = Operand::Value(&ty, None, node.text_range());
+                let _ = self.assignment_operator(operator, operand, operand, &ty, false);
+            }
+            (None, Some(value)) => self.check_assignment(&value, &ty),
+            (None, None) => {}
         }
     }
 
@@ -296,7 +366,7 @@ impl Evaluator<'_> {
         match bodies {
             Ok(functions) => functions
                 .iter()
-                .all(|function| self.check_body_types(function)),
+                .all(|function| self.check_body_types(function, FrameMode::CheckConstant)),
             Err(error) => {
                 self.invalid_function_body(error);
                 false
@@ -306,7 +376,7 @@ impl Evaluator<'_> {
 
     /// Type the declarations and expressions in their lexical scopes without
     /// executing any statements of the referenced function (§13.4.3).
-    fn check_body_types(&mut self, function: &ast::FunctionDecl) -> bool {
+    fn check_body_types(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> bool {
         let Some(name) = function.name() else {
             return true;
         };
@@ -341,7 +411,7 @@ impl Evaluator<'_> {
             variables,
             &return_type,
             validate::DisableTargets::new(),
-            true,
+            mode,
         ) else {
             return self.diags.error_count() == errors;
         };
@@ -420,7 +490,7 @@ impl Evaluator<'_> {
                 variables,
                 &return_type,
                 disable_targets,
-                false,
+                FrameMode::Execute,
             )
             .and_then(|mut frame| frame.run(self, function));
         self.spendings.calls.set(self.spendings.calls.get() - 1);
@@ -569,7 +639,7 @@ impl Evaluator<'_> {
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
-        type_only: bool,
+        mode: FrameMode,
     ) -> Option<Frame> {
         let mut frame = Frame {
             name: name.to_owned(),
@@ -581,6 +651,7 @@ impl Evaluator<'_> {
             ),
             shadowed: Vec::new(),
             disable_targets,
+            constant_function: mode != FrameMode::CheckRuntime,
         };
         frame.bind(
             name,
@@ -631,7 +702,7 @@ impl Evaluator<'_> {
                 // is sealed after it.
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
-                    if type_only {
+                    if mode != FrameMode::Execute {
                         frame.read_declarations(self, |inner| {
                             inner.check_assignment(&init, &item_type);
                         });
@@ -764,6 +835,7 @@ impl Frame {
             parent: declared_in,
             bindings: &self.bindings,
             read_values: true,
+            constant_function: self.constant_function,
         };
         // A pattern key may use a local's type, but its current value is
         // available only to expressions executed by this call (§10.9.1).
@@ -972,16 +1044,9 @@ impl Frame {
                     self.declare(evaluator, &node, true)?;
                     continue;
                 }
-                BLOCKING_ASSIGN => {
-                    if let Some((lvalue, value)) = plain_assignment(&node) {
-                        self.read_declarations(evaluator, |inner| {
-                            let target = inner.type_of(&lvalue);
-                            if target != DataType::Error {
-                                inner.check_assignment(&value, &target);
-                            }
-                        });
-                        continue;
-                    }
+                BLOCKING_ASSIGN | INC_DEC_STMT => {
+                    self.read_declarations(evaluator, |inner| inner.check_update(&node));
+                    continue;
                 }
                 RETURN_STMT => {
                     if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
@@ -3197,20 +3262,6 @@ impl Target {
 
 fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
-}
-
-/// The target and the value of a plain `=` assignment: the target type is what
-/// the value is checked against, and supplies a constructor's own type.
-fn plain_assignment(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
-    if !node
-        .children_with_tokens()
-        .any(|child| child.kind() == SyntaxKind::EQ)
-    {
-        return None;
-    }
-    let assign = ast::BlockingAssign::from_syntax(node.clone());
-    let value = assign.value()?;
-    Some((assign.lvalue()?.expr()?, value))
 }
 
 /// The whole expression, through its wrapper and grouping parentheses.

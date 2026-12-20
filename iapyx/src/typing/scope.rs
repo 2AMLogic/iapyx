@@ -216,6 +216,11 @@ pub trait Resolver {
         false
     }
 
+    /// Whether the local variable is declared const.
+    fn is_const_variable(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
         TimeScale::DEFAULT
@@ -249,6 +254,10 @@ impl Resolver for &dyn Resolver {
 
     fn is_constant_function(&self) -> bool {
         (**self).is_constant_function()
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        (**self).is_const_variable(name)
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {

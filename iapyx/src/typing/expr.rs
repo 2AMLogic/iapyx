@@ -1161,7 +1161,16 @@ impl Evaluator<'_> {
                     "a constant function shall not read a hierarchical name",
                 )
             } else if path.segments().count() > 1 {
-                self.unsupported(node.text_range(), "a name in another scope")
+                if !want
+                    && self.initializer_calls.is_some()
+                    && self.scope.declaring_scope().is_some()
+                {
+                    // A flat scope cannot resolve this name. Leave it for
+                    // elaboration while checking the rest of the runtime body.
+                    Self::poison()
+                } else {
+                    self.unsupported(node.text_range(), "a name in another scope")
+                }
             } else {
                 self.error(
                     node.text_range(),
