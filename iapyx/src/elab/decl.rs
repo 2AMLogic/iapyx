@@ -17,7 +17,7 @@ use iapyx_syntax::SyntaxNode;
 use super::plan::{eval, param, Value};
 use super::{
     concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
-    DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression,
+    DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
@@ -398,46 +398,21 @@ impl Elaborator<'_> {
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for (index, port) in ports.iter().enumerate() {
-            if !port.members.is_empty() {
-                // A concatenation in the port, `.CX({b, c})` or `{b, c}`,
-                // binds each of its references as a port of a header that
-                // lists names binds its object (IEEE 1364-2005 §12.3.2).
+            if let Some(PortExpression::Concatenation { references, .. }) =
+                self.port_selects.get(&(def, index)).cloned()
+            {
                 let called = concatenation_called(port);
-                let Some(PortExpression::Concatenation(paths)) =
-                    self.port_selects.get(&(def, index)).cloned()
-                else {
-                    continue;
-                };
-                let mut reported = false;
-                for (name, path) in port.members.iter().zip(paths) {
-                    let loc = self.loc(&path);
-                    // Each reference takes its own direction declaration,
-                    // as a port of a header that lists names does; a
-                    // reference nothing declares a direction is reported,
-                    // and no default port is made for it.
-                    let declared = self
-                        .port_views
-                        .contains_key(&(ctx.instance, identifier_key(name).to_owned()))
-                        || self
-                            .design()
-                            .lookup(ctx.scope, name)
-                            .is_some_and(|id| self.design().object(id).port.is_some());
-                    reported |= !declared;
+                for (name, reference) in port.members.iter().zip(references) {
                     let undirected = format!(
                         "the port reference `{name}` of the concatenation port `{called}` has no input, output or inout declaration"
                     );
                     self.finish_port_object(
                         ctx,
                         name,
-                        loc,
-                        port.direction.filter(|_| declared),
+                        self.loc(&reference.path),
+                        reference.direction,
                         &undirected,
                     );
-                }
-                // A concatenation a reference of which is reported binds
-                // nothing in this instance.
-                if reported {
-                    self.port_selects.remove(&(def, index));
                 }
                 continue;
             }
@@ -519,7 +494,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         index: usize,
         port: &Port,
-        paths: &[SyntaxNode],
+        references: &[PortReference],
     ) {
         if port.direction == Some(Direction::Ref) {
             self.unsupported(
@@ -537,8 +512,9 @@ impl Elaborator<'_> {
             }
             return;
         }
-        let mut parts = Vec::with_capacity(paths.len());
-        for (name, path) in port.members.iter().zip(paths) {
+        let mut parts = Vec::with_capacity(references.len());
+        for (name, reference) in port.members.iter().zip(references) {
+            let path = &reference.path;
             let Some(object) = self.design().lookup(ctx.scope, name) else {
                 return;
             };

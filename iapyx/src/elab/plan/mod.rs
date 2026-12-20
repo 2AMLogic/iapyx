@@ -420,11 +420,14 @@ impl Plan {
                                         | super::PortObject::Select { name, .. } => {
                                             vec![simple_name(&name)]
                                         }
-                                        super::PortObject::Concatenation(operands) => operands
-                                            .iter()
-                                            .filter_map(super::selected_name)
-                                            .map(|(name, _)| simple_name(&name))
-                                            .collect(),
+                                        super::PortObject::Concatenation(concat) => {
+                                            ast::exprs(&concat)
+                                                .filter_map(|operand| {
+                                                    super::selected_name(&operand)
+                                                })
+                                                .map(|(name, _)| simple_name(&name))
+                                                .collect()
+                                        }
                                         _ => Vec::new(),
                                     }
                                 } else {

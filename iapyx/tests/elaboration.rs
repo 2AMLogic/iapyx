@@ -9052,7 +9052,9 @@ fn empty_non_ansi_header_slots_preserve_the_elaborated_wiring() {
             let expected = [("", None), ("p", Some(p)), ("", None), ("q", q), ("", None)];
             assert_eq!(child.connections.len(), expected.len());
             for (connection, (formal, actual)) in child.connections.iter().zip(expected) {
-                assert_eq!(ports[connection.port.unwrap() as usize].name, formal);
+                let port = &ports[connection.port.unwrap() as usize];
+                assert_eq!(port.name, formal);
+                assert!(port.objects().eq((!formal.is_empty()).then_some(formal)));
                 assert_eq!(
                     connection.expr.map(|id| refers(&found, id)).as_deref(),
                     actual
@@ -10323,16 +10325,18 @@ fn a_port_bound_to_an_empty_pair_of_parentheses_or_an_expression_is_reported() {
     // with a syntax error. A concatenation in the parentheses is read
     // (`a_concatenation_in_a_port_of_the_header_binds_its_references`).
     let found = plain(concat!(
-        "module leaf(.E(), .X(p + q), .IN(i));\n",
+        "module leaf(.E(), .X(p + q), .COND({p,q} ? p : q), .IN(i));\n",
         "  input p, q, i;\n",
         "endmodule\n",
     ));
     assert!(!found.design.is_complete(), "{}", found.render());
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 2]);
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 3]);
+    assert_eq!(selects(&found, "leaf"), [None, None, None, None]);
     let reported = problems(&found, Severity::Error);
     for message in [
         "the port `.E` with an empty pair of parentheses",
         "the port `.X` bound to an expression",
+        "the port `.COND` bound to an expression",
     ] {
         assert!(has(&reported, message), "{message} in {reported:#?}");
     }
@@ -11072,30 +11076,15 @@ fn a_concatenation_in_a_port_of_the_header_binds_its_references() {
             ),
         ]
     );
-    let strings = |names: &[&[&str]]| {
-        names
-            .iter()
-            .map(|objects| {
-                objects
-                    .iter()
-                    .map(|object| object.to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        leaf.ports
-            .iter()
-            .map(|port| port.objects().map(str::to_owned).collect::<Vec<_>>())
-            .collect::<Vec<_>>(),
-        strings(&[
-            &["", "b", "c"],
-            &["", "d", "e"],
-            &["", "y", "z"],
-            &["", "io1", "io2"],
-            &["k"],
-        ])
-    );
+    for (port, expected) in leaf.ports.iter().zip([
+        &["b", "c"][..],
+        &["d", "e"],
+        &["y", "z"],
+        &["io1", "io2"],
+        &["k"],
+    ]) {
+        assert_eq!(port.objects().collect::<Vec<_>>(), expected);
+    }
     // Each reference is declared once, with the type and the direction of
     // its declarations.
     assert_eq!(
@@ -11506,6 +11495,87 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
             [Some("r".to_owned())],
             "{module}"
         );
+    }
+}
+
+#[test]
+fn a_concatenation_port_requires_references_and_cannot_itself_be_selected() {
+    for (header, body, at, message) in [
+        (
+            ".C({a,b}[0])",
+            "input a,b;",
+            "[0]",
+            "a select on a concatenation",
+        ),
+        (".C({})", "", "{}", "at least one port reference"),
+        ("{}", "", "{}", "at least one port reference"),
+    ] {
+        let source = format!("module leaf({header}); {body} endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Port);
+        assert!(error.message.contains(message), "{}", found.render());
+        let loc = error.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], at);
+        assert_eq!(selects(&found, "leaf"), [None]);
+    }
+}
+
+#[test]
+fn an_unbound_concatenation_port_keeps_its_declared_objects_in_every_instance() {
+    for (header, body, message, objects) in [
+        (
+            ".C({a,b})",
+            "input a;",
+            "has no input, output or inout declaration",
+            vec![("a", Direction::Input)],
+        ),
+        (
+            ".C({a,1'b0,b})",
+            "input a,b;",
+            "a port reference must be a simple name",
+            vec![("a", Direction::Input), ("b", Direction::Input)],
+        ),
+        (
+            ".C({a,b})",
+            "input a; output b; assign b=a;",
+            "declared with different directions",
+            vec![("a", Direction::Input), ("b", Direction::Output)],
+        ),
+        (
+            ".C({a,b})",
+            "input a; input a; input b;",
+            "`a` is declared twice as a port",
+            vec![("a", Direction::Input), ("b", Direction::Input)],
+        ),
+    ] {
+        let source = format!("module leaf({header}); {body} endmodule module top; wire w; leaf u(w), v(w); endmodule");
+        let found = plain(&source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert!(
+            diagnostic.message.contains(message),
+            "{source}: {}",
+            found.render()
+        );
+        for path in ["top.u", "top.v"] {
+            assert_eq!(selects(&found, path), [None], "{source}: {path}");
+            assert_eq!(
+                names(&found, path),
+                objects.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+            );
+            for (name, direction) in &objects {
+                let member = object(&found, &format!("{path}.{name}"));
+                assert_eq!(
+                    found.design.object(member).port,
+                    Some(*direction),
+                    "{source}: {path}.{name}"
+                );
+            }
+        }
     }
 }
 

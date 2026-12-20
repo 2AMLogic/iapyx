@@ -444,8 +444,13 @@ impl Elaborator<'_> {
                     PortExpression::Select(selects) => {
                         self.bind_selected_port(ctx, index, port, &selects);
                     }
-                    PortExpression::Concatenation(paths) => {
-                        self.bind_concatenated_port(ctx, index, port, &paths);
+                    PortExpression::Concatenation {
+                        references,
+                        bindable,
+                    } => {
+                        if bindable {
+                            self.bind_concatenated_port(ctx, index, port, &references);
+                        }
                     }
                 }
                 continue;

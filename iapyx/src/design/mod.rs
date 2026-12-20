@@ -296,10 +296,14 @@ impl Port {
         self.object.as_deref().unwrap_or(&self.name)
     }
 
-    /// The names of the objects the port binds inside its module: the one
-    /// [`Self::object_name`] names, and the members of its concatenation.
+    /// The local object names in header order. A concatenation yields its
+    /// members and a blank slot yields no names.
     pub fn objects(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.object_name()).chain(self.members.iter().map(String::as_str))
+        let single = self.object_name();
+        (!single.is_empty())
+            .then_some(single)
+            .into_iter()
+            .chain(self.members.iter().map(String::as_str))
     }
 }
 
