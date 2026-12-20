@@ -760,7 +760,7 @@ fn a_concatenation_sums_its_operands() {
         Value::int(0b11_0010, 6, Sign::Unsigned)
     );
     assert_eq!(eval(&scope, "{i[7:0], 4'h0}").to_u128(), Some(0xFF0));
-    for operand in ["5", "'h1"] {
+    for operand in ["5", "'h1", "((5))", "('h1)"] {
         let mut diagnostics = Diagnostics::new();
         let unknown = typed_diags(&scope, &format!("{{a, {operand}}}"), &mut diagnostics);
         assert_eq!(unknown, DataType::Error, "`{{{operand}}}`");

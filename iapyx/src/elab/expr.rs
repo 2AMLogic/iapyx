@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign};
 
-use super::{Ctx, Elaborator};
+use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
     Type, UnaryOp,
@@ -98,6 +98,7 @@ impl Elaborator<'_> {
             CONCAT => {
                 let mut parts = Vec::new();
                 for written in ast::all_exprs(node.clone()) {
+                    self.require_sized(ctx, &written);
                     parts.push(self.written(ctx, &written));
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
@@ -168,13 +169,31 @@ impl Elaborator<'_> {
         operands
     }
 
+    /// An operand of a concatenation in an instance array's actual shall be
+    /// sized (IEEE 1364-2005 §5.1.14; IEEE 1800 §11.4.12). The typing of a
+    /// process expression says so; the actual is split here, so it is said
+    /// while the written form is still known.
+    fn require_sized(&mut self, ctx: Ctx, written: &Written) {
+        if ctx.array_actual
+            && written
+                .node()
+                .is_some_and(crate::typing::is_unsized_literal)
+        {
+            self.error(
+                Code::Connection,
+                self.range(written.text_range()),
+                "an operand of a concatenation shall be sized".to_owned(),
+            );
+        }
+    }
+
     // A replication count is a constant expression. Its primary can be a
     // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
     fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
         let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => (self.lower_expr(ctx, &count), operand),
+            (Some(count), Some(operand)) => (self.select_or_count_operand(ctx, &count), operand),
             _ => {
                 self.unsupported(Section::Expressions, loc, "a replication");
                 return self.unread_expr(loc);
@@ -182,6 +201,7 @@ impl Elaborator<'_> {
         };
         let mut parts = Vec::new();
         for written in ast::all_exprs(operand.syntax().clone()) {
+            self.require_sized(ctx, &written);
             parts.push(self.written(ctx, &written));
         }
         let replication = self.builder.add_expr(Expr {
@@ -256,6 +276,29 @@ impl Elaborator<'_> {
         id
     }
 
+    /// Array splitting needs the integer value in the enclosing instance.
+    /// Evaluate the syntax while its scope and Verilog operand types are
+    /// available, without replacing the expression in a whole connection.
+    fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let expr = self.lower_expr(ctx, node);
+        if ctx.array_actual
+            && !matches!(
+                self.design().expr(expr).kind,
+                ExprKind::Const(_) | ExprKind::Unsupported
+            )
+        {
+            let value = self.with_array_operand_site(ctx, |site| {
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, true, site)
+                    .value
+                    .to_i128()
+            });
+            if let Some(value) = value {
+                self.array_constants.insert(expr, value);
+            }
+        }
+        expr
+    }
+
     /// What one `[ ... ]` after a name selects. In a process expression a
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
@@ -263,7 +306,7 @@ impl Elaborator<'_> {
         let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
         let mut operands = Vec::new();
         for bound in &bounds {
-            operands.push(self.lower_expr(ctx, bound));
+            operands.push(self.select_or_count_operand(ctx, bound));
         }
         match operands.as_slice() {
             [index] => Some(Select::Bit(*index)),
