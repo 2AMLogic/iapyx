@@ -7960,10 +7960,9 @@ fn a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one() {
             Some("`logic signed [31:0]` has no member `x`"),
         ),
         ("f(v.x)", Some("`v` is a variable")),
-        ("1 ? 42 : f(v.x)", Some("`v` is a variable")),
+        ("1 ? 42 : f(v.x)", Some("`int` has no member `x`")),
         ("{v.x}", Some("`v` is a variable")),
         ("f(v[0])", Some("`v` is a variable")),
-        ("1 ? 42 : f(v[0])", Some("`v` is a variable")),
     ] {
         let program = source.replace("EXPR", expression);
         let found = systemverilog(&program);
@@ -7986,6 +7985,11 @@ fn a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one() {
             "{expression}: {errors:?}"
         );
     }
+    // The untaken call needs only the type of v[0] (IEEE 1800-2017 §11.4.11).
+    let found = systemverilog(&source.replace("EXPR", "1 ? 42 : f(v[0])"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(42, 32, true)));
+
     // A name a package qualifies stays a construct not read yet, in the
     // words of neither rule.
     let packaged = format!("package pkg; localparam K = 4; endpackage\n{source}");
