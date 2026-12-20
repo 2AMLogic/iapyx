@@ -7392,6 +7392,67 @@ endmodule"#;
     }
 }
 
+#[test]
+fn instance_array_string_literals_match_the_packed_reference_values() {
+    let work = Scratch::new("iapyx-elab", "instance-array-string-literals");
+    let program = r#"module leaf #(parameter W=8)(input [W-1:0] a, output [W-1:0] y);
+  assign y = a;
+endmodule
+module top;
+  wire [23:0] split;
+  wire [15:0] whole, joined, repeated;
+  wire [7:0] gates, empty;
+  leaf #(12) u[0:1] ("\101\000\377", split);
+  leaf w[1:0] ("A", whole);
+  leaf #(4) e[1:0] ("", empty);
+  leaf c[1:0] ({"A", "B"}, joined);
+  leaf r[1:0] ({2{"X"}}, repeated);
+  buf b[7:0] (gates, "R");
+  initial #1 $display("split=%h whole=%h empty=%h joined=%h repeated=%h gates=%h", split, whole, empty, joined, repeated, gates);
+endmodule"#;
+    let parsed = Language::Verilog2005.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, expected) in [
+        ("top.u[0]", "12'd1040"),
+        ("top.u[1]", "12'd255"),
+        ("top.w[1]", "\"A\""),
+        ("top.w[0]", "\"A\""),
+        ("top.e[1]", "4'd0"),
+        ("top.e[0]", "4'd0"),
+        ("top.c[1]", "8'd65"),
+        ("top.c[0]", "8'd66"),
+        ("top.r[1]", "8'd88"),
+        ("top.r[0]", "8'd88"),
+    ] {
+        assert_eq!(connections_of(&found, path)[0], expected, "{path}");
+    }
+    for index in 0..8 {
+        let bit = (b'R' >> index) & 1;
+        assert_eq!(
+            connections_of(&found, &format!("top.b[{index}]")),
+            [format!("gates[{index}]"), format!("1'd{bit}")]
+        );
+    }
+
+    let source = work.path().join("case0.v");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let printed = match simulator {
+            "iverilog" => run_iverilog_as("-g2005", &source, work.path(), 0),
+            _ => run_verilator_as(Some("1364-2005"), &source, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["split=4100ff whole=4141 empty=00 joined=4142 repeated=5858 gates=52"],
+            "{simulator} {version}"
+        );
+    }
+}
+
 /// Both pinned references reject these multi-element width mismatches.
 /// For a one-element module array Icarus warns and drops the high bits.
 /// Elaboration follows Verilator's reading of IEEE 1800-2023 §23.3.3.
@@ -7400,6 +7461,17 @@ fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "instance-array-width");
     let cases = [
+        (
+            "module top; wire [3:0] y; buf b[3:0](y, \"\"); endmodule\n",
+            "a terminal of a gate array of 4 gates takes `1` bit, to each gate, or `4` bits, \
+             split between them, and `\"\"` has 8",
+            (
+                false,
+                "Expression width 8 does not match width 4 of logic gate array port 2.",
+            ),
+            "Gate primitive connection expects 4 bits or 1 bit on the gate port, but the \
+             connection generates 8 bits",
+        ),
         (
             "module leaf(input a, output y); assign y = ~a; endmodule\n\
              module top; wire [3:0] a, y; leaf u[3:0] (a[1:0], y); endmodule\n",

@@ -18001,6 +18001,45 @@ fn a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name() {
             "make()",
             "a one-bit value",
         ),
+        // A lifetime keyword (IEEE 1800 §13.4.1) is the lifetime of the
+        // function's variables, not part of the type of its result: it is
+        // left out of the type the diagnostic names, and written alone it
+        // still leaves the return type implicit.
+        (
+            "function automatic int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function static int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function automatic signed [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`signed [7:0]`",
+        ),
+        (
+            "function automatic bit [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`bit [7:0]`",
+        ),
+        (
+            "function automatic string make(); make = \"a\"; endfunction\n",
+            "make()",
+            "`string`",
+        ),
+        (
+            "function automatic make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+        (
+            "function static make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
     ] {
         one_error_at(
             &format!("{header}module top; initial $display(make().x); endmodule\n"),
@@ -18011,6 +18050,18 @@ fn a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name() {
             )],
         );
     }
+    // A lifetime keyword before a type the header names leaves the name of
+    // that type as the diagnostic writes it.
+    one_error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "function static C make(); make = new; endfunction\n",
+            "module top; initial $display(make().y); endmodule\n",
+        ),
+        3,
+        "y)",
+        &["`make()` returns `C`, which has no member `y` (make().y)".to_owned()],
+    );
     one_error_at(
         concat!(
             "module top;\n",
@@ -18068,6 +18119,14 @@ fn a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported() {
     );
     one_error_at(
         "function void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
+        2,
+        "x)",
+        &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
+            .map(str::to_owned),
+    );
+    // A lifetime before `void` does not hide it.
+    one_error_at(
+        "function automatic void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
         2,
         "x)",
         &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
