@@ -752,6 +752,31 @@ impl Elaborator<'_> {
                         continue;
                     }
                     direction = decl.direction().and_then(direction_of).or(direction);
+                    if explicit_port(&decl) {
+                        // `direction .name(expr)` names the port apart from
+                        // the object it binds (IEEE 1800 §23.2.2.1/2). The
+                        // binding is not read, so the design is incomplete.
+                        // The port keeps its name and its direction, so an
+                        // instance connects it without another report.
+                        let loc = self.loc(&node);
+                        let name = decl.syntax().child_text(NAME).unwrap_or_default();
+                        self.unsupported(
+                            Section::Ports,
+                            loc,
+                            &format!(
+                                "the ANSI-style port `{} .{name}( ... )` with a name apart \
+                                 from its object",
+                                decl.direction().unwrap_or_default()
+                            ),
+                        );
+                        ports.push(Port {
+                            name: name.to_owned(),
+                            object: Some(String::new()),
+                            direction,
+                            loc,
+                        });
+                        continue;
+                    }
                     for item in decl.names() {
                         let Some(name) = item.name() else {
                             continue;
@@ -2006,6 +2031,17 @@ fn interface_port(decl: &ast::PortDecl) -> bool {
             || node
                 .child_node(DATA_TYPE)
                 .is_some_and(|ty| ty.child_node(PATH_EXPR).is_some()))
+}
+
+/// A port of an ANSI-style header written `direction . name ( [expr] )`,
+/// which names the port apart from the object it binds (IEEE 1800
+/// §23.2.2.1/2). The dot follows the direction keyword directly.
+fn explicit_port(decl: &ast::PortDecl) -> bool {
+    decl.direction().is_some()
+        && decl
+            .syntax()
+            .children_with_tokens()
+            .any(|part| part.kind() == DOT)
 }
 
 /// What the parentheses of a port of a non-ANSI header hold, `.EXT(sig)`

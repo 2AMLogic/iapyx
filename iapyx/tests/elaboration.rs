@@ -9064,6 +9064,153 @@ fn empty_non_ansi_header_slots_preserve_the_elaborated_wiring() {
     }
 }
 
+/// An ANSI-style header may write a port as `direction .name(expr)`, which
+/// names the port apart from the object it binds (IEEE 1800 §23.2.2.1/2).
+/// Elaboration reads no such binding, so the port is reported at its
+/// declaration and the design is incomplete. The port keeps its name and its
+/// direction in the port list of its definition, so an instance connects it
+/// by order and by name without another report, a connection by the name of
+/// the object is refused, and a port after it inherits the direction of its
+/// declaration. Both references refuse the form:
+/// `tests/elaboration_differential.rs::an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it`.
+#[test]
+fn an_ansi_port_named_apart_from_its_object_is_reported_at_its_declaration() {
+    let message = |direction: &str| {
+        format!(
+            "the ANSI-style port `{direction} .EXT( ... )` with a name apart from its \
+             object (IEEE 1364-2005 §12.3; IEEE 1800 clause 23) is not elaborated yet"
+        )
+    };
+    let report = |direction: &str| format!("top.sv:1:13: error: {}", message(direction));
+    let ports = |found: &Elaborated, path: &str| -> Vec<(String, Option<Direction>)> {
+        let def = found.design.instance(instance(found, path)).def;
+        found
+            .design
+            .def(def)
+            .ports
+            .iter()
+            .map(|port| (port.name.clone(), port.direction))
+            .collect()
+    };
+    for (direction, expected) in [
+        ("input", Direction::Input),
+        ("output", Direction::Output),
+        ("inout", Direction::Inout),
+        ("ref", Direction::Ref),
+    ] {
+        let found = systemverilog(&format!("module leaf({direction} .EXT(sig));\nendmodule\n"));
+        assert_eq!(lines(&found), [report(direction)], "{direction}");
+        assert!(!found.design.is_complete(), "{direction}");
+        assert_eq!(ports(&found, "leaf"), [("EXT".to_owned(), Some(expected))]);
+        let def = found.design.instance(instance(&found, "leaf")).def;
+        assert!(found.design.def(def).ports[0].object_name().is_empty());
+        assert!(found.design.find("leaf.EXT").is_none());
+    }
+    let found = systemverilog(concat!(
+        "module leaf(input .EXT(sig), b); wire sig;\n",
+        "  initial $display(\"%b\", EXT); endmodule\n",
+        "module top; wire w, x; leaf u(w, x); leaf v(.EXT(w), .b(x)); leaf w(.sig(w));\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    assert!(
+        has(&errors, "top.sv:2:26: nothing declares `EXT`"),
+        "{errors:?}"
+    );
+    assert!(
+        has(&errors, &format!("top.sv:1:13: {}", message("input"))),
+        "{errors:?}"
+    );
+    assert!(
+        has(&errors, "the module `leaf` has no port `sig`"),
+        "{errors:?}"
+    );
+    assert!(!found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        ports(&found, "top.u"),
+        [
+            ("EXT".to_owned(), Some(Direction::Input)),
+            ("b".to_owned(), Some(Direction::Input))
+        ]
+    );
+    for path in ["top.u", "top.v"] {
+        assert!(found.design.find(&format!("{path}.EXT")).is_none());
+        let connected: Vec<String> = found
+            .design
+            .instance(instance(&found, path))
+            .connections
+            .iter()
+            .map(|connection| refers(&found, connection.expr.unwrap()))
+            .collect();
+        assert_eq!(connected, ["w", "x"], "{path}");
+    }
+}
+
+#[test]
+fn an_ansi_port_named_apart_from_its_object_keeps_its_header_direction() {
+    let found = systemverilog("module leaf(input .EXT(sig)); output EXT; endmodule");
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(
+        has(&errors, "the ANSI-style port `input .EXT"),
+        "{errors:?}"
+    );
+    assert!(
+        has(&errors, "`EXT` is not in the port list of the module"),
+        "{errors:?}"
+    );
+    let def = found.design.instance(instance(&found, "leaf")).def;
+    assert_eq!(
+        found.design.def(def).ports[0].direction,
+        Some(Direction::Input)
+    );
+    assert!(found.design.find("leaf.EXT").is_none());
+}
+
+#[test]
+fn an_explicit_ansi_ref_port_leaves_a_same_named_body_variable_independent() {
+    let found = systemverilog(concat!(
+        "module leaf(ref .EXT(sig), ref logic p);\n",
+        "  logic sig; logic [7:0] EXT; endmodule\n",
+        "module top; logic [7:0] w; logic x;\n",
+        "  leaf u(w, x); leaf v(.EXT(), .p(x)); endmodule\n",
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(
+        found.render().contains("the ANSI-style port `ref .EXT"),
+        "{}",
+        found.render()
+    );
+    for path in ["top.u", "top.v"] {
+        let ext = object(&found, &format!("{path}.EXT"));
+        let local = found.design.object(ext);
+        assert_eq!(local.kind, ObjKind::Var);
+        assert_eq!(local.port, None);
+        assert_eq!(found.design.r#type(local.ty).width(), Some(8));
+        assert_eq!(found.design.position(local.loc).unwrap().line, 2);
+        assert_eq!(found.design.variable_storage(ext), Some(ext));
+        assert_eq!(
+            found
+                .design
+                .variable_storage(object(&found, &format!("{path}.p"))),
+            Some(object(&found, "top.x"))
+        );
+    }
+}
+
+#[test]
+fn an_explicit_ansi_port_resets_the_type_of_the_next_bare_port() {
+    let found = systemverilog(concat!(
+        "module leaf(output reg [7:0] a, input .EXT(sig), b);\n",
+        "  wire sig; endmodule\n",
+    ));
+    let b = found.design.object(object(&found, "leaf.b"));
+    assert_eq!(b.kind, ObjKind::Net(NetType::Wire));
+    assert_eq!(b.port, Some(Direction::Input));
+    assert_eq!(found.design.r#type(b.ty).width(), Some(1));
+}
+
 #[test]
 fn empty_connections_and_multiplication_keep_their_port_slots() {
     let found = systemverilog(concat!(

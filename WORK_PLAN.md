@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T01:13:37Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T02:43:54Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -50,23 +50,21 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#513**: Retire the elaborator evaluator: number and string literals (#481)
-- **#515**: Retire the elaborator evaluator: selects of a named constant (#481)
 - **#518**: Retire the elaborator evaluator: the conditional expression (#481)
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
-- **#552**: elab: a non-ANSI port declaration's initializer is dropped without a diagnostic
-- **#555**: A `new` initializing a property of a parameterized class is read in the default specialization
+- **#567**: parse: a Verilog-2005 non-ANSI `output integer` or `output time` port declaration is refused
+- **#568**: elab: an ANSI header port written `input .EXT(sig)` is accepted silently
+- **#573**: elab: a port expression after an ANSI declaration is dropped without a report
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#538**: refactor(elab): read the conditional expression through the typing evaluator
 - **#541**: fix(elab): read literals in constant expressions via the typing layer
-- **#544**: refactor(elab): read constant selects through the typing evaluator
-- **#546**: feat(elab): read casts and $signed through the typing evaluator
-- **#560**: fix: read member uses of a generic class per used specialization
-- **#562**: fix(elab): read the initializers of non-ANSI port declarations
-- **#564**: feat(elab): bind a non-ANSI port named apart from its object
+- **#569**: fix(parser): read integer and time output ports in Verilog-2005
+- **#570**: feat(names): resolve external methods named through a package or class
+- **#574**: fix(elab): report an ANSI-style port named apart from its object
+- **#575**: fix(elab): report a port expression in a header of port declarations
 
 ## Approved (Awaiting Merge)
 
@@ -83,12 +81,13 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#513**: Retire the elaborator evaluator: number and string literals (#481) *(curated)*
-- **#515**: Retire the elaborator evaluator: selects of a named constant (#481) *(curated)*
 - **#518**: Retire the elaborator evaluator: the conditional expression (#481) *(curated)*
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481) *(curated)*
 - **#539**: The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits *(curated)* *(held)*
-- **#552**: elab: a non-ANSI port declaration's initializer is dropped without a diagnostic *(curated)*
-- **#555**: A `new` initializing a property of a parameterized class is read in the default specialization *(curated)*
+- **#567**: parse: a Verilog-2005 non-ANSI `output integer` or `output time` port declaration is refused *(curated)*
+- **#568**: elab: an ANSI header port written `input .EXT(sig)` is accepted silently *(curated)*
+- **#571**: syntax: read $unit:: before a type and in the class scope of an external method *(curated)* *(held)*
+- **#573**: elab: a port expression after an ANSI declaration is dropped without a report *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -113,9 +112,9 @@ Issues carrying `loom:curated`.
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 12 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 7 |
+| PRs awaiting review | 5 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 10 |
+| Curated | 11 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

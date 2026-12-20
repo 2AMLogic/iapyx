@@ -276,19 +276,6 @@ pub fn typed_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostic
     with_scope(scope, diagnostics, |evaluator| evaluator.type_of(&node))
 }
 
-/// The source of a fixture in IEEE 1800 with its tree, to find a line.
-pub fn sv_position(decls: &str, needle: &str) -> iapyx_syntax::Span {
-    let parse = Language::SystemVerilog.parse(&format!("module m;\n{decls}\nendmodule\n"));
-    assert!(parse.is_ok(), "{}", parse.render("fixture.sv"));
-    let offset = parse
-        .source()
-        .find(needle)
-        .unwrap_or_else(|| panic!("{needle} is not in the fixture"));
-    parse
-        .line_index()
-        .span(parse.source(), iapyx_syntax::TextSize::of(offset))
-}
-
 /// The functions whose bodies write a pop of a queue as an operand of a
 /// larger expression. `fold` folds what a queue holds into one number, its
 /// size first: 41234 is four elements 1, 2, 3 and 4.

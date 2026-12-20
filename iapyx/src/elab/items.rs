@@ -439,7 +439,7 @@ impl Elaborator<'_> {
         let mut owners = HashMap::new();
         let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
-            if port.direction != Some(Direction::Ref) {
+            if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
                 continue;
             }
             let instance = self.design().instance(ctx.instance);
