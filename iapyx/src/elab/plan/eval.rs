@@ -40,6 +40,13 @@
 //! of the call. An integral value becomes a real by its known bits, with
 //! an `x` or a `z` bit reading 0.
 //!
+//! A number, string or unbased literal is read by the typing layer's
+//! `Evaluator` over the scope the expression is written in (IEEE 1364-2005
+//! §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9), which the scope answers
+//! for through [`Constants::evaluate_literal`]: elaboration reads no literal itself.
+//! An unbased literal takes the width of the context it is evaluated in,
+//! and is read there again, at that width (§5.7.1).
+//!
 //! The index of a string, `S[i]`, is not read here: the scope has the
 //! typing layer's `Evaluator` read it whole ([`Constants::string_index`]),
 //! as it has a constant function run, so both layers give one value (IEEE
@@ -76,7 +83,6 @@ use super::value::Value;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
-use crate::typing::literal::digits;
 use crate::typing::system::{
     array_query as query_dimensions, clog2_of, is_array_query, is_integer_real_conversion,
     math_arguments, ArrayQuery, BitQuery, Dimension,
@@ -324,6 +330,36 @@ pub trait Constants {
     /// is handled first. A width's constancy is checked at the use site.
     fn has_value_name(&self, name: &str) -> bool;
 
+    /// A number literal's node or a string literal's token, read by the
+    /// typing layer's `Evaluator` in this scope, as `Evaluator::evaluate`
+    /// reads an expression: in its own type, or converted to `target` as an
+    /// assignment converts a value. `None` when the literal cannot be read;
+    /// the scope reports it where it stands. A standalone scope uses the
+    /// default time scale. For a string, `node` contains the literal token.
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let resolver = crate::typing::MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        let scope = RefCell::new(&mut *self);
+        let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
+            let backslash = TextRange::new(range.start + escape.offset.into(), range.end);
+            scope
+                .borrow_mut()
+                .undefined_escape(node, backslash, escape.message());
+        };
+        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.on_undefined_escape = Some(&report);
+        let value = super::hierarchy::const_fn::literal_value(&mut evaluator, node, string, target);
+        for diagnostic in diagnostics.all() {
+            self.report_range(diagnostic.range, diagnostic.message.clone());
+        }
+        value
+    }
+
     /// The width of the type of the operand of `$bits`, read without its
     /// value, when the operand names a specparam, a net or a variable (IEEE
     /// 1800 §20.6.2). `None` for any other operand.
@@ -563,7 +599,16 @@ impl<'a, C: Constants> Preparation<'a, C> {
     /// where it is given one: an unbased literal takes that width (IEEE
     /// 1800-2017 §5.7.1).
     fn operand_in(&mut self, node: &SyntaxNode, width: Option<u32>) -> Value {
-        prepare(self, node).0.evaluate(width)
+        let want_value = self.want_value;
+        let prepared = prepare(
+            &mut Preparation {
+                scope: self.scope,
+                want_value,
+            },
+            node,
+        )
+        .0;
+        prepared.evaluate(width, self.scope)
     }
 
     /// Read a self-determined number-function argument through the caller's
@@ -571,9 +616,7 @@ impl<'a, C: Constants> Preparation<'a, C> {
     /// its string type (IEEE 1800-2017 §5.9, §6.16).
     fn number_argument(&mut self, arg: &Arg) -> Result<Evaluated, &'static str> {
         let value = match arg.expr() {
-            Some(Expr::Str(token)) => {
-                string_constant(read_string(self.scope, arg.syntax(), &token))
-            }
+            Some(Expr::Str(token)) => read_literal(self.scope, arg.syntax(), Some(&token)),
             Some(Expr::Node(expr)) => self.operand(expr.syntax()),
             _ => unsupported(
                 self.scope,
@@ -616,7 +659,8 @@ fn eval_condition_typed(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
 ) -> Result<(Option<bool>, State), TextRange> {
-    let (value, state) = eval_typed(prepare(cx, node));
+    let prepared = prepare(cx, node);
+    let (value, state) = eval_typed(cx.scope, prepared);
     match value {
         Value::Type(_) => cx.scope.report(
             node,
@@ -648,15 +692,17 @@ pub(super) fn eval_with_width(
         let target = width.map(|width| crate::typing::DataType::vector(width, Sign::Unsigned));
         return cx.concatenated(&inner, target.as_ref(), true).value;
     }
-    prepare(&mut Preparation::value(cx), node).0.evaluate(width)
+    prepare(&mut Preparation::value(cx), node)
+        .0
+        .evaluate(width, cx)
 }
 
 /// The value of a constant expression, with the state of its expression
 /// once it is evaluated: an unknown bit the evaluation produces, even one a
 /// later operator masks, is seen in `known`.
-fn eval_typed((prepared, state): (Prepared, State)) -> (Value, State) {
+fn eval_typed(cx: &mut impl Constants, (prepared, state): (Prepared, State)) -> (Value, State) {
     let mut known = state.known;
-    let value = prepared.evaluate_with_state(None, &mut known);
+    let value = prepared.evaluate_with_state(None, &mut known, cx);
     (value, State { known, ..state })
 }
 
@@ -664,7 +710,49 @@ fn eval_typed((prepared, state): (Prepared, State)) -> (Value, State) {
 /// its expression: what a parameter with no written type reads of its
 /// value (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2).
 pub(super) fn eval_with_state(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, State) {
-    eval_typed(prepare(&mut Preparation::value(cx), node))
+    let prepared = prepare(&mut Preparation::value(cx), node);
+    eval_typed(cx, prepared)
+}
+
+/// The value of a literal, or an error once its scope reports the diagnostic.
+fn read_literal(cx: &mut impl Constants, node: &SyntaxNode, string: Option<&SyntaxToken>) -> Value {
+    cx.evaluate_literal(node, string, None)
+        .unwrap_or(Value::Error)
+}
+
+/// The token of the string literal `node` is, alone or in its
+/// parentheses; `None` for any other expression.
+fn literal_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    match node.kind() {
+        PAREN_EXPR => literal_token(&node.children().next()?),
+        EXPR => match node
+            .children_with_tokens()
+            .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
+        {
+            Some(SyntaxElement::Token(token)) if token.kind() == STRING => Some(token),
+            Some(SyntaxElement::Node(inner)) => literal_token(&inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The token of the string literal an argument is, alone or in its
+/// parentheses; `None` for any other argument, a parameter of the string
+/// type among them.
+fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
+    match argument {
+        Expr::Str(token) => Some(token.clone()),
+        Expr::Node(kind) => literal_token(kind.syntax()),
+        Expr::Token(_) => None,
+    }
+}
+
+/// A string literal's value, already read once, as the string it writes, for
+/// a context whose type is `string` (IEEE 1800-2017 §6.16, §6.24.2). The
+/// token is not read again, so an undefined escape is reported once.
+fn string_value(cx: &mut impl Constants, node: &SyntaxNode, value: Value) -> Value {
+    param::to_string(cx, value, node, "a string literal")
 }
 
 /// Whether an integral value holds no `x` or `z`.
@@ -771,7 +859,6 @@ impl State {
 /// can flow back down through them before any width-dependent operation runs.
 enum Prepared {
     Value(Value),
-    StringLiteral(Vec<u8>),
     Integral(Integral),
 }
 
@@ -783,7 +870,9 @@ struct Integral {
 
 enum IntegralKind {
     Bits(Vec4),
-    Fill(Bit),
+    /// An unbased literal, read at the width it is evaluated in (IEEE
+    /// 1800-2017 §5.7.1).
+    Unbased(SyntaxNode),
     Unary(SyntaxKind, Box<Integral>),
     Binary(SyntaxKind, Box<(Integral, Integral)>),
     ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
@@ -791,24 +880,21 @@ enum IntegralKind {
 }
 
 impl Prepared {
-    /// Convert a literal to the value it has in a string context.
-    fn literal_as_string(self) -> Self {
-        match self {
-            Self::StringLiteral(bytes) => Self::Value(Value::string_from_bytes(bytes)),
-            other => other,
-        }
+    fn evaluate(self, width: Option<u32>, cx: &mut impl Constants) -> Value {
+        self.evaluate_with_state(width, &mut false, cx)
     }
 
-    fn evaluate(self, width: Option<u32>) -> Value {
-        self.evaluate_with_state(width, &mut false)
-    }
-
-    fn evaluate_with_state(self, width: Option<u32>, two_state: &mut bool) -> Value {
+    fn evaluate_with_state(
+        self,
+        width: Option<u32>,
+        two_state: &mut bool,
+        cx: &mut impl Constants,
+    ) -> Value {
         match self.into_integral() {
             Ok(value) => {
                 let width = value.width.max(width.unwrap_or(0));
                 let sign = value.sign;
-                Value::Int(value.bits(width, sign, two_state), sign)
+                Value::Int(value.bits(width, sign, two_state, cx), sign)
             }
             Err(value) => {
                 *two_state = false;
@@ -820,7 +906,6 @@ impl Prepared {
     fn into_integral(self) -> Result<Integral, Value> {
         let (bits, sign) = match self {
             Self::Integral(integral) => return Ok(integral),
-            Self::StringLiteral(bytes) => (packed_string(&bytes), Sign::Unsigned),
             Self::Value(Value::Int(bits, sign)) => (bits, sign),
             Self::Value(other) => return Err(other),
         };
@@ -835,12 +920,23 @@ impl Prepared {
 impl Integral {
     /// Track unknowns at the width each subexpression is evaluated at,
     /// including those masked before the final result.
-    fn bits(self, width: u32, sign: Sign, two_state: &mut bool) -> Vec4 {
+    fn bits<C: Constants>(self, width: u32, sign: Sign, two_state: &mut bool, cx: &mut C) -> Vec4 {
         let bits = match self.kind {
             IntegralKind::Bits(bits) => bits.resized(width, sign),
-            IntegralKind::Fill(fill) => Vec4::filled(width, fill),
+            IntegralKind::Unbased(node) => {
+                match cx.evaluate_literal(
+                    &node,
+                    None,
+                    Some(&DataType::vector(width, Sign::Unsigned)),
+                ) {
+                    Some(Value::Int(bits, _)) => bits,
+                    // The literal was read where it was prepared, so only a
+                    // width typing refuses stands here.
+                    _ => Vec4::unknown(width),
+                }
+            }
             IntegralKind::Unary(op, operand) => {
-                let bits = operand.bits(width, sign, two_state);
+                let bits = operand.bits(width, sign, two_state, cx);
                 match op {
                     PLUS => bits,
                     DASH => bits.neg(width, sign),
@@ -852,8 +948,8 @@ impl Integral {
                 let (lhs, rhs) = *operands;
                 integral_binary(
                     op,
-                    &lhs.bits(width, sign, two_state),
-                    &rhs.bits(width, sign, two_state),
+                    &lhs.bits(width, sign, two_state, cx),
+                    &rhs.bits(width, sign, two_state, cx),
                     width,
                     sign,
                     sign,
@@ -866,8 +962,8 @@ impl Integral {
                 let rhs_width = rhs.width;
                 integral_binary(
                     op,
-                    &lhs.bits(width, sign, two_state),
-                    &rhs.bits(rhs_width, rhs_sign, two_state),
+                    &lhs.bits(width, sign, two_state, cx),
+                    &rhs.bits(rhs_width, rhs_sign, two_state, cx),
                     width,
                     sign,
                     rhs_sign,
@@ -883,15 +979,15 @@ impl Integral {
                         // (IEEE 1800-2017 §11.4.11), so an unknown bit that
                         // only the other would produce is not seen.
                         if condition == Bit::One {
-                            then.bits(width, sign, two_state)
+                            then.bits(width, sign, two_state, cx)
                         } else {
-                            otherwise.bits(width, sign, two_state)
+                            otherwise.bits(width, sign, two_state, cx)
                         }
                     }
                     _ => Vec4::select(
                         &Vec4::from_bits(&[condition]),
-                        &then.bits(width, sign, two_state),
-                        &otherwise.bits(width, sign, two_state),
+                        &then.bits(width, sign, two_state, cx),
+                        &otherwise.bits(width, sign, two_state, cx),
                         width,
                         sign,
                     ),
@@ -924,9 +1020,11 @@ fn prepare_expr(
             .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
         {
             Some(SyntaxElement::Node(inner)) => return prepare_expr(cx, &inner, concat_operand),
+            // A string literal is an unsigned constant of eight bits a
+            // character, a four-state operand (§2.6.1; §5.9).
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
                 return (
-                    Prepared::StringLiteral(read_string(cx.scope, node, &token)),
+                    Prepared::Value(read_literal(cx.scope, node, Some(&token))),
                     State::FOUR_STATE,
                 );
             }
@@ -947,23 +1045,24 @@ fn prepare_expr(
                 .first_token()
                 .is_some_and(|token| token.kind() == UNBASED) =>
         {
-            let fill = match node.text().trim_end() {
-                "'0" => Bit::Zero,
-                "'1" => Bit::One,
-                "'x" | "'X" => Bit::X,
-                _ => Bit::Z,
-            };
+            // One bit by itself, and as wide as its context when it has
+            // one (IEEE 1800-2017 §5.7.1): read here for the state of its
+            // value, and at the width of its context where it is evaluated.
+            let read = read_literal(cx.scope, node, None);
+            if matches!(read, Value::Error) {
+                return (Prepared::Value(Value::Error), State::FOUR_STATE);
+            }
             return (
                 Prepared::Integral(Integral {
                     width: 1,
                     sign: Sign::Unsigned,
-                    kind: IntegralKind::Fill(fill),
+                    kind: IntegralKind::Unbased(node.clone()),
                 }),
-                State::literal(matches!(fill, Bit::Zero | Bit::One), concat_operand),
+                State::literal(known(&read), concat_operand),
             );
         }
         NUMBER => {
-            let value = literal(cx.scope, node);
+            let value = read_literal(cx.scope, node, None);
             let known = known(&value);
             (value, State::literal(known, concat_operand))
         }
@@ -1044,108 +1143,6 @@ fn unsupported(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value 
 
 fn bit(bit: Bit) -> Value {
     Value::Int(Vec4::from_bits(&[bit]), Sign::Unsigned)
-}
-
-fn sign_of(signed: bool) -> Sign {
-    if signed {
-        Sign::Signed
-    } else {
-        Sign::Unsigned
-    }
-}
-
-/// A number literal (IEEE 1364-2005 §2.5, §4.8; IEEE 1800 §5.7).
-fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    let number = iapyx_syntax::ast::Number::from_syntax(node.clone());
-    if number.is_time_literal() {
-        return unsupported(cx, node, "a time literal");
-    }
-    if number.is_real() {
-        let text: String = node.text().chars().filter(|&c| c != '_').collect();
-        return text
-            .parse::<f64>()
-            .map_or_else(|_| unsupported(cx, node, "this real literal"), Value::Real);
-    }
-    if let Some(base) = number.base() {
-        return based(cx, node, &number, base);
-    }
-    let text: String = node
-        .first_token()
-        .map(|token| token.text().to_owned())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| *c != '_')
-        .collect();
-    match digits::decimal(&text, 4096) {
-        Ok(bits) if bits.len() < 4096 => {
-            let width = (bits.len() as u32 + 1).max(32);
-            Value::Int(
-                Vec4::from_bits(&bits).resized(width, Sign::Unsigned),
-                Sign::Signed,
-            )
-        }
-        _ => unsupported(
-            cx,
-            node,
-            "an integer literal wider than 4096 bits or with an invalid digit",
-        ),
-    }
-}
-
-/// A based number, sized or not (IEEE 1364-2005 §2.5.1).
-fn based(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    number: &iapyx_syntax::ast::Number,
-    base: &str,
-) -> Value {
-    let signed = base.contains(['s', 'S']);
-    let radix: u32 = match base.chars().rev().find(char::is_ascii_alphabetic) {
-        Some('d') | Some('D') => 10,
-        Some('h') | Some('H') => 16,
-        Some('o') | Some('O') => 8,
-        _ => 2,
-    };
-    let text: String = number
-        .digits()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| *c != '_' && !c.is_whitespace())
-        .collect();
-    let declared: Option<u32> = number.size().and_then(|size| {
-        size.chars()
-            .filter(|c| *c != '_')
-            .collect::<String>()
-            .parse()
-            .ok()
-    });
-    if matches!(declared, Some(0)) {
-        return unsupported(cx, node, "a based number of zero bits");
-    }
-    if matches!(declared, Some(size) if size > 4096) {
-        return unsupported(cx, node, "a based number wider than 4096 bits");
-    }
-    let mut invalid = false;
-    let bits = digits::based(&text, radix, declared.unwrap_or(4096), |_| invalid = true);
-    if invalid {
-        return unsupported(
-            cx,
-            node,
-            if radix == 10 {
-                "this based decimal literal"
-            } else {
-                "this based number"
-            },
-        );
-    }
-    if bits.is_empty() {
-        return unsupported(cx, node, "a based number without digits");
-    }
-    if radix == 10 && declared.is_none() && bits.len() > 4096 {
-        return unsupported(cx, node, "a based decimal literal wider than 4096 bits");
-    }
-    let width = declared.unwrap_or_else(|| (bits.len() as u32).max(32));
-    Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
 /// The methods of a string a constant expression reads through the typing
@@ -1321,16 +1318,6 @@ fn read_select(
     (value, state)
 }
 
-/// The unsigned bytes of a string literal, with one zero byte for an empty
-/// literal (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
-fn packed_string(bytes: &[u8]) -> Vec4 {
-    if bytes.is_empty() {
-        Vec4::zero(8)
-    } else {
-        crate::typing::Value::byte_string_bits(bytes)
-    }
-}
-
 /// Reports an error of the design at `node`.
 fn invalid(cx: &mut impl Constants, node: &SyntaxNode, message: &str) -> Value {
     cx.report(node, message.to_owned());
@@ -1366,7 +1353,7 @@ fn unary(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepar
             }
         }
         let mut known = state.known;
-        let operand = operand.evaluate_with_state(None, &mut known);
+        let operand = operand.evaluate_with_state(None, &mut known, cx.scope);
         return (
             Prepared::Value(unary_value(cx.scope, node, op, operand)),
             State {
@@ -1474,8 +1461,8 @@ fn binary_operands(
                 let width = width::binary(lhs.width, rhs.width);
                 let sign = expression_sign([lhs.sign, rhs.sign]);
                 if comparison {
-                    let lhs = Value::Int(lhs.bits(width, sign, &mut state.known), sign);
-                    let rhs = Value::Int(rhs.bits(width, sign, &mut state.known), sign);
+                    let lhs = Value::Int(lhs.bits(width, sign, &mut state.known, cx), sign);
+                    let rhs = Value::Int(rhs.bits(width, sign, &mut state.known, cx), sign);
                     *state = state.of_operands();
                     return Prepared::Value(binary_value(cx, node, op, lhs, rhs));
                 }
@@ -1488,23 +1475,26 @@ fn binary_operands(
             (lhs, rhs) => {
                 // At least one operand is non-integral.
                 *state = State::FOUR_STATE;
-                let to_value = |operand| match operand {
-                    Ok(integral) => Prepared::Integral(integral).evaluate(None),
-                    Err(value) => value,
-                };
-                Prepared::Value(binary_value(cx, node, op, to_value(lhs), to_value(rhs)))
+                let lhs = to_value(lhs, cx);
+                let rhs = to_value(rhs, cx);
+                Prepared::Value(binary_value(cx, node, op, lhs, rhs))
             }
         }
     } else {
-        let value = binary_value(
-            cx,
-            node,
-            op,
-            lhs.evaluate_with_state(None, &mut state.known),
-            rhs.evaluate_with_state(None, &mut state.known),
-        );
+        let lhs = lhs.evaluate_with_state(None, &mut state.known, cx);
+        let rhs = rhs.evaluate_with_state(None, &mut state.known, cx);
+        let value = binary_value(cx, node, op, lhs, rhs);
         *state = state.of_operands();
         Prepared::Value(value)
+    }
+}
+
+/// An operand a binary operator does not read as integral: its value,
+/// evaluated on its own.
+fn to_value(operand: Result<Integral, Value>, cx: &mut impl Constants) -> Value {
+    match operand {
+        Ok(integral) => Prepared::Integral(integral).evaluate(None, cx),
+        Err(value) => value,
     }
 }
 
@@ -1632,7 +1622,7 @@ fn real_comparison(truth: bool) -> Value {
 /// result.
 fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
     let conditional = ConditionalExpr::from_syntax(node.clone());
-    let (Some(condition), Some(then), Some(otherwise)) = (
+    let (Some(condition), Some(then_at), Some(otherwise_at)) = (
         conditional.condition(),
         conditional.then_expr(),
         conditional.else_expr(),
@@ -1649,8 +1639,8 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
     let truth = eval_condition_typed(cx, &condition);
     let choose_then = matches!(truth, Ok((None | Some(true), _)));
     let choose_else = matches!(truth, Ok((None | Some(false), _)));
-    let (then, then_state) = prepare(&mut cx.arm(choose_then), &then);
-    let (otherwise, otherwise_state) = prepare(&mut cx.arm(choose_else), &otherwise);
+    let (then, then_state) = prepare(&mut cx.arm(choose_then), &then_at);
+    let (otherwise, otherwise_state) = prepare(&mut cx.arm(choose_else), &otherwise_at);
     let Ok((truth, condition)) = truth else {
         return (Prepared::Value(Value::Error), State::FOUR_STATE);
     };
@@ -1661,7 +1651,15 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         None => arms,
     };
     (
-        conditional_branches(cx.scope, node, truth, then, otherwise, cx.want_value),
+        conditional_branches(
+            cx.scope,
+            node,
+            (&then_at, &otherwise_at),
+            truth,
+            then,
+            otherwise,
+            cx.want_value,
+        ),
         State {
             known: condition.known && selected.known,
             ..condition.both(arms).of_operands()
@@ -1672,19 +1670,21 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
 fn conditional_branches(
     cx: &mut impl Constants,
     node: &SyntaxNode,
+    arms_at: (&SyntaxNode, &SyntaxNode),
     truth: Option<bool>,
     then: Prepared,
     otherwise: Prepared,
     want_value: bool,
 ) -> Prepared {
+    let (then_at, otherwise_at) = arms_at;
     // A string arm sets the result type (IEEE 1800 §6.16). Convert the
     // other arm only if it can contribute to the value of the conditional.
     let (then, otherwise) = match (then, otherwise) {
         (s @ Prepared::Value(Value::Str(_)), other) if want_value && truth != Some(true) => {
-            (s, string_arm(cx, node, other))
+            (s, string_arm(cx, node, otherwise_at, other))
         }
         (other, s @ Prepared::Value(Value::Str(_))) if want_value && truth != Some(false) => {
-            (string_arm(cx, node, other), s)
+            (string_arm(cx, node, then_at, other), s)
         }
         arms => arms,
     };
@@ -1709,12 +1709,8 @@ fn conditional_branches(
             });
         }
         (then, otherwise) => {
-            let to_value = |operand| match operand {
-                Ok(integral) => Prepared::Integral(integral).evaluate(None),
-                Err(value) => value,
-            };
-            let then = to_value(then);
-            let otherwise = to_value(otherwise);
+            let then = to_value(then, cx);
+            let otherwise = to_value(otherwise, cx);
             if then.is_aggregate() || otherwise.is_aggregate() {
                 return Prepared::Value(unsupported(
                     cx,
@@ -1760,10 +1756,19 @@ fn conditional_branches(
 }
 
 /// The arm of a conditional beside a string arm, as a string when integral.
-fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prepared {
-    match arm.literal_as_string() {
-        Prepared::Value(value @ Value::Str(_)) => Prepared::Value(value),
-        other => match other.evaluate(None) {
+/// A string literal is read as the string it writes.
+fn string_arm(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    arm: &SyntaxNode,
+    value: Prepared,
+) -> Prepared {
+    match literal_token(arm) {
+        Some(_) => {
+            let read = value.evaluate(None, cx);
+            Prepared::Value(string_value(cx, arm, read))
+        }
+        None => match value.evaluate(None, cx) {
             value @ Value::Int(..) => Prepared::Value(param::to_string(
                 cx,
                 value,
@@ -1786,37 +1791,12 @@ fn kind(value: &Value) -> &'static str {
     }
 }
 
-/// The bytes of the string literal `token`, which `node` holds. The one
-/// reader of a literal (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2); each
-/// escape it does not define is the scope's to report, once an occurrence.
-fn read_string(scope: &mut impl Constants, node: &SyntaxNode, token: &SyntaxToken) -> Vec<u8> {
-    let range = token.text_range();
-    let read = iapyx_syntax::string::unescape(token.text());
-    for undefined in &read.undefined {
-        scope.undefined_escape(
-            node,
-            TextRange {
-                start: range.start + TextSize::from(undefined.offset),
-                end: range.end,
-            },
-            undefined.message(),
-        );
-    }
-    read.bytes
-}
-
-/// The unsigned constant a string literal stands for where `$bits` or
-/// `$clog2` reads it: eight bits a character, and the one NUL character
-/// for a literal of zero characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017
-/// §5.9). The bytes are read by `crate::typing::integral_bits`, the
+/// The bits of a string value where a number is read of it: its bytes,
+/// eight bits a character, and the one NUL character for a string of no
+/// bytes (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §6.16.3), through the
 /// conversion the typing layer reads a string operand with.
-fn string_constant(mut bytes: Vec<u8>) -> Value {
-    if bytes.is_empty() {
-        bytes.push(0);
-    }
-    let bits = crate::typing::integral_bits(&crate::typing::Value::Str(bytes))
-        .expect("the bits of a string");
-    Value::Int(bits, Sign::Unsigned)
+fn string_bits(bytes: &[u8]) -> Vec4 {
+    crate::typing::value::convert_string_bits(bytes, 8 * bytes.len().max(1) as u32)
 }
 
 /// A call, with the state of the type its result has where the evaluator
@@ -1982,7 +1962,7 @@ fn constant_type(
 }
 
 impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
-    fn prepare(&self, node: &SyntaxNode, want_value: bool) -> Option<PreparedOperand> {
+    fn prepare(&self, node: &SyntaxNode, want_value: bool) -> Option<PreparedOperand<'_>> {
         // A standalone caller can supply the result of a call, cast, select,
         // string method or concatenation. Prepare the enclosing operand once
         // so callbacks inherit its value demand and arithmetic its cast width.
@@ -2033,7 +2013,8 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
         Some(PreparedOperand {
             ty: ty.clone(),
             read: Box::new(move |width| {
-                let value = operand.evaluate(width);
+                let mut scope = self.scope.borrow_mut();
+                let value = operand.evaluate(width, &mut **scope);
                 Evaluated::new(ty, super::hierarchy::const_fn::typed_value(&value))
             }),
         })
@@ -2186,10 +2167,11 @@ fn system_call(
     };
     // The argument's node, where an error in its value is reported, and its
     // value. A node is evaluated as before. A string literal is a lone
-    // token, the string it writes; any other lone token is reported.
-    let literal = argument.node().is_none();
-    let (argument, value) = match (argument.node(), argument.string()) {
-        (Some(argument), _) => {
+    // token, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1),
+    // which `$bits` and `$clog2` read; any other lone token is reported. A
+    // parameter of the string type is not a literal and is reported below.
+    let (argument, value) = match argument.node() {
+        Some(argument) => {
             if name == "$bits" {
                 if let Some(bits) = cx.scope.operand_bits(argument) {
                     return match bits {
@@ -2203,21 +2185,10 @@ fn system_call(
             }
             (argument, cx.operand(argument))
         }
-        (None, Some(token)) => (node, Value::Str(read_string(cx.scope, node, token))),
-        (None, None) => {
-            return unsupported(cx.scope, node, "a lone token in a constant expression")
-        }
-    };
-    // `$bits` and `$clog2` read a string literal as the unsigned constant
-    // it stands for (see `string_constant`); that constant is always
-    // integral, so nothing is reported at it and the call stands for it. A
-    // parameter of the string type is not a literal and is reported below,
-    // as before.
-    let value = match value {
-        Value::Str(bytes) if literal && matches!(name, "$bits" | "$clog2") => {
-            string_constant(bytes)
-        }
-        value => value,
+        None => match string_literal(&argument) {
+            Some(token) => (node, read_literal(cx.scope, node, Some(&token))),
+            None => return unsupported(cx.scope, node, "a lone token in a constant expression"),
+        },
     };
     match value {
         Value::Error => Value::Error,
@@ -2310,8 +2281,9 @@ fn arguments_of(
 }
 
 /// The node an argument's expression stands for and its value: a string
-/// literal stands alone, as the string it writes. `None` for an argument
-/// that is no expression, a data type among them.
+/// literal stands alone, as the unsigned constant it stands for (IEEE
+/// 1364-2005 §2.6.1). `None` for an argument that is no expression, a data
+/// type among them.
 fn argument_value(
     cx: &mut Preparation<'_, impl Constants>,
     argument: &Arg,
@@ -2322,7 +2294,7 @@ fn argument_value(
         None => match expression.string() {
             Some(token) => Some((
                 argument.syntax().clone(),
-                Value::Str(read_string(cx.scope, argument.syntax(), token)),
+                read_literal(cx.scope, argument.syntax(), Some(token)),
             )),
             None => Some((
                 argument.syntax().clone(),
@@ -2358,7 +2330,7 @@ pub(super) fn real_of(value: &Value) -> Option<f64> {
     match value {
         Value::Int(bits, sign) => Some(real_of_bits(bits, *sign)),
         Value::Real(real) => Some(*real),
-        Value::Str(bytes) => Some(real_of_bits(&packed_string(bytes), Sign::Unsigned)),
+        Value::Str(bytes) => Some(real_of_bits(&string_bits(bytes), Sign::Unsigned)),
         Value::Type(_) | Value::Array { .. } | Value::Error => None,
     }
 }
@@ -2493,19 +2465,10 @@ fn queried_dimensions(
             _ => None,
         };
     }
-    // A string literal stands alone, as the string it writes: a query reads
-    // the dimensions of the unsigned constant it stands for (IEEE
-    // 1364-2005 §2.6.1). In its parentheses it is a node, read below as one.
-    if let Some(token) = argument
-        .expr()
-        .filter(|expression| expression.node().is_none())
-        .and_then(|expression| expression.string().cloned())
-    {
-        return Some(Dimensions::of_value(&string_constant(read_string(
-            cx.scope,
-            argument.syntax(),
-            &token,
-        ))));
+    // A string literal is a packed constant: its bits are a dimension.
+    if let Some(literal) = argument.expr().as_ref().and_then(string_literal) {
+        let read = read_literal(cx.scope, argument.syntax(), Some(&literal));
+        return matches!(read, Value::Int(..)).then(|| Dimensions::of_value(&read));
     }
     let (node, mut value) = argument_value(&mut cx.arm(false), argument)?;
     if cx.want_value && string_leaf(&value).is_some() {
@@ -2616,46 +2579,4 @@ fn declared_dimensions(cx: &mut impl Constants, node: &SyntaxNode) -> Option<Dim
     dimensions.ranges.drain(..selects);
     dimensions.unpacked -= selects;
     Some(dimensions)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What a constant expression reports, and nothing else.
-    #[derive(Default)]
-    struct Reports(Vec<String>);
-
-    impl Constants for Reports {
-        fn name(&mut self, _path: &SyntaxNode, _before: Option<&SyntaxNode>) -> Option<Constant> {
-            None
-        }
-
-        fn has_value_name(&self, _name: &str) -> bool {
-            false
-        }
-
-        fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
-            self.0.push(message);
-        }
-    }
-
-    /// The lexer ends a decimal number's digits before a character that is
-    /// not one of them, so a digit string that mixes another character with
-    /// an `x` reaches the evaluator only when a number of another base is
-    /// read as decimal: here the digits of `8'hax`, with the base `'d`.
-    #[test]
-    fn a_decimal_digit_string_that_mixes_another_character_with_an_x_is_rejected() {
-        let node = iapyx_syntax::parse_systemverilog("module top; localparam P = 8'hax; endmodule")
-            .syntax()
-            .descendant(NUMBER)
-            .expect("a number literal");
-        let number = iapyx_syntax::ast::Number::from_syntax(node.clone());
-        let mut cx = Reports::default();
-        assert_eq!(based(&mut cx, &node, &number, "'d"), Value::Error);
-        assert_eq!(
-            cx.0,
-            ["not supported yet in a constant expression: this based decimal literal"]
-        );
-    }
 }

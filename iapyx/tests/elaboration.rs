@@ -572,48 +572,463 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
     assert!(problems(&found, Severity::Error).is_empty());
 }
 
-#[test]
-fn elaboration_and_typing_agree_on_integer_literal_bits() {
-    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Sign, Value};
+/// The `%0d` a `$display` writes for a value elaboration holds.
+fn displayed(constant: &Const) -> String {
+    use iapyx::elab::Value as Plan;
+    use iapyx_value::Sign;
+    match constant {
+        Const::Int { value, signed } => Plan::Int(
+            value.clone(),
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+        )
+        .format_decimal(),
+        Const::Real(value) => Plan::Real(*value).format_decimal(),
+        Const::Str(bytes) => Plan::Str(bytes.clone()).format_decimal(),
+        other => panic!("a value a probe prints: {other:?}"),
+    }
+}
 
-    let scope = MapScope::new();
-    for literal in [
+/// Whether a value is true where it stands as a condition (IEEE 1364-2005
+/// §5.1.9): an unknown bit reads false.
+fn is_true(constant: &Const) -> bool {
+    match constant {
+        Const::Int { value, .. } => value.truth() == Some(true),
+        Const::Real(value) => *value != 0.0,
+        Const::Str(bytes) => bytes.iter().any(|&byte| byte != 0),
+        other => panic!("a value read as a condition: {other:?}"),
+    }
+}
+
+/// The number, string and unbased literal family has one reader, the typing
+/// layer's `Evaluator` over the scope a constant expression is written in
+/// (#511, #513). A literal gives one value wherever elaboration reads a
+/// constant expression: in a parameter's initializer, at the parameter's
+/// declared width (`eval_with_width`) and with the state of its type for a
+/// parameter of no written type (`eval_with_state`); in a range bound and a
+/// `$display` probe (`eval`) and in a generate condition (`eval_condition`);
+/// in the body of a constant function; and as the typing layer's parameter
+/// of the same declaration.
+#[test]
+fn number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read() {
+    use iapyx::typing::{Binding, DataType, Diagnostics, Evaluator};
+    use iapyx_value::Sign;
+
+    let integral: &[&str] = &[
         "0",
         "1_000",
         "2147483647",
+        "2147483648",
+        "4294967296",
+        "9999999999999999999999999",
         "'h1_0000_0000",
-        "3'd9",
+        "'d4294967295",
+        "'d4294967296",
+        "'d4_294_967_297",
+        "'d8589934593",
+        "'d18446744073709551615",
+        "'sd4294967296",
+        "32'd4294967296",
+        "12'hA5C",
+        "1_6'hABCD",
         "8'sd255",
         "4'bx1",
         "4'b?01?",
         "8'Oz",
         "7'sHXf",
-        "5'o777",
-        "4'h0f",
         "'d?",
-    ] {
-        let source = format!("module m; wire y = {literal}; endmodule");
-        let found = plain(&source);
-        assert!(problems(&found, Severity::Error).is_empty(), "{literal}");
-        let (_, rhs) = assigns(&found, "m")[0];
-        let Const(Const::Int { value, signed }) = &expr(&found, rhs).kind else {
-            panic!("expected an integer for {literal}");
-        };
-
-        let node = parse(&source)
-            .syntax()
-            .descendant(iapyx_syntax::SyntaxKind::NUMBER)
-            .unwrap();
-        let mut diagnostics = Diagnostics::new();
-        let typed = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-        let sign = if *signed {
-            Sign::Signed
-        } else {
-            Sign::Unsigned
-        };
-        assert_eq!(typed, Some(Value::Int(value.clone(), sign)), "{literal}");
-        assert!(!diagnostics.has_errors(), "{literal}");
+        "'0",
+        "'1",
+        "'x",
+        "'z",
+        "8'hFF + '1",
+    ];
+    let mut declarations = String::from("timeunit 1ns; timeprecision 1ps;\n");
+    let mut processes = String::new();
+    for (at, expression) in integral.iter().enumerate() {
+        declarations.push_str(&format!(
+            "  localparam [63:0] W{at} = {expression};\n  localparam U{at} = {expression};\n  \
+             function automatic logic [63:0] f{at}(); f{at} = {expression}; endfunction\n  \
+             localparam [63:0] F{at} = f{at}();\n"
+        ));
+        processes.push_str(&format!(
+            "  if ({expression}) begin : c{at} initial $display(\"%m %0d\", {expression}); end\n  \
+             else begin : n{at} initial $display(\"%m %0d\", {expression}); end\n  \
+             initial $display(\"%m W{at}=%0d U{at}=%0d F{at}=%0d\", W{at}, U{at}, F{at});\n"
+        ));
     }
+    // 2^128 + 1. A based decimal keeps its written or inferred width
+    // (§5.7.1), while a plain decimal keeps its low 32 bits (Table 5-22).
+    let magnitude = "340282366920938463463374607431768211457";
+    declarations.push_str(&format!(
+        "  localparam WIDE = 129'd{magnitude}, UNSIZED = 'd{magnitude},\n\
+         NARROW = 8'd{magnitude}, PLAIN = {magnitude};\n"
+    ));
+    declarations.push_str(concat!(
+        // A string literal is the packed constant of its characters where an
+        // integral value is read (IEEE 1364-2005 §2.6.1; IEEE 1800-2017
+        // §5.9), and the string it writes where a string is (§6.16).
+        "  localparam string S = \"a\\nb\\101\\x41\";\n",
+        "  localparam string E = \"\";\n",
+        "  localparam T = \"ab\";\n",
+        "  localparam [23:0] STRING_DIRECT = \"A\\000B\";\n",
+        "  function automatic logic [23:0] packed_literal(); packed_literal = \"A\\000B\"; endfunction\n",
+        "  localparam [23:0] STRING_CALL = packed_literal();\n",
+        "  localparam B = $bits(\"ab\"), BE = $bits(\"\"), BP = $bits((\"ab\")), C = $clog2(\"ab\");\n",
+        "  localparam [7:0] K = 8'(\"ab\");\n",
+        "  localparam string CS = string'(\"ab\");\n",
+        "  localparam real R = real'(\"A\");\n",
+        "  localparam string COND = 1 ? \"a\" : \"bcd\";\n",
+        "  localparam [23:0] PACKED = 1 ? \"a\" : \"bcd\";\n",
+        // An unbased literal is as wide as its context (IEEE 1800-2017 §5.7.1).
+        "  localparam [63:0] ONES = '1, ZEROS = '0;\n",
+        "  localparam signed [7:0] XS = 'x;\n",
+        "  localparam [15:0] ZS = 'z;\n",
+        "  localparam ONE = 'z, WB = $bits('1), SUM = 8'hFF + '1;\n",
+        "  localparam [8'd3:0] RANGED = '1;\n",
+        // The state of the type a parameter of no written type takes from
+        // its value (IEEE 1800-2017 §6.20.2, §6.11.2): a number literal is
+        // of a four-state type whatever its digits (§5.7), and an operator
+        // over operands of two-state types is two-state.
+        "  localparam TWO = 8'd1 + 8'd2; localparam HI = TWO[9];\n",
+        "  localparam bit [3:0] BT = 4'b1010; localparam SUMB = BT + BT; localparam HB = SUMB[5];\n",
+        "  localparam UNK = 8'bx1 + 8'd2; localparam UX = UNK[9];\n",
+        "  localparam CAT = {8'd1, 8'd2}; localparam CX = CAT[20];\n",
+        "  localparam LIT = 8'd5; localparam LX = LIT[9];\n",
+        // A time literal is a real in the unit of the scale of time of its
+        // module (IEEE 1800-2017 §5.8).
+        "  localparam TM = 1.5ns; localparam time TI = 1.5ns; localparam real TR = 10ns;\n",
+        "  function automatic real ft(); ft = 1.5ns; endfunction\n",
+        "  localparam real TF = ft();\n",
+    ));
+    processes.push_str(concat!(
+        "  wire [8'd3 + 8'd1 - 1:0] n = '1;\n",
+        "  initial begin : blk reg [8'd3:0] r; r = '1; end\n",
+        "  case (8'd3) 8'd2: begin : missed initial $display(\"%m\"); end\n",
+        "    8'd3: begin : hit initial $display(\"%m\"); end\n",
+        "    default: begin : other initial $display(\"%m\"); end endcase\n",
+        "  if (\"\") begin : empty initial $display(\"%m\"); end\n",
+        "  else begin : no_empty initial $display(\"%m\"); end\n",
+        "  if (\"a\\x00b\") begin : nul initial $display(\"%m\"); end\n",
+        "  else begin : no_nul initial $display(\"%m\"); end\n",
+        "  if (2.5) begin : real_yes initial $display(\"%m\"); end\n",
+        "  if (0.004ps) begin : sub_precision initial $display(\"%m\"); end\n",
+        "  else begin : no_sub_precision initial $display(\"%m\"); end\n",
+    ));
+    let source = format!("module top;\n{declarations}{processes}endmodule\n");
+    let found = systemverilog(&source);
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    let parameter = |name: &str| {
+        top_parameter(&found, name)
+            .unwrap_or_else(|| panic!("top.{name} holds no value: {}", found.render()))
+    };
+    let int = |constant: &Const| match constant {
+        Const::Int { value, signed } => (value.width(), value.clone(), *signed),
+        other => panic!("{other:?} is not an integer"),
+    };
+    let scope = typing::scope_of_sv(&declarations);
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(&source),
+    )];
+    // The `$display` probes of a finished plan, which read the literal where
+    // it stands and from each parameter.
+    let lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    for (at, expression) in integral.iter().enumerate() {
+        let name = |prefix: &str| format!("{prefix}{at}");
+        // Parameter use and constant-function use of the literal give one value.
+        assert_eq!(
+            typed_constant(&parameter(&name("W"))),
+            typed_constant(&parameter(&name("F"))),
+            "`{expression}`: a parameter and a constant function"
+        );
+        // So does the typing layer's parameter of each declaration.
+        for prefix in ["W", "U", "F"] {
+            let Some(Binding::Value {
+                value: Some(typed), ..
+            }) = scope.get(&name(prefix))
+            else {
+                panic!("`{expression}`: `{prefix}{at}` names no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&parameter(&name(prefix))),
+                *typed,
+                "`{expression}`: `{prefix}{at}` as the typing layer reads it"
+            );
+        }
+        // And the typing layer, reading the literal on its own.
+        let node = typing::expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(
+            evaluator.evaluate(&node, Some(&DataType::vector(64, Sign::Unsigned))),
+            Some(typed_constant(&parameter(&name("W")))),
+            "`{expression}` in 64 bits"
+        );
+        assert_eq!(
+            evaluator.evaluate(&node, None),
+            Some(typed_constant(&parameter(&name("U")))),
+            "`{expression}` on its own"
+        );
+        assert!(
+            !diagnostics.has_errors(),
+            "`{expression}`: {:?}",
+            diagnostics.messages()
+        );
+        // A generate condition reads the literal, and a `$display` probe
+        // prints it where it stands and from each parameter.
+        let [w, u, f] = [
+            parameter(&name("W")),
+            parameter(&name("U")),
+            parameter(&name("F")),
+        ];
+        let branch = if is_true(&u) { "c" } else { "n" };
+        let expected = [
+            format!("top.{}{} {}", branch, at, displayed(&u)),
+            format!(
+                "top W{at}={} U{at}={} F{at}={}",
+                displayed(&w),
+                displayed(&u),
+                displayed(&f)
+            ),
+        ];
+        for line in expected {
+            assert!(
+                lines.contains(&line),
+                "`{expression}`: no probe prints `{line}`: {lines:#?}"
+            );
+        }
+    }
+
+    // A string literal, packed and as a string; an unbased literal at the
+    // width of its context; the state of an untyped parameter; a time literal.
+    let unknown = |bit: &str, width: u32| Vec4::parse(&bit.repeat(width as usize)).unwrap();
+    let wide = Const::Int {
+        value: Vec4::from_value(129, &[1, 0, 1]),
+        signed: false,
+    };
+    for (name, held) in [
+        ("WIDE", wide.clone()),
+        ("UNSIZED", wide),
+        ("NARROW", Const::int(1, 8, false)),
+        ("PLAIN", Const::int(1, 32, true)),
+        ("S", Const::Str(b"a\nbAA".to_vec())),
+        ("E", Const::Str(Vec::new())),
+        (
+            "T",
+            Const::Int {
+                value: Vec4::parse("0110000101100010").unwrap(),
+                signed: false,
+            },
+        ),
+        ("STRING_DIRECT", Const::int(0x41_00_42, 24, false)),
+        ("STRING_CALL", Const::int(0x41_00_42, 24, false)),
+        ("B", Const::int(16, 32, true)),
+        ("BE", Const::int(8, 32, true)),
+        ("BP", Const::int(16, 32, true)),
+        ("C", Const::int(15, 32, true)),
+        ("K", Const::int(0x62, 8, false)),
+        ("CS", Const::Str(b"ab".to_vec())),
+        ("R", Const::Real(65.0)),
+        ("COND", Const::Str(b"a".to_vec())),
+        ("PACKED", Const::int(0x61, 24, false)),
+        ("ONES", Const::int(u64::MAX, 64, false)),
+        ("ZEROS", Const::int(0, 64, false)),
+        (
+            "XS",
+            Const::Int {
+                value: unknown("x", 8),
+                signed: true,
+            },
+        ),
+        (
+            "ZS",
+            Const::Int {
+                value: unknown("z", 16),
+                signed: false,
+            },
+        ),
+        (
+            "ONE",
+            Const::Int {
+                value: unknown("z", 1),
+                signed: false,
+            },
+        ),
+        ("WB", Const::int(1, 32, true)),
+        ("SUM", Const::int(0xFE, 8, false)),
+        ("RANGED", Const::int(15, 4, false)),
+        (
+            "HI",
+            Const::Int {
+                value: unknown("x", 1),
+                signed: false,
+            },
+        ),
+        ("HB", Const::int(0, 1, false)),
+        (
+            "UX",
+            Const::Int {
+                value: unknown("x", 1),
+                signed: false,
+            },
+        ),
+        (
+            "CX",
+            Const::Int {
+                value: unknown("x", 1),
+                signed: false,
+            },
+        ),
+        (
+            "LX",
+            Const::Int {
+                value: unknown("x", 1),
+                signed: false,
+            },
+        ),
+        ("TM", Const::Real(1.5)),
+        ("TR", Const::Real(10.0)),
+        ("TF", Const::Real(1.5)),
+    ] {
+        assert_eq!(parameter(name), held, "top.{name}");
+        let Some(Binding::Value {
+            value: Some(typed), ..
+        }) = scope.get(name)
+        else {
+            panic!("`{name}` names no value in the typing layer");
+        };
+        assert_eq!(
+            typed_constant(&held),
+            *typed,
+            "`{name}` as the typing layer reads it"
+        );
+    }
+    let (width, value, _) = int(&parameter("TI"));
+    assert_eq!((width, value.to_u128()), (64, Some(2)));
+    // A parameter of no written type takes a two-state type from an operator
+    // over operands of two-state types, and a four-state type from a
+    // number literal, bare, in an operator or in a concatenation (IEEE
+    // 1800-2017 §5.7, §6.11.2).
+    for (name, two_state) in [
+        ("SUMB", true),
+        ("TWO", false),
+        ("UNK", false),
+        ("CAT", false),
+        ("LIT", false),
+    ] {
+        let ty = scope.get(name).unwrap().ty().unwrap();
+        assert_eq!(ty.is_two_state(), two_state, "`{name}` in the typing layer");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+    for (expression, target, held) in [
+        ("\"ab\"", None, typed_constant(&parameter("T"))),
+        (
+            "\"ab\"",
+            Some(DataType::String),
+            typed_constant(&parameter("CS")),
+        ),
+        (
+            "\"\"",
+            Some(DataType::String),
+            typed_constant(&parameter("E")),
+        ),
+        ("1ns", None, iapyx::typing::Value::Real(1.0)),
+        ("1.5ns", None, typed_constant(&parameter("TM"))),
+    ] {
+        let node = typing::expr_sv(expression);
+        assert_eq!(
+            evaluator.evaluate(&node, target.as_ref()),
+            Some(held),
+            "`{expression}` on its own in the typing layer"
+        );
+    }
+    // A range bound of a declaration, read by the lowering pass.
+    for path in ["top.n", "top.blk.r"] {
+        let ty = found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty);
+        assert_eq!(ty.packed, [Dim::new(3, 0)], "{path}");
+    }
+    // A literal as a case selector and as a generate condition: of a string,
+    // a real, a time literal below the precision and an unbased literal.
+    for path in [
+        "top.hit",
+        "top.no_empty",
+        "top.nul",
+        "top.real_yes",
+        "top.no_sub_precision",
+    ] {
+        assert!(
+            lines.contains(&path.to_string()),
+            "no probe prints `{path}`: {lines:#?}"
+        );
+    }
+    for path in [
+        "top.missed",
+        "top.other",
+        "top.empty",
+        "top.no_nul",
+        "top.sub_precision",
+    ] {
+        assert!(
+            !lines.contains(&path.to_string()),
+            "a probe prints `{path}`: {lines:#?}"
+        );
+    }
+}
+
+/// A literal that cannot be read is an error of the design where it stands,
+/// in the words of the typing layer's evaluator, the one reader of a
+/// literal: a based number of zero bits or wider than any value (IEEE
+/// 1364-2005 §2.5.1; IEEE 1800-2017 §5.7.1), in an untaken arm too, and an
+/// escape neither standard defines, once an occurrence (§2.6.1; §5.9.2).
+/// A based number with a digit that is not one of its base is
+/// `elab::plan::tests::a_based_number_with_a_digit_not_of_its_base_is_reported`.
+#[test]
+fn a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam Z = 0'd1;\n",
+        "  localparam W = 1_048_577'd1;\n",
+        "  localparam S = \"\\q\\q\";\n",
+        "  localparam D = 1 ? 0 : 0_0'd2;\n",
+        "  localparam O = 4_294_967_296'd1;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:18: a number may not be zero bits wide",
+            "top.sv:3:18: a number may not be 1048577 bits wide: the widest is 1048576",
+            "top.sv:4:19: unknown escape sequence `\\q`",
+            "top.sv:4:21: unknown escape sequence `\\q`",
+            "top.sv:5:26: a number may not be zero bits wide",
+            "top.sv:6:18: `4_294_967_296` is not a number size",
+        ]
+    );
+    assert!(
+        !found.unsupported().any(|_| true),
+        "a malformed literal is an error of the design: {}",
+        found.render()
+    );
+    for name in ["Z", "W", "D", "O"] {
+        assert_eq!(top_parameter(&found, name), None, "top.{name}");
+    }
+    // An escape neither standard defines holds the character after the
+    // backslash, as Icarus Verilog 13.0 holds it (§2.6.1; §5.9.2).
+    assert_eq!(
+        top_parameter(&found, "S"),
+        Some(Const::int(0x7171, 16, false))
+    );
 }
 
 #[test]
@@ -724,6 +1139,18 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
         Const(Const::Str(bytes)) if *bytes == b"aqb".to_vec()
     ));
     assert_eq!(lines(&found).len(), 1);
+}
+
+#[test]
+fn decimal_probes_preserve_the_packed_bytes_of_string_literals() {
+    let program = r#"module top;
+        localparam A = "A\000B";
+        initial $display("%m literal=%0d parens=%0d parameter=%0d", "A\000B", ("A\000B"), A);
+    endmodule"#;
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top literal=4259906 parens=4259906 parameter=4259906"]
+    );
 }
 
 #[test]
@@ -896,58 +1323,6 @@ fn a_string_parameter_keeps_each_byte_of_its_literal() {
             other => panic!("`{name}` is neither a string nor a packed vector: {other:?}"),
         };
         assert_eq!(bytes, held, "{name}");
-    }
-}
-
-#[test]
-fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
-    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
-    use iapyx_syntax::ast::AstNode;
-    use iapyx_syntax::SyntaxKind;
-
-    let scope = MapScope::new();
-    for (literal, held) in [
-        (r#""\x""#, &b"x"[..]),
-        (r#""\400""#, &b"\x00"[..]),
-        (r#""\d""#, &b"d"[..]),
-        (r#""\377""#, &b"\xff"[..]),
-        (r#""\xff""#, &b"\xff"[..]),
-        (r#""\101\x41""#, &b"AA"[..]),
-        ("\"a\\\nb\"", &b"ab"[..]),
-    ] {
-        let source = format!("module m; wire y = {literal}; endmodule");
-        let found = plain(&source);
-        let (_, rhs) = assigns(&found, "m")[0];
-        let Const(Const::Str(bytes)) = &expr(&found, rhs).kind else {
-            panic!("{literal:?} is not a string literal");
-        };
-        assert_eq!(bytes, held, "elaboration reads {literal:?}");
-
-        let item = parse(&source)
-            .syntax()
-            .descendant(SyntaxKind::DECL_ITEM)
-            .unwrap();
-        let node = iapyx_syntax::ast::DeclItem::cast(item)
-            .unwrap()
-            .value()
-            .unwrap();
-        let mut diagnostics = Diagnostics::new();
-        let typed = Evaluator::new(&scope, &mut diagnostics)
-            .evaluate(&node, None)
-            .unwrap_or_else(|| panic!("{literal:?} does not evaluate"));
-        let Value::Int(bits, _) = typed else {
-            panic!("{literal:?} is not an integral value in typing");
-        };
-        let number = held
-            .iter()
-            .fold(0u128, |number, &byte| number << 8 | u128::from(byte));
-        assert_eq!(
-            bits.width(),
-            8 * held.len() as u32,
-            "typing reads {literal:?}"
-        );
-        assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
-        assert!(!diagnostics.has_errors(), "{literal:?}");
     }
 }
 
@@ -15417,6 +15792,10 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         }
     }
     for (expression, expected, width) in [
+        ("7", 7, 32),
+        ("1_6'hABCD", 0xABCD, 16),
+        ("8'h0 | '1", 255, 8),
+        (r#""AB""#, 0x4142, 16),
         ("$countones(7)", 3, 32),
         ("$countbits(7,1)", 3, 32),
         ("$onehot(2)", 1, 1),
@@ -15425,11 +15804,8 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         ("$countones(P)", 3, 32),
         ("$countones(P[2:1])", 2, 32),
     ] {
-        let source = format!("module top; localparam Q = {expression}; endmodule");
-        let tree = Language::SystemVerilog.parse(&source).syntax();
-        let call = tree.descendant(SyntaxKind::CALL).unwrap();
         let mut scope = Scope::default();
-        let value = eval(&mut scope, &call);
+        let value = eval(&mut scope, &typing::expr_sv(expression));
         assert_eq!(
             value,
             Value::Int(
@@ -15443,6 +15819,25 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
             "{expression}"
         );
         assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv(r#""\q""#)),
+        Value::Int(Vec4::from_u128(8, b'q'.into()), Sign::Unsigned)
+    );
+    assert_eq!(scope.0, ["unknown escape sequence `\\q`"]);
+    // A cast or a string conditional arm reads the token once: one report an
+    // occurrence, two for two.
+    for (expression, reports) in [
+        (r#"string'("\q")"#, 1),
+        (r#"real'("\q")"#, 1),
+        (r#"1 ? "\q" : string'("other")"#, 1),
+        (r#"0 ? string'("other") : "\q""#, 1),
+        (r#"string'("\q\q")"#, 2),
+    ] {
+        let mut scope = Scope::default();
+        let _ = eval(&mut scope, &typing::expr_sv(expression));
+        assert_eq!(scope.0.len(), reports, "{expression}: {:?}", scope.0);
     }
     let tree = Language::SystemVerilog
         .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
@@ -16598,8 +16993,13 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// the same way, as are selects of a named constant (#515), casts and the
 /// signedness functions (#520), bit-vector queries (#522) and string methods
 /// (#525). Each migrated family is held to one value in a parameter and a
-/// constant function. The families where the evaluators differ, with the
-/// clause each difference turns on, are the table of
+/// constant function.
+///
+/// The same holds for number, string and unbased literals (#513):
+/// `number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
+/// reads them in a parameter, in a constant function, in a range bound, in
+/// a condition and in a probe. The families where the evaluators differ,
+/// with the clause each difference turns on, are the table of
 /// `docs/constant-evaluators.md`.
 ///
 /// The index of a string is a family elaboration no longer reads itself
@@ -16617,17 +17017,6 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     use iapyx::typing::{Binding, Sign, Value};
 
     let probes: &[(&str, &[&str])] = &[
-        (
-            "literals",
-            &[
-                "2147483647",
-                "'h1_0000_0000",
-                "4'bx1",
-                "2.5e-2",
-                "\"a\\nb\\101\\x41\"",
-                "'z",
-            ],
-        ),
         ("names", &["P", "N", "B", "S"]),
         (
             "names in a constant function",
