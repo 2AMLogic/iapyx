@@ -73,10 +73,8 @@ pub(super) enum TypeName {
     Inline {
         scope: ScopeId,
         node: SyntaxNode,
-        /// The scope of the members of a struct or a union written in
-        /// place (IEEE 1800 §7.2, §7.3). `None` for a built-in type and for
-        /// an enum, whose names are declared in `scope` (§6.19), so that a
-        /// value of that type has no member.
+        /// The fields of a struct or union, or the literals of an enum
+        /// declared in `scope` (§6.19). Built-in types have no member scope.
         members: Option<ScopeId>,
     },
     /// The concrete type of a parameter in an elaborated module instance.
@@ -1752,8 +1750,7 @@ impl Builder {
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
-                        members: members
-                            .filter(|&members| self.scopes[members].kind == ScopeKind::Struct),
+                        members,
                     },
                     arguments: Vec::new(),
                 },

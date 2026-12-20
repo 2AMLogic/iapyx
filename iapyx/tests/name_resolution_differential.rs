@@ -158,6 +158,21 @@
 //! all twenty-one programs, which `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
+//! The programs with `.` after the name of a type or of a class (IEEE 1800
+//! §6.18, §6.19, §7.2, §8.7, §23.6) have Verilator 5.054 for their one
+//! reference as well: Icarus Verilog 13.0 refuses such a leading name at
+//! parsing. A member is read through an instance or a value, never through
+//! a typedef, a covergroup type or the name of a class; Verilator refuses
+//! each and accepts a value, an instance, an object, `this` and `::`, and
+//! `members_after_a_type_or_a_class_name_agree_with_verilator` holds both
+//! to those verdicts. It accepts a name of an enum read after a scope
+//! qualifier that names the type, `C::E.RED`, which the resolver reports,
+//! the qualifier naming a type; the same test holds that program to each
+//! verdict. A value of an enum type declared outside a class has no member
+//! either, its names being declared in the scope of the enum (§6.19);
+//! Verilator 5.054 reports `Unknown built-in enum method` and then an
+//! internal error, so those programs have rule tests only.
+//!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
 //! another name of that class, so both references accept a class extending
@@ -224,6 +239,14 @@ use oracle_scratch::Scratch;
 
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "enum_methods_with_same_named_literals",
+        concat!(
+            "module top; typedef enum {idle, first, last, next, prev, num, name} E; E e;\n",
+            "initial $display(e.first, e.first(), e.last, e.last(), e.next, e.next(), ",
+            "e.prev, e.prev(), e.num, e.num(), e.name, e.name()); endmodule\n",
+        ),
+    ),
     (
         "two_parents",
         concat!(
@@ -481,6 +504,35 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; X v; initial $display(v.f()); endmodule\n",
         ),
     ),
+    // A member is read through `.` after an instance or a value (IEEE 1800
+    // §23.6, §7.2): through a value of a typedef of a typedef, and through
+    // an instance named as its module and as the top-level instance, which
+    // has the name of its module.
+    (
+        "member_through_a_value_of_a_typedef_of_a_typedef",
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {int a;} T;\n",
+            "  typedef T T2;\n",
+            "  T2 t;\n",
+            "  initial $display(t.a);\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "instance_named_as_its_module",
+        concat!(
+            "module m; int x; endmodule\n",
+            "module top; m m(); int r = m.x; endmodule\n",
+        ),
+    ),
+    (
+        "top_instance_named_as_its_module",
+        concat!(
+            "module child; int x; endmodule\n",
+            "module top; child u(); int r = top.u.x; endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -725,6 +777,33 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; initial $display(1); endmodule\n",
         ),
         &["`B` is not a class and cannot be extended"],
+    ),
+    // A hierarchical name starts with an instance (IEEE 1800 §23.6, §23.8):
+    // the name of an interface, of a module or of a program names its
+    // definition, and no instance of it has that name here.
+    (
+        "interface_name_names_no_instance",
+        concat!(
+            "interface bus; logic x; endinterface\n",
+            "module top; bus b(); int r = bus.x; endmodule\n",
+        ),
+        &["`bus` is not declared", "(bus.x)"],
+    ),
+    (
+        "module_name_names_no_instance",
+        concat!(
+            "module m; int x; endmodule\n",
+            "module top; m u(); int r = m.x; endmodule\n",
+        ),
+        &["`m` is not declared", "(m.x)"],
+    ),
+    (
+        "program_name_names_no_instance",
+        concat!(
+            "program pg; int x; endprogram\n",
+            "module top; pg p(); int r = pg.x; endmodule\n",
+        ),
+        &["`pg` is not declared", "(pg.x)"],
     ),
 ];
 
@@ -4816,6 +4895,265 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
         ),
     ];
     let work = Scratch::new("iapyx-names", "constructors");
+    let mut failures = Vec::new();
+    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let linted = Command::new("verilator")
+            .args([
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ])
+            .arg(&source)
+            .output()
+            .expect("run Verilator");
+        let verdict = if linted.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
+        };
+        if !verdict_as_expected(&verdict, verilator_expected) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A member is read through `.` after an instance or a value (IEEE 1800
+/// §6.18, §6.19, §7.2, §8.7, §23.6), never after a name that denotes a
+/// type or a class. Verilator 5.054 is the one reference: Icarus Verilog
+/// 13.0 refuses a typedef or a class written before `.` at parsing, and
+/// reads no class. It refuses `.` after a typedef of a struct, of a union
+/// or of an enum, after the name of a class and after the name of a
+/// covergroup type, in a module, after `$unit::`, through an import, in a
+/// method of a class, after a scope qualifier that names the type or the
+/// class; and it accepts a member read through a value, through an
+/// instance, through an object of a class, after `this` and after `::`.
+/// It accepts a name of an enum read after a scope qualifier that names
+/// the type, `C::E.RED`, where the standard reads the qualifier as the
+/// type it names; the same test holds that program to its own verdict.
+#[test]
+fn members_after_a_type_or_a_class_name_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    type Verdicts = (Vec<String>, Vec<String>);
+    let refused = |verilator: &str, ours: String| (vec![verilator.to_owned()], vec![ours]);
+    let accepted: Verdicts = (Vec::new(), Vec::new());
+    let dot = "Not expecting REFDTYPE under a DOT in dotted expression";
+    let method = "Can't find definition of variable/method";
+    let type_dot = |prefix: &str, member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{prefix}`, which names a type and no object: a member is read through a value of the type ({path})"
+        )
+    };
+    let class_dot = |prefix: &str, member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{prefix}`, which names a class and no object: a member is read through an object of the class, or after `::` for a member that is static ({path})"
+        )
+    };
+    let programs: Vec<(&str, String, Verdicts)> = vec![
+        (
+            "member_after_a_struct_typedef",
+            "module top; typedef struct packed {int a;} T; int r = T.a; endmodule\n".to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", type_dot("T", "a", "T.a")),
+        ),
+        (
+            "member_after_a_union_typedef",
+            "module top; typedef union packed {int a; bit [7:0] b;} U; int r = U.b; endmodule\n"
+                .to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", type_dot("U", "b", "U.b")),
+        ),
+        (
+            "name_after_an_enum_typedef",
+            "module top; typedef enum {RED, GREEN} E; int r = E.RED; endmodule\n".to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", "use `RED` from its declaring scope (E.RED)".to_owned()),
+        ),
+        (
+            "member_after_a_typedef_at_the_unit",
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "module top; int r = $unit::T.a; endmodule\n",
+            )
+            .to_owned(),
+            refused(method, type_dot("T", "a", "$unit::T.a")),
+        ),
+        (
+            "member_after_an_imported_typedef",
+            concat!(
+                "package p; typedef struct packed {int a;} T; endpackage\n",
+                "module top; import p::T; int r = T.a; endmodule\n",
+            )
+            .to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", type_dot("T", "a", "T.a")),
+        ),
+        (
+            "member_after_a_typedef_of_a_typedef",
+            concat!(
+                "module top;\n",
+                "  typedef struct packed {int a;} T;\n",
+                "  typedef T T2;\n",
+                "  int r = T2.a;\n",
+                "endmodule\n",
+            )
+            .to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", type_dot("T2", "a", "T2.a")),
+        ),
+        (
+            "member_after_a_typedef_in_a_class_method",
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "class D; static function int f(); return T.a; endfunction endclass\n",
+                "module top; initial $display(D::f()); endmodule\n",
+            )
+            .to_owned(),
+            refused("as a TYPEDEF but expected a scope/variable", type_dot("T", "a", "T.a")),
+        ),
+        (
+            "member_after_a_scoped_struct_typedef",
+            concat!(
+                "class C; typedef struct packed {int a;} S; endclass\n",
+                "module top; int r = C::S.a; endmodule\n",
+            )
+            .to_owned(),
+            refused(method, type_dot("S", "a", "C::S.a")),
+        ),
+        (
+            "name_after_a_scoped_enum_typedef",
+            concat!(
+                "class C; typedef enum {RED} E; endclass\n",
+                "module top; int r = C::E.RED; endmodule\n",
+            )
+            .to_owned(),
+            (Vec::new(), vec!["read the enum literal in its declaring class `C` (C::E.RED)".to_owned()]),
+        ),
+        (
+            "member_after_a_covergroup_type",
+            concat!(
+                "covergroup cg; cp: coverpoint 1; endgroup\n",
+                "module top; int r = cg.cp; endmodule\n",
+            )
+            .to_owned(),
+            refused(
+                dot,
+                "`cp` is not read after `cg`, which names a covergroup type and no object: a member is read through an instance of the covergroup (cg.cp)".to_owned(),
+            ),
+        ),
+        (
+            "property_after_a_class_name",
+            concat!(
+                "class C; int x; endclass\n",
+                "module top; int r = C.x; endmodule\n",
+            )
+            .to_owned(),
+            refused(dot, class_dot("C", "x", "C.x")),
+        ),
+        (
+            "static_property_after_a_class_name",
+            concat!(
+                "class C; static int s; endclass\n",
+                "module top; int r = C.s; endmodule\n",
+            )
+            .to_owned(),
+            refused(dot, class_dot("C", "s", "C.s")),
+        ),
+        (
+            "static_method_after_a_class_name",
+            concat!(
+                "class C; static function int f(); return 1; endfunction endclass\n",
+                "module top; int r = C.f(); endmodule\n",
+            )
+            .to_owned(),
+            refused(dot, class_dot("C", "f", "C.f")),
+        ),
+        (
+            "class_name_in_a_method_of_another_class",
+            concat!(
+                "class C; static int s; endclass\n",
+                "class D; static function int f(); return C.s; endfunction endclass\n",
+                "module top; initial $display(D::f()); endmodule\n",
+            )
+            .to_owned(),
+            refused(dot, class_dot("C", "s", "C.s")),
+        ),
+        (
+            "class_name_after_a_package",
+            concat!(
+                "package p; class C; static int s; endclass endpackage\n",
+                "module top; int r = p::C.s; endmodule\n",
+            )
+            .to_owned(),
+            refused(method, class_dot("C", "s", "p::C.s")),
+        ),
+        (
+            "nested_class_name_after_its_outer_class",
+            concat!(
+                "class C; class D; static int s; endclass endclass\n",
+                "module top; int r = C::D.s; endmodule\n",
+            )
+            .to_owned(),
+            refused(method, class_dot("D", "s", "C::D.s")),
+        ),
+        (
+            "nested_class_after_a_handle",
+            "class C; class D; static int x; endclass endclass\nmodule top; C h; int r = h.D.x; endmodule\n".to_owned(),
+            refused("Member 'D' not found in class 'C'", class_dot("D", "x", "h.D.x")),
+        ),
+        (
+            "field_after_a_type_parameter",
+            concat!(
+                "typedef struct packed {int x;} S;\n",
+                "class C #(type T=S); function int f(); return T.x; endfunction endclass\n",
+                "module top; C c; endmodule\n",
+            ).to_owned(),
+            refused("as a PARAMTYPEDTYPE but expected a scope/variable", "which names a type parameter and no object".to_owned()),
+        ),
+        (
+            "members_through_values_and_objects",
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "class B; int y; endclass\n",
+                "class C extends B;\n",
+                "  T t;\n",
+                "  static int s;\n",
+                "  function int own(); return this.t.a + this.s + super.y; endfunction\n",
+                "endclass\n",
+                "module top;\n",
+                "  initial begin\n",
+                "    T v;\n",
+                "    C c = new;\n",
+                "    $display(v.a, c.t.a, c.s, c.own(), C::s);\n",
+                "  end\n",
+                "endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+        (
+            "an_object_qualifies_the_enum_names_of_its_class",
+            concat!(
+                "class C; typedef enum {RED, GREEN} color_t; color_t c; endclass\n",
+                "module top; initial begin C k = new; $display(k.RED); end endmodule\n",
+            )
+            .to_owned(),
+            accepted.clone(),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "type-dots");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
     {
