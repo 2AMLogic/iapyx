@@ -435,10 +435,12 @@ impl Value {
             }
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
-                Value::Str(_) => self.clone(),
-                Value::Real(real) => Value::Str(real.to_string().into_bytes()),
                 Value::Int(bits, _) => Value::Str(bytes_of(bits)),
-                Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => self.clone(),
+                Value::Str(_)
+                | Value::Real(_)
+                | Value::Array(_)
+                | Value::Struct(_)
+                | Value::Assoc(_) => self.clone(),
             },
             DataType::Chandle
             | DataType::Event
@@ -454,6 +456,26 @@ impl Value {
             Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
             Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
             Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => self.clone(),
+        }
+    }
+
+    /// The value a cast to a real type gives of this one (IEEE 1800-2017
+    /// §6.24.1): an integral value by its known bits, an `x` or a `z` reading
+    /// 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes, the unsigned
+    /// constant it stands for (IEEE 1364-2005 §2.6.1), as Icarus Verilog 13.0
+    /// and Verilator 5.054 read `real'(8'hx1)`, `real'(X)` and `real'(S)`.
+    /// Any other value is converted as an assignment converts it.
+    pub(crate) fn cast_to_real(&self, target: &DataType) -> Value {
+        match self {
+            Value::Int(bits, sign) if !bits.is_two_state() => {
+                Value::Int(collapse_unknown(bits), *sign).convert_to(target)
+            }
+            Value::Str(bytes) => Value::Int(
+                convert_string_bits(bytes, 8 * bytes.len().max(1) as u32),
+                Sign::Unsigned,
+            )
+            .convert_to(target),
+            other => other.convert_to(target),
         }
     }
 

@@ -722,6 +722,20 @@ impl Evaluator<'_> {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.countbits(call, &args, range, want)
+        } else if matches!(name, "signed" | "unsigned") {
+            // `$signed` and `$unsigned` are called by a bare identifier and
+            // take no `with` clause (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
+            // §11.7, Annex A.8.2).
+            if let Err(diagnostic) = BitQuery::validate_bare(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            if call
+                .and_then(ast::Call::args)
+                .is_some_and(|list| list.has_trailing_comma())
+            {
+                return self.error(range, format!("`${name}` takes one argument"));
+            }
+            self.sign_function(name, &args, range, want)
         } else if is_number_function(name) {
             Self::number_function(callee, call, name, &args, |arg| {
                 Ok(self.argument(arg, SELF, want))
@@ -808,7 +822,6 @@ impl Evaluator<'_> {
             }
         }
         match name {
-            "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range, want),
@@ -835,7 +848,8 @@ impl Evaluator<'_> {
     }
 
     /// `$signed(x)` and `$unsigned(x)`: the bits of `x` read with that
-    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2).
+    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2). The one
+    /// argument is given by position (IEEE 1800-2017 Annex A.8.2).
     fn sign_function(
         &mut self,
         name: &str,
@@ -843,9 +857,17 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if let Some(named) = args.iter().find(|argument| argument.name().is_some()) {
+            return self.error(
+                named.syntax().text_range(),
+                format!("`${name}` takes no named argument"),
+            );
+        }
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
+        // A type parameter used where a value would go is a type, not a value.
+        let evaluated = self.only_value(evaluated, range);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
@@ -1148,9 +1170,9 @@ impl Evaluator<'_> {
             }
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        let selected = number.unwrap_or(1) - 1;
         // A query on an expression may select a dynamic array or queue
         // dimension only at dimension 1 (§20.7.1).
-        let selected = number.unwrap_or(1) - 1;
         if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
             let message = if name == "size" {
                 format!(

@@ -19,6 +19,7 @@ use crate::typing::evaluator::{
     checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
 use crate::typing::expr::Index;
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::operator_name;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
@@ -32,8 +33,6 @@ struct TypeParts {
     signing: Option<Sign>,
     dims: Vec<Range>,
     unpacked: Vec<ArrayDimension>,
-    /// The size of a cast, `8'(x)`.
-    width: Option<u32>,
     void: bool,
     /// A struct, a union or an enum written in place, or the type of a
     /// `DATA_TYPE` node.
@@ -49,7 +48,6 @@ impl TypeParts {
             && self.record.is_none()
             && self.named.is_none()
             && !self.void
-            && self.width.is_none()
             && self.signing.is_none()
             && self.dims.is_empty()
     }
@@ -151,115 +149,163 @@ impl Evaluator<'_> {
     }
 
     /// The type a cast casts to: what stands before its apostrophe (IEEE
-    /// 1800-2017 §6.24). A size alone is a vector of that many bits with the
-    /// signedness of the operand, signed for a real; a signing alone is the
-    /// operand's type with that signedness; `const'` is the operand's own
-    /// type. The optional sign identifies a cast that changes only the
-    /// signing.
+    /// 1800-2017 §6.24). A size, a constant expression (Annex A.8.5), gives
+    /// a vector of that many bits with the signedness of the operand, signed
+    /// for a real; a signing alone is the operand's type with that
+    /// signedness; `const'` is the operand's own type. `size` is the width
+    /// of a size cast, which [`Self::cast_size_written`] and
+    /// [`Self::cast_width`] read before the operand. The optional sign
+    /// identifies a cast that changes only the signing. `operand` is the
+    /// type of the expression cast and `written` where it stands, for a
+    /// diagnostic on it. `Err` is what was reported.
     pub(crate) fn cast_type(
         &mut self,
-        node: &SyntaxNode,
+        cast: &ast::CastExpr,
         operand: &DataType,
-    ) -> (DataType, Option<Sign>) {
+        written: &SyntaxNode,
+        size: Option<u32>,
+    ) -> Result<(DataType, Option<Sign>), Evaluated> {
+        let node = cast.syntax();
         let const_cast = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
-        // The casting type may itself be a constant expression (IEEE
-        // 1800-2017 §6.24.1). A path that names a type still takes the
-        // ordinary named-type path. The size is read among the
-        // declaration-time constants of the scope, as a replication count
-        // is: an input of a constant function is a variable in it, whatever
-        // value the call supplied.
-        let before: Vec<_> = node
-            .children_with_tokens()
-            .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
-            .filter(|element| !element.is_trivia())
-            .collect();
-        if let [SyntaxElement::Node(size)] = before.as_slice() {
-            let is_size = ast::is_expr(size)
-                && size.kind() != SyntaxKind::TYPE_EXPR
-                && (size.kind() != SyntaxKind::PATH_EXPR || {
-                    let names = path_of(size);
-                    let names: Vec<_> = names.iter().map(String::as_str).collect();
-                    matches!(self.scope.lookup_type(&names), Some(Binding::Value { .. }))
-                });
-            if is_size {
-                let width = match self.in_constant_scope().index(size) {
-                    Index::Known { number, .. }
-                        if number > 0
-                            && number <= i128::from(crate::typing::literal::MAX_WIDTH) =>
-                    {
-                        number as u32
-                    }
-                    Index::Broken => return (DataType::Error, None),
-                    _ => {
-                        return (
-                            self.error(
-                                size.text_range(),
-                                "the size of a cast shall be a positive constant",
-                            )
-                            .ty,
-                            None,
-                        )
-                    }
-                };
-                let sign = if operand.is_real() {
-                    Sign::Signed
-                } else {
-                    operand.sign().unwrap_or_default()
-                };
-                return (DataType::vector(width, sign), None);
+        if const_cast {
+            return Ok((operand.clone(), None));
+        }
+        if let Some(width) = size {
+            // A size cast has the signedness of the expression it casts (IEEE
+            // 1800-2017 §6.24.1). The clause casts an integral expression, so
+            // it does not say what `N'(x)` is for a real `x`: Icarus Verilog
+            // 13.0 refuses the cast, `Cast base expression must be a vector
+            // type.`, and Verilator 5.054 rounds `x` to the nearest integer
+            // and reads that integer signed. The cast is read as Verilator
+            // reads it, so elaboration gives the same value for a parameter:
+            // a real converted to an integer is rounded, away from zero at a
+            // half, and is signed (IEEE 1364-2005 §4.8.2).
+            let sign = match operand {
+                DataType::Real(_) => Sign::Signed,
+                operand => operand.sign().unwrap_or_default(),
+            };
+            // The expression a size cast casts is an integral expression
+            // (IEEE 1800-2017 §6.24.1). A value of the string type is none,
+            // where a string literal is the unsigned constant it stands for
+            // (§5.9).
+            if *operand == DataType::String {
+                return Err(self.error(
+                    written.text_range(),
+                    "the operand of a size cast shall be an integral value, and this is a string",
+                ));
             }
+            return Ok((DataType::vector(width, sign), None));
         }
-        let (mut parts, started) =
-            self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
-        if !started || const_cast {
-            return (operand.clone(), None);
+        let (parts, started) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
+        if !started {
+            return Ok((operand.clone(), None));
         }
-        let signing = parts.signing.filter(|_| {
-            parts.element.is_none()
-                && parts.record.is_none()
-                && parts.named.is_none()
-                && parts.width.is_none()
-        });
+        let signing = parts
+            .signing
+            .filter(|_| parts.element.is_none() && parts.record.is_none() && parts.named.is_none());
         if let Some(sign) = signing {
             return match operand {
                 DataType::Vector(_)
                 | DataType::PackedArray(_)
                 | DataType::Struct(StructType { packed: true, .. }) => {
-                    (operand.with_sign(sign), Some(sign))
+                    Ok((operand.with_sign(sign), Some(sign)))
                 }
-                _ => {
-                    let error = self.error(
-                        node.text_range(),
-                        format!("`{operand}` has no bits to sign or to unsign"),
-                    );
-                    (error.ty, None)
-                }
+                _ => Err(self.error(
+                    node.text_range(),
+                    format!("`{operand}` has no bits to sign or to unsign"),
+                )),
             };
         }
-        // A size cast has the signedness of the expression it casts (IEEE
-        // 1800-2017 §6.24.1). The clause casts an integral expression, so it
-        // does not say what `N'(x)` is for a real `x`: Icarus Verilog 13.0
-        // refuses the cast, `Cast base expression must be a vector type.`,
-        // and Verilator 5.054 rounds `x` to the nearest integer and reads
-        // that integer signed. The cast is read as Verilator reads it, as the
-        // elaboration evaluator reads it (`size_cast` in `elab::plan::eval`),
-        // so the two agree: a real converted to an integer is rounded, away
-        // from zero at a half, and is signed (IEEE 1364-2005 §4.8.2).
-        if parts.width.is_some()
-            && parts.signing.is_none()
-            && parts.element.is_none()
-            && parts.record.is_none()
-            && parts.named.is_none()
-        {
-            parts.signing = match operand {
-                DataType::Real(_) => Some(Sign::Signed),
-                operand => operand.sign(),
-            };
+        Ok((self.type_of_parts(parts, node.text_range()), None))
+    }
+
+    /// The size of a size cast written as a constant expression (IEEE
+    /// 1800-2017 §6.24.1, Annex A.8.5): the one expression before the
+    /// apostrophe. A named type and a `type(...)` reference can also be
+    /// parsed as expressions but designate the target type directly.
+    pub(super) fn cast_size_written(&self, cast: &ast::CastExpr) -> Option<SyntaxElement> {
+        let mut before = cast
+            .syntax()
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE);
+        let size = before.next()?;
+        if before.next().is_some() {
+            return None;
         }
-        (self.type_of_parts(parts, node.text_range()), None)
+        let is_size = match &size {
+            SyntaxElement::Node(node) if node.kind() == SyntaxKind::TYPE_EXPR => false,
+            SyntaxElement::Node(node) if node.kind() == SyntaxKind::PATH_EXPR => {
+                let path = path_of(node);
+                let path: Vec<&str> = path.iter().map(String::as_str).collect();
+                !matches!(self.scope.lookup_type(&path), Some(Binding::Type(_)))
+            }
+            SyntaxElement::Node(node) => ast::is_expr(node),
+            SyntaxElement::Token(token) => matches!(
+                token.kind(),
+                SyntaxKind::STRING | SyntaxKind::KW_null | SyntaxKind::DOLLAR
+            ),
+        };
+        is_size.then_some(size)
+    }
+
+    /// The bits a size cast casts to: its size read as a constant (IEEE
+    /// 1800-2017 §6.24.1), a positive integer no wider than a value may be.
+    /// Read it in the declaration-time constant scope, where a function input
+    /// is a variable whatever the call supplied. `Err` is reported at the size.
+    pub(super) fn cast_width(&mut self, size: &SyntaxElement) -> Result<u32, Evaluated> {
+        const RULE: &str = "the size of a cast shall be a positive constant integer";
+        let prepared = match size {
+            SyntaxElement::Node(node) => self.prepared_operand(node, true),
+            SyntaxElement::Token(_) => None,
+        };
+        let evaluated = match prepared {
+            Some(operand) => (operand.read)(None),
+            None => {
+                // The width needs a value even when only the cast's type was
+                // requested. A reached call can supply its own return type.
+                let mut declaration = self.in_constant_scope();
+                declaration.call_value_for_type = declaration.constant_operands.is_some();
+                declaration.value_of_element(size, SELF, true)
+            }
+        };
+        if evaluated.ty == DataType::Error {
+            return Err(Self::poison());
+        }
+        let invalid = |evaluator: &mut Self, what: String| {
+            Err(evaluator.error(size.text_range(), format!("{RULE}, and this is {what}")))
+        };
+        let Some(Value::Int(bits, sign)) = evaluated.value.as_ref() else {
+            return invalid(self, format!("a {}", evaluated.ty));
+        };
+        if !bits.is_two_state() {
+            return invalid(self, "a number with an `x` or a `z` bit".to_owned());
+        }
+        if bits.gt(&Vec4::zero(1), *sign) != Bit::One {
+            let number = Value::Int(bits.clone(), *sign)
+                .to_i128()
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            return invalid(self, number);
+        }
+        // A positive two-state integer has at least one word. Leading zero
+        // words do not contribute to the width it requests.
+        let words = bits.one_plane();
+        if words[1..].iter().any(|&word| word != 0) {
+            return Err(self.error(
+                size.text_range(),
+                format!(
+                    "the size of a cast is too large: the widest a value may be is {MAX_WIDTH}"
+                ),
+            ));
+        }
+        let width = words[0];
+        checked_total(u128::from(width), "the size of a cast")
+            .map_err(|message| self.error(size.text_range(), message))?;
+        Ok(width as u32)
     }
 
     /// A keyword type key is a simple_type (§10.9, §A.2.2.1). Also accept
@@ -337,23 +383,6 @@ impl Evaluator<'_> {
             SyntaxKind::CLASS_TYPE => {
                 self.unsupported(child.text_range(), "a class type");
                 parts.record = Some(DataType::Error);
-                TypeStep::More
-            }
-            SyntaxKind::NUMBER => {
-                match ast::Number::cast(child.clone()).filter(|number| !number.is_based()) {
-                    Some(number) => match self.index(number.syntax()) {
-                        Index::Known { number: width, .. }
-                            if width > 0 && width <= crate::typing::literal::MAX_WIDTH as i128 =>
-                        {
-                            parts.width = Some(width as u32);
-                        }
-                        _ => self.diags.error(
-                            child.text_range(),
-                            "the size of a cast shall be a positive constant",
-                        ),
-                    },
-                    None => return TypeStep::End,
-                }
                 TypeStep::More
             }
             _ => TypeStep::End,
@@ -533,8 +562,6 @@ impl Evaluator<'_> {
                 }
                 other => other,
             }
-        } else if let Some(width) = parts.width {
-            DataType::vector(width, parts.signing.unwrap_or_default())
         } else {
             // A range or a signing with no type keyword: an implicit vector
             // of `logic` (IEEE 1364-2005 §3.2, §3.11).
