@@ -1792,6 +1792,12 @@ impl Builder {
             // Preserve the more specific diagnostic for the class that follows
             // its method definition.
             Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
+            // Two wildcard imports supplying the name leave it ambiguous, as
+            // at a type use (§26.3); that is not a missing class.
+            Err(ambiguous @ Miss::Ambiguous(_)) => {
+                self.miss(file, &first.node, &first.text, ambiguous);
+                return None;
+            }
             Err(_) => None,
         };
         let package = match found.map(|symbol| &self.symbols[symbol].kind) {

@@ -17350,6 +17350,25 @@ fn an_external_definition_reads_the_earlier_wildcard_import() {
     }
 }
 
+// Two wildcard imports that supply the first name leave it ambiguous at the
+// definition, as at a type use, naming both packages (§26.3, §8.24).
+#[test]
+fn an_external_definition_reports_an_ambiguous_first_name() {
+    one_error_at(
+        "package a; class pk; endclass endpackage\n\
+         package b; class pk; endclass endpackage\n\
+         package pk;\n\
+         import a::*;\n\
+         import b::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f(); return 1; endfunction\n\
+         endpackage\n",
+        7,
+        "pk::G::f",
+        &["`pk` is ambiguous: it is exported by `a` and `b`"].map(str::to_owned),
+    );
+}
+
 #[test]
 fn an_external_definition_reads_reexports_and_inherited_class_names() {
     one_error_at(
