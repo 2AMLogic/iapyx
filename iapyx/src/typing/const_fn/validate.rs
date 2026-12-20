@@ -106,6 +106,7 @@ pub(super) fn constant_expression(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
+        true,
         Some(&mut calls),
     )?;
     if check_bodies {
@@ -173,6 +174,7 @@ fn referenced_bodies(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
+                    false,
                     Some(&mut callees),
                 )?;
             }
@@ -203,13 +205,18 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, calls)
+    walk(pending, locals, scope, false, calls)
 }
 
+/// `at_site` reads the arguments of a call written where the expression
+/// stands, outside the body of any constant function; otherwise the walk
+/// reads the body of one, where no hierarchical name is read at all (IEEE
+/// 1364-2005 §10.3.5).
 fn walk(
     mut pending: Vec<Visit>,
     mut locals: Vec<(String, Local)>,
     scope: &dyn Resolver,
+    at_site: bool,
     mut calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
@@ -277,12 +284,12 @@ fn walk(
                         true,
                     )?;
                 } else {
-                    check_path(&node, access, &locals, scope)?;
+                    check_path(&node, access, &locals, scope, at_site)?;
                 }
             }
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
-                    check_path(&path, Access::Write, &locals, scope)?;
+                    check_path(&path, Access::Write, &locals, scope, at_site)?;
                 }
             }
             _ => {}
@@ -335,6 +342,7 @@ fn walk(
                 access,
                 &locals,
                 scope,
+                at_site,
                 &mut pending,
                 calls.as_deref_mut(),
             )?,
@@ -457,6 +465,7 @@ fn call_children(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
+    at_site: bool,
     pending: &mut Vec<Visit>,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
@@ -486,7 +495,7 @@ fn call_children(
         } else {
             access
         };
-        check_path(callee.syntax(), access, locals, scope)?;
+        check_path(callee.syntax(), access, locals, scope, at_site)?;
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
             callee
@@ -591,6 +600,7 @@ fn check_path(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
+    at_site: bool,
 ) -> Result<(), BodyError> {
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
@@ -641,6 +651,13 @@ fn check_path(
                 crate::typing::expr::specparam_read(name)
             }
             ConstantName::Other if hierarchical => {
+                // A hierarchical name in an argument at the site of the call
+                // is no read of the function. Where the scope knows the
+                // hierarchy, the evaluator reports the name where it stands,
+                // as it does whether or not the arm is taken.
+                if at_site && scope.is_hierarchical_receiver(identifier_key(name)) {
+                    return Ok(());
+                }
                 "a constant function shall not read a hierarchical name".into()
             }
             ConstantName::Other if scope.function(&[name]).is_some() => {
