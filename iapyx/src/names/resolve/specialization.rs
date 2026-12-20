@@ -678,8 +678,9 @@ impl Builder {
         Some((class, self.specialization_bindings(class, &args, enclosing)))
     }
 
-    /// A module function's return type is declared in the instance reached
-    /// by the call. Keep the caller's site for diagnostics on the result.
+    /// A subprogram declared in a module, including in one of its classes,
+    /// reads the module's parameters in the instance reached by the call.
+    /// Keep the caller's site for diagnostics on the result.
     pub(super) fn module_call_receivers(
         &self,
         receivers: Vec<ResultReceiver>,
@@ -691,20 +692,21 @@ impl Builder {
         let mut calls = Vec::new();
         let mut cache = HashMap::new();
         for receiver in receivers {
-            let module_function = |id| {
-                self.is_subprogram(id)
-                    && self
-                        .element_of(self.symbols[id].scope)
-                        .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
-            };
             let function = match receiver.value {
-                Some(Cursor::Member(id)) if module_function(id) => id,
+                Some(Cursor::Member(id)) if self.is_subprogram(id) => id,
                 _ => {
                     calls.push(receiver);
                     continue;
                 }
             };
-            let declared = self.symbols[function].scope;
+            let declared = self.scope_outside_classes(self.symbols[function].scope);
+            if !self
+                .element_of(declared)
+                .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
+            {
+                calls.push(receiver);
+                continue;
+            }
             let reading = receiver.site.map(|site| site.instance);
             let owner = receiver.callee_instance;
             // A class body has no elaborated sites of its own. A lexical

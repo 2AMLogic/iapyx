@@ -18214,6 +18214,70 @@ fn call_result_in_a_class_method_uses_the_enclosing_module_instances() {
 }
 
 #[test]
+fn call_result_of_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "    function int read(); return get().x; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  initial begin r = new; $display(r.get().x, r.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for call in ["return get().x", "r.get().x"] {
+        assert_eq!(after_call(&program, &design, call), field, "{call}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 2);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
 fn call_result_chain_continues_in_each_used_specialization() {
     let program = concat!(
         "class Leaf; int last; endclass\n",
