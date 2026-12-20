@@ -1158,17 +1158,8 @@ impl Frame {
                                 "`foreach` names no array",
                             );
                         };
-                        let ty = self
-                            .read_declarations(evaluator, |inner| inner.type_of(array.syntax()));
                         let names = loop_variable_slots(&node);
-                        self.foreach_header(evaluator, array.syntax(), &ty, &names)?;
-                        for (dimension, slot) in names.into_iter().enumerate() {
-                            let Some(name) = slot else {
-                                continue;
-                            };
-                            let ty = loop_variable_type(&ty, dimension);
-                            self.bind(name.text(), Local::Variable(Binding::variable(ty), None));
-                        }
+                        self.foreach_header(evaluator, &array, &names, mode)?;
                         if let Some(body) = foreach.body() {
                             pending.push(Visit::Node(body.syntax().clone()));
                         }
@@ -1633,19 +1624,112 @@ impl Frame {
         }
     }
 
-    /// The header constraints depend only on the declared dimensions, so
-    /// they are checked even when the loop or its enclosing call is untaken.
-    fn foreach_header(
+    /// The declared array shape, before checking index expressions in the
+    /// receiver. A select may itself name one of the loop variables, whose
+    /// type depends on the dimensions that remain after the select. An
+    /// unpacked array's element type (or a queue slice's array type) needs
+    /// no index value or type to determine it. A member likewise has a
+    /// declared type. Packed receivers have only integer loop variables.
+    fn foreach_receiver_type(
         &self,
         evaluator: &mut Evaluator<'_>,
-        array: &SyntaxNode,
-        ty: &DataType,
+        array: &ast::PathExpr,
+    ) -> Option<DataType> {
+        self.read_declarations(evaluator, |inner| {
+            let names = inner.path_binding_names(array.syntax());
+            let (len, binding) = inner.lookup_path_binding(&names, false)?;
+            let mut ty = binding.ty()?.clone();
+            for selection in value_selections(array.syntax(), len) {
+                let selection = selection.ok()?;
+                ty = match (&ty, selection.kind()) {
+                    (DataType::Array(array), SyntaxKind::SELECT) => {
+                        if ast::exprs(&selection).count() == 1 {
+                            array.element_type()
+                        } else if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
+                            ty
+                        } else {
+                            return None;
+                        }
+                    }
+                    (DataType::Struct(record), SyntaxKind::PATH_NAME) => {
+                        let index = record.member_index(selection.first_token_text()?)?;
+                        record.members[index].ty.clone()
+                    }
+                    _ => return None,
+                };
+            }
+            Some(ty)
+        })
+    }
+
+    /// Resolve and bind every implicit loop variable before reading the
+    /// receiver. Subscripts that name a loop variable are checked in that
+    /// scope. The header is checked even when the loop or call is untaken.
+    fn foreach_header(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        array: &ast::PathExpr,
         names: &[Option<SyntaxNode>],
-    ) -> Result<Vec<Iterated>, ()> {
-        if *ty == DataType::Error {
+        mode: FrameMode,
+    ) -> Result<(DataType, Vec<Iterated>), ()> {
+        let receiver_name = array.name().map(identifier_key);
+        for variable in names.iter().flatten() {
+            if Some(identifier_key(variable.text())) == receiver_name {
+                return report(
+                    evaluator,
+                    variable.text_range(),
+                    format!(
+                        "`{}` is a loop variable that hides the array name in this `foreach`",
+                        variable.text()
+                    ),
+                );
+            }
+        }
+        // Only a receiver subscript that references an implicit variable
+        // needs the shape-only pass. Otherwise the full receiver type is
+        // already available, even for a packed select.
+        let loop_index = array.selects().any(|selection| {
+            selection
+                .descendants()
+                .filter_map(ast::PathExpr::cast)
+                .any(|path| {
+                    names.iter().flatten().any(|name| {
+                        path.name().map(identifier_key) == Some(identifier_key(name.text()))
+                    })
+                })
+        });
+        let receiver_type = if loop_index {
+            self.foreach_receiver_type(evaluator, array)
+        } else {
+            Some(self.read_declarations(evaluator, |inner| inner.type_of(array.syntax())))
+        };
+        for (dimension, name) in names.iter().enumerate() {
+            let Some(name) = name else {
+                continue;
+            };
+            let ty = receiver_type
+                .as_ref()
+                .map_or_else(DataType::int, |ty| loop_variable_type(ty, dimension));
+            let value = if mode == FrameMode::Execute {
+                Value::initial(&ty)
+            } else {
+                None
+            };
+            self.bind(
+                name.text(),
+                Local::Variable(Binding::Value { ty, value }, None),
+            );
+        }
+        let array = array.syntax();
+        let ty = if loop_index {
+            self.read_declarations(evaluator, |inner| inner.type_of(array))
+        } else {
+            receiver_type.ok_or(())?
+        };
+        if ty == DataType::Error {
             return Err(());
         }
-        let dimensions = foreach_dimensions(ty);
+        let dimensions = foreach_dimensions(&ty);
         let mut unindexed = false;
         for (index, name) in names.iter().enumerate() {
             let Some(variable) = name else {
@@ -1671,14 +1755,9 @@ impl Frame {
                 continue;
             }
             let unsupported = match dimension {
-                Iterated::Values(Values::Associative) if index != 0 => {
-                    "`foreach` over an associative array, nested in another dimension of \
-                     its array, in a constant function"
-                        .to_owned()
-                }
                 Iterated::Values(Values::Associative)
                     if !matches!(
-                        ty.array().and_then(|array| array.dims.first()),
+                        unpacked_dimensions(&ty).get(index),
                         Some(ArrayDimension::Associative(_))
                     ) =>
                 {
@@ -1697,7 +1776,7 @@ impl Frame {
                 .unsupported(variable.text_range(), unsupported);
             return Err(());
         }
-        Ok(dimensions)
+        Ok((ty, dimensions))
     }
 
     /// `foreach ( a [ i, j ] ) body`: each loop variable takes, in nested
@@ -1715,9 +1794,8 @@ impl Frame {
         let Some(path) = statement.array() else {
             return fail(evaluator, range, "`foreach` names no array");
         };
-        let ty = self.read(evaluator, |inner| inner.type_of(path.syntax()));
         let names = loop_variable_slots(statement.syntax());
-        let dimensions = self.foreach_header(evaluator, path.syntax(), &ty, &names)?;
+        let (ty, dimensions) = self.foreach_header(evaluator, &path, &names, FrameMode::Execute)?;
         let mut slots = Vec::new();
         let mut holds_none = false;
         for (index, name) in names.into_iter().enumerate() {
@@ -1730,24 +1808,15 @@ impl Frame {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
                 Some(Iterated::Values(Values::Associative)) => {
                     // The keys of an associative array are read from its
-                    // value when the loop starts, in the order of its index
-                    // type, and the loop variable has that type (IEEE
-                    // 1800-2017 §12.7.5, §7.8). The header has already been
-                    // checked for the supported associative dimensions.
-                    let index_type = match ty.array().and_then(|array| array.dims.first()) {
+                    // value when the loop over its dimension starts, in the
+                    // order of its index type, and the loop variable has
+                    // that type (IEEE 1800-2017 §12.7.5, §7.8). The header
+                    // has already been checked for the wildcard index type.
+                    let index_type = match unpacked_dimensions(&ty).get(index) {
                         Some(ArrayDimension::Associative(index)) => (**index).clone(),
                         _ => return Err(()),
                     };
-                    let value = self.value_of(evaluator, path.syntax(), None).ok();
-                    let Some(Value::Assoc(entries)) = value else {
-                        return Err(());
-                    };
-                    if entries.is_empty() {
-                        holds_none = true;
-                        slots.push(Slot::Skipped);
-                        continue;
-                    }
-                    slots.push(Slot::Key(variable, index_type, sorted_keys(&entries)));
+                    slots.push(Slot::Key(variable, index_type));
                 }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
@@ -1862,77 +1931,112 @@ impl Frame {
         }
     }
 
-    /// The range of the loop variable of a slot whose dimension is a
-    /// dynamic array or a queue nested in another dimension of the array of
-    /// the `foreach` (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): the elements
-    /// the array holds when the loop over it starts, read from 0, at the
-    /// element the loop variables of the slots before it select at that
-    /// time. The bound is kept for the loop, as the one of the first
-    /// dimension is. `Ok(None)` when it holds none, or when a loop variable
-    /// before it selects no element, so that the body runs not at all.
+    /// The elements of a dynamic array or a queue in a later dimension
+    /// (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): as many as the array
+    /// holds at the element the loop variables of the slots before `level`
+    /// select when the loop over it starts, read from 0, the bound kept for
+    /// the loop as the one of the first dimension is. `Ok(None)` when it
+    /// holds none, or when a loop variable before it selects no element, so
+    /// that the body runs not at all.
     fn foreach_elements(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         loops: &Loops<'_>,
         level: usize,
     ) -> Result<Option<Range>, ()> {
-        let Some(mut value) = self.value_of(evaluator, &loops.array, None).ok() else {
-            return Err(());
-        };
-        for slot in &loops.slots[..level] {
-            let selected = match slot {
-                Slot::Variable(variable, _) | Slot::Elements(variable) => self
-                    .value(variable.text())
-                    .and_then(|index| index.to_i128())
-                    .and_then(|index| match slot {
-                        Slot::Variable(_, bound) => bound.position(index),
-                        _ => usize::try_from(index).ok(),
-                    })
-                    .and_then(|position| match &value {
-                        Value::Array(elements) => elements.get(position).cloned(),
-                        _ => None,
-                    }),
-                Slot::Key(variable, ..) => {
-                    self.value(variable.text()).and_then(|key| match &value {
-                        Value::Assoc(entries) => Value::entry(entries, &key).cloned(),
-                        _ => None,
-                    })
-                }
-                // A dimension whose array holds none is not gone into.
-                Slot::Skipped => None,
-            };
-            let Some(selected) = selected else {
-                return Ok(None);
-            };
-            value = selected;
-        }
-        match value {
+        self.foreach_selected(evaluator, loops, level, |value| match value {
             Value::Array(elements) if !elements.is_empty() => {
-                Ok(Some(Range::new(0, elements.len() as i128 - 1)))
+                Some(Range::new(0, elements.len() as i128 - 1))
             }
-            _ => Ok(None),
+            _ => None,
+        })
+    }
+
+    /// The value, in the array of the `foreach`, at the element the loop
+    /// variables of the slots before `level` select: the array itself for
+    /// the first slot, and below it one select for each slot. `Ok(None)`
+    /// when one of them selects no element, as a dimension whose array
+    /// holds none is not gone into.
+    fn foreach_selected<T>(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+        read: impl FnOnce(&Value) -> Option<T>,
+    ) -> Result<Option<T>, ()> {
+        let select = |frame: &Self, mut value: &Value| {
+            for slot in &loops.slots[..level] {
+                value = match slot {
+                    Slot::Variable(variable, _) | Slot::Elements(variable) => frame
+                        .value(variable.text())
+                        .and_then(|index| index.to_i128())
+                        .and_then(|index| match slot {
+                            Slot::Variable(_, bound) => bound.position(index),
+                            _ => usize::try_from(index).ok(),
+                        })
+                        .and_then(|position| match value {
+                            Value::Array(elements) => elements.get(position),
+                            _ => None,
+                        }),
+                    Slot::Key(variable, ..) => {
+                        frame.value(variable.text()).and_then(|key| match value {
+                            Value::Assoc(entries) => Value::entry(entries, &key),
+                            _ => None,
+                        })
+                    }
+                    // A dimension whose array holds none is not gone into.
+                    Slot::Skipped => None,
+                }?;
+            }
+            read(value)
+        };
+        // For a whole local array, borrow its current value and walk to the
+        // selected row before reading its keys or length. No other row (or
+        // even the selected row's elements) needs to be copied.
+        if loops.array.children().count() == 1 {
+            if let Some(name) = loops.array.child_text(SyntaxKind::PATH_NAME) {
+                let bindings = self.bindings.borrow();
+                if let Some(value) = bindings
+                    .get(identifier_key(name))
+                    .and_then(|local| local.binding().value())
+                {
+                    return Ok(select(self, value));
+                }
+            }
         }
+        let value = self.value_of(evaluator, &loops.array, None)?;
+        Ok(select(self, &value))
     }
 
     /// One slot of a `foreach` whose loop variable takes the keys of an
     /// associative array, in the order of its index type, each read when
-    /// the loop starts (IEEE 1800-2017 §12.7.5, §7.8): the body runs once
-    /// for each key in that order, whatever the body assigns the loop
-    /// variable, as Verilator reads it, and an entry the body deletes is
-    /// still visited.
+    /// the loop over that dimension starts, at the element the loop
+    /// variables of the slots before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.8): the body runs once for each key in that order, whatever the
+    /// body assigns the loop variable, as Verilator reads it, and an entry
+    /// the body deletes is still visited. An array that holds no entry,
+    /// and one a loop variable before it selects no element of, run no pass.
     fn foreach_keys(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         loops: &Loops<'_>,
         level: usize,
     ) -> Ran {
-        let Some(Slot::Key(variable, ty, keys)) = loops.slots.get(level) else {
+        let Some(Slot::Key(variable, ty)) = loops.slots.get(level) else {
             return Err(());
         };
+        let name = variable.text();
         let ty = ty.clone();
+        let Some(keys) = self.foreach_selected(evaluator, loops, level, |value| match value {
+            Value::Assoc(entries) => Some(sorted_keys(entries)),
+            _ => None,
+        })?
+        else {
+            return Ok(Flow::Next);
+        };
         for key in keys {
             self.bind(
-                variable.text(),
+                name,
                 Local::Variable(
                     Binding::Value {
                         ty: ty.clone(),
@@ -3652,10 +3756,12 @@ enum Slot {
     /// §7.5.1, §7.10.1).
     Elements(SyntaxNode),
     /// The name of a loop variable over the keys of an associative array,
-    /// the index type it has, and the keys in the order of that type, as
-    /// the array holds them when the loop starts (IEEE 1800-2017 §12.7.5,
-    /// §7.8).
-    Key(SyntaxNode, DataType, Vec<Value>),
+    /// and the index type it has. The keys are read in the order of that
+    /// type when the loop over that dimension starts: once for the first
+    /// dimension the loop variables name, and at each pass of the loop
+    /// before for a later one, from the element the loop variables before
+    /// it select, and are kept for the loop (IEEE 1800-2017 §12.7.5, §7.8).
+    Key(SyntaxNode, DataType),
 }
 
 /// A loop variable of a `foreach`, an `int` that holds `index`.
@@ -3674,10 +3780,23 @@ fn loop_variable(index: i128) -> Local {
 /// of an associative array, and `int` for every other dimension; the
 /// wildcard `*` is not iterated.
 fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
-    match ty.array().and_then(|array| array.dims.get(dimension)) {
+    match unpacked_dimensions(ty).get(dimension) {
         Some(ArrayDimension::Associative(index)) => (**index).clone(),
         _ => DataType::int(),
     }
+}
+
+/// The unpacked dimensions of a value of type `ty`, outermost first,
+/// through an array type that is the element of another, in the order
+/// `foreach_dimensions` iterates them.
+fn unpacked_dimensions(ty: &DataType) -> Vec<&ArrayDimension> {
+    let mut dimensions = Vec::new();
+    let mut base = ty;
+    while let DataType::Array(array) = base {
+        dimensions.extend(array.dims.iter());
+        base = &array.element;
+    }
+    dimensions
 }
 
 /// The slots between the brackets of the header of a `foreach`, in order:
