@@ -20550,3 +20550,235 @@ fn a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives() {
         }
     }
 }
+
+/// An element with the type parameter `T` whose value `v` has that type,
+/// which reads a member of the value in its own body.
+fn body_leaf(kind: &str, params: &str, body: &str) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\n{kind} leaf #({params});\n  T v;\n  {body}\nend{kind}\n"
+    )
+}
+
+/// A function of the body returning a member of `v`.
+const BODY_READ: &str = "function int f; return v.a; endfunction";
+
+#[test]
+fn a_member_read_in_the_body_of_an_element_with_a_type_parameter_is_read_in_each_instantiation() {
+    // A value of an element is declared against the parameters of the
+    // element (IEEE 1800 §6.20.3), and each instance elaborates the body
+    // with the arguments its own instantiation gives (§23.3.2.1): a member
+    // of the value read in the body is read in the type each instance gives
+    // the type parameter, by position as by name, through a typedef, beside
+    // a value parameter, in a function, in a task and in a procedure of the
+    // body, in a module, in an interface and in a program, for an instance
+    // array and for an instance a loop generate block repeats. Before, the
+    // body was read once, in the default of the parameter, whatever the
+    // instantiations gave.
+    let for_top = |program: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(target(&design, "v.a"), field(&design, "a"), "{program}");
+    };
+    for (params, declaration) in [
+        ("type T = int", "leaf #(s_t) u();"),
+        ("type T = int", "leaf #(.T(s_t)) u();"),
+        ("type T = int", "leaf #(s_t) u[2]();"),
+        ("W = 3, type T = int", "leaf #(.T(s_t)) u();"),
+        ("W = 3, type T = int", "leaf #(2, s_t) u();"),
+        ("type T = int", "typedef s_t alias_t; leaf #(alias_t) u();"),
+        (
+            "type T = int",
+            "for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) u(); end",
+        ),
+    ] {
+        for_top(&format!(
+            "{}module top; {declaration} endmodule\n",
+            body_leaf("module", params, BODY_READ)
+        ));
+    }
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); leaf #(s_t) w(); endmodule\n",
+        body_leaf("module", "type T = int", BODY_READ)
+    ));
+    // In a procedure of the body and in a task, as the left side of an
+    // assignment and as an argument.
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "task automatic t; int y; y = v.b; endtask\n  initial begin t(); v.a = 1; $display(v.b, v.a); end",
+        )
+    ));
+    // An interface and a program are instantiated elements as a module is.
+    for kind in ["interface", "program"] {
+        for_top(&format!(
+            "{}module top; leaf #(s_t) u(); endmodule\n",
+            body_leaf(kind, "type T = int", BODY_READ)
+        ));
+    }
+    // A method of a class declared in the element reads the value in each
+    // instance of the element.
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "class C; function int f(); return v.a; endfunction endclass\n  C c = new;"
+        )
+    ));
+    // The top of the design is an instance: the default of its parameter
+    // decides nothing it is not given.
+    for_top(
+        "typedef struct packed {int a; int b;} s_t;\nmodule top #(type T = s_t); T v; initial $display(v.a); endmodule\n",
+    );
+}
+
+#[test]
+fn a_member_read_in_the_body_is_reported_in_the_instantiations_whose_type_lacks_it() {
+    // The type the instantiation gives is read in that instance alone: a
+    // member the type lacks is reported once at its name, naming what the
+    // parameter is given there, and a read that resolves in one instance
+    // resolves to that member.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u();\n  leaf #(int) w();\nendmodule\n",
+        body_leaf("module", "type T = int", BODY_READ)
+    );
+    let design = resolve(&program);
+    member_reported(
+        &program,
+        4,
+        "v.a",
+        "a",
+        "`v` is a variable and has no member `a` where `T` is `int` (v.a)".to_owned(),
+    );
+    assert_eq!(target(&design, "v.a"), field(&design, "a"));
+    // The default of the parameter, given by an instantiation that names
+    // nothing.
+    member_reported(
+        &format!(
+            "{}module top; leaf u(); endmodule\n",
+            body_leaf("module", "type T = int", BODY_READ)
+        ),
+        4,
+        "v.a",
+        "a",
+        "`v` is a variable and has no member `a` where `T` is `int` (v.a)".to_owned(),
+    );
+    // A member one of two aggregates lacks is reported in the instance given
+    // that aggregate alone.
+    let two = |read: &str, member: &str, given: &str| {
+        let program = format!(
+            "typedef struct packed {{int a; int b;}} s_t;\ntypedef struct packed {{int a; int c;}} r_t;\nmodule leaf #(type T = int);\n  T v;\n  function int f; return {read}; endfunction\nendmodule\nmodule top; leaf #(s_t) u(); leaf #(r_t) w(); endmodule\n"
+        );
+        member_reported(
+            &program,
+            5,
+            read,
+            member,
+            format!(
+                "`v` is a variable and has no member `{member}` where `T` is `{given}` ({read})"
+            ),
+        );
+    };
+    two("v.c", "c", "s_t");
+    two("v.b", "b", "r_t");
+    // An aggregate written in place at the instantiation is named as it is
+    // written.
+    member_reported(
+        &format!(
+            "{}module top; leaf #(struct packed {{int a; int c;}}) u(); endmodule\n",
+            body_leaf("module", "type T = int", "function int f; return v.b; endfunction")
+        ),
+        4,
+        "v.b",
+        "b",
+        "`v` is a variable and has no member `b` where `T` is `struct packed {int a; int c;}` (v.b)".to_owned(),
+    );
+    // A member every type given lacks is reported once per type.
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); leaf #(.T(r_t)) w(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "function int f; return v.d; endfunction"
+        )
+    )
+    .replace(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int a; int b;} s_t;\ntypedef struct packed {int a; int c;} r_t;\n",
+    );
+    let design = resolve(&program);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for given in ["s_t", "r_t"] {
+        assert!(
+            reported.iter().any(|line| line.contains(&format!(
+                "error: `v` is a variable and has no member `d` where `T` is `{given}` (v.d)"
+            ))),
+            "{reported:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_in_the_body_of_an_element_with_a_type_parameter_constructs_the_class_of_each_instantiation(
+) {
+    // A `new` initializing a value whose type a type parameter of the
+    // element gives constructs the class each instantiation gives it, and
+    // calls its constructor under §8.18 as it is called from the body: one
+    // that is `local` in that class is reported at the `new`.
+    let classes =
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    let leaf = |default: &str, body: &str, top: &str| {
+        format!(
+            "{classes}module leaf #(type T = {default});\n  T v;\n  {body}\nendmodule\nmodule top; {top} endmodule\n"
+        )
+    };
+    let initializer = "T v2 = new;";
+    for (default, top) in [
+        ("Public", "leaf #(Public) u();"),
+        ("Hidden", "leaf #(Public) u();"),
+        ("Hidden", "leaf #(Public) a(); leaf #(Public) b();"),
+    ] {
+        clean(&resolve(&leaf(default, initializer, top)));
+    }
+    // A constructor that is `local` in the class of one instantiation.
+    error_at(
+        &leaf("Public", initializer, "leaf #(Hidden) w();"),
+        5,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "(v2 = new)",
+        ],
+    );
+    // The default decides where an instantiation gives nothing.
+    error_at(
+        &leaf("Hidden", initializer, "leaf w();"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A specialization whose class may be constructed does not hide one
+    // whose may not.
+    error_at(
+        &leaf(
+            "Public",
+            initializer,
+            "leaf #(Public) a(); leaf #(Hidden) b();",
+        ),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Assigned in a function of the body.
+    let assigned = "function void f(); v = new; endfunction";
+    clean(&resolve(&leaf("Hidden", assigned, "leaf #(Public) u();")));
+    error_at(
+        &leaf("Public", assigned, "leaf #(Hidden) w();"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+}

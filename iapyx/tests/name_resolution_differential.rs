@@ -285,6 +285,20 @@
 //! a built-in element type written without parentheses are among
 //! `ACCEPTED`: both references read them.
 //!
+//! The programs with a member read in the body of an element with a type
+//! parameter (IEEE 1800 §6.20.3, §23.3.2.1) have both references: each
+//! elaborates the body in every instantiation, and reads the member in the
+//! type the instantiation gives the parameter, in a function, in a task and
+//! in a procedure of the body, for an instance array and for an instance a
+//! loop generate block repeats. Where the type lacks the member Verilator
+//! 5.054 reports the read unsupported and Icarus Verilog 13.0 reports the
+//! member once; the resolver agrees with both on the verdict, which
+//! `members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_references`
+//! holds all three to. A `new` in such a body has Verilator for its one
+//! reference, Icarus Verilog reading no class, which
+//! `a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator`
+//! holds to refusing a constructor declared `local` (§8.7, §8.18).
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -9117,6 +9131,207 @@ fn members_through_instances_of_classes_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An element with the type parameter `T` whose value `v` has that type,
+/// whose function `f` returns `read`.
+fn body_leaf(read: &str) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int);\n  T v;\n  function int f; return {read}; endfunction\nendmodule\n"
+    )
+}
+
+/// A member read in the body of an element with a type parameter is read in
+/// the type each instantiation gives the parameter (IEEE 1800 §6.20.3,
+/// §23.3.2.1): each instance elaborates the body with the arguments of its
+/// own instantiation. Both references read the member of the struct in the
+/// instance given the struct, in a function, in a task and in a procedure of
+/// the body, for an instance array and for an instance a loop generate block
+/// repeats, and refuse it in an instance given `int` or nothing; Verilator
+/// 5.054 says the read is unsupported there, and Icarus Verilog 13.0 reports
+/// the member once. Before, the resolver read the body once, in the default
+/// of the parameter, and refused the programs both references accept.
+#[test]
+fn members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_references() {
+    let missing = "`v` is a variable and has no member `a` where `T` is `int` (v.a)";
+    let (unsupported, icarus) = (
+        "Unsupported: Member call on object",
+        "does not have a field named: a",
+    );
+    let top = |instantiations: &str| format!("module top; {instantiations} endmodule\n");
+    let programs = [
+        Typed {
+            name: "one_instance",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("leaf #(s_t) u(); int y = u.f();")
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "by_name",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("leaf #(.T(s_t)) u(); int y = u.f();")
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "beside_a_value_parameter",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf #(W = 3, type T = int);\n  T v; wire [W-1:0] w;\n",
+                "  function int f; return v.a; endfunction\nendmodule\n",
+                "module top; leaf #(.T(s_t), .W(2)) u(); int y = u.f(); int z = u.w[1]; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "through_a_typedef",
+            program: &format!(
+                "{}typedef s_t alias_t;\n{}",
+                body_leaf("v.a"),
+                top("leaf #(alias_t) u(); int y = u.f();")
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "in_a_task_and_a_procedure_of_the_body",
+            program: &(body_leaf("v.b")
+                .replace(
+                    "function int f; return v.b; endfunction",
+                    "task automatic t; int y; y = v.b; endtask\n  initial begin t(); $display(v.a, v.b); end",
+                )
+                + top("leaf #(s_t) u();").as_str()),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "an_instance_array",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("leaf #(s_t) u[2](); int y = u[1].f();")
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_loop_generate_block",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) u(); end\n  int y = g[1].u.f();")
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "an_interface",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "interface ib #(type T = int);\n  T v;\n  function int f; return v.a; endfunction\nendinterface\n",
+                "module top; ib #(s_t) i(); int y = i.f(); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "the_default",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("leaf u(); int y = u.f();")
+            ),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[missing],
+        },
+        Typed {
+            name: "each_instance_with_its_own_arguments",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a"),
+                top("leaf #(s_t) u(); leaf #(int) w(); int x = u.f(); int y = w.f();")
+            ),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[missing],
+        },
+        Typed {
+            name: "a_member_the_type_lacks",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.c"),
+                top("leaf #(s_t) u(); int y = u.f();")
+            ),
+            verilator: "Member 'c' not found in structure",
+            iverilog: "Member c is not a member of struct type",
+            ours: &["`v` is a variable and has no member `c` where `T` is `s_t` (v.c)"],
+        },
+    ];
+    check_typed("members-in-bodies", &programs);
+}
+
+/// A `new` initializing a value whose type a type parameter of the element
+/// gives constructs the class each instantiation gives it, and calls its
+/// constructor as the body of the element calls it (IEEE 1800 §8.7, §8.18):
+/// one that is `local` in that class is reported at the `new`. Verilator
+/// 5.054 is the one reference, Icarus Verilog 13.0 reading no class; before,
+/// the resolver read the `new` in the default of the parameter and accepted
+/// the program Verilator refuses.
+#[test]
+fn a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator() {
+    let classes =
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    let leaf = |default: &str, top: &str| {
+        format!(
+            "{classes}module leaf #(type T = {default});\n  T v = new;\nendmodule\nmodule top; {top} endmodule\n"
+        )
+    };
+    check_with_verilator(
+        "new-in-bodies",
+        &[
+            (
+                "the_default_may_be_constructed",
+                &leaf("Public", "initial $display(1);"),
+                &[],
+                &[],
+            ),
+            (
+                "an_instance_may_not_be_constructed",
+                &leaf("Public", "leaf #(Hidden) w();"),
+                &["'new' is hidden as 'local' within this context"],
+                &["`new` is `local` in the class `Hidden`"],
+            ),
+            (
+                "the_default_may_not_be_constructed",
+                &leaf("Hidden", "leaf w();"),
+                &["'new' is hidden as 'local' within this context"],
+                &["`new` is `local` in the class `Hidden`"],
+            ),
+            (
+                "an_instance_given_another_class",
+                &leaf("Hidden", "leaf #(Public) u();"),
+                &[],
+                &[],
+            ),
+        ],
+    );
 }
 
 /// A parameterless array method written on an array variable of classes

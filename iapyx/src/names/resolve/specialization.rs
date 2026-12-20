@@ -230,11 +230,12 @@ impl Builder {
         }
     }
 
-    /// The type parameters declared or inherited by the classes enclosing `scope` that
+    /// The type parameters declared or inherited by the classes enclosing
+    /// `scope`, or declared by the instantiated element enclosing it, that
     /// decide what members a value of the type `reference` has: a type
     /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
-    /// 1800 §8.25). A class named with an argument that depends on a
-    /// parameter has the same members whatever the argument gives.
+    /// 1800 §6.20.3, §8.25). A class named with an argument that depends on
+    /// a parameter has the same members whatever the argument gives.
     pub(super) fn type_parameters_read(
         &self,
         reference: &TypeRef,
@@ -256,11 +257,19 @@ impl Builder {
                     .chain(bindings)
                     .any(|(parameter, _)| *parameter == named);
                 let declared = &self.scopes[self.symbols[named].scope];
-                let enclosing = declared.kind == ScopeKind::Class
-                    && declared.element.is_some_and(|owner| {
+                let enclosing = match declared.kind {
+                    ScopeKind::Class => declared.element.is_some_and(|owner| {
                         self.lexical_classes(scope)
                             .any(|class| self.derives_from(class, owner))
-                    });
+                    }),
+                    // The body of a module, an interface or a program is
+                    // elaborated in each of its instantiations, with the
+                    // arguments its own instantiation gives (§23.3.2.1).
+                    _ => declared.element.is_some_and(|element| {
+                        self.modules_with_type_parameters.contains(&element)
+                            && self.written_within(scope, self.symbols[named].scope)
+                    }),
+                };
                 if given || !enclosing {
                     Vec::new()
                 } else {
@@ -276,6 +285,11 @@ impl Builder {
         }
     }
 
+    /// Whether `scope` is `within` or a scope nested in it.
+    fn written_within(&self, scope: ScopeId, within: ScopeId) -> bool {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent).any(|id| id == within)
+    }
+
     /// A non-generic class already selects its bases, even without a handle.
     /// Its base arguments can depend on the surrounding module instance.
     fn concrete_class_bindings(
@@ -289,6 +303,9 @@ impl Builder {
 
     /// The specializations in which to read the body at `scope`. A generic
     /// class waits for its callers. A concrete class has its own bindings.
+    /// The body of a module, an interface or a program having a type
+    /// parameter is elaborated in each of its instantiations (IEEE 1800
+    /// §6.20.3, §23.3.2.1).
     fn used_specializations<'a>(
         &self,
         scope: ScopeId,
@@ -297,6 +314,12 @@ impl Builder {
         if !self.in_generic_class(scope) {
             if let Some(class) = self.lexical_classes(scope).next() {
                 return Cow::Owned(self.concrete_class_bindings(class).collect());
+            }
+            if self
+                .element_of(scope)
+                .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
+            {
+                return Cow::Owned(self.instance_parameter_bindings(scope));
             }
         }
         // A nested class can be read in an enclosing specialization without
@@ -523,9 +546,12 @@ impl Builder {
     pub(super) fn spelled_type(&self, reference: &TypeRef) -> Option<String> {
         match &reference.name {
             TypeName::Symbol(named) => Some(self.symbols[*named].name.clone()),
-            TypeName::Inline { node, .. } => {
-                Some(node.text().split_whitespace().collect::<Vec<_>>().join(" "))
-            }
+            TypeName::Inline { node, .. } => Some(match node.kind() {
+                // An aggregate a typedef names is read in the typedef: name
+                // the typedef.
+                TYPEDEF_DECL => path::identifier(&node.child_nodes(NAME).last()?)?.to_owned(),
+                _ => node.text().split_whitespace().collect::<Vec<_>>().join(" "),
+            }),
             TypeName::Resolved(ty) => Some(ty.to_string()),
             TypeName::Unknown => None,
         }
