@@ -1147,7 +1147,7 @@ const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
   localparam A = Q[T[1]+:2], B = Q[U[1]+:2], C = Q[V[1]+:2], D = Q[W[1]+:2];
   initial $display("%m A=%0d B=%0d C=%0d D=%0d", A, B, C, D);
 endmodule"#,
-        "Icarus Verilog 13.0 reads each conditional as a 16-bit integral, so `[1]` is a bit and prints 0 for all four; Verilator 5.054 reads byte 1 and prints 3 (IEEE 1800 §6.16, §11.4.11).",
+        "Icarus Verilog 13.0 reads each conditional as a 16-bit integral, so `[1]` is a bit and prints 0 for all four. Verilator 5.054 accepts these mixed arms as strings, reads byte 1 and prints 3.",
     ),
     (
         "a conditional of a string arm and an integral arm",
@@ -1158,7 +1158,7 @@ endmodule"#,
   localparam N = T.len(), M = U.len(), O = V.len(), Q = W.len();
   initial $display("%m %0d %0d %0d %0d", N, M, O, Q);
 endmodule"#,
-        "Icarus Verilog 13.0 refuses the string parameters: it reads the conditional as a 32-bit integral; Verilator 5.054 reads a string and converts the integral arm as an assignment does (IEEE 1800 §6.16, §6.16.3).",
+        "Icarus Verilog 13.0 refuses the string parameters: it reads the conditional as a 32-bit integral. Verilator 5.054 and iapyx accept the bare integral arm as an extension, converting it as if cast to string.",
     ),
     (
         "a net in the arm a known condition leaves",
