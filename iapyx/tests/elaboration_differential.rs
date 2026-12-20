@@ -7551,6 +7551,77 @@ fn instance_array_input_selectors_must_be_integral() {
     }
 }
 
+/// Both references accept specparam bases. For constant bounds, widths and
+/// replication counts, array connections follow Icarus (IEEE 1800 §6.20.5).
+#[test]
+fn instance_array_specparam_operands_follow_the_recorded_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-specparam");
+    let source = work.path().join("top.v");
+    let model = work.path().join("top.vvp");
+    for (connection, bits, verilator_error) in [
+        ("buf g[1:0](x[B +: 2], a[1:0]);", "10", None),
+        ("buf g[1:0](x[B + 0 +: 2], a[1:0]);", "10", None),
+        ("leaf u[1:0](a[1:0], x[B +: 2]);", "10", None),
+        (
+            "buf g[1:0](x[2:1], a[B:0]);",
+            "10",
+            Some("isn't a constant"),
+        ),
+        (
+            "buf g[1:0](x[2:1], a[0 +: N]);",
+            "10",
+            Some("Expecting expression to be constant"),
+        ),
+        (
+            "leaf u[1:0]({N{a[1]}}, x[2:1]);",
+            "11",
+            Some("Replication value isn't a constant"),
+        ),
+    ] {
+        let program = format!(
+            "module leaf(input a, output y); assign y = a; endmodule\n\
+             module top; wire [3:0] a = 4'b0110; wire [3:0] x;\n\
+               specparam [1:0] B = 1, N = 2; {connection}\n\
+               initial #1 $display(\"%b\", x[2:1]); endmodule\n"
+        );
+        fs::write(&source, &program).expect("the source");
+        for (language, iv, vl) in [
+            (Language::Verilog2005, "-g2005", "1364-2005"),
+            (Language::SystemVerilog, "-g2012", "1800-2012"),
+        ] {
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            for (simulator, _, version) in &references {
+                if *simulator == "iverilog" {
+                    let printed =
+                        run_iverilog_as(iv, &source, work.path(), 0).unwrap_or_else(|error| {
+                            panic!("{simulator} {version} {iv} {connection}: {error}")
+                        });
+                    assert_eq!(lines(&printed), [bits], "{iv} {connection}");
+                } else {
+                    let flags = [
+                        "--lint-only",
+                        "--timing",
+                        "--language",
+                        vl,
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ];
+                    let (ok, log) = reference_stderr(simulator, &flags, &source, &model);
+                    assert_eq!(ok, verilator_error.is_none(), "{vl} {connection}: {log}");
+                    if let Some(message) = verilator_error {
+                        assert!(log.contains(message), "{vl} {connection}: {log}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Icarus requires a constant bit index or indexed part-select base on a
 /// driven net (IEEE 1800 Annex A.8.3). Verilator also accepts variable
 /// selectors. Both accept variable selectors on inputs and constant

@@ -11,9 +11,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
+    Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port, Section,
+    Select,
 };
-use crate::elab::decl::constant_of;
 
 /// What an element of an instance array connects to a port of `width` bits.
 #[derive(Debug)]
@@ -72,6 +72,29 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A connection reads parameters and specparams in its enclosing plan
+    /// scope. Use the lowered types for nets and variables, including implicit nets.
+    pub(super) fn with_array_operand_site<T>(
+        &self,
+        ctx: Ctx,
+        read: impl FnOnce(plan::Site<'_>) -> T,
+    ) -> T {
+        read(plan::Site {
+            reference: None,
+            in_specparam: true,
+            declaration: &|name| {
+                let design = self.design();
+                let object = design.object(self.lookup(ctx, name)?);
+                match object.kind {
+                    ObjKind::Param { .. } | ObjKind::Specparam { .. } => None,
+                    _ => Some(plan::Declaration::LoweredVariable(plan::data_type(
+                        design.r#type(object.ty),
+                    ))),
+                }
+            },
+        })
+    }
+
     /// Validate select operands before broadcasting or splitting an actual.
     /// A runtime selector is allowed on an input, but its type must be
     /// integral (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
@@ -99,27 +122,9 @@ impl Elaborator<'_> {
             .collect();
         for select in selects.iter().rev() {
             for operand in ast::exprs(select) {
-                let ty = plan::expression_type_resolved(
-                    self.hierarchy,
-                    ctx.plan_scope,
-                    &operand,
-                    plan::Site {
-                        reference: None,
-                        in_specparam: true,
-                        declaration: &|name| {
-                            let design = self.design();
-                            let id = self.lookup(ctx, name)?;
-                            let ty = plan::data_type(design.r#type(design.object(id).ty));
-                            Some(match constant_of(design, id) {
-                                Some(constant) => plan::Declaration::LoweredConstant {
-                                    ty,
-                                    value: constant.value,
-                                },
-                                None => plan::Declaration::LoweredVariable(ty),
-                            })
-                        },
-                    },
-                );
+                let ty = self.with_array_operand_site(ctx, |site| {
+                    plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, &operand, site)
+                });
                 if !ty.is_integral() {
                     self.error(
                         Code::Connection,
@@ -236,8 +241,8 @@ impl Elaborator<'_> {
         })
     }
 
-    /// Literals and parameter values carry their own type. Compound operands
-    /// were evaluated in their original scope during expression lowering.
+    /// Literals carry their own type. Other constant operands were evaluated
+    /// in their original scope during expression lowering.
     fn design_constant(&self, expr: ExprId) -> Option<i128> {
         match &self.design().expr(expr).kind {
             ExprKind::Const(Const::Int { value, signed }) => plan::Value::Int(
@@ -249,7 +254,6 @@ impl Elaborator<'_> {
                 },
             )
             .to_i128(),
-            ExprKind::Ref(object) => constant_of(self.design(), *object)?.value.to_i128(),
             ExprKind::Const(Const::Fill(Bit::Zero)) => Some(0),
             ExprKind::Const(Const::Fill(Bit::One)) => Some(1),
             _ => self.array_constants.get(&expr).copied(),

@@ -2830,6 +2830,30 @@ fn instance_arrays_leave_variable_destination_selects_unconnected() {
 }
 
 #[test]
+fn instance_arrays_read_specparams_in_selects_and_replication_counts() {
+    let found = plain(concat!(
+        "module leaf(input a, output y); assign y = a; endmodule\n",
+        "module top(input [3:0] a, output wire [3:0] x, y, z);\n",
+        "  specparam [1:0] B = 1, N = 2;\n",
+        "  buf g[1:0](x[B +: 2], a[B:0]);\n",
+        "  buf h[1:0](y[B + 0 +: 2], a[0 +: N]);\n",
+        "  leaf u[1:0]({N{a[0]}}, z[B +: 2]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, terminals) in [
+        ("top.g[1]", ["x[2]", "a[1]"]),
+        ("top.g[0]", ["x[1]", "a[0]"]),
+        ("top.h[1]", ["y[2]", "a[1]"]),
+        ("top.h[0]", ["y[1]", "a[0]"]),
+        ("top.u[1]", ["a[0]", "z[2]"]),
+        ("top.u[0]", ["a[0]", "z[1]"]),
+    ] {
+        assert_eq!(connected(&found, path), terminals, "{path}");
+    }
+}
+
+#[test]
 fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope() {
     let found = systemverilog(
         "module leaf(input a); endmodule

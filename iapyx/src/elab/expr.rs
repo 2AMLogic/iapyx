@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign};
 
-use super::{Ctx, Elaborator};
+use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
     Type, UnaryOp,
@@ -284,10 +284,15 @@ impl Elaborator<'_> {
         if ctx.array_actual
             && !matches!(
                 self.design().expr(expr).kind,
-                ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Unsupported
+                ExprKind::Const(_) | ExprKind::Unsupported
             )
         {
-            if let Some(value) = self.hierarchy.constant(ctx.plan_scope, node) {
+            let value = self.with_array_operand_site(ctx, |site| {
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, true, site)
+                    .value
+                    .to_i128()
+            });
+            if let Some(value) = value {
                 self.array_constants.insert(expr, value);
             }
         }
