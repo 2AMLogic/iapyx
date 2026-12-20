@@ -1149,9 +1149,11 @@ impl<'s> Parser<'s> {
                 self.attributes();
                 self.expr();
                 self.complete(arg);
-                if !self.eat(COMMA) {
+                if !self.at(COMMA) {
                     break;
                 }
+                self.error("a named port accepts only one expression");
+                self.bump();
             }
             self.expect(RPAREN);
             self.complete(args);

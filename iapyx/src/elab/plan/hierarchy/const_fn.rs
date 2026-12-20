@@ -32,7 +32,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, Evaluated, Evaluator, Value as Typed, SELF};
+use crate::typing::{Diagnostics, Evaluated, Evaluator, LookupSite, Value as Typed, SELF};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -153,11 +153,6 @@ fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> 
                 return Some(Declaration::Object { base, declarator });
             }
             previous = Some(base);
-        } else if ast::Port::cast(node)
-            .and_then(|port| port.name().map(simple_name))
-            .is_some_and(|declared| declared == name)
-        {
-            return Some(Declaration::Other);
         }
     }
     None
@@ -244,14 +239,12 @@ pub(super) fn find_declaration<'a>(
                 .and_then(|ports| header_declaration(ports, name));
             // A non-ANSI port is visible from the header, even when a later
             // body declaration supplies its type.
-            let port = definition
-                .port_names
-                .iter()
-                .any(|port| simple_name(port) == name);
+            let port = definition.port_names.iter().any(|port| port == name);
             return data
                 .or(declared)
                 .filter(|declaration| port || visible(declaration))
                 .or(header)
+                .or_else(|| port.then_some(Declaration::Other))
                 .map(|declared| (id, declared));
         }
         if let Some(declared) = scope
@@ -476,6 +469,7 @@ impl Scopes<'_, '_> {
 
 #[derive(Default)]
 struct Evaluation {
+    lookup_site: RefCell<Option<LookupSite>>,
     ran: RefCell<HashSet<Loc>>,
     typing_declarations: RefCell<Vec<(ScopeId, String)>>,
     /// A function may read the same literal on every iteration of a loop.
@@ -517,6 +511,7 @@ impl ScopeView<'_, '_> {
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
         evaluator.on_undefined_escape = Some(&report);
+        evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
     }
 
@@ -642,27 +637,44 @@ impl Resolver for ScopeView<'_, '_> {
         };
         let name = simple_name(name);
         let (id, declared) = self.scopes.declaration(self.id, &name)?;
-        match declared {
+        let site = self
+            .evaluation
+            .lookup_site
+            .borrow()
+            .as_ref()
+            .map(|site| site.name.clone());
+        let scopes = Scopes {
+            read_at: site.as_ref().or(self.scopes.read_at),
+            ..self.scopes
+        };
+        let binding = match declared {
             Declaration::Index(value) => index_binding(value),
-            Declaration::Parameter(index) => self.scopes.parameter(id, index),
-            Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
+            Declaration::Parameter(index) => scopes.parameter(id, index),
+            Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::LoweredVariable(ty) => Some(Binding::variable(ty)),
             Declaration::LoweredConstant { ty, value } => match value {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
-                value => Some(Binding::constant(ty, typed_value(&value)?)),
+                value => typed_value(&value).map(|value| Binding::constant(ty, value)),
             },
-            Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
-                id,
-                name,
-                &base,
-                &declarator,
-            ))),
-            Declaration::DefiningParameter
-            | Declaration::Nonconstant
-            | Declaration::NoValue(_)
-            | Declaration::Other => Some(Binding::variable(DataType::Error)),
+            Declaration::Object { base, declarator } => {
+                let ty = self.object_type(id, name, &base, &declarator);
+                Some(Binding::variable(ty))
+            }
+            Declaration::DefiningParameter | Declaration::NoValue(_) => {
+                Some(Binding::variable(DataType::Error))
+            }
+            // A declaration outside the value/type namespace has no binding.
+            // No diagnostic has been reported for this use yet, so leave the
+            // lookup site undiagnosed even when only its type is needed.
+            Declaration::Nonconstant | Declaration::Other => return None,
+        };
+        if binding.is_none() {
+            if let Some(site) = self.evaluation.lookup_site.borrow_mut().as_mut() {
+                site.diagnosed = true;
+            }
         }
+        binding
     }
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
@@ -1180,9 +1192,8 @@ fn read_name(
     if matches!(value, Value::Error) && !evaluated.is_type {
         if let Some((_, Declaration::Nonconstant | Declaration::Other)) = declared {
             // An instance, a generate block, an event or a genvar outside
-            // its loop is no value to read at all. The resolver binds it as
-            // a variable of no type, so that a type query stops quietly; a
-            // read of its value says what it names.
+            // its loop is no value to read at all. The resolver leaves it
+            // without a binding; report what a read of its value requires.
             let at = reported.first().and_then(|diagnostic| diagnostic.loc);
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
             if let (Some(at), Some(name)) = (at, name) {
@@ -1420,6 +1431,33 @@ pub(in crate::elab) struct ExpressionResult {
     pub ran: HashSet<Loc>,
 }
 
+/// Where a constant expression of a finished plan stands.
+pub(in crate::elab) struct Site<'a> {
+    /// The position of the expression, where source order is enforced.
+    pub reference: Option<Loc>,
+    /// Whether the expression reads the value of a specparam, as the
+    /// expression of another specparam of its scope does (IEEE 1364-2005
+    /// §3.12) and a `$display` probe does.
+    pub in_specparam: bool,
+    /// A declaration of a procedural scope that the hierarchy does not hold.
+    pub declaration: &'a dyn Fn(&str) -> Option<Declaration>,
+}
+
+impl<'a, 'b> Scopes<'a, 'b> {
+    /// The scopes of a finished plan, as a constant expression stands in
+    /// `site`.
+    fn resolved(plan: &'a Plan, site: &Site<'a>) -> Self {
+        Self {
+            plan,
+            building: None,
+            site_declaration: site.declaration,
+            reference: site.reference,
+            allow_specparam_values: site.in_specparam,
+            read_at: None,
+        }
+    }
+}
+
 /// A delegated constant expression in the scope being built.
 pub(super) fn expression(
     cx: &mut Context<'_>,
@@ -1446,29 +1484,18 @@ pub(super) fn expression(
     }
 }
 
-/// [`expression`] in a finished plan. `site_declaration` names what the
-/// procedural declarations around the expression stand for, and a specparam
-/// gives its value only where `in_specparam` is set.
-#[allow(clippy::too_many_arguments)]
+/// [`expression`] in a finished plan, where the expression stands in
+/// `site`: a specparam gives its value only where `in_specparam` is set.
 pub(in crate::elab) fn expression_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-    reference: Option<Loc>,
-    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
-    in_specparam: bool,
+    site: Site<'_>,
 ) -> ExpressionResult {
     read(
-        Scopes {
-            plan,
-            building: None,
-            site_declaration,
-            reference,
-            allow_specparam_values: in_specparam,
-            read_at: None,
-        },
+        Scopes::resolved(plan, &site),
         scope,
         node,
         target,
@@ -1556,6 +1583,94 @@ fn read(
     ExpressionResult {
         value,
         two_state: ty.is_integral() && ty.is_two_state(),
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// A select of a named constant, read in the scopes being built through the
+/// typing layer: what the constant evaluator asks of the scope
+/// (`Constants::selection`). The diagnostics and the functions it checked
+/// are the caller's to record.
+pub(super) fn selection(
+    cx: &mut Context<'_>,
+    select: &SyntaxNode,
+    path: &SyntaxNode,
+    want_value: bool,
+) -> ExpressionResult {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        allow_specparam_values: cx.in_specparam,
+        read_at: None,
+    };
+    read_selection(scopes, cx.scope, select, path, want_value)
+}
+
+/// [`selection`] in a finished plan, where the select stands in `site`.
+pub(in crate::elab) fn selection_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    select: &SyntaxNode,
+    path: &SyntaxNode,
+    want_value: bool,
+    site: Site<'_>,
+) -> ExpressionResult {
+    read_selection(
+        Scopes::resolved(plan, &site),
+        scope,
+        select,
+        path,
+        want_value,
+    )
+}
+
+/// Reads the select `select` of the path `path` by the typing layer's
+/// evaluator over the scope `id` (IEEE 1364-2005 §5.2; IEEE 1800-2017
+/// §11.5.1). The path is read whole: the [`Resolver`] resolves its name and
+/// the evaluator applies each select of it.
+fn read_selection(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    select: &SyntaxNode,
+    path: &SyntaxNode,
+    want_value: bool,
+) -> ExpressionResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        evaluator.constant_selection(path, want_value)
+    });
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let value = if evaluated.ty == DataType::Error {
+        Value::Error
+    } else {
+        match evaluated.value.map(|value| value_of(&evaluated.ty, value)) {
+            Some(Ok(value)) => value,
+            Some(Err(what)) => {
+                reported.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        loc(file, select.text_range()),
+                        format!("not supported yet in a constant expression: {what}"),
+                    )
+                    .in_section(Section::Typing),
+                );
+                Value::Error
+            }
+            // A value the evaluator gave none of is a type, which it reported.
+            None => Value::Error,
+        }
+    };
+    ExpressionResult {
+        two_state: !matches!(value, Value::Error)
+            && evaluated.ty.is_integral()
+            && evaluated.ty.is_two_state(),
+        value,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
