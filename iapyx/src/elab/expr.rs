@@ -12,8 +12,8 @@ use iapyx_value::{Bit, Sign};
 
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
-    Type, UnaryOp,
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Section, Select,
+    TimeUnit, Type, UnaryOp, VectorKind,
 };
 use crate::typing::literal::{self, digits, MAX_WIDTH};
 use crate::typing::system::{string_operand, BitQuery};
@@ -261,6 +261,9 @@ impl Elaborator<'_> {
         let mut id = base;
         for select in node.child_nodes(SELECT) {
             let select_loc = self.loc(&select);
+            if id == base {
+                self.refuse_select_of_vectored_net(base, select_loc);
+            }
             let kind = match self.select(ctx, &select, id) {
                 Some(select) => ExprKind::Select { base: id, select },
                 None => ExprKind::Unsupported,
@@ -274,6 +277,41 @@ impl Elaborator<'_> {
             });
         }
         id
+    }
+
+    /// A `vectored` net has no bit or part select (IEEE 1364-2005 §3.3;
+    /// IEEE 1800 clause 6). The select is reported once for a name, and the
+    /// expression keeps it.
+    fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) {
+        let name = match self.design().expr(base).kind {
+            ExprKind::Ref(object) if self.is_vectored_net(object) => {
+                self.design().object(object).name.clone()
+            }
+            _ => return,
+        };
+        self.refuse_vectored_select(&name, loc);
+    }
+
+    /// Whether a net's declaration marks it `vectored`.
+    pub(crate) fn is_vectored_net(&self, object: ObjectId) -> bool {
+        self.design()
+            .object(object)
+            .net
+            .as_ref()
+            .and_then(|props| props.vector)
+            == Some(VectorKind::Vectored)
+    }
+
+    /// Reports a bit or part select of the `vectored` net `name`.
+    pub(crate) fn refuse_vectored_select(&mut self, name: &str, loc: Loc) {
+        self.error(
+            Code::Syntax,
+            loc,
+            format!(
+                "`{name}` is declared `vectored`: it has no bit or part select \
+                 (IEEE 1364-2005 §3.3; IEEE 1800 clause 6)"
+            ),
+        );
     }
 
     /// Array splitting needs the integer value in the enclosing instance.

@@ -385,12 +385,22 @@ pub struct Scope {
     pub loc: Loc,
 }
 
-/// The strength, the charge and the delay a net's declaration gives it.
+/// Whether a net's declaration marks it `vectored` or `scalared`
+/// (IEEE 1364-2005 §3.3; IEEE 1800 clause 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorKind {
+    Scalared,
+    Vectored,
+}
+
+/// The strength, the charge, the delay and the vector kind a net's
+/// declaration gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetProps {
     pub drive: Option<Drive>,
     pub charge: Option<Charge>,
     pub delay: Option<Delay>,
+    pub vector: Option<VectorKind>,
 }
 
 /// Where an instance's parameter value came from.
