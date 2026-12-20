@@ -237,6 +237,9 @@ fn walk(
                 continue;
             }
         };
+        if standalone.is_some_and(|reader| reader.checked_operand(node.text_range())) {
+            continue;
+        }
         let message = match node.kind() {
             DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
                 Some("a timing control in a constant function")
@@ -342,7 +345,6 @@ fn walk(
                 );
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
             }
-            CALL if standalone.is_some_and(|reader| reader.checked_call(node.text_range())) => {}
             CALL => call_children(
                 ast::Call::from_syntax(node),
                 access,

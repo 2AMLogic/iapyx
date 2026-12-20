@@ -675,7 +675,13 @@ impl Evaluator<'_> {
             if let Err(diagnostic) = BitQuery::validate_bare(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
-            self.dispatch(name, &args, range, want)
+            if call
+                .and_then(ast::Call::args)
+                .is_some_and(|list| list.has_trailing_comma())
+            {
+                return self.error(range, format!("`${name}` takes one argument"));
+            }
+            self.sign_function(name, &args, range, want)
         } else if is_number_function(name) {
             Self::number_function(callee, call, name, &args, |arg| {
                 Ok(self.argument(arg, SELF, want))
@@ -744,7 +750,6 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         match name {
-            "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range, want),

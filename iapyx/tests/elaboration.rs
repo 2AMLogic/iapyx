@@ -11005,6 +11005,18 @@ fn casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does() {
         ),
         (
             cast,
+            "$signed(A,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            cast,
+            "$unsigned(A,)",
+            18,
+            "`$unsigned` takes one argument".to_owned(),
+        ),
+        (
+            cast,
             "$signed(A, A)",
             18,
             "`$signed` takes one argument".to_owned(),
@@ -11370,15 +11382,29 @@ fn casts_preserve_the_public_elaboration_evaluator() {
         }
 
         fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
-            (name == "P").then(|| Constant {
-                value: Value::int32(4),
+            let value = match name {
+                "P" => Value::int32(4),
+                "S" => Value::Str(b"AB".to_vec()),
+                "M" => Value::Array {
+                    left: 0,
+                    right: 0,
+                    elements: vec![Value::Array {
+                        left: 0,
+                        right: 0,
+                        elements: vec![Value::int32(1)],
+                    }],
+                },
+                _ => return None,
+            };
+            Some(Constant {
+                value,
                 two_state: true,
                 dimensions: Dimensions::default(),
             })
         }
 
         fn has_value_name(&self, name: &str) -> bool {
-            name == "P"
+            matches!(name, "P" | "S" | "M")
         }
 
         fn report_range(&mut self, range: TextRange, message: String) {
@@ -11411,6 +11437,11 @@ fn casts_preserve_the_public_elaboration_evaluator() {
         ("int'(2.5)", Value::int32(3)),
         ("T'(300)", Value::Int(Vec4::from_u128(8, 44), Sign::Signed)),
         ("real'(P)", Value::Real(4.0)),
+        ("int'($bitstoshortreal(32'h40000000))", Value::int32(2)),
+        ("int'(P[2])", Value::int32(1)),
+        ("int'(S[1])", Value::int32(66)),
+        ("int'(S.len())", Value::int32(2)),
+        ("int'({2'b10, 2'b11})", Value::int32(11)),
         ("string'(65)", Value::Str(b"A".to_vec())),
         ("1 ? 7 : int'(1 / 0)", Value::int32(7)),
     ] {
@@ -11428,6 +11459,18 @@ fn casts_preserve_the_public_elaboration_evaluator() {
     };
     assert_eq!(expr.text_at(*range), "0");
     assert!(message.contains("the size of a cast shall be a positive constant integer"));
+
+    scope.0.clear();
+    let expr = typing::expr_sv("real'(M[0])");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0)
+    };
+    assert_eq!(expr.text_at(*range), "M[0]");
+    assert!(
+        message.contains("the operand of a cast to `real`"),
+        "{message}"
+    );
 
     // A caller with its own typing hook must receive casts, as it receives
     // the other delegated expression families.
@@ -11547,6 +11590,122 @@ fn standalone_casts_use_the_callers_value_and_type_callbacks() {
         );
         assert_eq!((scope.values, scope.types), (values, types), "{expression}");
     }
+}
+
+#[test]
+fn standalone_casts_use_the_callers_operand_callbacks() {
+    use iapyx::elab::eval::{eval, Called, Concatenated, Constant, Constants, Dimensions};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, Diagnostic, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<(String, bool)>);
+
+    impl Scope {
+        fn read(&mut self, node: &SyntaxNode, want: bool) -> Called {
+            self.0.push((node.text().to_owned(), want));
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                dimensions: None,
+            }
+        }
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, name: &str) -> bool {
+            matches!(name, "P" | "S" | "signal")
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            let value = match name {
+                "P" => Value::int32(1),
+                "S" => Value::Str(b"ABC".to_vec()),
+                _ => return None,
+            };
+            Some(Constant {
+                value,
+                two_state: true,
+                dimensions: Dimensions::default(),
+            })
+        }
+
+        fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, Diagnostic>> {
+            assert_eq!(node.text(), "signal");
+            self.0.push((node.text().to_owned(), false));
+            Some(Ok(4))
+        }
+
+        fn selection(&mut self, _: &SyntaxNode, path: &SyntaxNode, want: bool) -> (Value, bool) {
+            (self.read(path, want).value, true)
+        }
+
+        fn string_index(&mut self, node: &SyntaxNode, want: bool) -> Called {
+            self.read(node, want)
+        }
+
+        fn string_method(&mut self, node: &SyntaxNode, want: bool) -> Option<Called> {
+            Some(self.read(node, want))
+        }
+
+        fn system_function(&mut self, node: &SyntaxNode, _: &Call, _: &str, want: bool) -> Called {
+            self.read(node, want)
+        }
+
+        fn concatenated(
+            &mut self,
+            node: &SyntaxNode,
+            _: Option<&iapyx::typing::DataType>,
+            want: bool,
+        ) -> Concatenated {
+            Concatenated {
+                value: self.read(node, want).value,
+                two_state: true,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for operand in [
+        "$bits(signal)",
+        "P[0]",
+        "S[0]",
+        "S.len()",
+        "S.len",
+        "$sqrt(4)",
+        "{1'b1,1'b0}",
+        "{2{1'b1}}",
+    ] {
+        for (expression, expected, want) in [
+            (format!("int'({operand})"), 4, true),
+            (format!("$signed({operand})"), 4, true),
+            (format!("$unsigned({operand})"), 4, true),
+            (format!("({operand})'(8'hAB)"), 11, true),
+            (format!("int'(1 + {operand})"), 5, true),
+            (format!("1 ? 7 : int'({operand})"), 7, false),
+        ] {
+            let mut scope = Scope::default();
+            let result = eval(&mut scope, &typing::expr_sv(&expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            let callback = if operand == "$bits(signal)" {
+                ("signal", false)
+            } else {
+                (operand, want)
+            };
+            assert_eq!(
+                scope.0,
+                [(callback.0.to_owned(), callback.1)],
+                "{expression}"
+            );
+        }
+    }
+    let mut scope = Scope::default();
+    let expr = typing::expr_sv("$bits(signal)'(8'hAB)");
+    assert_eq!(eval(&mut scope, &expr).to_i128(), Some(11));
+    assert_eq!(scope.0, [("signal".to_owned(), false)]);
 }
 
 #[test]

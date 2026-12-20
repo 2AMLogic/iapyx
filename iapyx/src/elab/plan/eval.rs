@@ -437,16 +437,11 @@ pub trait Constants {
     /// evaluator over the scope, as a constant function is, so that layer
     /// alone reads the index. `want_value` is clear where no value can be
     /// reached, as in the arm of a conditional that a known condition
-    /// leaves: the value is then the initial value of the byte's type. A
-    /// scope that reads none reports the index and gives an error value of
-    /// no read type.
-    fn string_index(&mut self, node: &SyntaxNode, _want_value: bool) -> Called {
-        self.unsupported(node, "an index of a string");
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+    /// leaves: the value is then the initial value of the byte's type.
+    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+        ConstantResolver::new(self, node)
+            .read(None, want_value, None)
+            .into()
     }
 
     /// A method of a string value of the scope in a constant expression
@@ -457,8 +452,11 @@ pub trait Constants {
     /// not take. `None` when the scope reads no method of a string, which
     /// leaves the method where it stands.
     fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<Called> {
-        let _ = (node, want_value);
-        None
+        Some(
+            ConstantResolver::new(self, node)
+                .read(None, want_value, None)
+                .into(),
+        )
     }
 
     /// A concatenation, a replication or the select after one (IEEE 1800-2017
@@ -468,9 +466,8 @@ pub trait Constants {
     /// it (§6.20.2), and one the type cannot take is an error at the
     /// expression. Where the expression stands in a branch a known
     /// condition leaves, `want_value` is clear: the expression is typed and
-    /// not evaluated, and gives the initial value of its type (§11.4.11). A
-    /// scope that reads no typing layer reports the construct and gives an
-    /// error value.
+    /// not evaluated, and gives the initial value of its type (§11.4.11).
+    /// The default reads through the typing evaluator with the scope's bindings.
     fn concatenated(
         &mut self,
         node: &SyntaxNode,
@@ -478,13 +475,7 @@ pub trait Constants {
         want_value: bool,
     ) -> Concatenated {
         self.typed_expression(node, target, want_value)
-            .unwrap_or_else(|| {
-                self.unsupported(node, "a concatenation or a replication");
-                Concatenated {
-                    value: Value::Error,
-                    two_state: false,
-                }
-            })
+            .unwrap_or_else(|| ConstantResolver::new(self, node).read(target, want_value, None))
     }
 
     /// A cast (IEEE 1800-2017 §6.24) and `$signed` and `$unsigned` (IEEE
@@ -493,7 +484,7 @@ pub trait Constants {
     /// stands in a branch a known condition leaves, `want_value` is clear:
     /// the expression is typed and not evaluated, and gives the initial
     /// value of its type (§11.4.11). Standalone scopes provide their
-    /// bindings and prepare operands that call their functions.
+    /// bindings and prepare operands that use their callbacks.
     fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called
     where
         Self: Sized,
@@ -507,16 +498,16 @@ pub trait Constants {
     /// §11.5.1), `node`, of the name `path` with each select of it, read by
     /// the typing layer's evaluator over this scope: the value, and whether
     /// a two-state type gives it (§6.11.2). An untaken select needs only
-    /// the shape of its value. A scope that reads no typing
-    /// layer reports the select and gives an error value.
+    /// the shape of its value. The default resolves the path through the
+    /// typing evaluator with the scope's bindings.
     fn selection(
         &mut self,
-        node: &SyntaxNode,
-        _path: &SyntaxNode,
-        _want_value: bool,
+        _node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
     ) -> (Value, bool) {
-        self.unsupported(node, "a select of a constant");
-        (Value::Error, false)
+        let read = ConstantResolver::new(self, path).read(None, want_value, None);
+        (read.value, read.two_state)
     }
 
     /// Reports an error at `node`.
@@ -1888,14 +1879,13 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 
 /// Adapt the public constant evaluator's standalone scopes to the typing
 /// evaluator. Full elaboration scopes supply `typed_expression` directly.
-struct ConstantResolver<'a, C> {
+struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
-    caller_functions: Vec<TextRange>,
-    checked_calls: RefCell<HashSet<TextRange>>,
+    checked_operands: RefCell<HashSet<TextRange>>,
 }
 
-impl<C: Constants> Resolver for ConstantResolver<'_, C> {
+impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
     fn function(&self, _: &[&str]) -> Option<ast::FunctionDecl> {
         // Standalone scopes implement calls through callbacks, without syntax declarations.
         None
@@ -1907,13 +1897,15 @@ impl<C: Constants> Resolver for ConstantResolver<'_, C> {
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else { return None };
-        let node = self.expression.descendants().find(|node| {
-            node.kind() == PATH_EXPR
-                && node
-                    .child_nodes(PATH_NAME)
-                    .next()
-                    .is_some_and(|part| part.first_token_text() == Some(*name))
-        })?;
+        let node = std::iter::once(self.expression.clone())
+            .chain(self.expression.descendants())
+            .find(|node| {
+                node.kind() == PATH_EXPR
+                    && node
+                        .child_nodes(PATH_NAME)
+                        .next()
+                        .is_some_and(|part| part.first_token_text() == Some(*name))
+            })?;
         let before = node
             .child_node(SELECT)
             .or_else(|| node.child_nodes(PATH_NAME).nth(1));
@@ -1991,17 +1983,36 @@ fn constant_type(
 
 impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
     fn prepare(&self, node: &SyntaxNode, want_value: bool) -> Option<PreparedOperand> {
-        // An opaque call has no FunctionDecl. Prepare these operands in
-        // their original scope so each call is asked only for the value or
-        // return type its position needs, including in a conditional arm.
-        let range = node.text_range();
-        let mut calls = self
-            .caller_functions
-            .iter()
-            .copied()
-            .filter(|call| range.start <= call.start && call.end <= range.end)
-            .peekable();
-        calls.peek()?;
+        // A standalone caller can supply the result of a call, cast, select,
+        // string method or concatenation. Prepare the enclosing operand once
+        // so callbacks inherit its value demand and arithmetic its cast width.
+        let delegated = |n: SyntaxNode| match n.kind() {
+            CALL => ast::Call::from_syntax(n).callee().is_some_and(|callee| {
+                if !callee.is_system() {
+                    return true;
+                }
+                callee
+                    .name()
+                    .and_then(|name| name.strip_prefix('$'))
+                    .is_some_and(|name| {
+                        matches!(name, "bits" | "signed" | "unsigned" | "countbits")
+                            || BitQuery::from_name(name).is_some()
+                            || math_arguments(name).is_some()
+                            || is_integer_real_conversion(name)
+                    })
+            }),
+            CAST_EXPR | CONCAT | REPLICATION => true,
+            PATH_EXPR => {
+                n.child_node(SELECT).is_some() || n.child_nodes(PATH_NAME).nth(1).is_some()
+            }
+            _ => false,
+        };
+        if !std::iter::once(node.clone())
+            .chain(node.descendants())
+            .any(delegated)
+        {
+            return None;
+        }
         let mut scope = self.scope.borrow_mut();
         let mut cx = Preparation {
             scope: &mut **scope,
@@ -2018,7 +2029,7 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
                 Prepared::Value(value),
             ),
         };
-        self.checked_calls.borrow_mut().extend(calls);
+        self.checked_operands.borrow_mut().insert(node.text_range());
         Some(PreparedOperand {
             ty: ty.clone(),
             read: Box::new(move |width| {
@@ -2028,8 +2039,8 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
         })
     }
 
-    fn checked_call(&self, range: TextRange) -> bool {
-        self.checked_calls.borrow().contains(&range)
+    fn checked_operand(&self, range: TextRange) -> bool {
+        self.checked_operands.borrow().contains(&range)
     }
 }
 
@@ -2039,75 +2050,85 @@ fn read_standalone_expression(
     node: &SyntaxNode,
     want_value: bool,
 ) -> TypedExpression {
-    let mut diagnostics = Diagnostics::new();
-    let (ty, value) = {
-        let resolver = ConstantResolver {
+    let resolver = ConstantResolver::new(scope, node);
+    resolver.read(None, want_value, Some(&resolver))
+}
+
+impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
+    fn new(scope: &'a mut C, expression: &'a SyntaxNode) -> Self {
+        Self {
             scope: RefCell::new(scope),
-            expression: node,
-            caller_functions: node
-                .descendants()
-                .filter_map(ast::Call::cast)
-                .filter(|call| {
-                    call.callee().is_some_and(|callee| {
-                        !callee.is_system() && callee.syntax().child_nodes(PATH_NAME).count() == 1
-                    })
-                })
-                .map(|call| call.syntax().text_range())
-                .collect(),
-            checked_calls: RefCell::default(),
-        };
-        // A typing evaluator may visit a literal both for its type and for
-        // its value. Report each source backslash exactly once.
-        let reported = RefCell::new(HashSet::new());
-        let escape = |range: TextRange, undefined: iapyx_syntax::string::Undefined| {
-            let backslash =
-                TextRange::new(range.start + TextSize::from(undefined.offset), range.end);
-            if reported.borrow_mut().insert(backslash.start) {
-                let mut literal = node.clone();
-                while let Some(child) = literal
-                    .children()
-                    .find(|n| n.text_range().contains(range.start))
-                {
-                    literal = child;
-                }
-                resolver.scope.borrow_mut().undefined_escape(
-                    &literal,
-                    backslash,
-                    undefined.message(),
-                );
-            }
-        };
-        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-        evaluator.on_undefined_escape = Some(&escape);
-        if !resolver.caller_functions.is_empty() {
-            evaluator.standalone_operands = Some(&resolver);
+            expression,
+            checked_operands: RefCell::default(),
         }
-        let evaluated = evaluator.evaluate_with_type(node, want_value);
-        let value = if want_value {
-            evaluated
-                .value
-                .filter(|_| evaluator.check_constant_expression(node, false))
-        } else {
-            Typed::initial(&evaluated.ty)
-        };
-        (evaluated.ty, value)
-    };
-    for diagnostic in diagnostics
-        .errors()
-        .iter()
-        .chain(diagnostics.unsupported_constructs())
-    {
-        scope.report_range(diagnostic.range, diagnostic.message.clone());
     }
-    let value = match value {
-        Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
-        Some(Typed::Real(real)) => Value::Real(real),
-        Some(Typed::Str(bytes)) => Value::Str(bytes),
-        _ => Value::Error,
-    };
-    TypedExpression {
-        value,
-        two_state: ty.is_integral() && ty.is_two_state(),
+
+    /// Default callbacks resolve their own construct from bindings. A cast or
+    /// bit query can also ask the caller to prepare its operands.
+    fn read(
+        &self,
+        target: Option<&DataType>,
+        want_value: bool,
+        operands: Option<&dyn StandaloneOperands>,
+    ) -> TypedExpression {
+        let node = self.expression;
+        let mut diagnostics = Diagnostics::new();
+        let (ty, value) = {
+            // A typing evaluator may visit a literal both for its type and for
+            // its value. Report each source backslash exactly once.
+            let reported = RefCell::new(HashSet::new());
+            let escape = |range: TextRange, undefined: iapyx_syntax::string::Undefined| {
+                let backslash =
+                    TextRange::new(range.start + TextSize::from(undefined.offset), range.end);
+                if reported.borrow_mut().insert(backslash.start) {
+                    let mut literal = node.clone();
+                    while let Some(child) = literal
+                        .children()
+                        .find(|n| n.text_range().contains(range.start))
+                    {
+                        literal = child;
+                    }
+                    self.scope.borrow_mut().undefined_escape(
+                        &literal,
+                        backslash,
+                        undefined.message(),
+                    );
+                }
+            };
+            let mut evaluator = Evaluator::new(self, &mut diagnostics);
+            evaluator.on_undefined_escape = Some(&escape);
+            evaluator.standalone_operands = operands;
+            let evaluated = match target {
+                Some(ty) if want_value => {
+                    Evaluated::new(ty.clone(), evaluator.evaluate(node, Some(ty)))
+                }
+                _ => evaluator.evaluate_with_type(node, want_value),
+            };
+            let value = if want_value {
+                evaluated
+                    .value
+                    .filter(|_| evaluator.check_constant_expression(node, false))
+            } else {
+                Typed::initial(&evaluated.ty)
+            };
+            (evaluated.ty, value)
+        };
+        for diagnostic in diagnostics
+            .errors()
+            .iter()
+            .chain(diagnostics.unsupported_constructs())
+        {
+            self.scope
+                .borrow_mut()
+                .report_range(diagnostic.range, diagnostic.message.clone());
+        }
+        let value = value
+            .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
+            .unwrap_or(Value::Error);
+        TypedExpression {
+            value,
+            two_state: ty.is_integral() && ty.is_two_state(),
+        }
     }
 }
 

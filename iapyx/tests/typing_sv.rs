@@ -1416,6 +1416,12 @@ fn a_real_cannot_be_cast_to_a_string() {
 fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause() {
     let scope = scope_of_sv("localparam [7:0] V = 8'hA5;");
     for (expression, at, message) in [
+        ("$signed(V,)", "$signed(V,)", "`$signed` takes one argument"),
+        (
+            "$unsigned(V,)",
+            "$unsigned(V,)",
+            "`$unsigned` takes one argument",
+        ),
         (
             "$signed(.x(1))",
             ".x(1)",

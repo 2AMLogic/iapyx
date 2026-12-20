@@ -268,7 +268,7 @@ pub(crate) struct LookupSite {
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
-/// An operand prepared by a standalone caller. A function's callback runs
+/// An operand prepared by a standalone caller. A caller's callback runs
 /// once, but arithmetic around it still takes the width of the enclosing cast.
 pub(crate) struct PreparedOperand {
     pub ty: DataType,
@@ -278,8 +278,8 @@ pub(crate) struct PreparedOperand {
 pub(crate) trait StandaloneOperands {
     fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<PreparedOperand>;
 
-    /// The callback checked the call and its arguments in their original scope.
-    fn checked_call(&self, range: TextRange) -> bool;
+    /// The caller checked this operand and its children in their original scope.
+    fn checked_operand(&self, range: TextRange) -> bool;
 }
 
 /// Types and evaluates expressions in a scope.

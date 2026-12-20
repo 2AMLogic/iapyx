@@ -905,7 +905,7 @@ fn binding(value: &Value, ty: &ResolvedType) -> Option<Binding> {
 }
 
 /// A value typing computed as elaboration holds it.
-fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
+pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     match value {
         Typed::Int(bits, sign) => Ok(Value::Int(bits, sign)),
         Typed::Real(real) => Ok(Value::Real(real)),
