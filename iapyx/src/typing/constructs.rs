@@ -7,7 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
+use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
@@ -778,7 +778,9 @@ impl Evaluator<'_> {
     /// depth. A packed struct, a packed array, a vector and an integer atom
     /// type take the same patterns, one value per member, per element of the
     /// first packed dimension or per bit of the atom (§6.3.2, §7.4), and the
-    /// parts are assembled into one packed value. A pattern for a value of
+    /// parts are assembled into one packed value. An associative array
+    /// takes a keyed pattern, which gives each `key: value` entry's key an
+    /// entry (§7.8), and the empty pattern. A pattern for a value of
     /// another type, and the other forms of pattern, are reported as
     /// unsupported where they are written.
     pub(crate) fn assign_pattern(
@@ -838,11 +840,30 @@ impl Evaluator<'_> {
                         ),
                     }
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => self
-                    .unsupported(
-                        node.text_range(),
-                        "an assignment pattern for an associative array",
-                    ),
+                // An associative array takes a keyed pattern alone: an entry
+                // `key: value` gives its key an entry (IEEE 1800-2017
+                // §10.9, §7.8), and an empty pattern gives none.
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    let element = array.element_type();
+                    match self.keyed_form(&items) {
+                        Err(reported) => reported,
+                        Ok(true) => {
+                            self.assoc_pattern(pattern, target, array, &element, &items, want)
+                        }
+                        Ok(false) if items.is_empty() => {
+                            Evaluated::new(target.clone(), want.then(|| Value::Assoc(Vec::new())))
+                        }
+                        Ok(false) => self.error(
+                            node.text_range(),
+                            "an assignment pattern for an associative array gives each entry its \
+                             key, as `key: value`",
+                        ),
+                    }
+                }
+                None => self.unsupported(
+                    node.text_range(),
+                    "an assignment pattern for an array of no dimension",
+                ),
             },
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
@@ -1053,6 +1074,108 @@ impl Evaluator<'_> {
                 .collect()
         });
         Evaluated::new(target.clone(), assembled(target, values))
+    }
+
+    /// A keyed assignment pattern for an associative array (IEEE 1800-2017
+    /// §10.9, §7.8): an entry `key: value` gives its key an entry, in the
+    /// order the entries are written, the key a constant, read as an index
+    /// of the array is, in the index type of a declared one and integral
+    /// for the wildcard `*`, and the value in the element type, as a write
+    /// by key gives one. A key that is not known, and one an entry before
+    /// it gave its value, are errors at the key, as in a pattern for a
+    /// fixed-size array, and a value that cannot take the element type is
+    /// an error at the value. A `default` entry and a data type as a key
+    /// name the elements no entry names, and the array holds none a write
+    /// did not give one: what the first gives a key no entry names is not
+    /// read, and both are reported as unsupported where they are written.
+    /// Each entry is charged to the width of the constant as a write by
+    /// key charges it.
+    fn assoc_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        array: &ArrayType,
+        element: &DataType,
+        items: &[ast::PatternItem],
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let mut entries = Vec::new();
+        let mut bits: u128 = 0;
+        for item in items {
+            let key = match key_of(item) {
+                Key::Expression(key) => key,
+                Key::Default => {
+                    return self.unsupported(
+                        item.syntax().text_range(),
+                        "a `default` entry of an assignment pattern for an associative array",
+                    );
+                }
+                _ => {
+                    return self.unsupported(
+                        type_key_range(item),
+                        "a data type as the key of an entry of an assignment pattern for an \
+                         associative array",
+                    );
+                }
+            };
+            // A name that names a type here is a data type as a key.
+            if member_key(&key)
+                .and_then(|name| self.scope.lookup(&[name]))
+                .is_some_and(|binding| matches!(binding, Binding::Type(_)))
+            {
+                return self.unsupported(
+                    key.text_range(),
+                    "a data type as the key of an entry of an assignment pattern for an \
+                     associative array",
+                );
+            }
+            let stored = match self.assoc_key(&key, array, true, true) {
+                Ok(key) => key,
+                Err(reported) => return reported,
+            };
+            let Some(stored) = stored else {
+                return self.error(
+                    key.text_range(),
+                    format!(
+                        "the key `{}` of an entry of an assignment pattern has an `x` or a `z`",
+                        key.text()
+                    ),
+                );
+            };
+            if entries
+                .iter()
+                .any(|(seen, _)| Value::key_names(&stored, seen))
+            {
+                return self.error(
+                    key.text_range(),
+                    format!(
+                        "two entries of the assignment pattern give a value to the key `{}` of `{target}`",
+                        key.text()
+                    ),
+                );
+            }
+            let evaluated = self.pattern_value(item, element, want);
+            if evaluated.ty == DataType::Error {
+                return evaluated;
+            }
+            if let Some(value) = &evaluated.value {
+                bits += Value::entry_bits(&stored, value, element);
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+            }
+            entries.push((stored, evaluated.value));
+        }
+        let value = want.then(|| {
+            Value::Assoc(
+                entries
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key, value)))
+                    .collect(),
+            )
+        });
+        Evaluated::new(target.clone(), value)
     }
 
     /// A keyed assignment pattern for a struct, packed or not (§10.9.2). Use

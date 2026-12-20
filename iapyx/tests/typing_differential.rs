@@ -31,7 +31,9 @@ use iapyx::typing::{
 };
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
-use typing_common::{ASSOCIATIVE_KEYS, NESTED_KEYS, NESTED_ROWS, POP_OPERANDS};
+use typing_common::{
+    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, POP_OPERANDS,
+};
 
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
@@ -6667,6 +6669,80 @@ fn foreach_over_nested_associative_arrays_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that iterate an associative array nested in another dimension, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// An assignment pattern that gives an associative array its entries, in a
+/// constant function (IEEE 1800-2017 §10.9.2, §7.8): each entry `key: value`
+/// gives its key an entry, for a string, an `int`, a `byte` and an enum index
+/// type and the wildcard `*`, in the initializer of a local and by an
+/// assignment, over a member of a struct and an element of an array, for
+/// `int`, string and struct elements, with a key and a value converted to
+/// the index type and the element type, read by key, by `num`, by `first`
+/// and `next`, by `foreach`, after a `delete`, and through an `input`
+/// argument. Each key is a literal, an enum member or a parameter, since
+/// Verilator 5.050 parses no other expression before a key's colon; no
+/// pattern writes a key twice, a type key or a `default`, which it reads
+/// another way, as `docs/typing-coverage.md` records. Verilator 5.050 reads
+/// the same function bodies at run time; Icarus Verilog 13.0 does not parse
+/// a keyed pattern and reads no associative array, and neither reference
+/// reads a constant of the type. All self-determined results in this fixture
+/// have the return type `int`.
+#[test]
+fn assignment_patterns_for_associative_arrays_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare assignment patterns for associative arrays",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_PATTERNS,
+    };
+    let cases = cases_of(&[
+        "ap_strings()",
+        "ap_initialized()",
+        "ap_ints()",
+        "ap_bytes()",
+        "ap_enums()",
+        "ap_wildcard()",
+        "ap_empty()",
+        "ap_structs()",
+        "ap_member()",
+        "ap_through_call()",
+        "ap_then_written()",
+        "ap_looped()",
+        "ap_converted()",
+        "ap_replaced()",
+        "ap_in_a_branch(1)",
+        "ap_in_a_branch(0)",
+        "ap_in_a_loop()",
+        "ap_element()",
+        "ap_string_elements()",
+        "ap_deleted()",
+        "ap_parameter_key()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "assoc-patterns");
+    let output = run_verilator(&dir, "assoc_patterns", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that give an associative array its entries by a pattern, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {
