@@ -7899,6 +7899,21 @@ fn members_after_a_call_agree_with_verilator() {
             &["Member 'x' not found in structure", "top.b.c"],
             &["in the instance `top.b.c`"],
         ),
+        (
+            "parameterless_array_and_coverage_methods_without_parentheses",
+            concat!(
+                "typedef int Q[$];\n",
+                "typedef int A[3];\n",
+                "covergroup cg; cp: coverpoint 1; endgroup\n",
+                "function Q makeq(); return {1, 2}; endfunction\n",
+                "function A makea(); endfunction\n",
+                "function cg makec(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makea().sum, makea().sum(),",
+                " makec().get_inst_coverage, makec().get_inst_coverage()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "member-after-call");
     let mut failures = Vec::new();

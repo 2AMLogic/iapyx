@@ -17932,6 +17932,81 @@ fn call_result_string_methods_resolve_to_builtins() {
 }
 
 #[test]
+fn call_result_typedef_names_no_object() {
+    // A typedef of the returned class names no object, as after any other
+    // dotted name; the field is read through a value of the type (§7.2).
+    let head = concat!(
+        "class C; typedef struct packed {int x;} T; T value; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    let program = format!("{head}module top; initial $display(make().value.x); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert!(matches!(
+        after_call(&program, &design, "make().value.x"),
+        Some(Target::Member(_))
+    ));
+    one_error_at(
+        &format!("{head}module top; initial $display(make().T.x); endmodule\n"),
+        3,
+        "x)",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+    // The same check applies when the chain is replayed for each
+    // specialization of a generic class.
+    one_error_at(
+        &format!(
+            concat!(
+                "{}class G #(type U = int); function U get(); endfunction\n",
+                "  function int f(); return get().T.x; endfunction endclass\n",
+                "module top; G#(C) g; endmodule\n",
+            ),
+            head
+        ),
+        4,
+        "x;",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+}
+
+#[test]
+fn call_result_parameterless_builtin_methods_may_omit_parentheses() {
+    // The array and coverage methods that take no argument may omit their
+    // parentheses (A.8.2), as the string methods do.
+    let cover = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    let queue = "typedef int Q[$];\nfunction Q make(); return {1, 2}; endfunction\n";
+    let fixed = "typedef int A[3];\nfunction A make(); endfunction\n";
+    for (head, method) in [
+        (queue, "size"),
+        (queue, "pop_front"),
+        (queue, "reverse"),
+        (fixed, "sum"),
+        (fixed, "product"),
+        (cover, "get_inst_coverage"),
+        (cover, "get_coverage"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+        }
+    }
+    for (head, method) in [
+        (queue, "sizee"),
+        (fixed, "summ"),
+        (cover, "get_inst_coverag"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            one_error_at(&program, 3, method, &[format!("has no member `{method}`")]);
+        }
+    }
+}
+
+#[test]
 fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
     let head = concat!(
         "module top;\n",

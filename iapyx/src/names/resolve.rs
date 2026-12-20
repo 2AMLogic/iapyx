@@ -107,6 +107,34 @@ const PARAMETERLESS_STRING_METHODS: &[&str] = &[
     "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
 ];
 
+/// The array methods that take no argument. Their parentheses may be
+/// omitted (IEEE 1800 A.8.2: `method_call_body` and `array_manipulation_call`
+/// both make the argument list optional), as for the string methods above.
+const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
+    "size",
+    "delete",
+    "pop_front",
+    "pop_back",
+    "shuffle",
+    "sort",
+    "rsort",
+    "reverse",
+    "sum",
+    "product",
+    "and",
+    "or",
+    "xor",
+    "unique",
+    "unique_index",
+    "min",
+    "max",
+];
+
+/// The coverage methods of Table 19-5 that take no argument, and so can be
+/// written without parentheses.
+const PARAMETERLESS_COVERAGE_METHODS: &[&str] =
+    &["get_coverage", "get_inst_coverage", "start", "stop"];
+
 /// The methods every value of a built-in type has, the array methods of
 /// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
 /// one of them names nothing a scope declares.
@@ -199,6 +227,8 @@ struct ResultReceiver {
     qualifier: Option<HandlePath>,
     /// The lexical specialization when replaying a deferred member read.
     enclosing: Option<ClassBindings>,
+    /// The name that gave `value`, for a member read after a type.
+    previous: Option<Segment>,
 }
 
 impl ResultReceiver {
@@ -6609,6 +6639,16 @@ impl Builder {
                 return;
             }
         }
+        // The name of a type is no object, as after any other dotted name:
+        // `make().T.x` reads no field through the typedef `T`.
+        if let Some(previous) = receiver.previous.take() {
+            if self.wildcard_uses.is_none()
+                && self.member_after_type(&value, &previous, segment, file, text, scope, bindings)
+            {
+                return;
+            }
+        }
+        receiver.previous = Some(segment.clone());
         // A subprogram selected through a call result is a method call;
         // its argument list may be omitted (IEEE 1800 A.8.1).
         let next = if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
@@ -12951,8 +12991,9 @@ impl Builder {
         // method applies to is left to type analysis. A member of a known
         // aggregate with no argument list still needs a declaration.
         let string_method = PARAMETERLESS_STRING_METHODS.contains(&name);
+        let parameterless = string_method || PARAMETERLESS_ARRAY_METHODS.contains(&name);
         ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
-            || (members.is_none() && string_method))
+            || (members.is_none() && parameterless))
             .then_some(Cursor::Builtin)
     }
 
@@ -13020,10 +13061,12 @@ impl Builder {
     }
 
     /// Whether `name` is a member every value at a coverage `level` has:
-    /// the built-in structures of §19.7 and, for a call, the methods of
-    /// Table 19-5.
+    /// the built-in structures of §19.7 and the methods of Table 19-5: a
+    /// method that takes no argument with or without parentheses, the rest
+    /// for a call.
     fn built_in_member(&self, coverage: Option<ScopeKind>, is_call: bool, name: &str) -> bool {
         (coverage.is_some() && matches!(name, "option" | "type_option"))
+            || (coverage.is_some() && PARAMETERLESS_COVERAGE_METHODS.contains(&name))
             || (is_call
                 && coverage.is_some_and(|level| {
                     matches!(

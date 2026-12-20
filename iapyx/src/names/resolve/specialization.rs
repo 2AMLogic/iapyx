@@ -258,6 +258,14 @@ impl Builder {
                         value,
                         bindings,
                         enclosing: Some(enclosing.clone()),
+                        previous: Some(super::Segment {
+                            text: super::path::identifier_text(member.node.text()).to_owned(),
+                            node: member.node.clone(),
+                            system: false,
+                            keyword: None,
+                            selects: Vec::new(),
+                            assignment: None,
+                        }),
                         ..ResultReceiver::default()
                     });
                 }
