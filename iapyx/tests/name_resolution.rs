@@ -17312,3 +17312,69 @@ fn a_declaration_before_a_nested_path_names_the_first_class_it_precedes() {
             .to_owned()],
     );
 }
+
+// A later explicit import does not bypass a wildcard candidate already in
+// scope at the external definition (§26.3, §8.24).
+#[test]
+fn an_external_definition_reads_the_earlier_wildcard_import() {
+    for trailing in ["", "import other::pk;\n"] {
+        one_error_at(
+            &format!(
+                "package other; class pk; endclass endpackage\n\
+                 package pk;\n\
+                 import other::*;\n\
+                 class G; extern function int f(); endclass\n\
+                 function int pk::G::f(); return 1; endfunction\n\
+                 {trailing}endpackage\n"
+            ),
+            5,
+            "pk::G::f",
+            &["which the class `pk` does not declare as a class".to_owned()],
+        );
+    }
+}
+
+#[test]
+fn an_external_definition_reads_reexports_and_inherited_class_names() {
+    one_error_at(
+        "package other; class pk; endclass endpackage\n\
+         package via; import other::pk; export other::pk; endpackage\n\
+         package pk;\n\
+         import via::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f(); return 1; endfunction\n\
+         endpackage\n",
+        6,
+        "pk::G::f",
+        &["which the class `pk` does not declare as a class".to_owned()],
+    );
+    one_error_at(
+        "package pk;\n\
+         class B; class pk; endclass endclass\n\
+         class C extends B;\n\
+         class D; extern function int f(); endclass\n\
+         function int pk::C::D::f(); return 1; endfunction\n\
+         endclass endpackage\n",
+        5,
+        "pk::C::D::f",
+        &["which the class `pk` does not declare as a class".to_owned()],
+    );
+}
+
+// Attaching a definition during resolution also introduces its block scopes,
+// local types, and the names actually imported by its body (§26.6).
+#[test]
+fn an_external_method_body_can_activate_a_wildcard_reexport() {
+    clean(&resolve(
+        "package types; typedef int T; endpackage\n\
+         package pk;\n\
+         import types::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f();\n\
+         begin T x = 1; return x; end\n\
+         endfunction\n\
+         export *::*;\n\
+         endpackage\n\
+         module top; pk::T t; endmodule\n",
+    ));
+}
