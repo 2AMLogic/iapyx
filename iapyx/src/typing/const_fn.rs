@@ -260,7 +260,10 @@ impl Evaluator<'_> {
     /// Read a query operand for its type. Elaboration also needs to know
     /// which function declarations this use checks, including nested callees.
     pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        // Calls in a query supply their declared types to the initializer.
+        let initializer_calls = self.initializer_calls.take();
         let operand = self.eval(node, SELF, false);
+        self.initializer_calls = initializer_calls;
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
             && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
@@ -268,6 +271,20 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         operand
+    }
+
+    /// Check a variable initializer and the bodies it calls without running
+    /// them. Typing each body can discover more callees, including itself.
+    pub(super) fn check_variable_initializer(&mut self, value: &SyntaxNode, target: &DataType) {
+        let calls = RefCell::new(Vec::new());
+        let mut inner = self.in_scope(self.scope);
+        inner.initializer_calls = Some(&calls);
+        inner.check_assignment(value, target);
+        for index in 0.. {
+            let function = calls.borrow().get(index).cloned();
+            let Some(function) = function else { break };
+            inner.check_body_types(&function);
+        }
     }
 
     /// Check each referenced body once, including calls reached through
@@ -366,15 +383,10 @@ impl Evaluator<'_> {
             return Self::poison();
         };
         if !want {
-            // A call whose value is not read still has its body checked, as
-            // an untaken call has, unless that check is already running.
-            let range = function.syntax().text_range();
-            if !self.in_elaboration_constant && !self.spendings.checking.borrow().contains(&range) {
-                self.spendings.checking.borrow_mut().push(range);
-                let checked = self.check_body_types(function);
-                self.spendings.checking.borrow_mut().pop();
-                if !checked {
-                    return Self::poison();
+            if let Some(calls) = self.initializer_calls {
+                let mut calls = calls.borrow_mut();
+                if !calls.contains(function) {
+                    calls.push(function.clone());
                 }
             }
             return Evaluated::new(return_type, None);
@@ -982,7 +994,8 @@ impl Frame {
                         continue;
                     }
                 }
-                TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                // A disable target names a block and is not a value expression.
+                DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
                 _ if ast::is_expr(&node) => {
                     // A pattern, constructor or type operand needs its enclosing context.
                     if !std::iter::once(node.clone())

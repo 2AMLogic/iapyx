@@ -1338,7 +1338,7 @@ impl MapScope {
             let mut evaluator = Evaluator::new(self, diags);
             let item_type = evaluator.with_dimensions(&ty, &item);
             if let Some(value) = item.value() {
-                evaluator.check_assignment(&value, &item_type);
+                evaluator.check_variable_initializer(&value, &item_type);
             }
             if let Some(text) = name_of(item.syntax()) {
                 self.insert(&text, Binding::variable(item_type));

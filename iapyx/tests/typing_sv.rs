@@ -19266,6 +19266,46 @@ fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
     }
 }
 
+#[test]
+fn variable_initializers_check_reachable_function_bodies_once() {
+    let declarations = r#"
+        int n;
+        function automatic int leaf();
+            int a[int];
+            string s = "bad";
+            a[0] = s;
+            return 0;
+        endfunction
+        function automatic int recur(input int i);
+            begin : done
+                if (i == 0) disable done;
+                return recur(i - 1);
+            end
+            return n + leaf() + leaf();
+        endfunction
+    "#;
+    for (initializer, errors) in [("type(leaf()) == type(int)", 0), ("recur(n)", 1)] {
+        let source = format!("module m; {declarations} int v = {initializer}; endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{diagnostics:?}"
+        );
+        assert_eq!(diagnostics.errors().len(), errors, "{diagnostics:?}");
+        if let Some(error) = diagnostics.errors().first() {
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], "s");
+            assert!(error.message.contains("the target has type `int`"));
+        }
+    }
+}
+
 /// Each entry an associative array holds counts against the constant width
 /// limit by the bits of its key and of its element, as an element appended
 /// to a queue does, and a `delete` gives them back: 8192 entries of a
