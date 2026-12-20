@@ -16,7 +16,8 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::{eval, param, Value};
 use super::{
-    direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
+    direction_of, element_of, header_port, interface_port, net_type, Ctx, DefId, Elaborator,
+    HeaderPort, LexicalDeclaration,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
@@ -101,7 +102,12 @@ impl Elaborator<'_> {
             match node.kind() {
                 PORT_DECL => {}
                 PORT if ansi => {
-                    let Some(path) = node.child_node(PATH_EXPR) else {
+                    // A port that is not a plain name is reported by
+                    // `header_ports` and declares nothing here.
+                    let Some(path) = node
+                        .child_node(PATH_EXPR)
+                        .filter(|_| header_port(&node) == HeaderPort::Name)
+                    else {
                         continue;
                     };
                     let view = inherited.clone().unwrap_or_else(|| View {

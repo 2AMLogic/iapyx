@@ -763,17 +763,53 @@ impl Elaborator<'_> {
                     }
                 }
                 PORT if ansi => {
+                    // A header of port declarations takes, where a port
+                    // stands, a name that inherits the declaration before
+                    // it, and nothing else (IEEE 1800 §23.2.2, A.2.1.2). A
+                    // concatenation, a select and `.EXT(sig)` are ports of a
+                    // header of names; here each is reported where it
+                    // stands, as a header of names reports it, and the
+                    // design is incomplete.
                     let path = node.child_node(PATH_EXPR);
-                    let name = path
+                    let at = self.loc(&node);
+                    let mut name = path
                         .as_ref()
                         .and_then(|path| path.child_text(PATH_NAME))
                         .unwrap_or_default()
                         .to_owned();
-                    let loc = path.map_or_else(|| self.loc(&node), |path| self.loc(&path));
+                    let mut direction = direction;
+                    match header_port(&node) {
+                        HeaderPort::Name | HeaderPort::Empty => {}
+                        HeaderPort::Select => self.unsupported(
+                            Section::Ports,
+                            at,
+                            "a bit or part select in a port of the header",
+                        ),
+                        HeaderPort::Concatenation => {
+                            self.unsupported(Section::Ports, at, "a concatenated port expression");
+                        }
+                        HeaderPort::Explicit => {
+                            // The port keeps the name an instance connects.
+                            name = node.child_text(NAME).unwrap_or_default().to_owned();
+                            direction = None;
+                            self.unsupported(
+                                Section::Ports,
+                                at,
+                                &format!(
+                                    "the port `.{name}( ... )` with a name apart from its object"
+                                ),
+                            );
+                        }
+                        HeaderPort::Other => self.unsupported(
+                            Section::Ports,
+                            at,
+                            "a port expression in a header of port declarations",
+                        ),
+                    }
                     ports.push(Port {
                         name,
                         direction,
-                        loc,
+                        loc: path.map_or(at, |path| self.loc(&path)),
                     });
                 }
                 PORT if node.children_with_tokens().any(|part| part.kind() == DOT) => {
@@ -1958,6 +1994,48 @@ const GATES: [GateKind; 26] = [
     GateKind::Pullup,
     GateKind::Pulldown,
 ];
+
+/// What a port of a module header writes where it is not a declaration
+/// (IEEE 1800-2017 §23.2.2, A.2.1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderPort {
+    /// A plain name, the `b` of `input a, b`.
+    Name,
+    /// An empty slot, which the parser reports in a header of declarations.
+    Empty,
+    /// A name with a bit or a part select, `bus[1]`.
+    Select,
+    /// A concatenation, `{b, c}`.
+    Concatenation,
+    /// `.EXT(sig)`, which names the port apart from its object.
+    Explicit,
+    /// Another expression, a hierarchical name or a call.
+    Other,
+}
+
+/// What the port node of a header writes.
+fn header_port(port: &SyntaxNode) -> HeaderPort {
+    if port.first_token().is_none() {
+        HeaderPort::Empty
+    } else if port.children_with_tokens().any(|part| part.kind() == DOT) {
+        HeaderPort::Explicit
+    } else if port.child_node(CONCAT).is_some() {
+        HeaderPort::Concatenation
+    } else {
+        let mut parts = port
+            .child_node(PATH_EXPR)
+            .into_iter()
+            .flat_map(|path| path.children());
+        match parts.next().as_ref().map(SyntaxNode::kind) {
+            Some(PATH_NAME) => match parts.next().as_ref().map(SyntaxNode::kind) {
+                None => HeaderPort::Name,
+                Some(SELECT) if parts.all(|part| part.kind() == SELECT) => HeaderPort::Select,
+                _ => HeaderPort::Other,
+            },
+            _ => HeaderPort::Other,
+        }
+    }
+}
 
 /// Interface ports name an interface or modport before the declaration item.
 fn interface_port(decl: &ast::PortDecl) -> bool {
