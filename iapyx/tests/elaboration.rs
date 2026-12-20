@@ -22422,6 +22422,72 @@ fn a_type_query_in_a_string_index_reports_an_error_in_a_referenced_function() {
     );
 }
 
+/// A concatenation or a replication at the top of a typed parameter's
+/// initializer is read in the type of the parameter (IEEE 1800-2017 §6.20.2),
+/// where a `$bits` of a call needs only the return type (§20.6): elaboration
+/// records the function the query names and checks its body without running
+/// it (§13.4.3). Icarus Verilog 13.0 prints 32 and 2097184 for the two
+/// initializers, and Verilator 5.050 accepts both with `--lint-only`.
+#[test]
+fn a_type_query_in_a_typed_concatenation_or_replication_records_its_function() {
+    // Elaborate each initializer alone so one use cannot mask a missed function.
+    for (initializer, expected) in [
+        ("localparam logic [31:0] R = {32'($bits(g()))};", 32),
+        ("localparam logic [31:0] R = {2{16'($bits(g()))}};", 2097184),
+        ("localparam logic [31:0] R = 32'($bits(g()));", 32),
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int spin(); while (1) ; return 0; endfunction
+                function automatic int g(); return spin(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{initializer}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "R"),
+            Some(Const::int(expected, 32, false)),
+            "{initializer}"
+        );
+    }
+    // A parameter with no written type takes the type of the expression.
+    let found = systemverilog(
+        r#"module top;
+            function automatic int g(); return 4; endfunction
+            localparam R = {$bits(g())};
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(32, 32, false)));
+}
+
+#[test]
+fn a_type_query_in_a_typed_concatenation_reports_an_error_in_its_function() {
+    for initializer in [
+        "localparam logic [31:0] R = {32'($bits(g()))};",
+        "localparam logic [31:0] R = {2{16'($bits(g()))}};",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int bad(); bit [MISSING:0] v; return 0; endfunction
+                function automatic int g(); return bad(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{initializer}\n{}", found.render());
+        assert!(
+            errors[0].contains("`MISSING` is not a name this scope knows"),
+            "{initializer}\n{}",
+            found.render()
+        );
+    }
+}
+
 #[test]
 fn an_untaken_string_index_checks_its_function_without_running_it() {
     // IEEE 1800-2017 §11.4.11, §13.4.3. Use separate scopes so a function
