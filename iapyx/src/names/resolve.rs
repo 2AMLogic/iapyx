@@ -13016,7 +13016,7 @@ impl Builder {
         ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
             || (members.is_none() && string_method)
             || (array_method && (members.is_none() || self.declared_unpacked_array(handle))))
-            .then_some(Cursor::Builtin)
+        .then_some(Cursor::Builtin)
     }
 
     /// The cursor of a member every value at a coverage `level` has, when
