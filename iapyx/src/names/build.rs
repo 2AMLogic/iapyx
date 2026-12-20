@@ -336,14 +336,12 @@ pub(crate) struct Builder {
     /// enclosing generic class gives (§8.25), read once the specializations
     /// the design uses are known.
     pub(super) dependent_members: BTreeMap<resolve::Use, resolve::DependentMember>,
-    /// A `new` constructing the class a type parameter of an enclosing
-    /// generic class gives (§8.7, §8.25).
+    /// Constructors whose target or visibility depends on the reader's
+    /// class specialization (§8.7, §8.18, §8.25).
     pub(super) dependent_news: BTreeMap<resolve::Use, resolve::DependentNew>,
-    /// What the type of the handle a path's last member is read through gives
-    /// the class parameters its declared type is written against, by the
-    /// member's name (§8.25). A body read by several instances keeps what each
-    /// of them gives, so a check of the member reads every one.
-    pub(super) member_bindings: BTreeMap<resolve::Use, Vec<ClassBindings>>,
+    /// The declaration reached by a path in each instance and the parameters
+    /// in which to read its type when the path is assigned a `new` (§8.7).
+    pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,

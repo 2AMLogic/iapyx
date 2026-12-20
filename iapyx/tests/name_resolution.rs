@@ -1916,8 +1916,7 @@ fn an_index_is_compared_with_the_declaration_its_own_instance_reaches() {
 
 #[test]
 fn an_index_reads_the_name_a_named_block_declares() {
-    // `N` is the local parameter of the block, which the plan has no scope
-    // for: the index is not compared.
+    // The local parameter of the block supplies the legal index 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 2; child u[1:0]();\n",
@@ -2085,9 +2084,7 @@ fn an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
         )),
         &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "c.g[1].u[1].z").as_str()],
     );
-    // An index of the loop that reads a name a named block declares is not
-    // compared, as no instance select is: the plan has no scope for the
-    // block, and the value of the name in the scope around it is not its.
+    // The block-local N selects iteration 2, whose array has element 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 1; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
@@ -20466,18 +20463,90 @@ fn a_new_assigned_through_an_interface_port_is_checked_for_each_instance_that_ru
 }
 
 #[test]
+fn a_new_checks_the_field_declaration_selected_in_each_instance() {
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for (declarations, open, hidden, connections, assignment) in [
+        (
+            concat!(
+                "class A; Open d; endclass\nclass B; Hidden d; endclass\n",
+                "module leaf #(type T = A); T v; endmodule\n",
+                "module parent #(type U = A); leaf #(U) u(); initial u.v.d = new; endmodule\n",
+            ),
+            "parent #(A)",
+            "parent #(B)",
+            "",
+            "u.v.d = new",
+        ),
+        (
+            concat!(
+                "interface ia; Open d; endinterface\ninterface ib; Hidden d; endinterface\n",
+                "module leaf(interface p); initial p.d = new; endmodule\n",
+            ),
+            "ia",
+            "ib",
+            "leaf l(a); leaf r(b);",
+            "p.d = new",
+        ),
+    ] {
+        for (first, second) in [(open, hidden), (hidden, open), (open, open)] {
+            let program = format!(
+                "{classes}{declarations}module top; {first} a(); {second} b(); {connections} endmodule\n"
+            );
+            if first == hidden || second == hidden {
+                let line = program
+                    .lines()
+                    .position(|line| line.contains(assignment))
+                    .unwrap()
+                    + 1;
+                one_error_at(
+                    &program,
+                    line,
+                    "new;",
+                    &[
+                        "`new` is `local` in the class `Hidden`".into(),
+                        assignment.into(),
+                    ],
+                );
+            } else {
+                clean(&resolve(&program));
+            }
+        }
+    }
+    // Both fields use a different formal. Only their own override makes
+    // the constructor public; mixing either field with the other bindings
+    // would spuriously check the hidden default.
+    clean(&resolve(&format!(
+        "{classes}class A #(type X=Hidden); X d; endclass\n\
+         class B #(type Y=Hidden); Y d; endclass\n\
+         module leaf #(type T=A); T v; endmodule\n\
+         module parent #(type U=A); leaf #(U) u(); initial u.v.d = new; endmodule\n\
+         module top; parent #(A#(Open)) a(); parent #(B#(Open)) b(); endmodule"
+    )));
+}
+
+#[test]
 fn a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives() {
-    // `g[1].u` is the instance of the iteration whose genvar is 1, so the
-    // type its parameter is given there is `C#(1)`, the base of `D` (§23.6,
-    // §27.4); `g[0].u` gives `C#(0)`, another specialization (§8.25).
-    let program = |index: u32| {
-        format!(
-            "module leaf #(type T = int); T v; endmodule\nmodule top;\n  class C #(int P); protected int x; endclass\n  class D extends C#(1);\n    function int f(); return $root.top.g[{index}].u.v.x; endfunction\n  endclass\n  for (genvar i=0; i<2; i++) begin : g\n    leaf #(C#(i)) u();\n  end\n  D d; initial $display(d.f());\nendmodule\n"
-        )
-    };
-    clean(&resolve(&program(1)));
-    one_error(
-        &resolve(&program(0)),
-        &["this access selects a different specialization"],
-    );
+    // An index written in D reads D's IDX even when the module declares
+    // the opposite value. Only the selected C specialization grants D
+    // access to its protected member (§8.18, §8.25, §23.6, §27.4).
+    for base in [0, 1] {
+        for index in [0, 1] {
+            for select in [index.to_string(), "IDX".into(), "IDX + 0".into()] {
+                let outer = 1 - index;
+                let program = format!(
+                    "module leaf #(type T = int); T v; endmodule\nmodule top; localparam int IDX = {outer};\n  class C #(int P); protected int x; endclass\n  class D extends C#({base});\n    localparam int IDX = {index};\n    function int f(); return $root.top.g[{select}].u.v.x; endfunction\n  endclass\n  for (genvar i=0; i<2; i++) begin : g\n    leaf #(C#(i)) u();\n  end\n  D d; initial $display(d.f());\nendmodule\n"
+                );
+                if base == index {
+                    clean(&resolve(&program));
+                } else {
+                    one_error_at(
+                        &program,
+                        6,
+                        "x;",
+                        &["this access selects a different specialization".into()],
+                    );
+                }
+            }
+        }
+    }
 }

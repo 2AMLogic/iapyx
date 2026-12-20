@@ -242,8 +242,8 @@
 //! holds all three to those verdicts. A class handle of the instance and an
 //! interface port have Verilator 5.054 for their one reference, Icarus
 //! Verilog 13.0 reading no class and no interface port;
-//! `members_through_instances_of_classes_agree_with_verilator` holds it to
-//! the resolver's verdicts. An aggregate written in place at the
+//! `members_through_instances_of_classes_agree_with_verilator` records both
+//! verdicts where Verilator accepts a local or protected field access. An aggregate written in place at the
 //! instantiation has a rule test only: Verilator 5.054 faults on it.
 //!
 //! The programs are about upward name referencing from an element that is
@@ -8900,13 +8900,10 @@ fn members_through_instances_with_type_arguments_match_the_references() {
 /// interface port are read with the type arguments of the instance as a
 /// value is (IEEE 1800 §8.25, §8.7, §8.18, §25.3.3). Icarus Verilog 13.0
 /// reads no class and no interface port, so Verilator 5.054 is the one
-/// reference: it agrees on every program but one, refusing a `local` member
-/// of a class handle, a `new` that calls a constructor declared `local` and a
-/// member read in the default, where it says the read is unsupported. It
-/// passes a `local` member read through a value whose type the type
-/// parameter gives, which the resolver reports (§8.18), as it does through a
-/// handle of a class type. An aggregate written in place at the
-/// instantiation is no probe, Verilator faulting on it.
+/// reference. It rejects a call to a local constructor through either field
+/// declaration. It accepts a local field reached through a type parameter
+/// and a protected field in a different specialization selected by a generate
+/// index. The resolver diagnoses both accesses (§8.18, §8.25).
 #[test]
 fn members_through_instances_of_classes_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -8942,6 +8939,17 @@ fn members_through_instances_of_classes_agree_with_verilator() {
             class = class,
             name = name,
             statement = statement,
+        )
+    };
+    let generated = |index| {
+        format!(
+            "module leaf #(type T = int); T v; endmodule\n\
+         module top; localparam int IDX = 1 - {index};\n\
+           class C #(int P); protected int x; endclass\n\
+           class D extends C#(1); localparam int IDX = {index};\n\
+             function int f(); return $root.top.g[IDX].u.v.x; endfunction endclass\n\
+           for (genvar i=0; i<2; i++) begin : g leaf #(C#(i)) u(); end\n\
+           D d; initial $display(d.f()); endmodule\n"
         )
     };
     let programs: Vec<(&str, String, &[&str], &[&str])> = vec![
@@ -9006,6 +9014,30 @@ fn members_through_instances_of_classes_agree_with_verilator() {
             given(hidden, "Hidden", "u.d = new;"),
             &[HIDDEN],
             &["`new` is `local` in the class `Hidden`, so it is called in that class alone, and this `new` is written in module `top` (u.d = new)"],
+        ),
+        (
+            "new_selects_different_field_declarations",
+            format!("{open}\n{hidden}\nclass A; Open d; endclass\nclass B; Hidden d; endclass\n\
+                module leaf #(type T=A); T v; endmodule\n\
+                module parent #(type U=A); leaf #(U) u(); initial u.v.d = new; endmodule\n\
+                module top; parent #(A) a(); parent #(B) b(); endmodule\n"),
+            &[HIDDEN],
+            &["`new` is `local` in the class `Hidden`"],
+        ),
+        (
+            "new_selects_different_interface_declarations",
+            format!("{open}\n{hidden}\ninterface ia; Open d; endinterface\ninterface ib; Hidden d; endinterface\n\
+                module leaf(interface p); initial p.d = new; endmodule\n\
+                module top; ia i(); ib j(); leaf a(i); leaf b(j); endmodule\n"),
+            &[HIDDEN],
+            &["`new` is `local` in the class `Hidden`"],
+        ),
+        ("index_names_the_base_specialization", generated(1), &[], &[]),
+        (
+            "index_names_another_specialization",
+            generated(0),
+            &[],
+            &["this access selects a different specialization"],
         ),
         // Verilator 5.054 passes a member that is `local` read through a
         // value whose type a type parameter gives; the resolver follows
