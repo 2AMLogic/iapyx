@@ -89,8 +89,8 @@ use super::value::Value;
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range};
 use crate::typing::system::{is_integer_real_conversion, is_size_query, math_arguments, BitQuery};
 use crate::typing::{
-    Binding, ConstantOperands, Diagnostics, Evaluated, EvaluationContext, Evaluator, Resolver,
-    StandaloneOperands, Value as Typed, SELF,
+    Binding, ConstantOperands, Diagnostics, Evaluated, EvaluationContext, Evaluator, LookupSite,
+    Resolver, StandaloneOperands, Value as Typed, SELF,
 };
 
 /// The constant a name denotes in a scope, with what is read of its
@@ -747,6 +747,7 @@ fn read_typed<C: Constants + ?Sized>(
     let pending;
     let evaluated = {
         let mut evaluator = Evaluator::new(resolver, &mut diagnostics);
+        evaluator.lookup_site = Some(&resolver.lookup_site);
         evaluator.on_undefined_escape = on_escape;
         evaluator.constant_operands = Some(resolver);
         evaluator.standalone_operands = standalone_operands;
@@ -760,6 +761,7 @@ fn read_typed<C: Constants + ?Sized>(
                 resolver.pending.borrow_mut().clear();
                 let mut again = Diagnostics::new();
                 let mut second = Evaluator::new(resolver, &mut again);
+                second.lookup_site = Some(&resolver.lookup_site);
                 second.on_undefined_escape = on_escape;
                 second.constant_operands = Some(resolver);
                 second.standalone_operands = standalone_operands;
@@ -1427,6 +1429,8 @@ type LiteralReads = HashMap<(TextRange, Option<u32>), Option<Typed>>;
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
+    lookup_site: RefCell<Option<LookupSite>>,
+    bindings: RefCell<HashMap<TextRange, Option<Binding>>>,
     calls: RefCell<HashMap<(TextRange, CallRead), Called>>,
     /// The type and value passes share a literal's read for each width.
     literals: RefCell<LiteralReads>,
@@ -1697,6 +1701,20 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else { return None };
+        let at = self
+            .lookup_site
+            .borrow()
+            .as_ref()
+            .map(|site| site.path.clone());
+        if let Some(node) = at {
+            let binding = self.binding_at(name, &node);
+            if binding.is_none() && self.scope.borrow().has_value_name(name) {
+                if let Some(site) = self.lookup_site.borrow_mut().as_mut() {
+                    site.diagnosed = true;
+                }
+            }
+            return binding;
+        }
         let node = std::iter::once(self.expression.clone())
             .chain(self.expression.descendants())
             .find(|node| {
@@ -1706,6 +1724,22 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
                         .next()
                         .is_some_and(|part| part.first_token_text() == Some(*name))
             })?;
+        self.binding_at(name, &node)
+    }
+}
+
+impl<C: Constants + ?Sized> ConstantResolver<'_, C> {
+    fn binding_at(&self, name: &str, node: &SyntaxNode) -> Option<Binding> {
+        let range = node.text_range();
+        if let Some(binding) = self.bindings.borrow().get(&range) {
+            return binding.clone();
+        }
+        let binding = self.read_binding(name, node);
+        self.bindings.borrow_mut().insert(range, binding.clone());
+        binding
+    }
+
+    fn read_binding(&self, name: &str, node: &SyntaxNode) -> Option<Binding> {
         let before = node
             .child_node(SELECT)
             .or_else(|| node.child_nodes(PATH_NAME).nth(1));
@@ -1713,7 +1747,7 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
         if let Some(Value::Type(ty)) = scope.lookup(name) {
             return Some(Binding::Type(super::data_type(&ty)));
         }
-        let constant = scope.name(&node, before.as_ref())?;
+        let constant = scope.name(node, before.as_ref())?;
         if let Value::Type(ty) = &constant.value {
             return Some(Binding::Type(super::data_type(ty)));
         }
@@ -1920,6 +1954,8 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
         Self {
             scope: RefCell::new(scope),
             expression,
+            lookup_site: RefCell::default(),
+            bindings: RefCell::default(),
             checked_operands: RefCell::default(),
             literals: RefCell::default(),
             conditionals: RefCell::default(),
@@ -1951,6 +1987,7 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
         let mut diagnostics = Diagnostics::new();
         let (ty, value, operand_two_state) = {
             let mut evaluator = Evaluator::new(self, &mut diagnostics);
+            evaluator.lookup_site = Some(&self.lookup_site);
             evaluator.standalone_operands = operands;
             evaluator.call_value_for_type = want_value;
             evaluator.constant_operands = Some(self);
@@ -2011,6 +2048,7 @@ fn read_size_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) ->
     let value = {
         let resolver = ConstantResolver::new(scope, node);
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.lookup_site = Some(&resolver.lookup_site);
         evaluator.on_undefined_escape = Some(&report);
         evaluator.constant_operands = Some(&resolver);
         evaluator.call_value_for_type = want;

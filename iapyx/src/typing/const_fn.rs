@@ -11,7 +11,7 @@
 mod validate;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -21,6 +21,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::bind_typedef;
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{
     integral_bits, signs_together, value_selections, variable_read, ReadPath, Selected, Selection,
@@ -74,6 +75,7 @@ enum Flow {
 enum FrameMode {
     Execute,
     CheckConstant,
+    CheckSkipped,
     CheckRuntime,
     // A constant call checks every foreach header before execution, even
     // when its body will not run.
@@ -99,6 +101,9 @@ struct Frame {
     parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
     constant_function: bool,
+    /// Names whose initial values could change before a predicate. Populated
+    /// when a skipped call needs to fold its predicates.
+    modified_locals: Option<HashSet<String>>,
 }
 
 enum Local {
@@ -290,17 +295,36 @@ impl Evaluator<'_> {
         reads: &RefCell<super::evaluator::SkippedReads>,
     ) -> Result<bool, validate::BodyError> {
         let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
-        let queries = reads.borrow().value_query_args.len();
-        if !self.check_call_bodies(Ok(bodies)) {
-            return Ok(false);
+        if !reads.borrow().fold_predicates {
+            // Type each declaration once before trying any call-specific
+            // predicates. This also keeps skipped recursion unevaluated.
+            if !self.check_call_bodies(Ok(bodies)) {
+                return Ok(false);
+            }
+            validate::skipped_operand(node, self.scope, &reads.borrow())?;
+            return Ok(true);
         }
-        // Typing a referenced body can identify more value-dependent
-        // queries, including queries in a call's omitted defaults.
-        let reads = reads.borrow();
-        if reads.value_query_args.len() != queries {
-            validate::skipped_operand(node, self.scope, &reads)?;
+        let saved = self.skipped_reads.take();
+        let valid = self.check_call_bodies(Ok(bodies));
+        self.skipped_reads = saved;
+        Ok(valid)
+    }
+
+    /// Fold a value needed to decide which reads a skipped call requires.
+    /// Speculative failures leave the value unknown.
+    pub(super) fn skipped_value(
+        &self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> Option<Value>,
+    ) -> Option<Value> {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        probe.probing_constant = true;
+        let value = read(&mut probe);
+        if diagnostics.is_empty() {
+            value
+        } else {
+            None
         }
-        Ok(true)
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {
@@ -544,6 +568,11 @@ impl Evaluator<'_> {
                     calls.push(function.clone());
                 }
             }
+            if self.folding_skipped_predicates()
+                && !self.check_skipped_body(call, function, variables, &return_type)
+            {
+                return Self::poison();
+            }
             return Evaluated::new(return_type, None);
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
@@ -587,6 +616,43 @@ impl Evaluator<'_> {
         };
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         result
+    }
+
+    fn check_skipped_body(
+        &mut self,
+        call: &ast::Call,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> bool {
+        let reads = Rc::clone(self.skipped_reads.as_ref().unwrap());
+        {
+            let mut reads = reads.borrow_mut();
+            if reads.functions.contains(function)
+                || reads.functions.len() >= self.options.max_call_depth as usize
+            {
+                return true;
+            }
+            reads.functions.push(function.clone());
+            reads.path.push(call.syntax().clone());
+            reads.site();
+        }
+        let mode = FrameMode::CheckSkipped;
+        let errors = self.diags.error_count();
+        let valid = self
+            .frame(
+                function,
+                variables,
+                return_type,
+                validate::DisableTargets::new(),
+                mode,
+                ResolvedParameters::default(),
+            )
+            .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
+        let mut reads = reads.borrow_mut();
+        reads.path.pop();
+        reads.functions.pop();
+        valid && self.diags.error_count() == errors
     }
 
     /// Header validity and local parameters depend on declarations in the
@@ -679,7 +745,18 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            let value = evaluated.value.map(|v| v.convert_to(&port_type));
+            let value = if !want && self.folding_skipped_predicates() {
+                if let Some(argument) = supplied {
+                    self.skipped_value(|probe| probe.argument(argument, ctx, true).value)
+                } else {
+                    let default = port.default_value()?;
+                    self.in_scope(declaring_scope)
+                        .skipped_value(|probe| probe.value_of_node(&default, ctx, true).value)
+                }
+            } else {
+                evaluated.value
+            };
+            let value = value.map(|value| value.convert_to(&port_type));
             variables.insert(
                 key.to_owned(),
                 Binding::Value {
@@ -689,6 +766,12 @@ impl Evaluator<'_> {
             );
         }
         Some(variables)
+    }
+
+    fn folding_skipped_predicates(&self) -> bool {
+        self.skipped_reads
+            .as_ref()
+            .is_some_and(|reads| reads.borrow().fold_predicates)
     }
 
     /// The type of each port, by position: `None` for a port with no name.
@@ -772,6 +855,22 @@ impl Evaluator<'_> {
         parameters: ResolvedParameters,
     ) -> Option<Frame> {
         let name = function.name()?;
+        let modified_locals = (mode == FrameMode::CheckSkipped
+            && self.folding_skipped_predicates())
+        .then(|| modified_locals(function));
+        let mut variables = variables;
+        if mode == FrameMode::CheckSkipped {
+            for (name, binding) in &mut variables {
+                if modified_locals
+                    .as_ref()
+                    .is_none_or(|written| written.contains(name))
+                {
+                    if let Binding::Value { value, .. } = binding {
+                        *value = None;
+                    }
+                }
+            }
+        }
         let mut frame = Frame {
             name: name.to_owned(),
             bindings: RefCell::new(
@@ -784,13 +883,16 @@ impl Evaluator<'_> {
             parameters,
             disable_targets,
             constant_function: mode != FrameMode::CheckRuntime,
+            modified_locals,
         };
         frame.bind(
             name,
             Local::FunctionResult(
                 Binding::Value {
                     ty: return_type.clone(),
-                    value: Value::initial(return_type),
+                    value: (mode != FrameMode::CheckSkipped || frame.knows_initial_value(name))
+                        .then(|| Value::initial(return_type))
+                        .flatten(),
                 },
                 None,
             ),
@@ -824,6 +926,12 @@ impl Evaluator<'_> {
                 // integer n;`, keeps the value of its argument.
                 let start = match frame.value(declared_name) {
                     Some(value) => Some(value.convert_to(&item_type)),
+                    None if mode == FrameMode::CheckSkipped
+                        && (!frame.knows_initial_value(declared_name)
+                            || frame.declared(declared_name).is_some()) =>
+                    {
+                        None
+                    }
                     None => Value::initial(&item_type),
                 };
                 let binding = Binding::Value {
@@ -836,9 +944,18 @@ impl Evaluator<'_> {
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
                         if mode != FrameMode::CheckForeach {
-                            frame.read_declarations(self, |inner| {
+                            frame.read_for_check(self, mode, |inner| {
                                 inner.check_assignment(&init, &item_type);
                             });
+                        }
+                        if frame.knows_initial_value(declared_name) {
+                            let value = frame.initializer_value(self, &init, &item_type);
+                            let mut bindings = frame.bindings.borrow_mut();
+                            if let Some(Local::Variable(Binding::Value { value: slot, .. }, _)) =
+                                bindings.get_mut(identifier_key(declared_name))
+                            {
+                                *slot = value;
+                            }
                         }
                         if decl.is_const() {
                             frame.seal(declared_name);
@@ -866,7 +983,67 @@ impl Evaluator<'_> {
     }
 }
 
+fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
+    // Visit every possible target, including a key passed to a writing
+    // method and loop updates. Shadowed names can conservatively share a key.
+    function
+        .syntax()
+        .descendants()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::LVALUE | SyntaxKind::INC_DEC_STMT | SyntaxKind::FOR_STMT
+            ) || ast::Call::cast(node.clone())
+                .and_then(|call| call.callee())
+                .and_then(|callee| dotted_method_name(&callee))
+                .is_some_and(|method| {
+                    writing_method(&method).is_some()
+                        || method
+                            .first_token_text()
+                            .is_some_and(|name| ArrayMethod::writes_name(identifier_key(name)))
+                })
+        })
+        .flat_map(|node| node.descendants())
+        .filter_map(ast::PathExpr::cast)
+        .filter_map(|path| {
+            path.segments()
+                .next()
+                .map(|name| identifier_key(&name).to_owned())
+        })
+        .collect()
+}
+
 impl Frame {
+    fn knows_initial_value(&self, name: &str) -> bool {
+        self.modified_locals
+            .as_ref()
+            .is_some_and(|written| !written.contains(identifier_key(name)))
+    }
+
+    fn read_for_check<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        if mode == FrameMode::CheckSkipped {
+            self.read(evaluator, read)
+        } else {
+            self.read_declarations(evaluator, read)
+        }
+    }
+
+    fn initializer_value(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        init: &SyntaxNode,
+        ty: &DataType,
+    ) -> Option<Value> {
+        self.read(evaluator, |inner| {
+            inner.skipped_value(|probe| probe.evaluate(init, Some(ty)))
+        })
+    }
+
     /// The type the frame's name `name` is declared with.
     fn declared(&self, name: &str) -> Option<DataType> {
         self.bindings
@@ -1244,11 +1421,39 @@ impl Frame {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
                 }
+                IF_STMT if evaluator.skipped_reads.is_some() => {
+                    let statement = ast::IfStmt::from_syntax(node.clone());
+                    if let Some(condition) = statement.condition() {
+                        if evaluator.folding_skipped_predicates() {
+                            let truth = self
+                                .read(evaluator, |inner| {
+                                    inner.skipped_value(|probe| probe.evaluate(&condition, None))
+                                })
+                                .and_then(|value| value.truth());
+                            let skipped = match truth {
+                                Some(true) => statement.else_branch(),
+                                Some(false) => statement.then_branch(),
+                                None => None,
+                            };
+                            if let Some(skipped) = skipped {
+                                if let Some(reads) = &evaluator.skipped_reads {
+                                    reads
+                                        .borrow_mut()
+                                        .site()
+                                        .untaken_arms
+                                        .push(skipped.syntax().clone());
+                                }
+                            }
+                        } else if let Some(reads) = &evaluator.skipped_reads {
+                            reads.borrow_mut().has_deferred_predicate = true;
+                        }
+                    }
+                }
                 RETURN_STMT => {
                     if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
                         let target = self.declared(&self.name).unwrap_or(DataType::Error);
                         if target != DataType::Error {
-                            self.read_declarations(evaluator, |inner| {
+                            self.read_for_check(evaluator, mode, |inner| {
                                 inner.check_assignment(&value, &target);
                             });
                         }
@@ -1269,7 +1474,7 @@ impl Frame {
                                 )
                             })
                     {
-                        self.read_declarations(evaluator, |inner| inner.type_of(&node));
+                        self.read_for_check(evaluator, mode, |inner| inner.type_of(&node));
                     }
                     continue;
                 }
@@ -1323,11 +1528,16 @@ impl Frame {
             let value = match declared.value() {
                 _ if mode == FrameMode::CheckForeach => None,
                 Some(init) if mode != FrameMode::Execute => {
-                    self.read_declarations(evaluator, |inner| {
+                    self.read_for_check(evaluator, mode, |inner| {
                         inner.check_assignment(&init, &item_type)
                     });
-                    None
+                    if self.knows_initial_value(name) {
+                        self.initializer_value(evaluator, &init, &item_type)
+                    } else {
+                        None
+                    }
                 }
+                None if self.knows_initial_value(name) => Value::initial(&item_type),
                 None if mode != FrameMode::Execute => None,
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),

@@ -643,7 +643,7 @@ impl Resolver for ScopeView<'_, '_> {
             .lookup_site
             .borrow()
             .as_ref()
-            .map(|site| site.name.clone());
+            .and_then(|site| site.path.child_node(iapyx_syntax::SyntaxKind::PATH_NAME));
         let scopes = Scopes {
             read_at: site.as_ref().or(self.scopes.read_at),
             ..self.scopes

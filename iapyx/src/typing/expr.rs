@@ -1209,9 +1209,8 @@ impl Evaluator<'_> {
             return error;
         }
         let previous = self.lookup_site.and_then(|site| {
-            let name = node.child_node(SyntaxKind::PATH_NAME);
-            site.replace(name.map(|name| LookupSite {
-                name,
+            site.replace(Some(LookupSite {
+                path: node.clone(),
                 diagnosed: false,
             }))
         });

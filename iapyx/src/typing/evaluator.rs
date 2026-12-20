@@ -263,7 +263,7 @@ pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode
 /// of the lookup. The resolver can report a cycle at the name and signal
 /// that an unavailable binding already has a diagnostic.
 pub(crate) struct LookupSite {
-    pub name: SyntaxNode,
+    pub path: SyntaxNode,
     pub diagnosed: bool,
 }
 
@@ -328,26 +328,80 @@ pub(crate) trait ConstantOperands {
 /// Value-dependent operands discovered while typing a skipped expression.
 #[derive(Default)]
 pub(super) struct SkippedReads {
+    sites: Vec<(Vec<SyntaxNode>, SkippedSite)>,
+    unbound: SkippedSite,
+    pub path: Vec<SyntaxNode>,
+    pub functions: Vec<ast::FunctionDecl>,
+    visited_query_args: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
+    required_query_args: Vec<(Vec<SyntaxNode>, SyntaxNode)>,
+    /// A failed read may need a branch predicate's result. Try validating
+    /// both arms before spending any calls to distinguish them.
+    pub has_deferred_predicate: bool,
+    pub fold_predicates: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SkippedSite {
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
-    /// Ambiguous query arguments visited as values on this pass.
-    visited_query_args: RefCell<Vec<SyntaxNode>>,
-    /// Selectors needed to decide a failed constant read on a previous pass.
-    pub required_query_args: Vec<SyntaxNode>,
-    /// A failed read may need the result of a conditional predicate. Try
-    /// validating both arms before spending any calls to distinguish them.
-    pub has_deferred_predicate: bool,
-    pub fold_predicates: bool,
     pub untaken_arms: Vec<SyntaxNode>,
 }
 
 impl SkippedReads {
-    pub fn needs_query_value(&self, arg: &SyntaxNode, reads_value: bool) -> bool {
-        if reads_value && self.deferred_query_args.contains(arg) {
-            self.visited_query_args.borrow_mut().push(arg.clone());
+    pub fn site(&mut self) -> &mut SkippedSite {
+        let index = self
+            .sites
+            .iter()
+            .position(|(path, _)| path == &self.path)
+            .unwrap_or_else(|| {
+                self.sites.push((self.path.clone(), SkippedSite::default()));
+                self.sites.len() - 1
+            });
+        &mut self.sites[index].1
+    }
+
+    fn at(&self, path: &[SyntaxNode]) -> Option<&SkippedSite> {
+        self.sites
+            .iter()
+            .find(|(at, _)| at == path)
+            .map(|(_, site)| site)
+    }
+
+    pub fn has_site(&self, path: &[SyntaxNode]) -> bool {
+        self.at(path).is_some()
+    }
+
+    pub fn is_untaken(&self, path: &[SyntaxNode], arm: &SyntaxNode) -> bool {
+        self.at(path)
+            .is_some_and(|site| site.untaken_arms.contains(arm))
+    }
+
+    pub fn requires_query_selector(&self, arg: &SyntaxNode) -> bool {
+        self.required_query_args
+            .iter()
+            .any(|(path, node)| path == &self.path && node == arg)
+    }
+
+    pub fn needs_query_value(
+        &self,
+        path: Option<&[SyntaxNode]>,
+        arg: &SyntaxNode,
+        reads_value: bool,
+    ) -> bool {
+        if let Some(path) = path {
+            let Some(site) = self.at(path) else {
+                return false;
+            };
+            if reads_value && site.deferred_query_args.contains(arg) {
+                self.visited_query_args
+                    .borrow_mut()
+                    .push((path.to_vec(), arg.clone()));
+            }
+            site.value_query_args.contains(arg)
+        } else {
+            self.unbound.value_query_args.contains(arg)
         }
-        self.value_query_args.contains(arg)
     }
 
     /// Resolve conditional reachability before evaluating any deferred
@@ -356,10 +410,13 @@ impl SkippedReads {
         let visited = self.visited_query_args.get_mut();
         if self.has_deferred_predicate && !self.fold_predicates {
             self.fold_predicates = true;
+            if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
+                self.unbound = self.sites.swap_remove(index).1;
+            }
         } else if let Some(arg) = visited
             .iter()
             .rev()
-            .find(|arg| arg.text_range().contains(range.start))
+            .find(|(_, arg)| arg.text_range().contains(range.start))
             // An omitted default may put the diagnostic outside the argument.
             .or_else(|| visited.last())
         {
@@ -368,9 +425,7 @@ impl SkippedReads {
             return false;
         }
         visited.clear();
-        self.value_query_args.clear();
-        self.deferred_query_args.clear();
-        self.untaken_arms.clear();
+        self.sites.clear();
         true
     }
 }

@@ -1004,6 +1004,7 @@ impl Evaluator<'_> {
             if let Some(reads) = &self.skipped_reads {
                 reads
                     .borrow_mut()
+                    .site()
                     .value_query_args
                     .push(arg.syntax().clone());
             }
@@ -1148,11 +1149,11 @@ impl Evaluator<'_> {
         let number = match rest {
             [] => None,
             [dimension] => {
-                let runs = want
-                    || !Self::calls_a_function(dimension)
-                    || self.skipped_reads.as_ref().is_some_and(|reads| {
-                        reads.borrow().required_query_args.contains(arg.syntax())
-                    });
+                let runs =
+                    want || !Self::calls_a_function(dimension)
+                        || self.skipped_reads.as_ref().is_some_and(|reads| {
+                            reads.borrow().requires_query_selector(arg.syntax())
+                        });
                 let evaluated = self.argument(dimension, SELF, runs);
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
@@ -1177,12 +1178,13 @@ impl Evaluator<'_> {
                         });
                         let first = bounds.next().unwrap_or(false);
                         let mut reads = reads.borrow_mut();
+                        let site = reads.site();
                         let mixed = bounds.any(|needs_length| needs_length != first);
                         if mixed {
-                            reads.deferred_query_args.push(arg.syntax().clone());
+                            site.deferred_query_args.push(arg.syntax().clone());
                         }
                         if first || mixed {
-                            reads.value_query_args.push(arg.syntax().clone());
+                            site.value_query_args.push(arg.syntax().clone());
                         }
                     }
                     return Evaluated::new(DataType::int(), None);
@@ -1243,6 +1245,7 @@ impl Evaluator<'_> {
                 if let Some(reads) = &self.skipped_reads {
                     reads
                         .borrow_mut()
+                        .site()
                         .value_query_args
                         .push(arg.syntax().clone());
                 }

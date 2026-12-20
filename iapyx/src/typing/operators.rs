@@ -878,14 +878,7 @@ impl Evaluator<'_> {
         let SyntaxElement::Node(condition) = condition else {
             return None;
         };
-        let mut diagnostics = Diagnostics::new();
-        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
-        probe.probing_constant = true;
-        let value = probe.eval(condition, SELF, true).value;
-        diagnostics
-            .is_empty()
-            .then_some(value)
-            .flatten()
+        self.skipped_value(|probe| probe.eval(condition, SELF, true).value)
             .as_ref()
             .and_then(truth_of)
     }
@@ -982,7 +975,7 @@ impl Evaluator<'_> {
                 });
                 if let Some(take_true) = truth {
                     if let SyntaxElement::Node(node) = if take_true { if_false } else { if_true } {
-                        reads.borrow_mut().untaken_arms.push(node.clone());
+                        reads.borrow_mut().site().untaken_arms.push(node.clone());
                     }
                 }
             }

@@ -75,7 +75,7 @@ enum Visit {
 /// A statically referenced call and the defaults it uses.
 struct ReferencedCall {
     function: ast::FunctionDecl,
-    range: TextRange,
+    node: SyntaxNode,
     defaults: Vec<SyntaxNode>,
     access: Access,
 }
@@ -106,14 +106,16 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
 }
 
 /// Only the standalone expression site can resolve calls through callbacks.
+type ReadSite<'a> = (&'a SkippedReads, Option<&'a [SyntaxNode]>);
+
 #[derive(Clone, Copy)]
 enum WalkSite<'a> {
-    Expression(Option<&'a dyn ConstantOperands>, Option<&'a SkippedReads>),
-    FunctionBody(Option<&'a SkippedReads>),
+    Expression(Option<&'a dyn ConstantOperands>, Option<ReadSite<'a>>),
+    FunctionBody(Option<ReadSite<'a>>),
 }
 
 impl<'a> WalkSite<'a> {
-    fn skipped_reads(self) -> Option<&'a SkippedReads> {
+    fn skipped_reads(self) -> Option<ReadSite<'a>> {
         let (Self::Expression(_, reads) | Self::FunctionBody(reads)) = self;
         reads
     }
@@ -157,7 +159,7 @@ pub(super) fn skipped_operand(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        WalkSite::Expression(None, Some(reads)),
+        WalkSite::Expression(None, Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
     referenced_bodies(calls, site, Some(reads))
@@ -184,7 +186,7 @@ pub(super) fn typed_call_tree(
             record_call(
                 function,
                 &args,
-                call.syntax().text_range(),
+                call.syntax(),
                 Access::Names,
                 Some(&mut calls),
             )?;
@@ -199,35 +201,80 @@ fn referenced_bodies(
     reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
-    let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
+    let mut pending: Vec<_> = calls
+        .into_iter()
+        .map(|call| (call, site, reads.map(|reads| (reads, Vec::new()))))
+        .collect();
     let mut checked = Vec::new();
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
-    while let Some((call, scope)) = pending.pop() {
+    while let Some((call, scope, caller)) = pending.pop() {
         let mut callees = Vec::new();
-        if !checked.contains(call.function.syntax()) {
+        let needs_body_values = call.access.reads_value() && call.access != Access::UntakenRead;
+        let body = caller.as_ref().and_then(|(reads, path)| {
+            if !reads.fold_predicates || !needs_body_values {
+                return None;
+            }
+            let mut body_path = path.clone();
+            body_path.push(call.node.clone());
+            reads.has_site(&body_path).then_some((*reads, body_path))
+        });
+        if body.is_some() || !checked.contains(call.function.syntax()) {
             scope
                 .enter_constant_function(&call.function)
-                .map_err(|message| BodyError::Invalid(call.range, message.into()))?;
-            checked.push(call.function.syntax().clone());
-            functions.push(call.function.clone());
+                .map_err(|message| BodyError::Invalid(call.node.text_range(), message.into()))?;
+            if body.is_none() {
+                checked.push(call.function.syntax().clone());
+                functions.push(call.function.clone());
+            }
             ports(&call.function)?;
-            function_body(&call.function, declaring_scope, Some(&mut callees), reads)?;
+            function_body(
+                &call.function,
+                declaring_scope,
+                Some(&mut callees),
+                if let Some((reads, path)) = &body {
+                    Some((*reads, Some(path.as_slice())))
+                } else if let Some(reads) = reads.filter(|reads| !reads.fold_predicates) {
+                    Some((reads, Some(&[])))
+                } else if let Some((reads, _)) = &caller {
+                    // A recursive reference has no new argument frame.
+                    needs_body_values.then_some((*reads, None))
+                } else {
+                    None
+                },
+            )?;
         }
+        pending.extend(
+            callees
+                .drain(..)
+                .map(|callee| (callee, declaring_scope, body.clone())),
+        );
         for default in call.defaults {
-            let key = (default.clone(), call.access);
+            let key = (
+                default.clone(),
+                call.access,
+                caller.as_ref().map(|(_, path)| path.clone()),
+            );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
                 walk(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
-                    WalkSite::FunctionBody(reads),
+                    WalkSite::FunctionBody(
+                        caller
+                            .as_ref()
+                            .map(|(reads, path)| (*reads, Some(path.as_slice()))),
+                    ),
                     Some(&mut callees),
                 )?;
             }
         }
-        pending.extend(callees.into_iter().map(|callee| (callee, declaring_scope)));
+        pending.extend(
+            callees
+                .into_iter()
+                .map(|callee| (callee, declaring_scope, caller.clone())),
+        );
     }
     Ok(functions)
 }
@@ -236,7 +283,7 @@ fn function_body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
     calls: Option<&mut Vec<ReferencedCall>>,
-    reads: Option<&SkippedReads>,
+    reads: Option<ReadSite<'_>>,
 ) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<_> = function
         .ports()
@@ -285,7 +332,7 @@ fn walk(
         if matches!(access, Access::Read | Access::Constant)
             && site
                 .skipped_reads()
-                .is_some_and(|reads| reads.untaken_arms.contains(&node))
+                .is_some_and(|(reads, path)| path.is_some_and(|path| reads.is_untaken(path, &node)))
         {
             access = if access == Access::Read {
                 Access::UntakenRead
@@ -615,7 +662,7 @@ fn call_children(
             };
             (callee.syntax().text_range(), message)
         })?;
-        record_call(function, &args, call.syntax().text_range(), access, calls)?;
+        record_call(function, &args, call.syntax(), access, calls)?;
     }
 
     let type_query = callee.is_system()
@@ -624,9 +671,9 @@ fn call_children(
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
         let needs_value = access != Access::UntakenRead
-            && site
-                .skipped_reads()
-                .is_some_and(|reads| reads.needs_query_value(arg.syntax(), access.reads_value()));
+            && site.skipped_reads().is_some_and(|(reads, path)| {
+                reads.needs_query_value(path, arg.syntax(), access.reads_value())
+            });
         let operand = if type_query && index == 0 && !needs_value {
             Access::Names
         } else {
@@ -640,12 +687,17 @@ fn call_children(
 fn record_call(
     function: ast::FunctionDecl,
     args: &[ast::Arg],
-    range: TextRange,
+    node: &SyntaxNode,
     access: Access,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
     let ports: Vec<_> = function.ports().collect();
-    let actuals = match_arguments(function.name().unwrap_or_default(), &ports, args, range)?;
+    let actuals = match_arguments(
+        function.name().unwrap_or_default(),
+        &ports,
+        args,
+        node.text_range(),
+    )?;
     if let Some(calls) = calls {
         let defaults = ports
             .iter()
@@ -660,7 +712,7 @@ fn record_call(
             .collect();
         calls.push(ReferencedCall {
             function,
-            range,
+            node: node.clone(),
             defaults,
             access,
         });

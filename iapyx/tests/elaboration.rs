@@ -3936,52 +3936,121 @@ fn min_typ_max_with_an_unbased_literal_in_a_self_determined_operand() {
 #[test]
 fn skipped_function_bodies_check_the_selected_conditional_query() {
     for query in ["$bits(s)", "$size(s)", "$high(s)"] {
-        for (arms, needs_value) in [
-            (format!("1 : {query}"), false),
-            (format!("{query} : 1"), true),
+        for (formal, local, predicate, procedural, actual) in [
+            ("", "", "yes()", false, ""),
+            ("input bit flag", "", "flag", false, "1"),
+            ("input bit flag = 1", "", "flag", false, ""),
+            ("", "bit flag = 1;", "flag", false, ""),
+            ("", "bit flag = 1;", "flag", true, ""),
+            ("input bit flag", "", "flag", true, "0"),
         ] {
-            let found = systemverilog(&format!(
-                "module leaf; endmodule
+            for (yes, no, needs_value) in [("1", query, false), (query, "1", true)] {
+                let helper = if predicate == "yes()" {
+                    "function automatic bit yes(); return 1'b1; endfunction"
+                } else {
+                    ""
+                };
+                let predicate = if actual == "0" {
+                    format!("!{predicate}")
+                } else {
+                    predicate.to_owned()
+                };
+                let body = if procedural {
+                    format!("if ({predicate}) return {yes}; else return {no};")
+                } else {
+                    format!("return {predicate} ? {yes} : {no};")
+                };
+                let found = systemverilog(&format!(
+                    "module leaf; endmodule
                  module top;
                    string s;
-                   function automatic bit yes(); return 1'b1; endfunction
-                   function automatic int f(); return yes() ? {arms}; endfunction
-                   localparam DIRECT = f(), A = 0 && f(), B = 1 || f(), C = 0 -> f();
+                   {helper}
+                   function automatic int f({formal}); {local} {body} endfunction
+                   localparam DIRECT = f({actual}), A = 0 && f({actual}),
+                              B = 1 || f({actual}), C = 0 -> f({actual});
                    if (DIRECT == 1) begin : direct_result leaf u(); end
                    if (A == 0) begin : and_result leaf u(); end
                    if (B == 1) begin : or_result leaf u(); end
                    if (C == 1) begin : implication_result leaf u(); end
                  endmodule"
-            ));
-            if needs_value {
-                assert!(
-                    problems(&found, Severity::Error)
-                        .iter()
-                        .any(|error| error.contains("`s` is a variable")),
-                    "{arms}: {}",
-                    found.render()
-                );
-                for name in ["DIRECT", "A", "B", "C"] {
-                    assert_eq!(top_parameter(&found, name), None, "{arms} in {name}");
+                ));
+                if needs_value {
+                    assert!(
+                        problems(&found, Severity::Error)
+                            .iter()
+                            .any(|error| error.contains("`s` is a variable")),
+                        "{body}: {}",
+                        found.render()
+                    );
+                    for name in ["DIRECT", "A", "B", "C"] {
+                        assert_eq!(top_parameter(&found, name), None, "{body} in {name}");
+                    }
+                } else {
+                    assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
                 }
-            } else {
-                assert!(found.diagnostics.is_empty(), "{arms}: {}", found.render());
-            }
-            for block in [
-                "direct_result",
-                "and_result",
-                "or_result",
-                "implication_result",
-            ] {
-                assert_eq!(
-                    found.design.find(&format!("top.{block}.u")).is_some(),
-                    !needs_value,
-                    "{arms} in {block}: {}",
-                    found.render()
-                );
+                for block in [
+                    "direct_result",
+                    "and_result",
+                    "or_result",
+                    "implication_result",
+                ] {
+                    assert_eq!(
+                        found.design.find(&format!("top.{block}.u")).is_some(),
+                        !needs_value,
+                        "{body} in {block}: {}",
+                        found.render()
+                    );
+                }
             }
         }
     }
+}
+
+/// Two calls of the same function can require different reads, including
+/// when an enclosing call supplies the argument.
+#[test]
+fn skipped_nested_calls_check_each_invocations_arguments() {
+    let found = systemverilog(
+        "module leaf; endmodule
+         module top;
+           string s;
+           function automatic int f(input bit flag);
+             int result;
+             result = 1;
+             return flag ? result : $bits(s);
+           endfunction
+           function automatic int g(input bit flag);
+             return f(flag);
+           endfunction
+           function automatic int h(input bit flag);
+             return flag ? 1 : g(0);
+           endfunction
+           localparam GOOD = 0 && (g(1) + g(1) + h(1));
+           localparam BAD = 0 && (g(1) + g(0));
+           if (GOOD == 0) begin : good leaf u(); end
+           if (BAD == 0) begin : bad leaf u(); end
+         endmodule",
+    );
+    assert!(
+        found.design.find("top.good.u").is_some(),
+        "{}",
+        found.render()
+    );
+    assert!(
+        found.design.find("top.bad.u").is_none(),
+        "{}",
+        found.render()
+    );
+    assert_eq!(top_parameter(&found, "BAD"), None, "{}", found.render());
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("`s` is a variable"))
+            .count(),
+        1,
+        "{}",
+        found.render()
+    );
 }
 
 #[test]
@@ -14396,6 +14465,44 @@ fn standalone_min_typ_max_only_runs_the_typical_call() {
         );
         assert_eq!(scope.calls, ["f"]);
         assert!(scope.reports.is_empty(), "{:?}", scope.reports);
+    }
+}
+
+#[test]
+fn standalone_operator_reports_each_name_at_its_own_use() {
+    use iapyx::elab::eval::{eval, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+
+    impl Constants for Scope {
+        fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
+            self.report(at, format!("{name} unavailable"));
+            None
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "P"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    for operator in ["+", "-", "=="] {
+        let expr = typing::expr_sv(&format!("P {operator} P"));
+        let expected: Vec<_> = expr
+            .descendants()
+            .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR)
+            .map(|node| (node.text_range(), "P unavailable".to_owned()))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let mut scope = Scope::default();
+        assert_eq!(eval(&mut scope, &expr), Value::Error);
+        assert_eq!(scope.0, expected, "{operator}");
     }
 }
 
