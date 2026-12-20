@@ -1272,9 +1272,14 @@ fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_cl
             "`$unsigned` takes no named argument",
         ),
         (
-            "$signed.with(1)",
-            "$signed.with",
+            "$signed.x(1)",
+            "$signed.x",
             "`$signed` requires a bare system function identifier",
+        ),
+        (
+            "$unsigned::x(V)",
+            "$unsigned::x",
+            "`$unsigned` requires a bare system function identifier",
         ),
         (
             "$signed[0](V)",
@@ -1298,6 +1303,22 @@ fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_cl
         assert_eq!(error.message, message, "{expression}");
         assert_eq!(reported_text(expression, error.range), at, "{expression}");
     }
+}
+
+/// `$signed.with(1)` never reaches the typing layer: the parser reads a
+/// name after the dot and refuses the keyword `with` there.
+#[test]
+fn a_with_clause_spelled_as_a_select_of_a_signedness_function_is_a_parse_error() {
+    let parse = iapyx_syntax::Language::SystemVerilog
+        .parse("module m;\nwire w = $signed.with(1);\nendmodule\n");
+    assert!(!parse.is_ok());
+    assert!(
+        parse
+            .render("expr.v")
+            .contains("expr.v:2:18: error: expected a name"),
+        "{}",
+        parse.render("expr.v")
+    );
 }
 
 /// A size cast of a real rounds the real to the nearest integer, away from
