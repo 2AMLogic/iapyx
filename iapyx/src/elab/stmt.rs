@@ -441,6 +441,13 @@ impl Elaborator<'_> {
                         }),
                 );
             }
+            // Determine whether the initialization is a list before
+            // lowering any of its assignments. Only separators in the
+            // initialization itself count.
+            let multiple_inits = spec
+                .children_with_tokens()
+                .take_while(|child| child.kind() != SEMI)
+                .any(|child| child.kind() == COMMA);
             let mut clause = 0;
             for child in spec.children_with_tokens() {
                 match child {
@@ -470,18 +477,17 @@ impl Elaborator<'_> {
                             cond = Some(self.lower_expr(ctx, &child));
                         } else if child.kind() == BLOCKING_ASSIGN
                             && clause == 0
-                            && !inits.is_empty()
+                            && multiple_inits
                             && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
                         {
-                            // After the first, an initialization is a
-                            // variable assignment with `=` (IEEE 1800 Annex
-                            // A.6.8): no compound operator, `++` or `--`.
+                            // Every variable assignment in an initialization
+                            // list uses `=` (IEEE 1800 Annex A.6.8).
                             let operator = assignment_operator(&child).unwrap();
                             self.error(
                                 Code::Syntax,
                                 self.token_loc(&operator),
                                 format!(
-                                    "a later assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                                    "an assignment in a comma-separated initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
                                     operator.text()
                                 ),
                             );

@@ -19330,12 +19330,8 @@ fn a_for_header_with_two_assignments_in_a_clause_lowers_each() {
     assert_eq!(written, ["i", "j", "k", "i", "i", "j", "j", "k", "k"]);
 }
 
-/// IEEE 1364-2005 gives each clause of a `for` header one assignment
-/// (Annex A.6.8). Read as Verilog-2005, a second assignment in the
-/// initialization or in the step is an error at the comma before it, as
-/// Icarus Verilog 13.0 refuses the header under `-g2005`. The assignments
-/// are lowered as they are read as IEEE 1800, and a header with one
-/// assignment in each clause is as it was.
+/// Every variable assignment in a comma-separated initializer list uses
+/// `=` (IEEE 1800 Annex A.6.8). Step lists still allow the other operators.
 #[test]
 fn a_for_initialization_assigns_with_equals_only() {
     let found = systemverilog(concat!(
@@ -19344,24 +19340,36 @@ fn a_for_initialization_assigns_with_equals_only() {
         "  initial begin\n",
         "    for (i = 0, j++; i < 1; i++) ;\n",
         "    for (i = 0, j += 1; i < 1; i++) ;\n",
+        "    for (i++, j = 0; i < 1; i++) ;\n",
+        "    for (i += 1, j = 0; i < 1; i++) ;\n",
+        "    for (--i, j--; i < 1; i++) ;\n",
         "    for (i = 0, j = 0; i < 1; i++, j += 1) ;\n",
+        "    for (++i; i > 0; --i, j++) ;\n",
         "  end\n",
         "endmodule\n",
     ));
-    let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 2, "{}", found.render());
-    assert!(errors[0].starts_with("top.sv:4:"), "{}", found.render());
-    assert!(
-        errors[0].contains("uses `=`, not `++`"),
-        "{}",
-        found.render()
-    );
-    assert!(errors[1].starts_with("top.sv:5:"), "{}", found.render());
-    assert!(
-        errors[1].contains("uses `=`, not `+=`"),
-        "{}",
-        found.render()
-    );
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    let expected = [
+        ("top.sv:4:18", "++"),
+        ("top.sv:5:19", "+="),
+        ("top.sv:6:11", "++"),
+        ("top.sv:7:12", "+="),
+        ("top.sv:8:10", "--"),
+        ("top.sv:8:16", "--"),
+    ];
+    assert_eq!(errors.len(), expected.len(), "{}", found.render());
+    for (error, (position, operator)) in errors.iter().zip(expected) {
+        assert_eq!(error.code, Code::Syntax);
+        let loc = error.loc.unwrap();
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+        assert_eq!(found.design.sources().text(loc), Some(operator));
+        let message = format!("uses `=`, not `{operator}`");
+        assert!(error.message.contains(&message), "{}", found.render());
+    }
 }
 
 #[test]
@@ -19379,6 +19387,12 @@ fn a_for_step_list_with_a_trailing_comma_is_an_error() {
     );
 }
 
+/// IEEE 1364-2005 gives each clause of a `for` header one assignment
+/// (Annex A.6.8). Read as Verilog-2005, a second assignment in the
+/// initialization or in the step is an error at the comma before it, as
+/// Icarus Verilog 13.0 refuses the header under `-g2005`. The assignments
+/// are lowered as they are read as IEEE 1800, and a header with one
+/// assignment in each clause is as it was.
 #[test]
 fn a_second_assignment_in_a_for_header_requires_systemverilog() {
     let found = plain(concat!(
