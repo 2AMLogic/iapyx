@@ -1320,7 +1320,9 @@ fn conditional(
     }
     let value = match value {
         Some(value) => value,
-        // The initial value of its type: the arm a known condition leaves.
+        // The initial value supplies only the shape of an untaken arm.
+        // A failed value read must leave the expression unread.
+        None if cx.want_value => Value::Error,
         None => crate::typing::Value::initial(&ty)
             .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
             .unwrap_or(Value::Error),
@@ -1544,14 +1546,6 @@ fn kind(value: &Value) -> &'static str {
         Value::Array { .. } => "an unpacked array",
         Value::Int(..) | Value::Error => "an integer",
     }
-}
-
-/// The bits of a string value where a number is read of it: its bytes,
-/// eight bits a character, and the one NUL character for a string of no
-/// bytes (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §6.16.3), through the
-/// conversion the typing layer reads a string operand with.
-fn string_bits(bytes: &[u8]) -> Vec4 {
-    crate::typing::value::convert_string_bits(bytes, 8 * bytes.len().max(1) as u32)
 }
 
 /// `$signed(x)` and `$unsigned(x)`: the bits of `x`, read at the width of
@@ -2188,10 +2182,7 @@ pub(super) fn real_of(value: &Value) -> Option<f64> {
     match value {
         Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign).as_real(),
         Value::Real(real) => Some(*real),
-        Value::Str(bytes) => Some(crate::typing::value::real_of_bits(
-            &string_bits(bytes),
-            Sign::Unsigned,
-        )),
+        Value::Str(bytes) => Some(crate::typing::value::real_of_string(bytes)),
         Value::Type(_) | Value::Array { .. } | Value::Error => None,
     }
 }

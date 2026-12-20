@@ -4,6 +4,8 @@
 
 pub(crate) mod digits;
 
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 /// The widest vector a constant may have: 2^20 bits. The standards set no
@@ -88,6 +90,40 @@ pub fn based(
         width,
         sign,
     })
+}
+
+/// A wide plain decimal range bound may use the full signed 64-bit index
+/// range of an elaborated design. Read its directly written sign and
+/// magnitude here before the expression evaluator's 32-bit decimal rule.
+/// Ordinary literal operators use the expression evaluator.
+pub(crate) fn decimal_index(expr: &SyntaxNode) -> Option<i64> {
+    let (number, negative) = match expr.kind() {
+        SyntaxKind::UNARY_EXPR => {
+            let unary = ast::UnaryExpr::from_syntax(expr.clone());
+            match (unary.op(), unary.operand()) {
+                (Some(op @ ("+" | "-")), Some(number)) => (number, op == "-"),
+                _ => return None,
+            }
+        }
+        SyntaxKind::NUMBER => (expr.clone(), false),
+        _ => return None,
+    };
+    if number.kind() != SyntaxKind::NUMBER
+        || number.first_token()?.kind() != SyntaxKind::INT_NUMBER
+        || number.first_token() != number.last_token()
+    {
+        return None;
+    }
+    let magnitude: i128 = number.first_token_text()?.replace('_', "").parse().ok()?;
+    if magnitude <= i128::from(i32::MAX) {
+        return None;
+    }
+    i64::try_from(if negative {
+        magnitude.checked_neg()?
+    } else {
+        magnitude
+    })
+    .ok()
 }
 
 /// A decimal integer such as `5` or `1_000`: 32 bits and signed, whatever

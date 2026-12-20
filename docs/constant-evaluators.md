@@ -72,7 +72,7 @@ cargo test -p iapyx --test elaboration elaboration_and_typing_give_one_parameter
 | `eval_condition(cx, node)` | `pub(super)` | an `if` generate condition | `Builder::generate_truth` | a type parameter or an array as the condition is an error at it; an unknown condition reads false |
 | `eval_with_width(cx, node, width)` | `pub(super)` | a typed parameter's value in its declared width; a leaf of an assignment pattern | `plan/param.rs` | the same `Value::Error` rule |
 | `eval_with_state(cx, node)` | `pub(super)` | an untyped parameter's value, with the state of its type | `plan/param.rs`, into `ResolvedType::Inferred { two_state }` | the two-state tracking of [risk 2](#risk-2-the-state-type-of-an-untyped-parameter) |
-| `real_of(value)` | `pub(super)` | the real a value reads as | a real parameter (`plan/param.rs`), a cast to `real` (`eval.rs`) and a real generate-case comparison (`plan/hierarchy.rs`) | none: an integral value is converted by the typing layer's conversion, as #524 settled it; a string still reads as its constant here and not there (the cast rows of the [differences](#differences)) |
+| `real_of(value)` | `pub(super)` | the real a value reads as | a real parameter (`plan/param.rs`), a cast to `real` (`eval.rs`) and a real generate-case comparison (`plan/hierarchy.rs`) | none: an integral value is converted by the typing layer's conversion, as #524 settled it; a string reads as the unsigned constant of its bytes, as the typing layer's explicit real cast does |
 | `unwrapped`, `implicit_range`, `Dimensions::of_type`, `Dimensions::of_value` | `pub`, `pub(crate)` or `pub(super)` | node and type helpers | `plan/param.rs`, `plan/hierarchy/const_fn.rs`, `elab/decl.rs` | none of their own |
 | `Constant`, `Dimensions`, `Called`, `Conditional`, `ConditionalRead`, `OperatorRead`, `TypedExpression` (also exposed as `Concatenated`) and the `Constants` trait | `pub` | the interface the three scopes implement | `Context` (the hierarchy being built), `ScopeConstants` and `Probe` (a finished plan), `RangeConstants` (lowering, `elab/decl.rs`) | the diagnostic words; a name is read through `Constants::name` and an operator through `Constants::operated` by the typing evaluator |
 
@@ -88,14 +88,14 @@ issue deletes the row once the family has moved.
 
 | Family | Read by `eval.rs` with | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
 |---|---|---|---|---|---|---|---|---|
-| Casts: size, signing, integer type, named type, `real`, `string` | `cast`, `cast_size`, `cast_width`, `size_cast` | 155 | 109 | 22 | 24 | t 15, e 2 | differ (#520): most differences of the table | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
+| Casts: size, signing, integer type, named type, `real`, `string` | `cast`, `cast_size`, `cast_width`, `size_cast` | 155 | 110 | 22 | 23 | t 15, e 2 | differ (#520): most differences of the table | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | `$signed` and `$unsigned` | `sign_function`, `sign_value`, `string_literal` | 37 | 24 | 11 | 2 | t 2 | differ (#520): a named argument and a scoped system name | [#520](https://github.com/2AMLogic/iapyx/issues/520) |
 | Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
 | `$bits` and `$clog2` | `system_call`, `bits_of_type`, `cast_size` for the `$bits` operand | 102 | 77 | 18 | 7 | t 6 | differ (#523): an array, a string, a net or a variable as the operand; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Array query functions | `array_query`, `queried_dimensions`, `declared_dimensions`, `call_dimensions`, `cast_dimensions`, `string_leaf` | 118 | 96 | 13 | 9 | t 7 | differ (#523): a net or a variable as the argument; a string parameter; a range after an atom type; a named argument | [#523](https://github.com/2AMLogic/iapyx/issues/523) |
 | Constructs of a later stage: `inside`, `matches`, patterns, streaming concatenation, `type(...)`, `new`, tagged unions, postfix operators | `unread_leaf`, `unread` | 13 | 1 | 4 | 8 | t 8 | differ (#526): `inside`, streaming and `type(...)` are read by the typing evaluator | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **7 families** | | **499** | **368** | **81** | **50** | t 38, e 2 | 2 families agree, 5 differ | |
+| Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_in` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
+| **7 families** | | **499** | **369** | **81** | **49** | t 38, e 2 | 2 families agree, 5 differ | |
 
 These families have left the table after moving to the typing evaluator.
 Their counts are excluded from the totals.
@@ -128,7 +128,16 @@ not read. The `operators` rows of
 `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
 hold these and the rows #513, #524, #553 and #518 settled, in a parameter
 initializer and in a constant function, with the contextual width and
-signedness and the state of an untyped parameter.
+signedness and the state of an untyped parameter. Short-circuited logical
+operators check constant reads without evaluating the skipped operand,
+including type queries of variables (§11.2.1, §11.4.7, §20.6.2).
+The typing layer also reads an explicit real cast of a string as the
+unsigned constant of its bytes (IEEE 1364-2005 §2.6.1, §4.8.2), settling
+the `real'(S)` probe ahead of #520 and preserving the value inside an
+operator. Range bounds read their operators through typing. A directly
+written wide plain decimal bound may still use the design's full signed
+64-bit index range, via `typing::literal::decimal_index`. All other literal
+operators use the regular evaluator.
 `tests/elaboration.rs::generate_loop_steps_read_their_compound_assignment_through_the_typing_layer`
 holds each step of a loop generate construct, the same operation read over
 two values.
@@ -158,9 +167,10 @@ and in a constant function.
 [#522](https://github.com/2AMLogic/iapyx/issues/522) moved bit-vector queries
 and `$countbits`: 70 probes, 58 agree, 11 both reject and 1 differs (t 1).
 
-Of the remaining families’ 50 probes that differed in the original
-measurement, 38 were read by the typing evaluator alone, 2 by elaboration
-alone, and 10 gave two values.
+Of the remaining families’ 49 probes that still differ, 38 were read by the
+typing evaluator alone, 2 by elaboration alone, and 9 gave two values.
+The original measurement also found distinct values for `real'(S)`, now
+in agreement as noted above.
 
 The evidence of an agreeing row is the probe test named under "How it was
 measured", which holds its probes through the public API, and the tests
@@ -259,8 +269,8 @@ where it stands, as elaboration did.
 
 ### Risk 2: the state type of an untyped parameter
 
-`eval_with_state` returns a `State { of_type, operand, known }`, and
-`param.rs` keeps `of_type` as the two-state flag of
+`eval_with_state` returns the value and a boolean indicating its two-state
+type, and `param.rs` keeps that boolean as the two-state flag of
 `ResolvedType::Inferred`, which decides whether a select past the range of
 an untyped parameter reads `0` or `x` (IEEE 1800-2017 §11.5.1, §6.11.2).
 The typing evaluator carries the same reading as `OperandState` (`Typed`,
@@ -291,7 +301,6 @@ an operator through the typing evaluator beside the typing layer's own.
 | `$bits(int [3:0])`, `$size(int [1:0])` | `Value::Error`: "`int` takes no range" | 128, 2 | rejects | IEEE 1800-2017 Annex A.2.2.1 | typing |
 | `$bits(T [1:0])` | `Value::Error` | 4 | 8 | IEEE 1800-2017 §6.20.3, Annex A.2.2.1 | both |
 | `$size(S)`, `$left(S)` | 24, 23 | 1, 0 | 24, 24 | IEEE 1800-2017 §20.7 gives a string no dimension | neither pinned; decide with a differential test |
-| `real'(S)` | 6382179.0 | NaN, and no report | compiles, printing 6382179 | IEEE 1364-2005 §2.6.1, §4.8.2: a string reads as the unsigned constant it stands for | typing |
 
 ## Order of retirement
 
@@ -348,10 +357,10 @@ holds the values that row differed on.
   `module top;` with the declarations of `EVALUATOR_PROBE_DECLARATIONS`
   and of `EVALUATOR_PROBE_FUNCTIONS`. Those declarations reproduce the
   agreeing probes, but not every differing row: the rows written over
-  `INF` and a variable `v` (`!INF`, `$size(v)`, `$size(v[0])` and `v`
-  as a value) read names the committed declarations do not declare.
-  `NAN` and `INF` are now declared in the committed probe declarations. Run
-  as committed, the others are rejected for an undeclared name, which
+  a variable `v` (`$size(v)`, `$size(v[0])` and `v` as a value) read a name
+  the committed declarations do not declare. `NAN` and `INF` are declared
+  in the committed probe declarations. Run as committed, the `v` rows
+  are rejected for an undeclared name, which
   looks like "both reject". The declarations the
   measurement used for those names are not committed, so those rows
   are not reproducible from the repository, and the committed

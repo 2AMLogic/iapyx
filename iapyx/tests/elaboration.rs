@@ -9668,6 +9668,8 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
     let found = systemverilog(concat!(
         "module m; logic [4'd7:0] bus; int arr[4]; ",
         "logic [4'shf:-4'd2] neg; logic ['1:0] fill; ",
+        "logic [+4'd7:-129'sd2] operators; logic [+7:-2] ordinary; ",
+        "logic [+9223372036854775807:-9223372036854775808] decimal; ",
         "logic [64'sh7fff_ffff_ffff_ffff:64'sh8000_0000_0000_0000] full; endmodule",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -9681,6 +9683,9 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
     assert_eq!(ty("m.arr").unpacked, [Dim::new(0, 3)]);
     assert_eq!(ty("m.neg").packed, [Dim::new(-1, 14)]);
     assert_eq!(ty("m.fill").packed, [Dim::new(1, 0)]);
+    assert_eq!(ty("m.operators").packed, [Dim::new(7, -2)]);
+    assert_eq!(ty("m.ordinary").packed, [Dim::new(7, -2)]);
+    assert_eq!(ty("m.decimal").packed, [Dim::new(i64::MAX, i64::MIN)]);
     assert_eq!(ty("m.full").packed[0].size(), 1u128 << 64);
     assert_eq!(ty("m.full").width(), None);
 }
@@ -13454,6 +13459,9 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         ("1 ? $bits(f() ? 1 : 2) : 0", 32, 1),
         ("(1 ? f() : 0) + (1 ? g() : 0)", 14, 2),
         ("1 ? f() + g() : 0", 14, 2),
+        ("int'(1 && f())", 1, 1),
+        ("int'(0 || f())", 1, 1),
+        ("int'(1 -> f())", 1, 1),
     ] {
         let mut scope = Scope::new(7);
         assert_eq!(
@@ -13509,6 +13517,10 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         "0 ? f() : 5",
         "0 ? (1 ? f() : 0) : 5",
         "0 ? f() + 1 : 5",
+        "0 && f()",
+        "1 || f()",
+        "0 -> f()",
+        "1 + (0 && f())",
         "0 ? $bits(f()) : 5",
         "$size(f())",
         "$left(f())",
@@ -18970,6 +18982,98 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
     }
 }
 
+/// Short-circuiting skips evaluation, but the operands of an operator in
+/// a constant expression must still be legal constant expressions. A type
+/// query may name a variable (IEEE 1800-2017 §11.2.1, §11.4.7, §20.6.2).
+#[test]
+fn short_circuited_logical_operators_check_constant_reads() {
+    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+        let found = systemverilog(&format!(
+            "module top; logic signal; localparam P = {left} {operator} signal; endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{operator}: {}", found.render());
+        assert!(
+            errors[0].contains("`signal` is a variable"),
+            "{operator}: {errors:?}"
+        );
+        assert_eq!(top_parameter(&found, "P"), None, "{operator}");
+
+        let found = systemverilog(&format!(
+            "module top; logic signal; \
+             function automatic int endless(); return endless(); endfunction \
+             localparam QUERY = {left} {operator} $bits(signal); \
+             localparam CALL = {left} {operator} endless(); endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        for name in ["QUERY", "CALL"] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(expected, 1, false))
+            );
+        }
+    }
+}
+
+/// The bytes of a string cast to real have the same unsigned packed value
+/// inside an expression and in a parameter (IEEE 1364-2005 §2.6.1, §4.8.2).
+#[test]
+fn a_string_to_real_cast_preserves_its_value_in_operators() {
+    let found = systemverilog(
+        r#"module leaf; endmodule
+        module top;
+            localparam string S = "A";
+            localparam real CAST = real'(S);
+            localparam real DIRECT = real'(S) + 1.0;
+            localparam real NAMED = CAST + 1.0;
+            localparam real NEGATIVE = -real'(S);
+            function automatic real calculate(); return real'(S) + 1.0; endfunction
+            localparam real CALLED = calculate();
+            if (DIRECT == 66.0 && NAMED == DIRECT && NEGATIVE == -65.0 && CALLED == DIRECT)
+                begin : correct leaf u(); end
+            else begin : wrong leaf u(); end
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("CAST", 65.0),
+        ("DIRECT", 66.0),
+        ("NAMED", 66.0),
+        ("NEGATIVE", -65.0),
+        ("CALLED", 66.0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::Real(expected)),
+            "{name}"
+        );
+    }
+    assert!(found.design.find("top.correct.u").is_some());
+    assert!(found.design.find("top.wrong.u").is_none());
+}
+
+/// A failed value read of a conditional leaves its parameter unread, even
+/// when the typing evaluator supplies the conditional's result type.
+#[test]
+fn a_failed_conditional_does_not_supply_a_real_zero_to_generate() {
+    let found = systemverilog(
+        "module leaf; endmodule module top; real r; \
+         localparam P = 1 ? (r ** 1.0) : 7.0; \
+         if (P == 0.0) leaf synthesized_zero(); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors.iter().any(|error| error.contains("`r`")),
+        "{errors:?}"
+    );
+    assert_eq!(top_parameter(&found, "P"), None);
+    assert!(found.design.find("top.synthesized_zero").is_none());
+}
+
 /// The step of a loop generate construct is a compound assignment, and its
 /// operation is the typing evaluator's reading of the operator over the loop
 /// index and the step value (IEEE 1800-2017 §27.4, §10.7), as the operator
@@ -19004,14 +19108,21 @@ fn generate_loop_steps_read_their_compound_assignment_through_the_typing_layer()
             "module top;\n  for (genvar {header}) begin : g\n    wire w;\n  end\nendmodule\n"
         ));
         assert!(found.diagnostics.is_empty(), "{header}: {}", found.render());
-        for iteration in -1..12 {
-            let path = format!("top.g[{iteration}]");
-            assert_eq!(
-                found.design.find(&path).is_some(),
-                iterations.contains(&iteration),
-                "{header}: {path}"
-            );
-        }
+        let mut generated: Vec<_> = found
+            .design
+            .scopes()
+            .iter()
+            .filter_map(|scope| {
+                scope
+                    .name
+                    .strip_prefix("g[")
+                    .map(|index| index.strip_suffix(']').unwrap().parse::<i64>().unwrap())
+            })
+            .collect();
+        generated.sort_unstable();
+        let mut expected = iterations;
+        expected.sort_unstable();
+        assert_eq!(generated, expected, "{header}");
     }
     // A step that gives no integer is reported at the step, after the first
     // iteration, and the loop generates no second one.

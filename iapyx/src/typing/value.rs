@@ -326,11 +326,20 @@ impl Value {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
                     Value::Real(real) => *real as f32,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) => f32::NAN,
+                    Value::Str(bytes) => {
+                        shortreal_of_bits(&Self::byte_string_bits(bytes), Sign::Unsigned)
+                    }
+                    Value::Array(_) | Value::Struct(_) => f32::NAN,
                 };
                 Value::Real(f64::from(rounded))
             }
-            DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
+            // An explicit real cast of a string reads its packed unsigned
+            // bytes (IEEE 1364-2005 §2.6.1, §4.8.2). Assignment compatibility
+            // is checked separately, before conversion.
+            DataType::Real(_) => Value::Real(match self {
+                Value::Str(bytes) => real_of_string(bytes),
+                _ => self.as_real().unwrap_or(f64::NAN),
+            }),
             DataType::String => match self {
                 Value::Str(_) => self.clone(),
                 Value::Real(real) => Value::Str(real.to_string().into_bytes()),
@@ -552,6 +561,11 @@ fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
     } else {
         value
     }
+}
+
+/// The unsigned packed value of a string, rounded once to a real.
+pub(crate) fn real_of_string(bytes: &[u8]) -> f64 {
+    real_of_bits(&Value::byte_string_bits(bytes), Sign::Unsigned)
 }
 
 /// Convert a known integer's magnitude to binary64 after taking its sign

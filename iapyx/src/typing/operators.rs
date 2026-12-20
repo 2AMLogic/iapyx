@@ -107,6 +107,16 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
         .map(|value| real_of(value).unwrap_or(f64::NAN))
 }
 
+/// The result determined by the left operand alone, if any.
+fn short_circuit(kind: SyntaxKind, left: &Evaluated) -> Option<bool> {
+    match (kind, left.value.as_ref().and_then(truth_of)) {
+        (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
+            Some(kind != SyntaxKind::AND2)
+        }
+        _ => None,
+    }
+}
+
 /// A binary operand, including a value read through an already resolved lvalue.
 #[derive(Clone, Copy)]
 pub(super) enum Operand<'a> {
@@ -767,8 +777,29 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        let first_operand = self.value_of_element(lhs, SELF, false);
+        // A standalone scope may need to run a reached call to know its
+        // return type. First try a type-only read when this operator is an
+        // operand of another expression, as for a conditional.
+        if !want && self.call_value_for_type {
+            if let Some(operands) = self.constant_operands {
+                let pending = operands.pending_calls();
+                let diagnostics = self.diags.error_count();
+                self.call_value_for_type = false;
+                let typed = self.logical(kind, lhs, rhs, false);
+                self.call_value_for_type = true;
+                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
+                    return typed;
+                }
+                operands.discard_pending_calls(pending);
+            }
+        }
+        let saved = self.call_value_for_type;
+        let fallback = self.constant_operands.is_some() && (want || saved);
+        self.call_value_for_type = fallback;
+        let first_operand = self.value_of_element(lhs, SELF, fallback);
+        self.call_value_for_type = fallback && short_circuit(kind, &first_operand).is_none();
         let second_operand = self.value_of_element(rhs, SELF, false);
+        self.call_value_for_type = saved;
         let (first, second) = (&first_operand.ty, &second_operand.ty);
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
@@ -788,20 +819,35 @@ impl Evaluator<'_> {
                 first_operand.operand_two_state() && second_operand.operand_two_state(),
             );
         }
-        let left = self.eval_element(lhs, SELF, want);
+        let left = if fallback {
+            first_operand
+        } else {
+            self.eval_element(lhs, SELF, want)
+        };
         // The right operand of `&&`, `||` and `->` is not evaluated once the
         // left one decides the result, so a pop it holds removes nothing
         // (IEEE 1800-2017 §11.4.7); it is still typed.
-        let skipped = match (kind, left.value.as_ref().and_then(truth_of)) {
-            (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
-                Some(kind != SyntaxKind::AND2)
-            }
-            _ => None,
-        };
-        let right = if let Some(result) = skipped {
+        let right = if let Some(result) = short_circuit(kind, &left) {
+            self.call_value_for_type = false;
             let right = self.eval_element(rhs, SELF, false);
+            self.call_value_for_type = saved;
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
+            }
+            // A required constant expression still has to obey the constant
+            // read rules in the skipped operand. Check names and function
+            // bodies without evaluating it. The function body validator
+            // already checks free reads during constant function calls.
+            if self.constant_operands.is_none()
+                && !self.probing_constant
+                && !self.scope.is_constant_function()
+            {
+                if let SyntaxElement::Node(node) = rhs {
+                    if !self.check_constant_expression(node) || !self.check_untaken_expression(rhs)
+                    {
+                        return Self::poison();
+                    }
+                }
             }
             let two_state = left.operand_two_state() && right.operand_two_state();
             return flag(Some(Bit::from_bool(result)), two_state);

@@ -1170,6 +1170,44 @@ fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
     }
 }
 
+/// Skipping the right operand of a logical operator leaves its reads
+/// subject to the rules of constant expressions (IEEE 1800-2017 §11.2.1,
+/// §11.4.7). A type query may name a runtime variable (§20.6.2).
+#[test]
+fn short_circuited_logical_operators_require_constant_operands() {
+    let scope = scope_of_sv("logic signal;");
+    for (left, operator, expected) in [(0, "&&", false), (1, "||", true), (0, "->", true)] {
+        let mut diagnostics = Diagnostics::new();
+        let expression = format!("{left} {operator} signal");
+        assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.errors().len(), 1, "{expression}");
+        assert!(diagnostics.messages()[0].contains("`signal`"));
+        let query = format!("{left} {operator} $bits(signal)");
+        assert_eq!(eval_sv(&scope, &query), bit_value(expected), "{query}");
+    }
+}
+
+/// Explicit real casts of strings read their packed unsigned bytes
+/// (IEEE 1364-2005 §2.6.1, §4.8.2).
+#[test]
+fn a_string_cast_to_a_real_type_reads_its_packed_bytes() {
+    let scope = scope_of_sv("localparam string S = \"abc\", EMPTY = \"\";");
+    for (expression, expected) in [
+        ("real'(S)", 6382179.0),
+        ("realtime'(S)", 6382179.0),
+        ("shortreal'(S)", 6382179.0),
+        ("-real'(S)", -6382179.0),
+        ("real'(S) + 1.0", 6382180.0),
+        ("real'(EMPTY)", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            real_value(expected),
+            "{expression}"
+        );
+    }
+}
+
 /// A size cast keeps the signedness of its operand in a constant function
 /// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
 /// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).
