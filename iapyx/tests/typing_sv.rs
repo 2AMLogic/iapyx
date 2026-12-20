@@ -20261,7 +20261,7 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
 /// key iterator writes its key into: §7.8.2 declares each of `first`,
 /// `last`, `next` and `prev` with a `ref` formal, which takes a variable,
 /// a member or an element of one and no selection of bits (IEEE 1800-2017
-/// §13.5.2), as Verilator refuses them: 5.054 the part-select, 5.050 each
+/// §13.5.2), as Verilator refuses them: the pinned 5.054 the part-select, the host build 5.050 each
 /// form here. A dimension of a packed array and a member of a packed
 /// struct select bits too. Each is an error at the argument, in a constant
 /// function that runs and in one whose body is typed where no value is
