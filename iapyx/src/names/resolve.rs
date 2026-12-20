@@ -68,6 +68,12 @@ impl Use {
     }
 }
 
+/// The full span distinguishes a queried type from a qualifier starting at the same name.
+fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc {
+    let range = node.text_range();
+    crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
+}
+
 /// Operations whose lexical bindings depend on earlier source locations.
 pub(super) enum OrderedUse {
     Name(ScopeId, String),
@@ -146,8 +152,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "icompare",
 ];
 
-/// Parentheses preserve the path supplied by an interface connection (§25.3).
-fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
+/// A path supplied as an operand or connection, possibly in parentheses.
+fn expression_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     let mut value = expr.clone();
     while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
         value = paren.inner().and_then(ast::expr_of)?;
@@ -201,6 +207,8 @@ enum Cursor {
 pub(super) enum PathUse {
     Value,
     Call,
+    /// A system call operand that may name either a type or a value.
+    TypeQuery,
     /// An interface actual that may supply an array (to an array port or
     /// to an array of instances).
     ArrayActual,
@@ -5901,7 +5909,16 @@ impl Builder {
                                 .unwrap_or_default();
                         } else {
                             if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                                let held = child.child_node(PATH_EXPR).and_then(|path| {
+                                let callee = child.child_node(PATH_EXPR);
+                                let system = callee
+                                    .as_ref()
+                                    .and_then(only_child)
+                                    .and_then(|name| name.first_token())
+                                    .is_some_and(|token| token.kind() == SYSTEM_IDENT);
+                                if system {
+                                    self.system_type_operand(scope, file, &inner);
+                                }
+                                let held = callee.and_then(|path| {
                                     let last = path.child_nodes(PATH_NAME).last()?;
                                     self.dependent_members.get_mut(&Use::at(file, &last))
                                 });
@@ -7185,15 +7202,33 @@ impl Builder {
         }
     }
 
+    /// The first system call argument can be a data type (§20.6, A.8.2).
+    /// A terminal class parameter assignment makes it unambiguously a type.
+    /// For a plain name, let ordinary lookup decide between a type and a value.
+    fn system_type_operand(&mut self, scope: ScopeId, file: FileId, list: &SyntaxNode) {
+        let Some(arg) = list.child_node(ARG) else {
+            return;
+        };
+        if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
+            if let Some(ty) = self.check_type_value(scope, file, &arg) {
+                self.class_type_uses
+                    .insert(source_loc(file, &arg), (scope, ty));
+            }
+        } else if let Some(path) = ast::Arg::from_syntax(arg)
+            .expr()
+            .and_then(|expr| expression_path(&expr))
+        {
+            self.actual_uses
+                .insert((file, path.text_range()), PathUse::TypeQuery);
+        }
+    }
+
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
     fn module_type_actual(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
         if let Some(reference) = self.check_type_value(scope, file, argument) {
-            let range = argument.text_range();
-            self.module_type_actuals.insert(
-                crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize()),
-                (scope, reference),
-            );
+            self.module_type_actuals
+                .insert(source_loc(file, argument), (scope, reference));
         }
     }
 
@@ -7482,19 +7517,38 @@ impl Builder {
         let target = reference.target;
         self.typed.push(actual.clone());
         self.references.push(reference);
-        let symbol = match target? {
-            Target::Symbol(symbol) | Target::Member(symbol) => symbol,
-            Target::Scope(scope) if self.scopes[scope].kind == ScopeKind::Class => {
-                self.class_symbol(scope)?
-            }
-            _ => return None,
-        };
         let parsed = path::parse(&actual);
         let assignment = class_type
             .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
             .or_else(|| parsed.segments.last()?.assignment.clone());
-        let mut reference =
-            self.class_type_reference(scope, file, &actual, assignment.as_ref(), symbol)?;
+        self.argument_type(
+            scope,
+            file,
+            &actual,
+            assignment.as_ref(),
+            target?,
+            scope_arguments,
+        )
+    }
+
+    /// The type supplied by a named argument that resolved to a type,
+    /// including any specialization supplied by its qualifying scope.
+    fn argument_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        assignment: Option<&SyntaxNode>,
+        target: Target,
+        scope_arguments: ClassBindings,
+    ) -> Option<TypeRef> {
+        self.require_type(target).ok()?;
+        let symbol = match target {
+            Target::Symbol(symbol) | Target::Member(symbol) => symbol,
+            Target::Scope(scope) => self.class_symbol(scope)?,
+            _ => return None,
+        };
+        let mut reference = self.class_type_reference(scope, file, path, assignment, symbol)?;
         // `C#(D)::t` names `t` read in the specialization `C#(D)` (§8.25.1).
         if matches!(
             self.symbols[symbol].kind,
@@ -7847,8 +7901,17 @@ impl Builder {
             target,
             instance,
             sites,
+            scope_arguments,
             ..
         } = self.resolve_path(scope, file, &node, &parsed, usage, None);
+        if usage == PathUse::TypeQuery {
+            if let Some(ty) = target.and_then(|target| {
+                self.argument_type(scope, file, &node, None, target, scope_arguments)
+            }) {
+                self.class_type_uses
+                    .insert(source_loc(file, &node), (scope, ty));
+            }
+        }
         self.references.push(Reference {
             node,
             scope,
@@ -8325,8 +8388,8 @@ impl Builder {
                     if let Some(class) = class {
                         if self.wildcard_uses.is_none() && !current_specialization {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
-                                self.class_qualifiers.insert(
-                                    Use::at(file, &previous.node),
+                                self.class_type_uses.insert(
+                                    source_loc(file, &previous.node),
                                     (
                                         read_in.scope,
                                         TypeRef {
@@ -9528,7 +9591,7 @@ impl Builder {
         file: FileId,
         expr: &ast::Expr,
     ) -> Connection {
-        if let Some(path) = connection_path(expr) {
+        if let Some(path) = expression_path(expr) {
             return self.actual(port, site, scope, file, &path);
         }
         self.other(
@@ -10109,7 +10172,7 @@ impl Builder {
         if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
             .expr()
             .as_ref()
-            .and_then(connection_path)
+            .and_then(expression_path)
         {
             // The reference walk reads the expression as the actual of the
             // port: an array actual may name a modport of a subarray (§25.3,

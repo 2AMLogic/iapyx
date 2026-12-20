@@ -9,6 +9,7 @@ use super::{
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
 use iapyx_syntax::SyntaxKind::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -96,11 +97,8 @@ impl Builder {
                     })
             };
             let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
-                self.instance_parameter_bindings(self.elements[member.receiver].scope)
-                    .into_iter()
-                    .any(|enclosing| {
-                        mismatch(&self.specialization_bindings(member.receiver, &[], &enclosing))
-                    })
+                self.concrete_class_bindings(member.receiver)
+                    .any(|args| mismatch(&args))
             } else {
                 specializations
                     .get(&member.receiver)
@@ -132,7 +130,7 @@ impl Builder {
         }
     }
 
-    /// The type parameters of the generic classes enclosing `scope` that
+    /// The type parameters declared or inherited by the classes enclosing `scope` that
     /// decide what members a value of the type `reference` has: a type
     /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
     /// 1800 §8.25). A class named with an argument that depends on a
@@ -157,10 +155,12 @@ impl Builder {
                     .iter()
                     .chain(bindings)
                     .any(|(parameter, _)| *parameter == named);
-                let declared = self.symbols[named].scope;
-                let enclosing = self
-                    .lexical_classes(scope)
-                    .any(|class| self.elements[class].scope == declared);
+                let declared = &self.scopes[self.symbols[named].scope];
+                let enclosing = declared.kind == ScopeKind::Class
+                    && declared.element.is_some_and(|owner| {
+                        self.lexical_classes(scope)
+                            .any(|class| self.derives_from(class, owner))
+                    });
                 if given || !enclosing {
                     Vec::new()
                 } else {
@@ -176,17 +176,51 @@ impl Builder {
         }
     }
 
-    /// The specializations the design uses of the innermost class enclosing
-    /// `scope` that has any, among what `receiver_specializations` found.
+    /// A non-generic class already selects its bases, even without a handle.
+    /// Its base arguments can depend on the surrounding module instance.
+    fn concrete_class_bindings(
+        &self,
+        class: ElementId,
+    ) -> impl Iterator<Item = ClassBindings> + '_ {
+        self.instance_parameter_bindings(self.elements[class].scope)
+            .into_iter()
+            .map(move |enclosing| self.specialization_bindings(class, &[], &enclosing))
+    }
+
+    /// The specializations in which to read the body at `scope`. A generic
+    /// class waits for its callers. A concrete class has its own bindings.
     fn used_specializations<'a>(
         &self,
         scope: ScopeId,
         found: &'a BTreeMap<ElementId, Vec<ClassBindings>>,
-    ) -> &'a [ClassBindings] {
-        self.lexical_classes(scope)
-            .filter_map(|class| found.get(&class))
-            .find(|uses| !uses.is_empty())
-            .map_or(&[], Vec::as_slice)
+    ) -> Cow<'a, [ClassBindings]> {
+        if !self.in_generic_class(scope) {
+            if let Some(class) = self.lexical_classes(scope).next() {
+                return Cow::Owned(self.concrete_class_bindings(class).collect());
+            }
+        }
+        // A nested class can be read in an enclosing specialization without
+        // a handle of its own. Apply each intervening extends clause from
+        // the outside in, where its type arguments are bound.
+        let mut derived = Vec::new();
+        for class in self.lexical_classes(scope) {
+            if let Some(uses) = found.get(&class) {
+                if derived.is_empty() {
+                    return Cow::Borrowed(uses);
+                }
+                let mut uses = uses.clone();
+                for bindings in &mut uses {
+                    for &inner in derived.iter().rev() {
+                        self.bind_class_bases(inner, bindings, 0, true);
+                    }
+                }
+                return Cow::Owned(uses);
+            }
+            if self.elements[class].base.is_some() {
+                derived.push(class);
+            }
+        }
+        Cow::default()
     }
 
     /// Read each member whose type a type parameter gives, and each `new`
@@ -200,7 +234,7 @@ impl Builder {
             let mut reported = BTreeSet::new();
             let mut target = None;
             let mut callees = Callees::default();
-            for enclosing in self.used_specializations(member.scope, found) {
+            for enclosing in self.used_specializations(member.scope, found).iter() {
                 let (selected, problem) = self.dependent_member_resolution(&member, enclosing);
                 target = target.or(selected);
                 if let Some(Target::Member(symbol)) = selected {
@@ -237,7 +271,7 @@ impl Builder {
         }
         for new in std::mem::take(&mut self.dependent_news).into_values() {
             let mut reported = BTreeSet::new();
-            for enclosing in self.used_specializations(new.scope, found) {
+            for enclosing in self.used_specializations(new.scope, found).iter() {
                 if let Some(problem) = self.dependent_new_problem(&new, enclosing) {
                     reported.insert(problem);
                 }
@@ -395,8 +429,8 @@ impl Builder {
             .iter()
             .filter(|(id, _)| !matches!(self.symbols[**id].kind, SymbolKind::TypeParam { .. }))
             .map(|(&id, ty)| (self.symbols[id].scope, ty));
-        let qualifiers = self
-            .class_qualifiers
+        let type_uses = self
+            .class_type_uses
             .values()
             .map(|(scope, ty)| (*scope, ty));
         let bases: Vec<_> = self
@@ -439,7 +473,7 @@ impl Builder {
             .collect();
         let mut roots: BTreeMap<ScopeId, Vec<&TypeRef>> = BTreeMap::new();
         let mut dependent: BTreeMap<ElementId, Vec<&TypeRef>> = BTreeMap::new();
-        for (scope, ty) in declarations.chain(qualifiers).chain(
+        for (scope, ty) in declarations.chain(type_uses).chain(
             bases
                 .iter()
                 .chain(&module_parameters)

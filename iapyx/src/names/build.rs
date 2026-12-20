@@ -269,8 +269,8 @@ pub(crate) struct Builder {
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
-    /// Class qualifiers and the scope in which their arguments are written.
-    pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
+    /// Class qualifiers and type-query operands, with the scope of each use.
+    pub(super) class_type_uses: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
@@ -309,6 +309,7 @@ pub(crate) struct Builder {
     /// as the actual of an array port, which may name a modport of a
     /// subarray, or of one interface port. Either shall not resolve through
     /// an arrayed instance or a generate block (§25.3).
+    /// A system call operand can also name a type (§20.6).
     pub(super) actual_uses: HashMap<(FileId, TextRange), resolve::PathUse>,
     /// The elaboration plan of the design, from its top-level elements, when
     /// name resolution reads it: the generate scopes active in each instance
@@ -431,7 +432,7 @@ impl Builder {
             dependent_members: BTreeMap::new(),
             dependent_news: BTreeMap::new(),
             member_bindings: BTreeMap::new(),
-            class_qualifiers: BTreeMap::new(),
+            class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),

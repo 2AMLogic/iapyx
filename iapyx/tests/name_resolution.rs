@@ -13651,6 +13651,184 @@ fn dependent_class_uses_are_checked_for_every_concrete_type_use() {
 }
 
 #[test]
+fn type_queries_select_class_specializations() {
+    let program = |default: &str, body: &str, query: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; int x; endclass\n\
+             class Box #(type T={default}); {body} endclass\n\
+             module top; initial $display({query}); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "T item = new;",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "T item; function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+    ] {
+        for query in ["$typename", "$bits"] {
+            let legal = program("Hidden", body, &format!("{query}(Box#(Public))"));
+            assert!(iapyx_syntax::parse_systemverilog(&legal).is_ok());
+            clean(&resolve(&legal));
+            error_at(
+                &program("Public", body, &format!("{query}(Box#(Hidden))")),
+                3,
+                at,
+                &[message],
+            );
+            error_at(
+                &program("Hidden", body, &format!("{query}(Box)")),
+                3,
+                at,
+                &[message],
+            );
+        }
+        clean(&resolve(&program("Hidden", body, "1")));
+    }
+    // A query in an unused generic class does not instantiate its operand.
+    // Once the caller is used, its argument is forwarded to the queried type.
+    let query_in_caller = |uses: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Box #(type T=Public); T item = new; endclass\n\
+             class Caller #(type U=Hidden); function string f(); return $typename(Box#(U)); endfunction endclass\n\
+             module top; {uses} endmodule"
+        )
+    };
+    clean(&resolve(&query_in_caller("")));
+    clean(&resolve(&query_in_caller("Caller#(Public) c;")));
+    error_at(
+        &query_in_caller("Caller#(Hidden) c;"),
+        3,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Both the qualifier and the final type are uses, even though they
+    // start at the same offset.
+    let nested = "class Hidden; local function new(); endfunction endclass\n\
+     class Outer #(type T=int); T item = new; class Inner #(type U=int); endclass endclass\n\
+     module top; initial $display($typename(Outer#(Hidden)::Inner#(int))); endmodule";
+    error_at(
+        nested,
+        2,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+}
+
+#[test]
+fn inherited_type_parameters_follow_the_used_derived_specialization() {
+    for (base_item, derived_body, at, message) in [
+        (
+            "",
+            "T item = new;",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "T item;",
+            "function void g(); item = new; endfunction",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "",
+            "T item; function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+        (
+            "T item;",
+            "function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+    ] {
+        let program = |default: &str, uses: &str| {
+            format!(
+                "class Hidden; local function new(); endfunction endclass\n\
+                 class Public; int x; endclass\n\
+                 class Base #(type T={default}); {base_item} endclass\n\
+                 class Box #(type U={default}) extends Base#(U);\n  {derived_body}\n\
+                 endclass\n\
+                 module top; {uses} endmodule"
+            )
+        };
+        let design = resolve(&program("Hidden", "Box#(Public) b = new;"));
+        clean(&design);
+        if at == "x = 1" {
+            assert_eq!(
+                target(&design, "item.x"),
+                Target::Member(design.symbols_of(body(&design, "Public"))["x"])
+            );
+        }
+        error_at(
+            &program("Public", "Box#(Hidden) b = new;"),
+            5,
+            at,
+            &[message],
+        );
+        error_at(
+            &program("Public", "Box#(Public) a; Box#(Hidden) b;"),
+            5,
+            at,
+            &[message],
+        );
+        clean(&resolve(&program("Hidden", "")));
+    }
+    // A non-generic derived class already selects its inherited type,
+    // even with no handle, including through an intermediate base.
+    let concrete = |actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Base #(type T=Public); T item; endclass\n\
+             class Middle #(type U=Public) extends Base#(U); endclass\n\
+             class Derived extends Middle#({actual}); function void g(); item = new; endfunction endclass\n\
+             module top; endmodule"
+        )
+    };
+    clean(&resolve(&concrete("Public")));
+    error_at(
+        &concrete("Hidden"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A concrete base can itself be qualified by a specialized outer class.
+    let nested_base = "class Hidden; local function new(); endfunction endclass\n\
+     class Public; endclass\n\
+     class Outer #(type T=Hidden); class Base; T item = new; endclass endclass\n\
+     class D extends Outer#(Public)::Base; endclass\n\
+     module top; endmodule";
+    clean(&resolve(nested_base));
+    // A nested derived class reads its extends argument in the used outer class.
+    let nested_derived = |default: &str, actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Base #(type T={default}); endclass\n\
+             class Outer #(type U={default}); class Inner extends Base#(U); T item = new; endclass endclass\n\
+             module top; Outer#({actual}) o; endmodule"
+        )
+    };
+    clean(&resolve(&nested_derived("Hidden", "Public")));
+    error_at(
+        &nested_derived("Public", "Hidden"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+}
+
+#[test]
 fn named_arguments_of_dependent_members_use_the_selected_method() {
     let program = |default: &str, uses: &str| {
         format!(

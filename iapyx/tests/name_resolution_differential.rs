@@ -160,7 +160,7 @@
 //! specialization the calling class extends (§8.25). In a generic class the
 //! class a `new` constructs and the member a read finds are those of each
 //! specialization the design uses, and a class no specialization of which is
-//! used is not read. The resolver agrees on all fifty programs, which
+//! used is not read. The resolver agrees on all fifty-eight programs, which
 //! `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
@@ -4649,7 +4649,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// specialization would refuse, refuse them in a specialization that
 /// cannot construct the class or lacks the member, and say nothing of a
 /// class no specialization of which is used. The resolver agrees on all
-/// fifty programs.
+/// fifty-eight programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -5006,6 +5006,16 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
         ),
         (
+            "new_in_typename_operand",
+            "member_in_typename_operand",
+            "module top; initial $display($typename(Box#(Hidden))); endmodule",
+        ),
+        (
+            "new_in_bits_operand",
+            "member_in_bits_operand",
+            "module top; initial $display($bits(Box#(Hidden))); endmodule",
+        ),
+        (
             "new_in_concrete_base",
             "member_in_concrete_base",
             "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
@@ -5059,6 +5069,53 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             constructor_case,
             format!("class Hidden; local function new(); endfunction endclass\nclass Public; endclass\nclass Box #(type T={default}); T item=new; endclass\nmodule leaf #(type U={default}); Box#(U) b = new; endmodule\nmodule top; leaf#(.U({actual})) u(); endmodule"),
             if allowed { accepted.clone() } else { refused(hidden("local"), ours_hidden("local", "Hidden")) },
+        ));
+    }
+    for (constructor_case, member_case, default, actual, allowed) in [
+        (
+            "inherited_public_constructor",
+            "inherited_public_member",
+            "Hidden",
+            "Public",
+            true,
+        ),
+        (
+            "inherited_local_constructor",
+            "inherited_missing_member",
+            "Public",
+            "Hidden",
+            false,
+        ),
+    ] {
+        let inherited = |base_item: &str, derived_body: &str| {
+            format!(
+                "class Hidden; local function new(); endfunction endclass\n\
+                 class Public; int x; endclass\n\
+                 class Base #(type T={default}); {base_item} endclass\n\
+                 class Box #(type U={default}) extends Base#(U); {derived_body} endclass\n\
+                 module top; Box#({actual}) b = new; initial b.g(); endmodule"
+            )
+        };
+        programs.push((
+            constructor_case,
+            inherited("", "T item = new; function void g(); endfunction"),
+            if allowed {
+                accepted.clone()
+            } else {
+                refused(hidden("local"), ours_hidden("local", "Hidden"))
+            },
+        ));
+        programs.push((
+            member_case,
+            inherited("T item;", "function void g(); item.x = 1; endfunction"),
+            if allowed {
+                accepted.clone()
+            } else {
+                refused(
+                    "Member 'x' not found in class 'Hidden'".to_owned(),
+                    "has no member `x` where `T` is `Hidden`".to_owned(),
+                )
+            },
         ));
     }
     for (label, actual, allowed) in [
