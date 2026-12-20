@@ -413,32 +413,64 @@ impl<'s> Parser<'s> {
         self.nest -= 1;
     }
 
-    /// Skips tokens up to and including the `;` that ends the current
-    /// construct, or up to the closer of the enclosing block, without
-    /// recursion. Always consumes at least one token unless at the end of
-    /// the file.
+    /// Skips through the terminating semicolon, leaving the closer of an
+    /// enclosing construct or its `else` for the caller.
     fn skip_nested_construct(&mut self) {
         let mark = self.start(ERROR);
-        let mut level = 0usize;
-        while !self.at(EOF) {
-            match self.kind() {
-                kind if kind.is_block_start() || kind.is_case_keyword() => level += 1,
-                kind if kind.is_block_end() || kind == KW_endcase => {
-                    if level == 0 {
-                        break;
-                    }
-                    level -= 1;
-                }
-                KW_endgenerate | KW_endmodule if level == 0 => break,
-                SEMI if level == 0 => {
-                    self.bump();
-                    break;
-                }
-                _ => {}
-            }
+        let end = self.nested_construct_end();
+        while self.raw() < end {
             self.bump();
         }
         self.complete(mark);
+    }
+
+    /// The raw token index where recovery stops. Semicolons and `else`
+    /// inside a delimited group (such as an inline constraint) belong to
+    /// that group. If its closer is missing, recover at the first such
+    /// boundary so the next statement can still be parsed.
+    fn nested_construct_end(&self) -> usize {
+        let mut blocks = 0usize;
+        let mut delimiters = 0usize;
+        let mut fallback = None;
+        let mut index = self.raw();
+        loop {
+            let kind = self.tokens[index].kind;
+            match kind {
+                kind if kind.is_block_start() || kind.is_case_keyword() => blocks += 1,
+                kind if kind.is_block_end() || kind == KW_endcase => {
+                    if blocks == 0 {
+                        break;
+                    }
+                    blocks -= 1;
+                }
+                KW_endfunction | KW_endtask | KW_endgenerate | KW_endmodule | KW_endinterface
+                | KW_endpackage | KW_endspecify | KW_endtable | KW_endprimitive | KW_endconfig
+                    if blocks == 0 =>
+                {
+                    break;
+                }
+                kind if blocks == 0 && kind.is_verification_end() => break,
+                LPAREN | LBRACKET | LBRACE => delimiters += 1,
+                RBRACE if blocks == 0 && delimiters == 0 => break,
+                RPAREN | RBRACKET | RBRACE => {
+                    delimiters = delimiters.saturating_sub(1);
+                    if delimiters == 0 {
+                        fallback = None;
+                    }
+                }
+                SEMI | KW_else if blocks == 0 => {
+                    let end = if kind == SEMI { index + 1 } else { index };
+                    if delimiters == 0 {
+                        return end;
+                    }
+                    fallback.get_or_insert(end);
+                }
+                EOF => break,
+                _ => {}
+            }
+            index += 1;
+        }
+        fallback.unwrap_or(index)
     }
 
     /// Whether item recovery leaves the current token in place: it may
@@ -535,10 +567,10 @@ impl<'s> Parser<'s> {
                 | ESCAPED_IDENT
                 | SYSTEM_IDENT
                 | LBRACE
+                | LPAREN
                 | MACRO_CALL
                 | EOF
-        ) || self.at_attribute()
-            || (self.is_sv() && self.sv_at_stmt_boundary())
+        ) || (self.is_sv() && self.sv_at_stmt_boundary())
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
@@ -3108,11 +3140,41 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | LBRACE | KW_this | KW_super => {
                 self.assignment_or_enable(PathStart::Name)
             }
+            LPAREN => self.paren_statement(),
             _ => {
                 self.error(format!("expected a statement, found {}", self.found()));
                 self.recover_stmts();
             }
         }
+    }
+
+    /// A statement that opens with `(`. No production of Annex A gives a
+    /// left-hand side as an expression in parentheses: `variable_lvalue`
+    /// (A.8.5) is an identifier with its selects, a braced list, an
+    /// assignment pattern or a streaming concatenation, so
+    /// `(lvalue) = expression` is no `blocking_assignment` (A.6.2), and
+    /// neither reference reads one. A method called on an expression in
+    /// parentheses (A.6.9, A.8.2) is legal and is not read here yet. The
+    /// diagnostic names the form by what follows the parentheses, and the
+    /// statement to its `;` is one error node, so the statement after it
+    /// is parsed on its own.
+    fn paren_statement(&mut self) {
+        let message = match self.nth(self.after_balanced_parens(0)) {
+            DOT => "a member after a parenthesized expression at the start of a statement is not \
+                    read yet"
+                .to_string(),
+            kind if kind == EQ
+                || kind == LE
+                || matches!(kind, PLUS2 | DASH2)
+                || is_compound_assignment(kind) =>
+            {
+                "a parenthesized expression is not a left-hand side".to_string()
+            }
+            SEMI => "a parenthesized expression is not a statement".to_string(),
+            _ => format!("expected a statement, found {}", self.found()),
+        };
+        self.error(message);
+        self.skip_nested_construct();
     }
 
     /// `begin [: name] { declaration } { statement } end [: name]`
@@ -3763,10 +3825,22 @@ impl<'s> Parser<'s> {
         } else {
             let start = self.events.len();
             self.primary();
-            // The cast `type'(expression)` (§6.24) and the postfix `++` and
-            // `--` of IEEE 1800 (§11.4.1), after any primary.
             if self.is_sv() {
+                // A member or a method call after a parenthesized
+                // expression, `(v).a` and `(c).m()` (§A.8.1): the value is
+                // the one the parentheses enclose.
+                if let Some(open) = self.parenthesized_member(start) {
+                    self.call_suffixes(open);
+                }
+                // The cast `type'(expression)` (§6.24), a member after it
+                // in the type it names, `s_t'(y).a`, and the postfix `++`
+                // and `--` of IEEE 1800 (§11.4.1), after any primary.
                 self.cast_from(start);
+                if self.at(DOT) {
+                    if let Some(open) = self.opened_at(start, CAST_EXPR) {
+                        self.call_suffixes(open);
+                    }
+                }
             }
             if self.is_sv() && self.at_any(&[PLUS2, DASH2]) {
                 self.check_write_target(start, self.range());
@@ -3855,6 +3929,36 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    /// The index in `events` of the node of `kind` that a primary opened at
+    /// or after `start`, past the white space it flushed there; `None` when
+    /// the primary opened another node, or none.
+    fn opened_at(&self, start: usize, kind: SyntaxKind) -> Option<usize> {
+        let index = start
+            + self.events[start..]
+                .iter()
+                .take_while(|event| matches!(event, Event::Token(..)))
+                .count();
+        matches!(self.events.get(index), Some(Event::Start(opened)) if *opened == kind)
+            .then_some(index)
+    }
+
+    /// A parenthesized expression a member may follow (§A.8.1), when the
+    /// current token is the `.` of one: the index in `events` of its node.
+    /// The parentheses are the expression they enclose, so a member is read
+    /// after `(v)`, `(arr[0])` and `(make())` as after a name or a call. A
+    /// sequence or a property in parentheses is not one: `(a ##1 b).matched`
+    /// names no member, as a select is not read after `(v)` either.
+    fn parenthesized_member(&self, start: usize) -> Option<usize> {
+        if !self.at(DOT) {
+            return None;
+        }
+        let open = self.opened_at(start, PAREN_EXPR)?;
+        let inside = self.events[open + 1..]
+            .iter()
+            .find(|event| !matches!(event, Event::Token(..)))?;
+        matches!(inside, Event::Start(EXPR)).then_some(open)
+    }
+
     /// A number: a decimal or real literal, or a based number with its
     /// size (§2.5).
     fn number(&mut self) {
@@ -3937,9 +4041,12 @@ impl<'s> Parser<'s> {
 
     /// The member, the method call and the select that may follow the
     /// argument list of a call in IEEE 1800 (§A.8.1 `primary`): `make().x`,
-    /// `u.f(1).g()` and `f()[3:0]`. Each wraps the expression it applies
-    /// to, the call or the suffix before it, so a chain nests to the left
-    /// and the result of `u.f(1)` is the receiver of `g()`.
+    /// `u.f(1).g()` and `f()[3:0]`, and the member or the method call that
+    /// may follow a parenthesized expression or a cast, `(v).a` and
+    /// `s_t'(y).a` (§6.24), where the first is a member: a select is read
+    /// only after one. Each wraps the expression it applies to, the call or
+    /// the suffix before it, so a chain nests to the left and the result of
+    /// `u.f(1)` is the receiver of `g()`.
     fn call_suffixes(&mut self, call: Mark) {
         // Each suffix closes as it is read, and the nodes are opened before
         // the call once, the first suffix read the innermost: inserting a

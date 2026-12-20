@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T19:28:30Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T22:44:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,15 +49,17 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#526**: Retire the elaborator evaluator: later-stage constructs and the entry points (#481)
-- **#591**: names: a parameterless array method without parentheses is not read on an array of classes or structs
 - **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a
+- **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m();
+- **#632**: Typed parameter concatenations report a function used only in $bits as unread
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#617**: feat(syntax): read a member after parentheses or after a cast
+- **#626**: feat(elab): read every assignment of a for header
+- **#631**: fix(syntax): report a statement that opens with a parenthesis once
 
 ## Approved (Awaiting Merge)
 
@@ -73,9 +75,9 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#526**: Retire the elaborator evaluator: later-stage constructs and the entry points (#481) *(curated)*
-- **#591**: names: a parameterless array method without parentheses is not read on an array of classes or structs *(curated)*
 - **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a *(curated)*
+- **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m(); *(curated)*
+- **#632**: Typed parameter concatenations report a function used only in $bits as unread *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -98,8 +100,8 @@ Issues carrying `loom:curated`.
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 9 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 6 |
 | Architect / Hermit proposals | 1 |

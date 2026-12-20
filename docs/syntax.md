@@ -415,11 +415,72 @@ the file still parses.
   an error, and Icarus Verilog 13.0 reports a syntax error at each, so
   Verilator is the reference for them, and
   `tests/conformance.rs::every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part`
-  holds both to that verdict. The member of the result of a call is not
-  resolved, and the typing and the elaboration report the expression as
-  one they do not read.
+  holds both to that verdict. The name resolver reads the member in the
+  type the function returns
+  ([`name-resolution-coverage.md`](name-resolution-coverage.md)), and the
+  typing and the elaboration report the expression as one they do not
+  read.
+- A member or a method call may follow a parenthesized expression, `(v).a`,
+  `((v)).b`, `(arr[0]).a`, `(c).m()` and `(make()).x`, and a cast,
+  `s_t'(y).a` and `(s_t'(y)).a`: the parentheses are the expression they
+  enclose, and the cast has the type written before its apostrophe (§6.24).
+  The node is the one a suffix after a call is, a `MEMBER_EXPR` whose first
+  child is the `PAREN_EXPR` or the `CAST_EXPR` it applies to, and a chain
+  nests to the left from there: in `(c).f(1).g()` the result of `(c).f(1)`
+  is the receiver of `g()`. The first suffix is a member: a select is not
+  read after a parenthesized expression or after a cast, `(v)[3:0]` and
+  `s_t'(y)[3:0]`, as neither reference reads one. Nor is a member read
+  after a sequence in parentheses, `(a ##1 b).matched`. In a sequence, a
+  method called through parentheses is a match item. The references part on
+  the forms as they do on the suffixes of a call: Verilator 5.054 lints each
+  probe of `PAREN_AND_CAST_PROBES` without a syntax error, reading
+  `s_t'(y).a` as a member of the cast's type and refusing `s_t'(y).nope`
+  after parsing, and Icarus Verilog 13.0 reports a syntax error at each, so
+  `tests/conformance.rs::every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references_part`
+  holds both to that verdict. Verilator 5.054 refuses a member after a cast
+  to a built-in type, `int'(y).a`, and after a parenthesized operator
+  expression, `(v + v).a`, which this parser reads into the same node; the
+  name resolver reports the one and has no type for the other. Read as
+  Verilog-2005, the `.` after the parentheses and the `'` of the cast are
+  errors where they stand.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
+- A statement cannot open with `(`. The left-hand side of an assignment is
+  a `variable_lvalue` (A.8.5): an identifier with its selects, a braced
+  list, an assignment pattern or a streaming concatenation, never an
+  expression in parentheses. So `(a) = 1;` is no `blocking_assignment`
+  (A.6.2), and neither are `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an
+  `inc_or_dec_expression` (§11.4.1) that A.6.2 admits as a
+  `blocking_assignment` over a `variable_lvalue`. Verilator 5.054 refuses
+  each at its operator ("syntax error, unexpected `=`") and so does Icarus
+  Verilog 13.0 (`-g2012`), so this parser reports `a parenthesized
+  expression is not a left-hand side`, in Verilog-2005 as in IEEE 1800. A
+  member of, or a method called on, an expression in parentheses is not
+  read at the start of a statement either: `(v).a = 1;`, `(make()).x = 1;`
+  and `(c).m();` report `a member after a parenthesized expression at the
+  start of a statement is not read yet`. The `primary` row in the
+  coverage table records support for member access in expressions. Its
+  `blocking_assignment` row lists the statement forms and the verdicts of
+  the references ([grammar-coverage.md](grammar-coverage.md)). Verilator 5.054 reads the three: `(make()).x = 1;` up to the
+  member the struct does not have ("Member 'x' not found in structure"),
+  and `(make()).a = 1;` with a member it has without a diagnostic. Icarus
+  Verilog 13.0 reports a syntax error at each. Of the three, only
+  `(c).m();` is derived by Annex A, a subroutine call statement of §13, a
+  `subroutine_call_statement` (A.6.9) whose `method_call` takes the
+  parenthesized expression as its `method_call_root` (A.8.2, A.8.4); the
+  other two assign to what is not a `variable_lvalue`, as `(a) = 1;` does.
+  Two transcriptions of Annex A were read for this, the grammar of slang at
+  `d958dd0` and the grammar of Verible at `18044dc`
+  ([`sources.md`](sources.md)): the first gives
+  `method_call_root ::= primary | implicit_class_handle` with the argument
+  list optional in `method_call_body`, and derives no left-hand side in
+  parentheses; the second derives none of the forms, its left-hand side
+  being a name with extensions, a braced list, an assignment pattern or a
+  streaming concatenation. A statement that opens with `(` is reported
+  once at its opening parenthesis. Its error node includes the terminating
+  semicolon, even when an inline constraint contains semicolons of its own.
+  A missing terminator leaves an enclosing `else` for the conditional.
+  A bare `(a);` reports `a parenthesized expression is not a statement`.
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
   in a module body. The form is
   `checker name [ ( ports ) ] ; { item } endchecker [: name]`.

@@ -659,68 +659,11 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
-    /// [`Self::evaluate`] of a string literal, which stands as a token in
-    /// the expression that holds it: an unsigned constant of eight bits a
-    /// character (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), converted to
-    /// `target` as an assignment converts it.
-    pub(crate) fn evaluate_token(
-        &mut self,
-        token: &SyntaxToken,
-        target: Option<&DataType>,
-    ) -> Option<Value> {
-        let context = target.map_or(SELF, Context::of_target);
-        let result = self.token(token, context);
-        let Some(target) = target else {
-            return result.value;
-        };
-        if result.incompatible_assignment(target, true) {
-            self.cannot_take(token.text_range(), token.text(), &result.ty, target);
-            return None;
-        }
-        result.value.map(|value| value.convert_to(target))
-    }
-
-    /// The type and value of `expr` with no assignment target (IEEE
-    /// 1800-2017 §11.6.1):
-    /// what elaboration asks for a construct family it reads through this
-    /// evaluator, since it keeps the state type of each value it holds.
-    /// Check types and referenced function bodies in
-    /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
-    pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
-        self.with_elaboration_constant(|evaluator| {
-            if want {
-                evaluator
-                    .assignment_pattern(expr, None, true)
-                    .or_else(|| evaluator.new_array(expr, None, true))
-                    .unwrap_or_else(|| evaluator.eval(expr, SELF, true))
-            } else {
-                evaluator.type_of_untaken(expr)
-            }
-        })
-    }
-
     /// Keep elaboration's constant-read and function checks active while reading an operand.
-    pub(crate) fn with_elaboration_constant(
-        &mut self,
-        read: impl FnOnce(&mut Self) -> Evaluated,
-    ) -> Evaluated {
+    pub(crate) fn with_elaboration_constant<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
         let evaluated = read(self);
         self.in_elaboration_constant = saved;
-        evaluated
-    }
-
-    /// Reads with a value pass that reaches each operand of what it reads,
-    /// as an operator's does: a standalone elaboration scope may then supply
-    /// the type of a call the read reaches by running it, as it does for a
-    /// conditional's selected arm (IEEE 1800-2017 §11.4.11).
-    pub(crate) fn reaching_each_operand(
-        &mut self,
-        read: impl FnOnce(&mut Self) -> Evaluated,
-    ) -> Evaluated {
-        let saved = std::mem::replace(&mut self.call_value_for_type, true);
-        let evaluated = read(self);
-        self.call_value_for_type = saved;
         evaluated
     }
 
@@ -867,7 +810,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The `EXPR` wrapper of an expression opened: the node or the token it
-    /// holds. A lone token is a string literal or a keyword literal.
+    /// holds. A lone token is a string literal or a keyword literal. An
+    /// attribute instance the parser attached to the wrapper stands before
+    /// the operand, which it reports; the operand is what remains.
     pub(crate) fn unwrap(node: &SyntaxNode) -> Unwrapped {
         if node.kind() != SyntaxKind::EXPR {
             return match node.first_token() {
@@ -877,7 +822,7 @@ impl<'a> Evaluator<'a> {
         }
         match node
             .children_with_tokens()
-            .find(|element| !element.is_trivia())
+            .find(|element| !element.is_trivia() && element.kind() != SyntaxKind::ATTRIBUTE)
         {
             Some(SyntaxElement::Node(inner)) => Unwrapped::Node(inner),
             Some(SyntaxElement::Token(token)) => Unwrapped::Token(token),

@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #627**: refactor: retire the elaborator's constant-expression evaluator
+- **PR #623**: feat(names): read a member through an instance with its type arguments
+- **PR #625**: feat(typing): read assignment patterns for associative arrays
+- **PR #618**: feat(elab): read vectored and scalared nets, refuse vectored selects
+- **Issue #526** (closed): Retire the elaborator evaluator: later-stage constructs and the entry points (#481)
 - **PR #620**: feat: read inside and streaming concatenation in constant expressions
 - **PR #613**: test(names): cover bare array methods on arrays of classes and structs
 - **Issue #622** (closed): names: a modport selected from an interface instance by a hierarchical name, `i.m.v`, is not read

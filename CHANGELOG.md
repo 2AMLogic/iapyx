@@ -49,8 +49,24 @@ The entry format and the release steps are in
   pull-request gates before it packages the crates, and a check that the tag,
   the crates and this changelog agree on a version.
 
+### Removed
+
+- `iapyx::elab::eval`, the elaborator's own constant-expression evaluator with
+  its `Constants` trait. A constant expression is read by the typing layer's
+  `Evaluator` over the scope of the instance, in a parameter initializer, a
+  range bound, a generate condition, an instance override, a defparam value, a
+  declaration bound and a `$display` probe alike (IEEE 1800-2017 clause 11).
+
 ### Fixed
 
+- A statement that opens with `(`, such as `(v).a = 1;`, `(c).m();` or
+  `(a) = 1;`, is reported once, at its `(`, by a diagnostic that names the
+  form. One error node covers the whole statement, including semicolons in
+  an inline constraint. Surrounding statements and an enclosing `else`
+  keep their places in the syntax tree. Annex A excludes a plain parenthesized
+  assignment target (IEEE 1800-2017 A.6.2, A.8.5), and both references
+  reject it. Method calls on parenthesized receivers at statement head
+  (A.6.9, A.8.2) remain tracked in #628.
 - A statement that starts with `$unit::`, such as `$unit::x = 1;`, is read as
   an assignment to a name of the compilation unit and no longer as a system
   task enable (IEEE 1800-2017 §3.12.1, A.1.9 `variable_lvalue`).

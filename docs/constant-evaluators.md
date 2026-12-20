@@ -1,17 +1,23 @@
 # The two constant-expression evaluators
 
-iapyx reads a constant expression (IEEE 1364-2005 §5.4, §12.2.2; IEEE
+iapyx read a constant expression (IEEE 1364-2005 §5.4, §12.2.2; IEEE
 1800-2017 clause 11, §6.20.2) with two evaluators: the typing layer's
 `Evaluator` (`iapyx/src/typing/evaluator.rs`, with `expr.rs`,
 `operators.rs`, `constructs.rs` and `system.rs`), and the elaborator's own
 reader, `iapyx/src/elab/plan/eval.rs`. [#481](https://github.com/2AMLogic/iapyx/issues/481)
-retires the second one, one construct family at a time. This page is the
-measurement that decides the order, taken for [#511](https://github.com/2AMLogic/iapyx/issues/511):
-for every entry point of `eval.rs` and every construct family, whether the
-two give the same value, and what stands in the way of each family. The
-statuses of elaboration by language section stay in
-[elaboration-coverage.md](elaboration-coverage.md); the rules of the typing
-evaluator stay in [typing-coverage.md](typing-coverage.md).
+retires the second one, one construct family at a time, and
+[#526](https://github.com/2AMLogic/iapyx/issues/526) removed it: a constant
+expression is read by the typing layer's `Evaluator` over the scope of the
+instance (`iapyx/src/elab/plan/hierarchy/const_fn.rs`), and the pass-through
+of a call of a constant function is the one read left to
+[#521](https://github.com/2AMLogic/iapyx/issues/521). This page is the
+measurement that decided the order, taken for
+[#511](https://github.com/2AMLogic/iapyx/issues/511): for every entry point
+of `eval.rs` and every construct family, whether the two gave the same value,
+and what stood in the way of each family. The statuses of elaboration by
+language section stay in [elaboration-coverage.md](elaboration-coverage.md);
+the rules of the typing evaluator stay in
+[typing-coverage.md](typing-coverage.md).
 
 ## How it was measured
 
@@ -23,7 +29,8 @@ The plan is built, then the default of `PROBE` is read in the scope `top`
 four ways:
 
 - the elaborator's evaluator, `eval::eval`, with a `Constants` over the
-  finished plan, as `Plan::constant` reads a range bound;
+  finished plan, as `Plan::constant` read a range bound (removed in
+  [#526](https://github.com/2AMLogic/iapyx/issues/526));
 - `Evaluator::evaluate(node, None)` with the `Resolver` over the
   elaboration scope that `iapyx/src/elab/plan/hierarchy/const_fn.rs`
   builds for a finished plan (`Scopes`, `ScopeView`), the resolver a
@@ -53,7 +60,7 @@ differs was then run as a parameter through Icarus Verilog 13.0
 `tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
-alone. The table now counts 74 probes in the 2 remaining families.
+alone. The table now counts 50 probes in the one remaining family.
 
 The harness reaches the private resolver of the plan, so it is not
 committed. What is committed holds every agreeing probe through the public
@@ -68,15 +75,19 @@ cargo test -p iapyx --test elaboration elaboration_and_typing_give_one_parameter
 
 ## The entry points of `eval.rs`
 
-| Entry point | Visibility | Reads | Callers | Consumer risk |
-|---|---|---|---|---|
-| `eval(cx, node)` | `pub`, re-exported as `iapyx::elab::eval::eval` | a constant expression on its own | range bounds, sizes and pattern keys (`plan/param.rs`); generate-case selectors and items, loop initializations, instance array indices, defparam values (`plan/hierarchy.rs`); `$display` probes and `Plan::constant` (`plan/probe.rs`); declaration bounds of the lowering pass (`elab/decl.rs`) | `Value::Error` and a report through `Constants::report_range` for a hierarchical name or a construct of a later stage the typing evaluator does not name |
-| `eval_condition(cx, node)` | `pub(super)` | an `if` generate condition | `Builder::generate_truth` | a type parameter or an array as the condition is an error at it; an unknown condition reads false |
-| `eval_with_width(cx, node, width)` | `pub(super)` | a typed parameter's value in its declared width; a leaf of an assignment pattern | `plan/param.rs` | the same `Value::Error` rule |
-| `eval_with_state(cx, node)` | `pub(super)` | an untyped parameter's value, with the state of its type | `plan/param.rs`, into `ResolvedType::Inferred { two_state }` | the two-state tracking of [risk 2](#risk-2-the-state-type-of-an-untyped-parameter) |
-| `real_of(value)` | `pub(super)` | the real a value reads as | a real parameter (`plan/param.rs`) and a real generate-case comparison (`plan/hierarchy.rs`) | none: an integral value is converted by the typing layer's conversion, as #524 settled it; a string reads as the unsigned constant of its bytes, as the typing layer's explicit real cast does |
-| `unwrapped` | `pub(super)` | a node helper | `plan/param.rs`, `plan/hierarchy/const_fn.rs`, `elab/decl.rs` | none of their own |
-| `Constant`, `Called`, `Conditional`, `ConditionalRead`, `OperatorRead`, `TypedExpression` (also exposed as `Concatenated`) and the `Constants` trait | `pub` | the interface the three scopes implement | `Context` (the hierarchy being built), `ScopeConstants` and `Probe` (a finished plan), `RangeConstants` (lowering, `elab/decl.rs`) | the diagnostic words; a name is read through `Constants::name` and an operator through `Constants::operated` by the typing evaluator |
+The entry points are gone with the file ([#526](https://github.com/2AMLogic/iapyx/issues/526)).
+Each place that read a constant expression through one of them now hands the
+expression to the typing layer's `Evaluator` over the scope of the instance:
+`read` in `iapyx/src/elab/plan/hierarchy/const_fn.rs` for a value on its
+own, `in_width` beside it for a typed parameter's value in the width of its
+type, and `Context::condition` in `hierarchy.rs` for an `if` generate
+condition, a type parameter or an unpacked array reported at the condition.
+`param.rs` asks its scope for the two reads, a resolver-only lookup of a
+name and two reports through the `Expressions` trait, which the hierarchy
+being built (`Context`) and declaration lowering (`RangeConstants`) implement
+with a diagnostic sink each; a `$display` probe (`probe.rs`) reads the
+finished plan directly. What the table said of each entry point's risk still
+holds of its successor, and the `Value::Error` rule with it.
 
 ## The table
 
@@ -101,13 +112,12 @@ moved family through the typing `Evaluator` over the scope of the instance,
 so a parameter and a constant function give it one value
 (`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`).
 
-| Family | Read by `eval.rs` with | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
+| Family | Read by | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
 |---|---|---|---|---|---|---|---|---|
-| Calls of constant functions | `call`, through `const_fn.rs` | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
-| Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_in` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
-| **2 families** | | **74** | **61** | **13** | **0** | | 2 families agree | |
+| Calls of constant functions | `run` in `const_fn.rs`, the pass-through a call on its own still takes | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
+| **1 family** | | **50** | **39** | **11** | **0** | | 1 family agrees | |
 
-Sixteen families have left the table after moving to the typing evaluator.
+Seventeen families have left the table after moving to the typing evaluator.
 Their counts are excluded from the totals.
 The names, [#514](https://github.com/2AMLogic/iapyx/issues/514), were 23
 probes: 14 agree and 9 both reject. A rejected name now takes the typing
@@ -195,7 +205,14 @@ in a parameter initializer and in a constant function.
 No difference remains in the table. The later-stage constructs the typing
 evaluator reads alone, `inside`, the streaming concatenation and `$bits`
 of `type(...)`, moved in [#526](https://github.com/2AMLogic/iapyx/issues/526),
-which also settled the words of the three it refuses.
+which also settled the words of the three it refuses, and the parentheses,
+the `min:typ:max` and the attribute instances moved with the entry points:
+the evaluator types all three expressions of a `min:typ:max` (IEEE 1800-2017
+§11.11), and an attribute instance the parser attached to an `EXPR` wrapper
+is not an operand. With the reader gone, the words of a name a package
+qualifies, of a method called on a value of another type and of a system
+function written in another case are the typing evaluator's in a parameter
+initializer too, as they already were in a constant function.
 
 The evidence of an agreeing row is the probe test named under "How it was
 measured", which holds its probes through the public API, and the tests
@@ -212,10 +229,10 @@ These parts of `eval.rs` have no probe here. Each is **untested**.
 
 | What | Why it matters | Nearest evidence |
 |---|---|---|
-| `eval_condition`, the `if` generate condition | the truth of an unknown or a real condition | `tests/elaboration.rs::a_generate_case_selects_by_a_real_selector`, `tests/elaboration.rs::a_generate_case_stops_evaluating_items_at_the_first_match`; the condition of a conditional expression is probed |
+| `Context::condition`, the `if` generate condition | the truth of an unknown or a real condition | `tests/elaboration.rs::a_generate_case_selects_by_a_real_selector`, `tests/elaboration.rs::a_generate_case_stops_evaluating_items_at_the_first_match`; the condition of a conditional expression is probed |
 | A loop index as a name | the index is a four-state integer with no declared bounds | `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration` |
-| `eval_with_width`: a typed parameter in its declared range | the value is read at the width of its type before it is converted | `tests/elaboration.rs::type_array_and_string_parameters_are_read_into_the_design`, `elab::plan::tests::a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration`; the `context` rows of `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family` hold an operator in that width |
-| A specparam read in a `$display` probe (`Probe`) | the one constant expression that reads a specparam's value | `tests/elaboration.rs::a_display_probe_reads_the_names_of_the_blocks_around_it` |
+| `in_width`: a typed parameter in its declared range | the value is read at the width of its type before it is converted | `tests/elaboration.rs::type_array_and_string_parameters_are_read_into_the_design`, `elab::plan::tests::a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration`; the `context` rows of `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family` hold an operator in that width |
+| A specparam read in a `$display` probe (`probe.rs`) | the one constant expression that reads a specparam's value | `tests/elaboration.rs::a_display_probe_reads_the_names_of_the_blocks_around_it` |
 
 ## Differences
 
@@ -292,10 +309,11 @@ where it stands, as elaboration did, and #523 did the same for `$bits`,
 
 ### Risk 2: the state type of an untyped parameter
 
-`eval_with_state` returns the value and a boolean indicating its two-state
-type, and `param.rs` keeps that boolean as the two-state flag of
-`ResolvedType::Inferred`, which decides whether a select past the range of
-an untyped parameter reads `0` or `x` (IEEE 1800-2017 §11.5.1, §6.11.2).
+A parameter with no written type is read by `read` in `const_fn.rs`, which
+gives the value and a boolean indicating its two-state type, and `param.rs`
+keeps that boolean as the two-state flag of `ResolvedType::Inferred`, which
+decides whether a select past the range of an untyped parameter reads `0` or
+`x` (IEEE 1800-2017 §11.5.1, §6.11.2).
 The typing evaluator carries the same reading as `OperandState` (`Typed`,
 `Literal`, `Computed`) and `operand_two_state`.
 
@@ -332,20 +350,24 @@ By the table, and by what each family needs first:
 The selects of a named constant (#515) moved outside this order: nothing
 depends on them, and their three differences were settled where each stood.
 Elaboration reads a bit, a part, an indexed part select and an element
-select through
-[`Constants::selection`](../iapyx/src/elab/plan/eval.rs), which hands the
-path to the typing evaluator over the elaboration scope. The tests that
+select through the typing evaluator over the elaboration scope, as it reads
+every other construct. The tests that
 hold it are
 `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`,
 whose `selects` probes each also run inside a constant function, and
 `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`.
 
 1. **Calls of constant functions** (#521): nothing differs, and nothing
-   to move but the pass-through, once no other family calls it.
+   to move but the pass-through. `read` hands a call of a constant function
+   on its own to `run` in `const_fn.rs`, which looks the function up where
+   the call stands and reports the three ways it is not one; a call any
+   other construct holds is the typing evaluator's own already.
 2. **Parentheses, min:typ:max, attribute instances and the entry points**
-   (#526): last. The constructs the typing evaluator reads and the words of
-   the ones it refuses moved first; the row stays for the parentheses, the
-   min:typ:max and the attribute instances, and for the entry points.
+   (#526): moved. The typing evaluator reads a parenthesis as the expression
+   it holds in the context around it and the typical expression of a
+   `min:typ:max`, typing the other two (IEEE 1800-2017 §11.11), and skips an
+   attribute instance that stands before an operand, a syntax error the
+   parser reports.
 
 The index of a string (#516) had no difference to settle: #472 had
 already aligned the two evaluators with one shared function.

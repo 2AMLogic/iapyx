@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
+use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Called, Constant, Constants, OperatorRead, TypedExpression};
-use super::param::{self, Declared, ParamType, ResolvedType};
+use super::hierarchy::const_fn::ExpressionResult;
+use super::param::{self, Declared, Expressions, ParamType, Read, ResolvedType};
 use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
@@ -431,9 +431,77 @@ fn compound_step(
     }
 }
 
-impl Constants for Context<'_> {
-    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
-        const_fn::name(self, path, before).constant()
+impl Context<'_> {
+    /// Records what a read through the typing layer reported: its
+    /// diagnostics in the builder, and the functions it checked as read.
+    fn record(&mut self, read: ExpressionResult) -> Read {
+        self.builder.diagnostics.extend(read.diagnostics);
+        self.builder.ran.extend(read.ran);
+        Read {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
+    /// The truth of an `if` generate condition (IEEE 1364-2005 §12.3.4;
+    /// IEEE 1800 §27.3): `None` when a bit of it is unknown. A type
+    /// parameter or an unpacked array cannot be a condition, which is an
+    /// error at it; so is a condition whose value could not be read, whose
+    /// own report stands.
+    fn condition(&mut self, node: &SyntaxNode) -> Result<Option<bool>, TextRange> {
+        let value = self.expression(node, None).value;
+        match value {
+            Value::Type(_) => {
+                self.report(
+                    node,
+                    "a type parameter cannot be used as a condition".to_owned(),
+                );
+                Err(node.text_range())
+            }
+            Value::Array { .. } => {
+                self.report(
+                    node,
+                    "an unpacked array cannot be used as a condition".to_owned(),
+                );
+                Err(node.text_range())
+            }
+            Value::Error => Err(node.text_range()),
+            value => Ok(value.truth()),
+        }
+    }
+
+    /// Reports an error of a constant expression at `range`.
+    fn report_range(&mut self, range: TextRange, message: String) {
+        let file = self.builder.file(self.scope);
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, range),
+            message,
+        ));
+    }
+
+    /// Reports a construct a constant expression holds that elaboration
+    /// does not read yet.
+    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.unsupported(
+            node,
+            file,
+            Section::Typing,
+            &format!("not supported yet in a constant expression: {what}"),
+        );
+    }
+}
+
+impl Expressions for Context<'_> {
+    fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let read = const_fn::expression(self, node, target);
+        self.record(read)
+    }
+
+    fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
+        let read = const_fn::expression_in_width(self, node, width);
+        self.record(read)
     }
 
     /// The value a parameter or a loop index of this scope denotes, when the
@@ -444,110 +512,8 @@ impl Constants for Context<'_> {
         const_fn::lookup(self, name)
     }
 
-    fn has_value_name(&self, name: &str) -> bool {
-        self.builder
-            .declaration(self.design, self.scope, name)
-            .is_some_and(|(_, declaration)| declaration.is_value_name())
-    }
-
-    fn evaluate_literal(
-        &mut self,
-        node: &SyntaxNode,
-        string: Option<&SyntaxToken>,
-        target: Option<&DataType>,
-    ) -> Option<Value> {
-        let value = const_fn::evaluate_literal(self, node, string, target);
-        (!matches!(value, Value::Error)).then_some(value)
-    }
-
-    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
-        const_fn::call(self, node, call, name, true)
-    }
-
-    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        const_fn::conditional(self, node, read)
-    }
-
-    fn operated(&mut self, node: &SyntaxNode, read: OperatorRead) -> TypedExpression {
-        const_fn::operator(self, node, read)
-    }
-
-    fn constant_function_type(
-        &mut self,
-        node: &SyntaxNode,
-        call: &ast::Call,
-        name: &str,
-    ) -> Called {
-        const_fn::call(self, node, call, name, false)
-    }
-
-    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
-        const_fn::string_index(self, node, want_value)
-    }
-
-    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<Called> {
-        Some(const_fn::string_method(self, node, want_value))
-    }
-
-    fn typed_expression(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&crate::typing::DataType>,
-        want_value: bool,
-    ) -> Option<TypedExpression> {
-        self.typed_expression_with_state(node, target, want_value)
-            .map(|(read, _)| read)
-    }
-
-    fn typed_expression_with_state(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&crate::typing::DataType>,
-        want_value: bool,
-    ) -> Option<(TypedExpression, bool)> {
-        Some(const_fn::expression(self, node, target, want_value))
-    }
-
-    fn selection(
-        &mut self,
-        node: &SyntaxNode,
-        path: &SyntaxNode,
-        want_value: bool,
-    ) -> (Value, bool) {
-        let result = const_fn::selection(self, node, path, want_value);
-        self.builder.diagnostics.extend(result.diagnostics);
-        self.builder.ran.extend(result.ran);
-        (result.value, result.two_state)
-    }
-
-    fn report_range(&mut self, range: TextRange, message: String) {
-        let file = self.builder.file(self.scope);
-        self.builder.diagnostics.push(Diagnostic::error(
-            Code::Parameter,
-            loc(file, range),
-            message,
-        ));
-    }
-
-    fn undefined_escape(&mut self, _literal: &SyntaxNode, backslash: TextRange, message: String) {
-        // What expression elaboration reports for the same literal, so a
-        // literal both read is reported once.
-        let file = self.builder.scopes[self.scope].scope.file;
-        self.builder.diagnostics.push(Diagnostic::error(
-            Code::Literal,
-            loc(file, backslash),
-            message,
-        ));
-    }
-
-    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
-        let file = self.builder.scopes[self.scope].scope.file;
-        self.builder.unsupported(
-            node,
-            file,
-            Section::Typing,
-            &format!("not supported yet in a constant expression: {what}"),
-        );
+    fn report(&mut self, node: &SyntaxNode, message: String) {
+        self.report_range(node.text_range(), message);
     }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
@@ -1458,7 +1424,7 @@ impl Builder {
             scope,
             in_specparam: false,
         };
-        eval::eval_condition(&mut cx, node).map(|truth| truth.unwrap_or(false))
+        cx.condition(node).map(|truth| truth.unwrap_or(false))
     }
 
     fn generate(
@@ -1514,7 +1480,7 @@ impl Builder {
                     scope,
                     in_specparam: false,
                 };
-                let selector = eval::eval(&mut cx, &selector_node);
+                let selector = cx.expression(&selector_node, None).value;
                 if matches!(selector, Value::Error) {
                     return Err(selector_node.text_range());
                 }
@@ -1528,7 +1494,7 @@ impl Builder {
                         continue;
                     }
                     for pattern in ast::CaseItem::from_syntax(arm.clone()).patterns() {
-                        let item = eval::eval(&mut cx, &pattern);
+                        let item = cx.expression(&pattern, None).value;
                         if matches!(item, Value::Error) {
                             return Err(pattern.text_range());
                         }
@@ -1540,8 +1506,9 @@ impl Builder {
                             (Value::Int(..) | Value::Real(_), Value::Int(..) | Value::Real(_))
                                 if any_real =>
                             {
-                                eval::real_of(&selector)
-                                    .zip(eval::real_of(&item))
+                                selector
+                                    .real()
+                                    .zip(item.real())
                                     .is_some_and(|(a, b)| a == b)
                             }
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
@@ -1673,7 +1640,7 @@ impl Builder {
                 scope,
                 in_specparam: false,
             };
-            eval::eval(&mut cx, &init_value)
+            cx.expression(&init_value, None).value
         };
         let Some(mut current) = start.to_i128() else {
             if !matches!(start, Value::Error) {
@@ -1777,7 +1744,7 @@ impl Builder {
                     scope,
                     in_specparam: false,
                 };
-                let value = step_value.map(|value| eval::eval(&mut cx, value));
+                let value = step_value.map(|value| cx.expression(value, None).value);
                 let value = match value {
                     Some(value) if operator != EQ => compound_step(
                         &mut cx,
@@ -2116,8 +2083,8 @@ impl Builder {
             scope,
             in_specparam: false,
         };
-        let first = eval::eval(&mut cx, &first);
-        let second = second.map(|bound| eval::eval(&mut cx, &bound));
+        let first = cx.expression(&first, None).value;
+        let second = second.map(|bound| cx.expression(&bound, None).value);
         let extent = match second {
             Some(second) => match (first.to_i128(), second.to_i128()) {
                 (Some(left), Some(right)) => Some(Extent {
@@ -2287,7 +2254,7 @@ impl Builder {
                             scope,
                             in_specparam: false,
                         };
-                        eval::eval(&mut cx, index)
+                        cx.expression(index, None).value
                     };
                     let mut reported: Vec<Diagnostic> = self.diagnostics.drain(before..).collect();
                     self.defparam_diagnostics.append(&mut reported);
@@ -2476,7 +2443,7 @@ impl Builder {
                         &ty,
                         (last.as_str(), module.name.as_str()),
                     ),
-                    None => (eval::eval(&mut cx, &defparam.expr), None),
+                    None => (cx.expression(&defparam.expr, None).value, None),
                 }
             });
             defparam.ran.extend(ran);

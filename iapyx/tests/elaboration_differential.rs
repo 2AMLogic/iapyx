@@ -105,6 +105,11 @@
 //! its share of an actual from the left bound as written, and elaboration
 //! binds the same bits. A twenty-fifth checks width mismatches, including
 //! the one-element module array for which the references disagree.
+//! A twenty-sixth pins a `for` header with two assignments in its
+//! initialization or in its step: Verilator runs the loops as written and
+//! Icarus Verilog 13.0 refuses the header in every generation, and, read
+//! as Verilog-2005, a second assignment in a clause is an error here, as
+//! the standard gives each clause one.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2427,7 +2432,12 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
                     "module top;\n  localparam [7:0] v = 8'h42;\n  localparam n = {call};\n\
                      initial $display(\"%m n=%0d\", n);\nendmodule\n"
                 ),
-                format!("top.sv:3:18: error: the system function `{written}`"),
+                // The typing evaluator reads the call in either form, and
+                // names the function meant in its own words (IEEE 1800-2017
+                // §5.6.3: a system function is named as written).
+                format!(
+                    "top.sv:3:18: error: `{written}` is not a system function; did you mean `{meant}`?"
+                ),
             ),
             (
                 "a constant function",
@@ -4460,6 +4470,138 @@ fn an_operator_assignment_requires_systemverilog() {
             "{simulator} {version} reads `x += 1` as Verilog-2005 otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
+    }
+}
+
+/// A `for` header lists two or more assignments in its initialization and
+/// in its step (IEEE 1800 Annex A.6.8): each is lowered in order, and two
+/// or more of a clause are the statements of a block without a name.
+/// Verilator 5.054 runs the loops as written. Icarus Verilog 13.0 refuses
+/// the header with a syntax error under `-g2012` as under `-g2005`, which
+/// `elaboration-coverage.md` records. Read as Verilog-2005, which gives
+/// each clause one assignment, a second is an error here at the comma
+/// before it: Icarus Verilog 13.0 refuses it under `-g2005`, and Verilator
+/// 5.054 reads it as 1364-2005.
+#[test]
+fn for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-header-assignments");
+    let program = concat!(
+        "module top;\n",
+        "  int i, j, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    $display(\"first c=%0d i=%0d j=%0d\", c, i, j);\n",
+        "    c = 0;\n",
+        "    for (int k = 0, m = 10; k < m; k++, m--) c = c + 1;\n",
+        "    $display(\"second c=%0d\", c);\n",
+        "    for (i = 0, j = 0; i < 3; i++, j += i) c = c + j;\n",
+        "    $display(\"third c=%0d i=%0d j=%0d\", c, i, j);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let statements = [
+        "for (begin i = 0; j = 10; end; i < j; begin i = i + 1; j = j - 1; end) c = c + 1;",
+        "$display(\"first c=%0d i=%0d j=%0d\", c, i, j);",
+        "c = 0;",
+        "for (begin k = 0; m = 10; end; k < m; begin k = k + 1; m = m - 1; end) c = c + 1;",
+        "$display(\"second c=%0d\", c);",
+        "for (begin i = 0; j = 0; end; i < 3; begin i = i + 1; j = j + i; end) c = c + j;",
+        "$display(\"third c=%0d i=%0d j=%0d\", c, i, j);",
+    ];
+    assert_eq!(
+        lowered_statements(program),
+        [format!("begin {} end", statements.join(" ")).as_str()]
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("syntax error"),
+                "Icarus Verilog {version} reads a `for` header with two assignments in a \
+                 clause otherwise than docs/elaboration-coverage.md records: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 0)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                ["first c=5 i=5 j=5", "second c=5", "third c=9 i=3 j=6"],
+                "verilator {version} reads a `for` header with two assignments in a clause \
+                 otherwise than docs/elaboration-coverage.md records"
+            );
+        }
+    }
+
+    // Read as Verilog-2005, a second assignment in a clause is an error at
+    // the comma before it (IEEE 1364-2005 Annex A.6.8). Icarus Verilog
+    // 13.0 refuses the header under `-g2005` as under `-g2012`; Verilator
+    // 5.054 reads it as 1364-2005 and runs the loop as written.
+    let verilog = concat!(
+        "module top;\n",
+        "  integer i, j, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    $display(\"c=%0d i=%0d j=%0d\", c, i, j);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.v")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    let syntax: Vec<&str> = elaborated
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == Code::Syntax)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        syntax,
+        [
+            "a second assignment in the initialization of a `for` header requires SystemVerilog",
+            "a second assignment in the step of a `for` header requires SystemVerilog",
+        ],
+        "{}",
+        elaborated.render()
+    );
+    assert_eq!(elaborated.diagnostics.len(), 2, "{}", elaborated.render());
+    for diagnostic in &elaborated.diagnostics {
+        assert_eq!(
+            elaborated.design.sources().text(diagnostic.loc.unwrap()),
+            Some(",")
+        );
+    }
+    let source = work.path().join("case1.v");
+    let model = work.path().join("case1.vvp");
+    fs::write(&source, verilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            for generation in ["-g2005", "-g2012"] {
+                let (accepted, printed) =
+                    reference_stderr(simulator, &[generation, "-s", "top"], &source, &model);
+                assert!(
+                    !accepted && printed.contains("Incomprehensible for loop"),
+                    "Icarus Verilog {version} reads a `for` header with two assignments as \
+                     {generation} otherwise than docs/elaboration-coverage.md records: {printed}"
+                );
+            }
+        } else {
+            let printed = run_verilator_as(Some("1364-2005"), &source, work.path(), 1)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                ["c=5 i=5 j=5"],
+                "verilator {version} reads a `for` header with two assignments as 1364-2005 \
+                 otherwise than docs/elaboration-coverage.md records"
+            );
+        }
     }
 }
 

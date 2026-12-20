@@ -7,10 +7,48 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 use iapyx_value::{Sign, Vec4};
 
-use super::eval::{self, Constants};
+use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Dim, Element, Type};
+use crate::typing::data_type::DataType;
+
+/// The scope a parameter's type and value are read in. A constant
+/// expression of it is read whole by the typing layer's evaluator over the
+/// scope (`super::hierarchy::const_fn`), and the scope reports what the
+/// read reports, in the words of its stage.
+pub(crate) trait Expressions {
+    /// Reads a constant expression on its own, or in the type of `target`,
+    /// the parameter it initializes, converted to it as an assignment
+    /// converts it (IEEE 1800-2017 §6.20.2).
+    fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read;
+
+    /// Reads a constant expression in a context of `width` bits: the value
+    /// a typed parameter takes from its initializer (§11.8.2).
+    fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
+
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one. Reports nothing, so a name that is not one may still be
+    /// read another way: as the data type a type parameter names (IEEE 1800
+    /// §6.20.3), or as the size of a size cast (§6.24.1).
+    fn lookup(&mut self, name: &str) -> Option<Value>;
+
+    /// Reports an error of the design at `node`.
+    fn report(&mut self, node: &SyntaxNode, message: String);
+
+    /// Reports a parameter of a type this stage does not read.
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str);
+}
+
+/// A constant expression as the scope it stands in read it: its value, and
+/// whether a two-state type gives the expression (IEEE 1800-2017 §6.11.2),
+/// what a parameter with no written type reads of its value (IEEE
+/// 1364-2005 §3.11; IEEE 1800-2017 §6.20.2).
+#[derive(Clone, Debug)]
+pub(crate) struct Read {
+    pub value: Value,
+    pub two_state: bool,
+}
 
 /// The type a parameter declaration gives its values.
 #[derive(Clone, Debug)]
@@ -369,7 +407,7 @@ impl ResolvedType {
 
     /// The parameter type a data type of the design makes: an integral type
     /// with its range, a real or a string.
-    pub(crate) fn of_type(cx: &mut impl Constants, node: &SyntaxNode, ty: &Type) -> Self {
+    pub(crate) fn of_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &Type) -> Self {
         let Some(width) = ty.width() else {
             return match ty.element {
                 Element::Real | Element::ShortReal | Element::RealTime => Self::Real,
@@ -405,13 +443,13 @@ impl ResolvedType {
     }
 }
 
-fn unsupported_type(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value {
+fn unsupported_type(cx: &mut impl Expressions, node: &SyntaxNode, what: &str) -> Value {
     cx.unsupported_type(node, what);
     Value::Error
 }
 
 /// The bounds `[msb:lsb]` of a packed dimension written in a data type.
-fn packed_dim(cx: &mut impl Constants, dim: &SyntaxNode) -> Option<(i128, i128)> {
+fn packed_dim(cx: &mut impl Expressions, dim: &SyntaxNode) -> Option<(i128, i128)> {
     let mut bounds = ast::exprs(dim);
     let (msb, lsb) = match (bounds.next(), bounds.next(), bounds.next()) {
         (Some(msb), Some(lsb), None) => (msb, lsb),
@@ -420,7 +458,10 @@ fn packed_dim(cx: &mut impl Constants, dim: &SyntaxNode) -> Option<(i128, i128)>
             return None;
         }
     };
-    let (msb, lsb) = (eval::eval(cx, &msb), eval::eval(cx, &lsb));
+    let (msb, lsb) = (
+        cx.expression(&msb, None).value,
+        cx.expression(&lsb, None).value,
+    );
     match (msb.to_i128(), lsb.to_i128()) {
         (Some(msb), Some(lsb)) => Some((msb, lsb)),
         _ => {
@@ -438,7 +479,7 @@ fn packed_dim(cx: &mut impl Constants, dim: &SyntaxNode) -> Option<(i128, i128)>
 /// The data type a type parameter names (IEEE 1800 §6.20.3, §23.10.2): an
 /// integer, a real, a string or an event type with its signing and its
 /// packed dimensions, or the type another type parameter names.
-pub(crate) fn data_type(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
     // The parser wraps a data type that is a name once more.
     let mut ty = ast::DataType::from_syntax(node.clone());
     while let Some(inner) = ty.syntax().child_node(DATA_TYPE) {
@@ -515,7 +556,7 @@ pub(crate) fn data_type(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
 /// (IEEE 1800 §6.7). An array parameter holds at most [`MAX_ELEMENTS`]
 /// elements in all; `inner` is how many the dimensions written after this
 /// one hold.
-fn unpacked_dim(cx: &mut impl Constants, dim: &SyntaxNode, inner: usize) -> Option<(i128, i128)> {
+fn unpacked_dim(cx: &mut impl Expressions, dim: &SyntaxNode, inner: usize) -> Option<(i128, i128)> {
     let dimension = ast::UnpackedDimension::from_syntax(dim.clone());
     if dimension.is_unbounded() || dimension.is_queue() || dimension.is_associative() {
         cx.unsupported_type(
@@ -525,7 +566,7 @@ fn unpacked_dim(cx: &mut impl Constants, dim: &SyntaxNode, inner: usize) -> Opti
         return None;
     }
     let found = if let Some(size) = dimension.size() {
-        let size = eval::eval(cx, &size);
+        let size = cx.expression(&size, None).value;
         match size.to_i128() {
             Some(size) if size > 0 => Some((0, size - 1)),
             Some(_) => {
@@ -545,7 +586,10 @@ fn unpacked_dim(cx: &mut impl Constants, dim: &SyntaxNode, inner: usize) -> Opti
         let bounds: Vec<SyntaxNode> = dimension.range().collect();
         match bounds.as_slice() {
             [left, right] => {
-                let (left, right) = (eval::eval(cx, left), eval::eval(cx, right));
+                let (left, right) = (
+                    cx.expression(left, None).value,
+                    cx.expression(right, None).value,
+                );
                 match (left.to_i128(), right.to_i128()) {
                     (Some(left), Some(right)) => Some((left, right)),
                     _ => {
@@ -581,7 +625,7 @@ fn unpacked_dim(cx: &mut impl Constants, dim: &SyntaxNode, inner: usize) -> Opti
 
 /// Resolve packed bounds in the declaring scope before evaluating the value.
 pub(crate) fn resolve_type(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     ty: &ParamType,
     node: &SyntaxNode,
 ) -> ResolvedType {
@@ -628,8 +672,8 @@ pub(crate) fn resolve_type(
             signed,
             two_state,
         } => {
-            let msb = eval::eval(cx, msb);
-            let lsb = eval::eval(cx, lsb);
+            let msb = cx.expression(msb, None).value;
+            let lsb = cx.expression(lsb, None).value;
             let (Some(left), Some(right)) = (msb.to_i128(), lsb.to_i128()) else {
                 if !matches!(msb, Value::Error) && !matches!(lsb, Value::Error) {
                     cx.report(
@@ -700,7 +744,7 @@ fn is_a_name(node: &SyntaxNode) -> bool {
 /// the typing layer reads it (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2,
 /// §6.11.2); it is `None` for any other parameter.
 pub(crate) fn evaluate(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
@@ -711,7 +755,7 @@ pub(crate) fn evaluate(
 /// Read a defparam in its source scope. Defer conversion to an integral type
 /// until the target's declared range is resolved again.
 pub(super) fn evaluate_defparam(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
@@ -722,7 +766,7 @@ pub(super) fn evaluate_defparam(
 /// Report values that cannot take the given type, naming the parameter
 /// (IEEE 1800 §6.7 for an array, §6.20.3 for a type parameter).
 fn evaluate_value(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
@@ -731,15 +775,15 @@ fn evaluate_value(
     let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
-    let inner = eval::unwrapped(node);
+    let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        ResolvedType::Error => plain(eval::eval(cx, node)),
+        ResolvedType::Error => plain(cx.expression(node, None).value),
         ResolvedType::Type => match form {
             DATA_TYPE => plain(data_type(cx, node)),
             _ => {
                 // The name of another type parameter is the type it names.
-                let found = eval::eval(cx, node);
+                let found = cx.expression(node, None).value;
                 match found {
                     Value::Type(_) | Value::Error => plain(found),
                     _ if is_a_name(node) => {
@@ -760,7 +804,7 @@ fn evaluate_value(
         },
         _ if form == ASSIGN_PATTERN => plain(pattern(cx, &inner, ty, of)),
         ResolvedType::Array { .. } => {
-            let value = eval::eval(cx, node);
+            let value = cx.expression(node, None).value;
             match value {
                 Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
                 _ => {
@@ -788,10 +832,10 @@ fn evaluate_value(
             // and a value with an unknown bit gives it a four-state type,
             // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
             let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
-                let (value, of_type) = eval::eval_with_state(cx, node);
-                (value, Some(of_type))
+                let read = cx.expression(node, None);
+                (read.value, Some(read.two_state))
             } else {
-                (eval::eval_with_width(cx, node, width), None)
+                (cx.expression_in_width(node, width).value, None)
             };
             let value = match value {
                 Value::Type(_) => {
@@ -827,7 +871,7 @@ fn evaluate_value(
 /// the first at the left bound of its range. Each value is converted to the
 /// type of its element. A parameter of any other type takes no pattern,
 /// and a type key and a pattern of both forms are not read yet.
-fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Subject) -> Value {
+fn pattern(cx: &mut impl Expressions, node: &SyntaxNode, ty: &ResolvedType, of: Subject) -> Value {
     let (name, module) = of;
     // The bounds of the dimension, how many elements it holds, and the type
     // of one element: a bit for a packed parameter.
@@ -939,7 +983,7 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
                     "a replication in an assignment pattern with no count",
                 );
             };
-            let times_value = eval::eval(cx, &times);
+            let times_value = cx.expression(&times, None).value;
             let Some(times) = times_value.to_i128().filter(|times| *times >= 0) else {
                 if !matches!(times_value, Value::Error) {
                     cx.report(
@@ -1009,7 +1053,7 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
             if !ast::is_expr(&key) {
                 return unsupported_type(cx, &key, "a type key of an assignment pattern");
             }
-            let index_value = eval::eval(cx, &key);
+            let index_value = cx.expression(&key, None).value;
             let Some(index) = index_value.to_i128() else {
                 if !matches!(index_value, Value::Error) {
                     cx.report(
@@ -1103,24 +1147,26 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
 /// A pattern or array value can initialize an entire unpacked row. A scalar
 /// expression reaches the innermost element and uses that element's width.
 fn pattern_default(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
 ) -> Value {
-    if !matches!(ty, ResolvedType::Array { .. }) || eval::unwrapped(node).kind() == ASSIGN_PATTERN {
+    if !matches!(ty, ResolvedType::Array { .. })
+        || const_fn::through_paren(node).kind() == ASSIGN_PATTERN
+    {
         return evaluate(cx, node, ty, of).0;
     }
     let mut leaf = ty;
     while let ResolvedType::Array { element, .. } = leaf {
         leaf = element;
     }
-    let value = eval::eval_with_width(cx, node, leaf.width());
+    let value = cx.expression_in_width(node, leaf.width()).value;
     fill_default(cx, node, ty, value)
 }
 
 fn fill_default(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     value: Value,
@@ -1151,7 +1197,7 @@ fn fill_default(
 /// A pattern with other than `count` values for a parameter of `count`
 /// elements, or bits: an error at the pattern.
 fn arity(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     node: &SyntaxNode,
     packed: bool,
     count: usize,
@@ -1182,7 +1228,7 @@ fn value_node(item: &ast::PatternItem) -> Option<SyntaxNode> {
 /// An integral value as a string: its bytes, the zero bytes dropped wherever
 /// they stand (IEEE 1800 §6.16). `what` names the string the value is given to.
 pub(crate) fn to_string(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     value: Value,
     node: &SyntaxNode,
     what: &str,
@@ -1205,7 +1251,7 @@ pub(crate) fn to_string(
 
 /// The report of a value of another kind given to a parameter of the kind
 /// named. An earlier error already has its diagnostic.
-fn mismatch(cx: &mut impl Constants, value: Value, node: &SyntaxNode, what: &str) -> Value {
+fn mismatch(cx: &mut impl Expressions, value: Value, node: &SyntaxNode, what: &str) -> Value {
     let given = match value {
         Value::Real(_) => "a real",
         Value::Str(_) => "a string",
@@ -1220,7 +1266,7 @@ fn mismatch(cx: &mut impl Constants, value: Value, node: &SyntaxNode, what: &str
 
 /// Convert an evaluated expression to the parameter's declared type.
 pub(crate) fn convert(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     value: Value,
     ty: &ResolvedType,
     node: &SyntaxNode,
@@ -1294,7 +1340,7 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match eval::real_of(&value) {
+        ResolvedType::Real => match value.real() {
             Some(real) => Value::Real(real),
             None => mismatch(cx, value, node, "a real parameter given"),
         },
@@ -1302,7 +1348,7 @@ pub(crate) fn convert(
 }
 
 pub(crate) fn to_integer(
-    cx: &mut impl Constants,
+    cx: &mut impl Expressions,
     value: Value,
     width: u32,
     sign: Sign,
