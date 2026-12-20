@@ -62,6 +62,8 @@ pub(super) struct PendingType {
 /// parameter assignment, the bindings of its type and value parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TypeRef {
+    /// Unpacked dimensions retained when substituting a typedef or type parameter.
+    pub unpacked_rank: usize,
     pub name: TypeName,
     /// Actual parameters, including those of an enclosing class.
     pub arguments: ClassBindings,
@@ -1772,6 +1774,7 @@ impl Builder {
             self.named_types.insert(
                 symbol,
                 TypeRef {
+                    unpacked_rank: 0,
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
@@ -1980,6 +1983,7 @@ impl Builder {
                     self.named_types.insert(
                         symbol,
                         TypeRef {
+                            unpacked_rank: 0,
                             name: TypeName::Inline {
                                 scope,
                                 node,

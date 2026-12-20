@@ -18064,6 +18064,82 @@ fn call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements() {
 }
 
 #[test]
+fn call_result_queue_methods_take_precedence_over_element_members() {
+    let head = concat!(
+        "class Item; local int size; endclass\n",
+        "typedef Item Q[$]; function Q makeq(); endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(); endfunction\n",
+    );
+    for receiver in ["makeq()", "makeh().q"] {
+        let program = format!(
+            "{head}module top; initial $display({receiver}.size, {receiver}.size()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        let program =
+            format!("{head}module top; initial $display({receiver}[0].size); endmodule\n");
+        let design = resolve(&program);
+        one_error_at(&program, 4, "size", &["local".into()]);
+        assert_eq!(
+            target(&design, "size"),
+            Target::Member(symbol_of(&design, "Item", "size"))
+        );
+    }
+}
+
+#[test]
+fn generic_call_result_array_shape_survives_specialization() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; typedef Q Alias;\n",
+    );
+    let external = format!(
+        "{head}class G #(type T = int); function T get(); endfunction endclass\nmodule top; G#(Alias) g; initial $display(g.get().size, g.get().size(), g.get()[0].x); endmodule\n"
+    );
+    let deferred = format!(
+        "{head}class G #(type T = int); function T get(); endfunction\nfunction int f(); return get().size + get().size() + get()[0].x; endfunction endclass\nmodule top; G#(Alias) g; endmodule\n"
+    );
+    for program in [external, deferred] {
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_associative_num_filter_and_covergroup_sample_are_implicit_calls() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item A[int]; function A makea(); endfunction\n",
+        "typedef int Q[$]; function Q makeq(); endfunction\n",
+        "covergroup cg; cp: coverpoint 1; endgroup\n",
+        "function cg makec(); endfunction\n",
+        "module top; Q filtered; initial begin\n",
+        "  $display(makea().num, makea().num());\n",
+        "  filtered = makeq().find with (1);\n",
+        "  filtered = makeq().find() with (1);\n",
+        "  makec().sample; makec().sample();\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for method in ["num", "find", "sample"] {
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, method, index), Some(Target::Builtin));
+        }
+    }
+}
+
+#[test]
 fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
     let head = concat!(
         "module top;\n",

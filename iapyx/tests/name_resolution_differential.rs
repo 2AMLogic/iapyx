@@ -7932,6 +7932,56 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
             &[],
         ),
+        (
+            "queue_methods_shadow_element_members",
+            concat!(
+                "class Item; local int size; endclass\n",
+                "typedef Item Q[$]; function Q makeq(); endfunction\n",
+                "class Holder; Q q; endclass function Holder makeh(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makeh().q.size, makeh().q.size()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "indexed_queue_result_reads_element_visibility",
+            concat!(
+                "class Item; local int size; endclass\n",
+                "typedef Item Q[$]; function Q makeq(); endfunction\n",
+                "module top; initial $display(makeq()[0].size); endmodule\n",
+            ),
+            &["'size' is hidden as 'local'"],
+            &["`size` is `local` in the class `Item`"],
+        ),
+        (
+            "generic_return_type_is_an_array_alias",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Q[$]; typedef Q Alias;\n",
+                "class G #(type T = int); function T get(); endfunction endclass\n",
+                "module top; G#(Alias) g; initial $display(g.get().size, g.get().size(), g.get()[0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "associative_num_filter_and_covergroup_sample_without_parentheses",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item A[int]; function A makea(); endfunction\n",
+                "typedef int Q[$]; function Q makeq(); endfunction\n",
+                "covergroup cg; cp: coverpoint 1; endgroup\n",
+                "function cg makec(); endfunction\n",
+                "module top; Q filtered; initial begin\n",
+                "  $display(makea().num, makea().num());\n",
+                "  filtered = makeq().find with (1);\n",
+                "  filtered = makeq().find() with (1);\n",
+                "  makec().sample; makec().sample();\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "member-after-call");
     let mut failures = Vec::new();

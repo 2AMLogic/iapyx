@@ -112,6 +112,7 @@ const PARAMETERLESS_STRING_METHODS: &[&str] = &[
 /// both make the argument list optional), as for the string methods above.
 const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "size",
+    "num",
     "delete",
     "pop_front",
     "pop_back",
@@ -135,39 +136,24 @@ const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
 const PARAMETERLESS_COVERAGE_METHODS: &[&str] =
     &["get_coverage", "get_inst_coverage", "start", "stop"];
 
-/// The methods every value of a built-in type has, the array methods of
-/// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
-/// one of them names nothing a scope declares.
-const BUILTIN_METHODS: &[&str] = &[
-    "randomize",
-    "srandom",
-    "size",
-    "delete",
+/// Array methods taking arguments or a `with` clause (§7.12).
+const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "insert",
-    "pop_front",
-    "pop_back",
     "push_front",
     "push_back",
-    "shuffle",
-    "sort",
-    "rsort",
-    "reverse",
-    "sum",
-    "product",
-    "and",
-    "or",
-    "xor",
-    "unique",
-    "unique_index",
     "find",
     "find_index",
     "find_first",
     "find_first_index",
     "find_last",
     "find_last_index",
-    "min",
-    "max",
     "exists",
+];
+
+/// Other methods recognized by name when called.
+const BUILTIN_METHODS: &[&str] = &[
+    "randomize",
+    "srandom",
     "itoa",
     "hextoa",
     "octtoa",
@@ -249,6 +235,9 @@ struct ResultTail {
 
 struct ResultStep {
     segment: Segment,
+    /// Element selects on the receiver before this member.
+    receiver_indices: usize,
+    call: bool,
     written: String,
     arguments: Option<SyntaxNode>,
 }
@@ -2883,6 +2872,7 @@ impl Builder {
                                 self.named_types.insert(
                                     declared,
                                     TypeRef {
+                                        unpacked_rank: 0,
                                         name: TypeName::Symbol(symbol),
                                         arguments: Vec::new(),
                                     },
@@ -2898,6 +2888,7 @@ impl Builder {
                             self.named_types.insert(
                                 declared,
                                 TypeRef {
+                                    unpacked_rank: 0,
                                     name: TypeName::Symbol(symbol),
                                     arguments: qualified.clone(),
                                 },
@@ -6485,8 +6476,13 @@ impl Builder {
         };
         let mut steps = Vec::new();
         let mut suffix = String::new();
+        let mut receiver_indices = 0;
         for (rest, written) in chain.into_iter().rev() {
             suffix.push_str(&written);
+            receiver_indices += rest
+                .iter()
+                .filter(|part| part.kind() == SELECT && !is_range(part))
+                .count();
             if let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME) {
                 steps.push(ResultStep {
                     segment: Segment {
@@ -6498,6 +6494,10 @@ impl Builder {
                         assignment: None,
                     },
                     written: std::mem::take(&mut suffix),
+                    receiver_indices: std::mem::take(&mut receiver_indices),
+                    call: rest
+                        .iter()
+                        .any(|part| matches!(part.kind(), ARG_LIST | WITH_CLAUSE)),
                     arguments: rest.iter().find(|part| part.kind() == ARG_LIST).cloned(),
                 });
             }
@@ -6629,7 +6629,7 @@ impl Builder {
         };
         let bindings = &receiver.bindings;
         let segment = &step.segment;
-        let is_call = step.arguments.is_some();
+        let is_call = step.call;
         let symbol = match value {
             Cursor::Member(symbol) | Cursor::Symbol(symbol) => Some(symbol),
             _ => None,
@@ -6652,9 +6652,27 @@ impl Builder {
         // A subprogram selected through a call result is a method call;
         // its argument list may be omitted (IEEE 1800 A.8.1).
         let next = if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
-            self.returned_member(function, segment, file, text, is_call, scope, bindings)
+            self.returned_member(
+                function,
+                segment,
+                file,
+                text,
+                is_call,
+                step.receiver_indices,
+                scope,
+                bindings,
+            )
         } else {
-            self.step_member(value.clone(), segment, file, text, is_call, bindings, scope)
+            self.step_member(
+                value.clone(),
+                segment,
+                file,
+                text,
+                is_call,
+                step.receiver_indices,
+                bindings,
+                scope,
+            )
         };
         receiver.value = next;
         let Some(Cursor::Member(member)) = receiver.value else {
@@ -6741,7 +6759,8 @@ impl Builder {
                 name: segment.text.clone(),
                 owner,
                 what: what.to_owned(),
-                call: step.arguments.is_some(),
+                call: step.call,
+                receiver_indices: step.receiver_indices,
                 arguments: None,
                 tail: None,
                 text: text.to_owned(),
@@ -6788,6 +6807,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
+        receiver_indices: usize,
         written_in: ScopeId,
         bindings: &ClassBindings,
     ) -> Option<Cursor> {
@@ -6824,7 +6844,14 @@ impl Builder {
             .get(&subprogram)
             .and_then(|reference| self.denoted(reference, bindings));
         let members = denoted.as_ref().map(|(members, _)| *members);
-        let selected = self.value_member(subprogram, members, name, is_call);
+        let selected = self.value_member(
+            subprogram,
+            members,
+            name,
+            is_call,
+            receiver_indices,
+            bindings,
+        );
         if selected.is_some() {
             return selected;
         }
@@ -8291,6 +8318,7 @@ impl Builder {
                 let reference = self
                     .check_type_value(scope, file, &argument)
                     .unwrap_or(TypeRef {
+                        unpacked_rank: 0,
                         name: TypeName::Unknown,
                         arguments: Vec::new(),
                     });
@@ -8346,6 +8374,7 @@ impl Builder {
                         arguments.push((
                             parameter,
                             ClassArgument::Type(TypeRef {
+                                unpacked_rank: 0,
                                 name: TypeName::Symbol(parameter),
                                 arguments: Vec::new(),
                             }),
@@ -8376,6 +8405,7 @@ impl Builder {
             SymbolKind::Element(element) => *element,
             _ => {
                 return Some(TypeRef {
+                    unpacked_rank: 0,
                     name: TypeName::Symbol(symbol),
                     arguments: Vec::new(),
                 });
@@ -8414,6 +8444,7 @@ impl Builder {
             arguments.extend(self.enclosing_class_arguments(element));
         }
         Some(TypeRef {
+            unpacked_rank: 0,
             name: TypeName::Symbol(symbol),
             arguments,
         })
@@ -8523,6 +8554,7 @@ impl Builder {
             }
         };
         TypeRef {
+            unpacked_rank: 0,
             name: TypeName::Inline {
                 scope,
                 node,
@@ -9245,6 +9277,7 @@ impl Builder {
                         file,
                         text,
                         false,
+                        0,
                         &bindings,
                         read_in.scope,
                     ) {
@@ -9330,6 +9363,7 @@ impl Builder {
                                     (
                                         read_in.scope,
                                         TypeRef {
+                                            unpacked_rank: 0,
                                             name: TypeName::Symbol(symbol),
                                             arguments: scope_arguments.clone(),
                                         },
@@ -9363,6 +9397,11 @@ impl Builder {
                         file,
                         text,
                         call,
+                        previous
+                            .selects
+                            .iter()
+                            .filter(|select| !is_range(select))
+                            .count(),
                         &bindings,
                         read_in.scope,
                     )
@@ -11639,6 +11678,7 @@ impl Builder {
             Cursor::Symbol(id) | Cursor::Member(id) => match self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
                     let ty = TypeRef {
+                        unpacked_rank: 0,
                         name: TypeName::Symbol(id),
                         arguments: Vec::new(),
                     };
@@ -12215,6 +12255,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
+        receiver_indices: usize,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
     ) -> Option<Cursor> {
@@ -12545,9 +12586,17 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
-                self.member_of_value(symbol, segment, file, text, is_call, bindings, written_in)
-            }
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => self
+                .member_of_value(
+                    symbol,
+                    segment,
+                    file,
+                    text,
+                    is_call,
+                    receiver_indices,
+                    bindings,
+                    written_in,
+                ),
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
             Cursor::Builtin => Some(Cursor::Builtin),
@@ -12812,19 +12861,23 @@ impl Builder {
             TypeName::Symbol(named) => named,
             TypeName::Inline { members, .. } => {
                 return TypeRef {
+                    unpacked_rank: reference.unpacked_rank,
                     name: reference.name.clone(),
                     arguments: self.inline_bindings(members, &reference.arguments, enclosing),
                 };
             }
             TypeName::Unknown | TypeName::Resolved(_) => return reference.clone(),
         };
-        match &self.symbols[named].kind {
+        let mut substituted = match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => {
                 let scoped = self.typedef_scope(reference, enclosing, depth);
-                self.named_types.get(&named).map_or_else(
-                    || reference.clone(),
-                    |own| self.substituted(own, scoped.as_deref().unwrap_or(enclosing), depth + 1),
-                )
+                let Some(own) = self.named_types.get(&named) else {
+                    return reference.clone();
+                };
+                let mut ty =
+                    self.substituted(own, scoped.as_deref().unwrap_or(enclosing), depth + 1);
+                ty.unpacked_rank += self.hierarchy_rank(named);
+                ty
             }
             SymbolKind::TypeParam { .. } => {
                 if let Some(given) = reference
@@ -12838,23 +12891,26 @@ impl Builder {
                 } else if let Some((_, given)) =
                     enclosing.iter().find(|(parameter, _)| *parameter == named)
                 {
-                    given.as_type().map_or_else(
-                        || reference.clone(),
-                        |ty| self.substituted(ty, &[], depth + 1),
-                    )
+                    let Some(ty) = given.as_type() else {
+                        return reference.clone();
+                    };
+                    self.substituted(ty, &[], depth + 1)
                 } else {
                     let scoped = self.qualified_bindings(reference, enclosing, depth);
-                    self.named_types.get(&named).map_or_else(
-                        || reference.clone(),
-                        |default| self.substituted(default, &scoped, depth + 1),
-                    )
+                    let Some(default) = self.named_types.get(&named) else {
+                        return reference.clone();
+                    };
+                    self.substituted(default, &scoped, depth + 1)
                 }
             }
             _ => TypeRef {
+                unpacked_rank: 0,
                 name: TypeName::Symbol(named),
                 arguments: self.substituted_bindings(&reference.arguments, enclosing, depth + 1),
             },
-        }
+        };
+        substituted.unpacked_rank += reference.unpacked_rank;
+        substituted
     }
 
     /// Look up a possible correction without recording a wildcard import for
@@ -12897,6 +12953,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
+        receiver_indices: usize,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
     ) -> Option<Cursor> {
@@ -12934,6 +12991,7 @@ impl Builder {
                         owner: owner.clone(),
                         what: what.to_owned(),
                         call: is_call,
+                        receiver_indices,
                         arguments: None,
                         tail: None,
                         text: text.to_owned(),
@@ -12942,7 +13000,14 @@ impl Builder {
                 );
             }
         }
-        let selected = self.value_member(symbol, members, &segment.text, is_call);
+        let selected = self.value_member(
+            symbol,
+            members,
+            &segment.text,
+            is_call,
+            receiver_indices,
+            bindings,
+        );
         if held || selected.is_some() {
             return selected;
         }
@@ -12963,24 +13028,16 @@ impl Builder {
         None
     }
 
-    /// An unpacked array may have the member scope of its element type.
-    /// Follow the declaration and any typedefs it names to recognize the
-    /// dimensions written there, without computing the receiver's type.
-    fn declared_unpacked_array(&self, mut symbol: SymbolId) -> bool {
-        // Bound alias traversal as for denoted_at, including a typedef cycle.
-        for _ in 0..=32 {
-            if !self.dimensions_of(symbol).is_empty() {
-                return true;
-            }
-            let Some(named) = self.named_types.get(&symbol).and_then(TypeRef::symbol) else {
-                return false;
-            };
-            if !matches!(self.symbols[named].kind, SymbolKind::Typedef { .. }) {
-                return false;
-            }
-            symbol = named;
-        }
-        false
+    /// The unpacked dimensions of a value, including those of its substituted type.
+    fn declared_unpacked_rank(
+        &self,
+        symbol: SymbolId,
+        bindings: &[(SymbolId, ClassArgument)],
+    ) -> usize {
+        self.hierarchy_rank(symbol)
+            + self.named_types.get(&symbol).map_or(0, |reference| {
+                self.substituted(reference, bindings, 0).unpacked_rank
+            })
     }
 
     /// Resolve a value member in the selected type. Enum methods are built-ins
@@ -12991,7 +13048,18 @@ impl Builder {
         members: Option<ScopeId>,
         name: &str,
         call: bool,
+        receiver_indices: usize,
+        bindings: &[(SymbolId, ClassArgument)],
     ) -> Option<Cursor> {
+        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
+        let array_call = call && (array_method || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
+        // An unpacked array's methods belong to the array, before the
+        // members of its element type. Element selects consume dimensions.
+        if (array_method || array_call)
+            && self.declared_unpacked_rank(handle, bindings) > receiver_indices
+        {
+            return Some(Cursor::Builtin);
+        }
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Covergroup) {
             if let Some(cursor) = self.built_in_cursor(Some(ScopeKind::Covergroup), call, name) {
                 return Some(cursor);
@@ -13007,15 +13075,14 @@ impl Builder {
         if let Some(cursor) = self.built_in_cursor(self.coverage_level(handle), call, name) {
             return Some(cursor);
         }
-        // As for explicit built-in calls, checking which concrete type a
-        // method applies to is left to type analysis. An unpacked array's
-        // element type can have members of its own (§7). Recognize the
-        // array methods with no argument list on those arrays too (A.8.2).
+        // When no declared member matches, recognize known built-ins as
+        // before. Which methods apply to a concrete type is checked by
+        // type analysis.
         let string_method = PARAMETERLESS_STRING_METHODS.contains(&name);
-        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
         ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
             || (members.is_none() && string_method)
-            || (array_method && (members.is_none() || self.declared_unpacked_array(handle))))
+            || array_call
+            || (array_method && members.is_none()))
         .then_some(Cursor::Builtin)
     }
 
@@ -13089,14 +13156,8 @@ impl Builder {
     fn built_in_member(&self, coverage: Option<ScopeKind>, is_call: bool, name: &str) -> bool {
         (coverage.is_some() && matches!(name, "option" | "type_option"))
             || (coverage.is_some() && PARAMETERLESS_COVERAGE_METHODS.contains(&name))
-            || (is_call
-                && coverage.is_some_and(|level| {
-                    matches!(
-                        name,
-                        "get_coverage" | "get_inst_coverage" | "start" | "stop"
-                    ) || (level == ScopeKind::Covergroup
-                        && matches!(name, "sample" | "set_inst_name"))
-                }))
+            || (coverage == Some(ScopeKind::Covergroup)
+                && (name == "sample" || (is_call && name == "set_inst_name")))
     }
 
     fn automatic_subprogram(&self, scope: ScopeId) -> bool {

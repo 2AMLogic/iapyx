@@ -56,6 +56,7 @@ pub(in crate::names) struct DependentMember {
     pub(super) owner: String,
     pub(super) what: String,
     pub(super) call: bool,
+    pub(super) receiver_indices: usize,
     /// Named arguments must bind to the method selected by each specialization.
     pub(super) arguments: Option<SyntaxNode>,
     /// Selections after this member, to read against each concrete target.
@@ -331,7 +332,14 @@ impl Builder {
             .get(&member.handle)
             .and_then(|reference| self.denoted(reference, receiver));
         let members = denoted.as_ref().map(|(scope, _)| *scope);
-        match self.value_member(member.handle, members, &member.name, member.call) {
+        match self.value_member(
+            member.handle,
+            members,
+            &member.name,
+            member.call,
+            member.receiver_indices,
+            receiver,
+        ) {
             Some(super::Cursor::Member(symbol)) => {
                 let (scope, given) = denoted.expect("a declared member has a member scope");
                 let given = match self.scopes[scope].element {
@@ -511,6 +519,7 @@ impl Builder {
                 Some((
                     element.scope,
                     TypeRef {
+                        unpacked_rank: 0,
                         name: TypeName::Symbol(symbol),
                         arguments: element.base_arguments.clone(),
                     },
@@ -533,6 +542,7 @@ impl Builder {
                 (
                     declaration.scope,
                     TypeRef {
+                        unpacked_rank: 0,
                         name: TypeName::Symbol(symbol),
                         arguments: Vec::new(),
                     },
@@ -693,6 +703,7 @@ impl Builder {
             };
             let arg = match value {
                 Binding::Type(ty) => ClassArgument::Type(TypeRef {
+                    unpacked_rank: 0,
                     name: TypeName::Resolved(Box::new(ty)),
                     arguments: Vec::new(),
                 }),
