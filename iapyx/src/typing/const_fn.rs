@@ -225,6 +225,24 @@ impl Evaluator<'_> {
         ))
     }
 
+    /// A select in an elaboration-time constant expression requires constant
+    /// operands even when the index has a conditional that leaves a branch unread.
+    /// Only a select whose value is needed evaluates a variable-position index.
+    pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
+        let mut selected = self
+            .with_elaboration_constant(|evaluator| evaluator.value_of_node(path, SELF, want_value));
+        if selected.ty == DataType::Error {
+            return selected;
+        }
+        if !self.check_constant_expression(path, !want_value) {
+            return Self::poison();
+        }
+        if !want_value {
+            selected.value = Value::initial(&selected.ty);
+        }
+        selected
+    }
+
     /// The conditional has already typed both operands. Check the skipped
     /// operand's calls and any required constant reads without evaluating it.
     pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
@@ -2617,8 +2635,20 @@ impl Frame {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
         let mut in_new_element = false;
+        // A bit select leaves one bit, which no select writes again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
+        let mut bit = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
+            if bit && !member {
+                return report(
+                    evaluator,
+                    step.text_range(),
+                    "a bit select reads one bit, which no select writes again",
+                );
+            }
+            bit = false;
+            let packed = ty.is_integral() && !member;
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
@@ -2630,6 +2660,9 @@ impl Frame {
                 .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
+                    bit = packed
+                        && selected_type.bit_width() == Some(1)
+                        && selected_type.packed_dims().is_empty();
                     path.bits.push(selection);
                     ty = selected_type;
                 }
