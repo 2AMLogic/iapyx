@@ -10,8 +10,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-20
+
+- **PR #556**: fix(typing): report a hierarchical name the evaluator reaches as one
+- **Issue #550** (closed): Typing evaluator misreports a hierarchical name in a constant expression and leaks its `error` placeholder
+
 ### 2026-12-19
 
+- **Issue #558** (closed): Record what a name a package qualifies reports once a constant-expression family moves to the typing evaluator
+- **PR #554**: feat(syntax): read a member, a method call or a select after a call
+- **Issue #547** (closed): syntax: read a select or a call after a call's argument list, f().x and u.f(1).g()
+- **PR #534**: feat(elab): lower the default of an unconnected input port
+- **PR #536**: refactor(elab): read bit-vector queries through the typing evaluator
+- **Issue #522** (closed): Retire the elaborator evaluator: bit-vector queries and $countbits (#481)
 - **PR #549**: feat(names): report a new calling a local or protected constructor
 - **PR #533**: refactor(elab): read a string index through the typing evaluator
 - **Issue #516** (closed): Retire the elaborator evaluator: the index of a string (#481, prior context #472)
