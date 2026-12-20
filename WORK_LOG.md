@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #602**: fix(syntax): read $unit:: at the start of a statement
+- **PR #594**: feat: find a key of an associative array and iterate one with foreach
+- **Issue #600** (closed): syntax: read $unit:: at the start of a statement, $unit::x = 1;
 - **PR #546**: feat(elab): read casts and $signed through the typing evaluator
 - **Issue #520** (closed): Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
 - **PR #587**: feat(elab): bind a concatenation in a non-ANSI header port
