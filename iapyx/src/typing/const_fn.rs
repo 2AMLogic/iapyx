@@ -3535,7 +3535,7 @@ impl Frame {
     /// gives as many elements as it names. A slice that reaches past the
     /// elements the queue holds, one whose bounds are reversed and a
     /// right-hand side of another count are reported as unsupported at the
-    /// slice: Verilator 5.050 copies there what fits and changes no size.
+    /// slice.
     fn write_slice(
         evaluator: &mut Evaluator<'_>,
         elements: &mut [Value],

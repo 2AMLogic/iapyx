@@ -2117,14 +2117,15 @@ a dynamic array, each converted to the element type without truncating
 the outer source length to a bounded destination. The width limit is
 checked against the net change in width of the slice. It is written on a
 local, an argument, a member of a struct, an element of an array and a
-queue inside a queue, and the queue keeps its size. A slice that reaches
-past the elements the queue holds, one whose bounds are reversed and one
-that takes a right-hand side of another number of elements than it names
-are reported as unsupported at the slice: Verilator 5.050 copies there what
-fits and changes no size, and its reading of the standard has not been
-settled against the text. So are a slice by a compound assignment, by
-`++`, with a select after it, and a slice that a method writing the array
-is called on as a statement.
+queue inside a queue, and the queue keeps its size. This crate reports the
+slice as unsupported if either bound is outside the queue, the bounds are
+reversed or the number of source elements differs from the slice length.
+In the examples below, Verilator 5.054 kept the queue size in all three
+cases. It copied only the elements that fit a mismatched slice, wrote the
+last element when both bounds exceeded the last index, and left the queue
+unchanged for reversed bounds. This crate also reports a slice as
+unsupported in a compound assignment, with `++`, with a select after it,
+or as the receiver of a method that writes the array.
 
 The methods that write the two are read in a constant function (§7.10.2):
 `push_back`, `push_front` and `insert` give a queue the item in the
@@ -2226,10 +2227,10 @@ before. Neither reference reads a constant of either type:
 | `q[5:9]`, a range whose low bound is past the last element, and `q[-9:-1]`, one whose high bound is negative, of `int q[$] = '{3, 7, 9}` | compiles, and aborts in `vthread.cc` where the function runs | `{9}` for the first and the whole queue for the second (measured on 5.050, which is not the pinned build) | a queue that holds none for both, the range naming no element the queue holds; checked against the standard in `tests/typing_sv.rs` alone |
 | `e[0:$]`, a slice of a queue that holds none, and `int b[$:1]; b = q[0:$]`, a slice assigned to a bounded queue | compiles, and aborts in `vthread.cc` where the function runs | the model aborts with a segmentation fault on the first, and keeps `{3}` alone of three on the second, where a pattern assigned to it keeps the first two (measured on 5.050, which is not the pinned build) | a queue that holds none; and the first two elements, as an assignment of the whole queue keeps them (§7.10.3); checked against the standard in `tests/typing_sv.rs` alone |
 | `q[1:2] = '{7, 8}`, a slice on the left-hand side of an assignment: from a pattern, a queue, a slice of another queue and of the same one and a dynamic array, with `$` in a bound, after a pop and after growth, on an argument, a member, an element, a queue inside a queue and a bounded queue, in a loop, and for `bit`, `byte`, `string` and struct elements | compiles, and aborts in `vthread.cc` where the function runs | reads them at run time, as `queue_slices_written_match_verilator_at_runtime` compares | the same 24 values, in a constant function |
-| `q[2:3] = {7}`, `q[2:3] = {7, 8, 9}`, a right-hand side of another number of elements than the slice names, of `int q[$] = '{0, 1, 2, 3, 4, 5}` | not measured | `{0, 1, 7, 3, 4, 5}` and `{0, 1, 7, 8, 4, 5}`: it copies what fits and changes no size (measured on 5.050, which is not the pinned build) | unsupported at the slice; checked against the standard in `tests/typing_sv.rs` alone |
-| `q[6:7] = {7, 8}` and `q[8:9] = {7, 8}`, a slice whose low bound is past the last element, and `q[3:1] = {7, 8}`, one whose bounds are reversed, of the same queue | not measured | `{0, 1, 2, 3, 4, 7}` for the first two, the low bound being brought back to the last element, and the queue as it was for the third (measured on 5.050, which is not the pinned build) | unsupported at the slice |
-| `q[1:2] = a` from `int a[2]`, a fixed-size array, and `b[0:1] = q` of `int b[$:1]` from an unbounded queue | not measured | its model does not compile: it cannot convert the right-hand side to the queue it assigns (measured on 5.050, which is not the pinned build) | the same reading as from a queue, as an assignment of a whole array makes it |
-| `q[2:2] = 7`, a right-hand side that is no array | not measured | its model does not compile (measured on 5.050, which is not the pinned build) | an error at the value |
+| `q[2:3] = {7}` and `q[2:3] = {7, 8, 9}` on `int q[$] = '{0, 1, 2, 3, 4, 5}` | not measured | `{0, 1, 7, 3, 4, 5}` and `{0, 1, 7, 8, 4, 5}`, respectively | unsupported at the slice for either source length |
+| `q[6:7] = {7, 8}`, `q[8:9] = {7, 8}` and `q[3:1] = {7, 8}`, each on the same initial queue | not measured | `{0, 1, 2, 3, 4, 7}` for both out-of-range writes and `{0, 1, 2, 3, 4, 5}` for the reversed bounds | unsupported at the slice |
+| `q[1:2] = a` from `int a[2]`, a fixed-size array, and `b[0:1] = q` of `int b[$:1]` from an unbounded queue | not measured | its model does not compile: it cannot convert the right-hand side to the queue it assigns | the same reading as from a queue, as an assignment of a whole array makes it |
+| `q[2:2] = 7`, a right-hand side that is no array | not measured | its model does not compile | an error at the value |
 | `q[1:$].size()`, a method called on a slice | a syntax error | `Range ':', '+:' etc are not allowed in the instance part of a dotted reference` (measured on 5.050, which is not the pinned build) | the number of elements of the slice, as a select after a slice reads it; checked against the standard in `tests/typing_sv.rs` alone |
 | `$size(d)`, `$left(d)`, `$right(d)`, `$high(d)`, `$low(d)` and `$increment(d)` in a function, for `int d[] = '{10, 20, 30}'`, a queue of four, a bounded queue that kept two, an argument, a member of a struct, an element of an array, a queue inside a queue, a slice, after `push_back`, a pop, a `delete` and a `new`, and for `bit`, `string` and struct elements | takes none of it whole: a queue passed to a function asserts in `draw_ufunc.c`, `new` giving a dynamic array its elements and a fixed-size array assigned to one assert in `elab_expr.cc`, a struct is `not supported`, and a call standing in a `$display` aborts in `vthread.cc` | `3`, `0`, `2`, `2`, `0` and `-1` for the three elements, and the same reading of the others by the elements each holds; it cannot pass a queue of queues to a function, its model not compiling | the same values, in a constant function; compared with Verilator alone in `array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime` |
 | The same, of an array that holds none and of one that holds one element | reads `0`, `0`, `-1`, `-1` and `0` of a dynamic array that holds none and the right bound `0` of one that holds one element, in a function it runs | `0`, `0`, `-1`, `-1`, `0`, `-1`; and `1`, `0`, `0`, `0`, `0`, `-1` | the same |

@@ -19102,11 +19102,9 @@ fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
 /// reported no operands before; a slice on the left-hand side of an
 /// assignment that reaches past the elements the queue holds, whose bounds
 /// are reversed or that takes a right-hand side of another number of
-/// elements than it names, as unsupported at the slice, where Verilator
-/// 5.050 copies what fits and changes no size; and a slice by a compound
-/// assignment, by `++`, with a select after it, or one a method that
-/// writes the queue is called on, as unsupported at the slice. A
-/// right-hand side that is no array is an error at the value.
+/// elements than it names, as unsupported at the slice. Compound assignments,
+/// `++`, a further select and mutating method calls also report the slice
+/// as unsupported. A right-hand side that is no array is an error at the value.
 #[test]
 fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     let function = |statements: &str| {

@@ -5610,23 +5610,17 @@ fn queue_slices_match_verilator_at_runtime() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// A slice of a queue on the left-hand side of an assignment in a constant
-/// function (IEEE 1800-2017 §7.10.1): the elements at the indices from the
-/// low to the high bound, a `$` in a bound the last element, take those of
-/// a right-hand side of the same count, from a pattern, a queue, a slice of
-/// another queue and of the same one, a fixed-size array and a dynamic
-/// array; on a local, an argument, a member of a struct, an element of an
-/// array and a queue inside a queue, a bounded queue, after the queue has
-/// grown and after a pop, in a loop, with computed bounds, and for
-/// integral, two-state, byte, string and struct elements. Verilator 5.054
-/// runs the same function bodies at run time. A slice that reaches past the
-/// elements the queue holds, one whose bounds are reversed or one that
-/// takes a right-hand side of another count is not compared: Verilator
-/// 5.054 copies there what fits and changes no size, so it is reported as
-/// unsupported here and recorded in `docs/typing-coverage.md`. Icarus
-/// Verilog 13.0 compiles a slice on the left-hand side and aborts on an
-/// assertion in `vthread.cc` where it runs one. All self-determined
-/// results in this fixture have the return type `int`.
+/// Compare in-range queue slice writes (IEEE 1800-2017 §7.10.1) with the
+/// same functions running in Verilator 5.054. Each source has the slice's
+/// length and comes from a pattern, queue, queue slice or dynamic array.
+/// Cases include bounded and nested queues, arguments, struct members,
+/// array elements, computed bounds, loops, and `$` after a push or pop.
+/// Element types include integers, two-state bits, bytes, strings and structs.
+///
+/// The separate measurements for mismatched lengths, out-of-range writes
+/// and reversed bounds are in `docs/typing-coverage.md`. Icarus Verilog
+/// 13.0 compiles a slice write and aborts in `vthread.cc` when it runs.
+/// All self-determined results in this fixture have the return type `int`.
 #[test]
 fn queue_slices_written_match_verilator_at_runtime() {
     if !have_reference(

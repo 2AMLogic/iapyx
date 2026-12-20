@@ -300,10 +300,11 @@ the completed slice write (`Frame::write_slice` in
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs)); a slice that reaches
 past the elements the queue holds, whose bounds are reversed or that takes
 a right-hand side of another number of elements is reported as unsupported
-at the slice, as Verilator 5.050 copies there what fits and changes no
-size. `size` gives the number of elements a dynamic
-array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them,
-in the first dimension the loop variables name and in a later one alike:
+at the slice. The [coverage table](typing-coverage.md#dynamic-arrays-and-queues)
+records the results for these cases on Verilator 5.054. `size` gives the
+number of elements a dynamic array or a queue holds (§7.5.3, §7.10.2),
+and a `foreach` runs over them, in the first dimension the loop variables
+name and in a later one alike:
 `Frame::foreach_elements` in
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
 dynamic array or a queue in a later dimension each time the loop over it
