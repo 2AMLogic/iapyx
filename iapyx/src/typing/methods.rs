@@ -741,12 +741,25 @@ impl Evaluator<'_> {
                 if declared == DataType::Error {
                     return Self::poison();
                 }
-                if let Some(ArrayDimension::Associative(index)) =
-                    receiver.ty.array().and_then(|array| array.dims.first())
-                {
-                    if !self.check_iterator_assignment(method, &path, &declared, index) {
-                        return Self::poison();
+                match receiver.ty.array().and_then(|array| array.dims.first()) {
+                    Some(ArrayDimension::Associative(index)) => {
+                        if !self.check_iterator_assignment(method, &path, &declared, index) {
+                            return Self::poison();
+                        }
                     }
+                    // The keys of a wildcard array have no one type to order
+                    // them by, and no integral variable is the type of each
+                    // (§7.8.1).
+                    Some(ArrayDimension::Any) => {
+                        return self.unsupported(
+                            name.text_range(),
+                            format!(
+                                "the `{}` method of an associative array with the index type `*`",
+                                Method::Array(method).name()
+                            ),
+                        );
+                    }
+                    _ => {}
                 }
                 Evaluated::new(DataType::int(), None)
             }

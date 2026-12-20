@@ -19927,10 +19927,13 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
             ("k", true),
             ("keys[0]", true),
             ("locked[0]", false),
+            ("w", false),
+            ("ws[0]", false),
         ] {
             let source = format!(
                 "module m; int a[int]; const int K = 5; localparam int P = 5; \
                  int k; int keys[1]; const int locked[1] = '{{5}}; int q[$]; \
+                 wire signed [31:0] w; wire signed [31:0] ws[2]; \
                  int r = a.{method}({argument}); endmodule"
             );
             let parse = Language::SystemVerilog.parse(&source);
@@ -19955,6 +19958,32 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
                 );
             }
         }
+    }
+}
+
+/// A wildcard-indexed associative array has no one key type, so a key
+/// iterator in a runtime initializer is unsupported at the method name,
+/// as it is in a constant function (IEEE 1800-2017 §7.8.1).
+#[test]
+fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializer() {
+    for method in ["first", "last", "next", "prev"] {
+        let source = format!("module m; int a[*]; int k; int r = a.{method}(k); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{source}: {diagnostics:?}");
+        };
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+        assert!(
+            reported.message.contains("index type `*`"),
+            "{source}: {reported:?}"
+        );
     }
 }
 

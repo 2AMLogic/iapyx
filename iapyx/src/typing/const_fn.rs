@@ -310,6 +310,13 @@ impl Evaluator<'_> {
                 );
                 return false;
             }
+            if self.scope.is_net(&name) {
+                self.diags.error(
+                    path.syntax().text_range(),
+                    format!("cannot assign to net `{name}`, the target shall be a variable"),
+                );
+                return false;
+            }
         }
         true
     }

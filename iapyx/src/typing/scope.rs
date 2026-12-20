@@ -221,6 +221,12 @@ pub trait Resolver {
         false
     }
 
+    /// Whether the local name is declared as a net, which no procedural
+    /// write or iterator argument can drive.
+    fn is_net(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
         TimeScale::DEFAULT
@@ -260,6 +266,10 @@ impl Resolver for &dyn Resolver {
         (**self).is_const_variable(name)
     }
 
+    fn is_net(&self, name: &str) -> bool {
+        (**self).is_net(name)
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         (**self).lookup(path)
     }
@@ -290,6 +300,7 @@ impl Resolver for &dyn Resolver {
 pub struct MapScope {
     names: BTreeMap<String, Binding>,
     const_variables: BTreeSet<String>,
+    nets: BTreeSet<String>,
     function_returns: FunctionReturnTypes,
     time_scale: Option<TimeScale>,
 }
@@ -298,6 +309,7 @@ impl PartialEq for MapScope {
     fn eq(&self, other: &Self) -> bool {
         self.names == other.names
             && self.const_variables == other.const_variables
+            && self.nets == other.nets
             && self.time_scale == other.time_scale
     }
 }
@@ -311,6 +323,7 @@ impl MapScope {
     pub fn insert(&mut self, name: &str, binding: Binding) -> Option<Binding> {
         let key = identifier_key(name);
         self.const_variables.remove(key);
+        self.nets.remove(key);
         self.names.insert(key.to_owned(), binding)
     }
 
@@ -319,6 +332,13 @@ impl MapScope {
     pub(super) fn insert_const_variable(&mut self, name: &str, ty: DataType) {
         self.insert(name, Binding::variable(ty));
         self.const_variables.insert(identifier_key(name).to_owned());
+    }
+
+    /// A net has no stored value at elaboration time either, but no
+    /// procedural write or iterator argument may name it.
+    pub(super) fn insert_net(&mut self, name: &str, ty: DataType) {
+        self.insert(name, Binding::variable(ty));
+        self.nets.insert(identifier_key(name).to_owned());
     }
 
     /// What a single name names.
@@ -345,6 +365,10 @@ impl MapScope {
 impl Resolver for MapScope {
     fn is_const_variable(&self, name: &str) -> bool {
         self.const_variables.contains(identifier_key(name))
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.nets.contains(identifier_key(name))
     }
 
     /// A flat scope resolves one name; a path of several names names
