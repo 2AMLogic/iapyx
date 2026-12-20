@@ -340,7 +340,7 @@ impl Builder {
             member.receiver_indices,
             receiver,
         ) {
-            Some(super::Cursor::Member(symbol)) => {
+            Ok(super::Cursor::Member(symbol)) => {
                 let (scope, given) = denoted.expect("a declared member has a member scope");
                 let given = match self.scopes[scope].element {
                     Some(class) => self.specialization_bindings(class, &given, receiver),
@@ -357,8 +357,8 @@ impl Builder {
                 );
                 (Some(super::Cursor::Member(symbol)), given, problem)
             }
-            Some(cursor) => (Some(cursor), Vec::new(), None),
-            None => (
+            Ok(cursor) => (Some(cursor), Vec::new(), None),
+            Err(members) => (
                 None,
                 Vec::new(),
                 Some(self.missing_member(member, receiver, members)),

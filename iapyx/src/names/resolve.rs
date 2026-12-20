@@ -6432,11 +6432,11 @@ impl Builder {
     /// `make().x`, `u.f(1).g()` and `make().x.y`. The first of them is read
     /// in the type of the value the call returns (§13.4.1) and each one
     /// after it in the type of the member before it, as a member of a value
-    /// is. A select of a result, `make()[0].x`, keeps that type. The parser
-    /// nests each member within the one after it, so the chain is collected
-    /// whole and read from the call outward without one stack frame per
-    /// link. A member of a result whose type is not known, the result of no
-    /// function of the design, is not read.
+    /// is. Indexing an unpacked result consumes one dimension per index.
+    /// The parser nests each member within the one after it, so the chain
+    /// is collected whole and read from the call outward without one stack
+    /// frame per link. If the call names no function of the design, the
+    /// result type is unknown and its members are not read.
     fn result_member(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         // Each member of the chain, outermost first, with the nodes that
         // follow its receiver in it and the text of all that follows; a
@@ -6854,17 +6854,17 @@ impl Builder {
             .get(&subprogram)
             .and_then(|reference| self.denoted(reference, bindings));
         let members = denoted.as_ref().map(|(members, _)| *members);
-        let selected = self.value_member(
+        let members = match self.value_member(
             subprogram,
             members,
             name,
             is_call,
             receiver_indices,
             bindings,
-        );
-        if selected.is_some() {
-            return selected;
-        }
+        ) {
+            Ok(cursor) => return Some(cursor),
+            Err(members) => members,
+        };
         let message = if let Some(enumeration) =
             members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
         {
@@ -13010,17 +13010,18 @@ impl Builder {
                 );
             }
         }
-        let selected = self.value_member(
+        let members = match self.value_member(
             symbol,
             members,
             &segment.text,
             is_call,
             receiver_indices,
             bindings,
-        );
-        if held || selected.is_some() {
-            return selected;
-        }
+        ) {
+            Ok(cursor) => return Some(cursor),
+            Err(_) if held => return None,
+            Err(members) => members,
+        };
         let name = &segment.text;
         let message = if let Some(enumeration) =
             members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
@@ -13050,8 +13051,8 @@ impl Builder {
             })
     }
 
-    /// Resolve a value member in the selected type. Enum methods are built-ins
-    /// even without parentheses and take precedence over a same-named literal.
+    /// Resolve a value member, or return the scope searched for diagnostics.
+    /// An unpacked array has only built-in methods and no declaration scope.
     fn value_member(
         &self,
         handle: SymbolId,
@@ -13060,30 +13061,28 @@ impl Builder {
         call: bool,
         receiver_indices: usize,
         bindings: &[(SymbolId, ClassArgument)],
-    ) -> Option<Cursor> {
+    ) -> Result<Cursor, Option<ScopeId>> {
         let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
         let array_call = call && (array_method || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
-        // An unpacked array's methods belong to the array, before the
-        // members of its element type. Element selects consume dimensions.
-        if (array_method || array_call)
-            && self.declared_unpacked_rank(handle, bindings) > receiver_indices
-        {
-            return Some(Cursor::Builtin);
+        if self.declared_unpacked_rank(handle, bindings) > receiver_indices {
+            return (array_method || array_call)
+                .then_some(Cursor::Builtin)
+                .ok_or(None);
         }
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Covergroup) {
             if let Some(cursor) = self.built_in_cursor(Some(ScopeKind::Covergroup), call, name) {
-                return Some(cursor);
+                return Ok(cursor);
             }
         }
         let enum_method = ENUM_METHODS.contains(&name);
         if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
-            return Some(Cursor::Builtin);
+            return Ok(Cursor::Builtin);
         }
         if let Some(member) = members.and_then(|scope| self.member_in(handle, scope, name)) {
-            return Some(Cursor::Member(member));
+            return Ok(Cursor::Member(member));
         }
         if let Some(cursor) = self.built_in_cursor(self.coverage_level(handle), call, name) {
-            return Some(cursor);
+            return Ok(cursor);
         }
         // When no declared member matches, recognize known built-ins as
         // before. Which methods apply to a concrete type is checked by
@@ -13094,6 +13093,7 @@ impl Builder {
             || array_call
             || (array_method && members.is_none()))
         .then_some(Cursor::Builtin)
+        .ok_or(members)
     }
 
     /// The cursor of a member every value at a coverage `level` has, when

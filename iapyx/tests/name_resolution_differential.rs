@@ -7933,6 +7933,26 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "partially_indexed_result_has_no_element_field",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+                "module top; Grid g; initial $display(makeg(g)[0].x); endmodule\n",
+            ),
+            &["Unknown built-in array method 'x'"],
+            &["has no member `x`"],
+        ),
+        (
+            "fully_indexed_result_has_its_element_field",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+                "module top; Grid g; initial $display(makeg(g)[0][0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
             "queue_methods_shadow_element_members",
             concat!(
                 "class Item; local int size; endclass\n",

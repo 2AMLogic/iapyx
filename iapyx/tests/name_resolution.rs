@@ -18064,6 +18064,53 @@ fn call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements() {
 }
 
 #[test]
+fn call_result_array_fields_require_a_fully_indexed_element() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function automatic Holder makeh(Holder h); return h; endfunction\n",
+        "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+        "module top; Q q; Holder h; Grid g;\n",
+    );
+    for (array, element) in [
+        ("makeq(q)", "makeq(q)[0]"),
+        ("makeh(h).q", "makeh(h).q[0]"),
+        ("makeg(g)[0]", "makeg(g)[0][0]"),
+    ] {
+        let program = format!("{head}  initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 6, "x)", &["has no member `x`".into()]);
+
+        let program = format!("{head}  initial $display({element}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_array_of_enums_exposes_enum_methods_only_on_an_element() {
+    let head = concat!(
+        "typedef enum {RED, BLUE} Color; typedef Color Colors[$];\n",
+        "function automatic Colors palette(Colors q); return q; endfunction\n",
+        "module top; Colors q;\n",
+    );
+    let program = format!("{head}  initial $display(palette(q).name()); endmodule\n");
+    one_error_at(
+        &program,
+        4,
+        "name",
+        &["returns `Colors`, which has no member `name`".into()],
+    );
+    let program = format!("{head}  initial $display(palette(q)[0].name()); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "name"), Target::Builtin);
+}
+
+#[test]
 fn call_result_queue_methods_take_precedence_over_element_members() {
     let head = concat!(
         "class Item; local int size; endclass\n",
@@ -18151,6 +18198,8 @@ fn generic_call_result_array_shape_survives_specialization() {
             target(&design, "x"),
             Target::Member(symbol_of(&design, "Item", "x"))
         );
+        let unindexed = program.replace("get()[0].x", "get().x");
+        one_error_at(&unindexed, 4, "x", &["has no member `x`".into()]);
     }
 }
 
