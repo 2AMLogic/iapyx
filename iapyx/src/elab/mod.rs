@@ -1420,7 +1420,9 @@ impl Elaborator<'_> {
                         ResolvedType::Integral {
                             width: bits.width(),
                             sign: *sign,
-                            range: None,
+                            // Even one bit is a vector, whose bit 0 a select
+                            // may name (IEEE 1800 §6.20.2).
+                            range: Some((i128::from(bits.width()) - 1, 0)),
                             two_state,
                             element: if two_state {
                                 Element::Bit

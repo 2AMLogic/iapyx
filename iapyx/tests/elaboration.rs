@@ -2663,6 +2663,50 @@ fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
 }
 
 #[test]
+fn instance_arrays_select_a_one_bit_inferred_parameter() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module top;
+           localparam A = 1'b1;
+           localparam bit B = 1'b1;
+           leaf good[1:0](A[0]);
+           leaf bad[1:0](B[0]);
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("cannot select from scalar `B`"),
+        "{}",
+        found.render()
+    );
+    for index in 0..2 {
+        assert_eq!(connected(&found, &format!("top.good[{index}]")), ["A[0]"]);
+    }
+}
+
+#[test]
+fn instance_arrays_require_sized_operands_in_a_concatenation() {
+    let found = systemverilog(
+        "module leaf(input [31:0] a); endmodule
+         module top;
+           leaf bad[1:0]({1, 2});
+           leaf rep[1:0]({2{1}});
+           leaf good[1:0]({32'd1, 32'd2});
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    assert!(
+        errors.iter().all(|error| error.contains("shall be sized")),
+        "{}",
+        found.render()
+    );
+    assert_eq!(connected(&found, "top.good[1]"), ["32'd1"]);
+    assert_eq!(connected(&found, "top.good[0]"), ["32'd2"]);
+}
+
+#[test]
 fn instance_arrays_report_selects_they_cannot_split() {
     let found = systemverilog(concat!(
         "module leaf(input a); endmodule\n",

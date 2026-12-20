@@ -1557,7 +1557,7 @@ fn is_string_literal(operand: &SyntaxElement) -> bool {
 /// Whether an operand shall be sized to stand in a concatenation: a decimal
 /// number, an unsized based number and an unbased literal are not (IEEE
 /// 1364-2005 §5.1.10; IEEE 1800-2017 §11.4.12).
-fn is_unsized_literal(operand: &SyntaxElement) -> bool {
+pub(crate) fn is_unsized_literal(operand: &SyntaxElement) -> bool {
     let inner = match operand {
         // An unbased literal may stand in a concatenation: it is one bit there.
         SyntaxElement::Token(_) => return false,

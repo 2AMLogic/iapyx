@@ -98,6 +98,7 @@ impl Elaborator<'_> {
             CONCAT => {
                 let mut parts = Vec::new();
                 for written in ast::all_exprs(node.clone()) {
+                    self.require_sized(ctx, &written);
                     parts.push(self.written(ctx, &written));
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
@@ -168,6 +169,27 @@ impl Elaborator<'_> {
         operands
     }
 
+    /// An operand of a concatenation in an instance array's actual shall be
+    /// sized (IEEE 1364-2005 §5.1.14; IEEE 1800 §11.4.12). The typing of a
+    /// process expression says so; the actual is split here, so it is said
+    /// while the written form is still known.
+    fn require_sized(&mut self, ctx: Ctx, written: &Written) {
+        if !ctx.array_actual {
+            return;
+        }
+        if let Written::Node(kind) = written {
+            let operand = iapyx_syntax::SyntaxElement::Node(kind.syntax().clone());
+            if crate::typing::is_unsized_literal(&operand) {
+                let loc = self.loc(kind.syntax());
+                self.error(
+                    Code::Connection,
+                    loc,
+                    "an operand of a concatenation shall be sized".to_owned(),
+                );
+            }
+        }
+    }
+
     // A replication count is a constant expression. Its primary can be a
     // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
     fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
@@ -182,6 +204,7 @@ impl Elaborator<'_> {
         };
         let mut parts = Vec::new();
         for written in ast::all_exprs(operand.syntax().clone()) {
+            self.require_sized(ctx, &written);
             parts.push(self.written(ctx, &written));
         }
         let replication = self.builder.add_expr(Expr {
