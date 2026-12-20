@@ -178,18 +178,27 @@ a name the scope does not know, a net or a variable, a function — is read
 through the typing evaluator since
 [#514](https://github.com/2AMLogic/iapyx/issues/514), in a parameter value, a
 range bound, a generate condition, an override, a defparam, a probe and a
-declaration bound; its words stand for it. Three readings stay elaboration's
-own: a hierarchical name, which is an error of the design
-at the name (IEEE 1800-2017 §6.20.2, §11.2.1) where the typing evaluator,
-with no scope tree behind it, reports a gap; a call through a hierarchy,
-which is the same rule; and a type parameter read as a value, whose data
+declaration bound; its words stand for it. A hierarchical name is an
+error of the design at the name in both layers (IEEE 1800-2017 §6.20.2,
+§11.2.1): the elaborator and the typing evaluator use the same path check
+and diagnostic. The typing resolver classifies the first name in its lexical
+scope ([`Resolver::is_hierarchical_receiver`](../iapyx/src/typing/scope.rs)).
+A dotted callee is checked before function lookup. This also covers bit
+queries, concatenations, string methods and constant-function arguments in
+either arm of a conditional. The check for an untaken call distinguishes its
+arguments from reads inside the function body
+([#550](https://github.com/2AMLogic/iapyx/issues/550)). A flat scope,
+which reads no hierarchy, still reports a gap. Two readings stay
+elaboration's own: a type parameter read as a value, whose data
 type the name read hands on, so that the parameter or the operator that
-cannot take it reports it.
+cannot take it reports it; and a name that is no value at all read on its
+own, an instance or a block, which the elaborator reports as what it names.
 
 | Probe | Elaboration | Typing | Reference | Clause | Layer at fault |
 |---|---|---|---|---|---|
-| `top.P`, `top.V[3]` | an error of the design at the name: "`top.P` is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)" | not supported yet: "a name in another scope" | rejects | IEEE 1800-2017 §6.20.2, §23.9 | settled on elaboration's rule: a hierarchical name is no gap |
-| `top.f(1)` | an error of the design at the name, the rule of the row above | not supported yet: "a name in another scope" | rejects | IEEE 1800-2017 §6.20.2, §23.9 | settled on elaboration's rule |
+| `top.P`, `top.V[3]` | an error of the design at the name: "`top.P` is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)" | the same words since [#550](https://github.com/2AMLogic/iapyx/issues/550): the scope of the hierarchy reads the receiver through it; over a flat scope, not supported yet: "a name in another scope" | rejects | IEEE 1800-2017 §6.20.2, §23.9 | settled: both layers give the rule |
+| `top.f(1)` | an error of the design at the name, the rule of the row above | the same words since [#550](https://github.com/2AMLogic/iapyx/issues/550) | rejects | IEEE 1800-2017 §6.20.2, §23.9 | settled |
+| `u` alone, an instance | an error of the design at the name: "`u` does not name a parameter or a loop index variable in this scope" | "`u` is a variable: a constant expression may only read parameters, ..." | rejects | IEEE 1800-2017 §6.20.2 | the typing evaluator's words, in a concatenation and in an argument; an open difference |
 | `$display`, an unknown name, `w`, `v`, `f` | read through the typing evaluator since [#514](https://github.com/2AMLogic/iapyx/issues/514): "`$display` is not a constant system function", "`missing` is not a name this scope knows", "`w` is a variable: a constant expression may only read parameters, ...", "`f` names a function: call it with parentheses" | the same words | rejects | IEEE 1800-2017 §6.20.2, §21, §23.9 | settled on the typing evaluator's words |
 | `T` as a value | the name read hands the data type on, and the parameter reports "`T` is a type parameter and is not a value" | no value and no diagnostic at the top of an expression | rejects | IEEE 1800-2017 §6.20.3 | settled on elaboration's rule: a diagnostic is required |
 | `P matches 8`, `'{1, 2}` | `Value::Error`: "not supported yet" | no value: "not supported yet", in other words | rejects | IEEE 1800-2017 §11.4.12, §10.9 | neither |

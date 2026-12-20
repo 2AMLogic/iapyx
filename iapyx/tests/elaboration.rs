@@ -7833,6 +7833,178 @@ fn a_conditional_only_needs_a_string_index_value_in_the_selected_arm() {
     );
 }
 
+/// A hierarchical name the typing evaluator reaches is reported where it
+/// stands, with the words the elaborator gives the same name in an operand
+/// (IEEE 1800-2017 §6.20.2, §11.2.1): in an argument of a constant function,
+/// in a concatenation and in a method of a string, in a taken arm and in an
+/// untaken one. The receiver is read downward through a module instance,
+/// upward through the top and into a generate block, and it is no variable:
+/// the evaluator's `error` placeholder is never named as the receiver of a
+/// member select. A call through a hierarchy is the same rule. What the
+/// receiver names decides: a method of a string, a member of a constant and
+/// a variable are read as themselves, and a name a package qualifies is no
+/// hierarchical name.
+#[test]
+fn a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one() {
+    const RULE: &str = "is a hierarchical name: a constant expression reads none \
+                        (IEEE 1800-2017 §6.20.2, §11.2.1)";
+    let source = concat!(
+        "module leaf; parameter P = 1; endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  if (1) begin : g localparam G = 2; wire w; end\n",
+        "  localparam string S = \"abc\";\n",
+        "  localparam OK = 5;\n",
+        "  int v;\n",
+        "  function automatic int f(input int a); return a; endfunction\n",
+        "  localparam VALID = f(0);\n",
+        "  localparam N = EXPR;\n",
+        "endmodule\n",
+    );
+    // The `line:column` of `needle` in the program, and its line alone.
+    let position = |program: &str, needle: &str| {
+        let at = program.find(needle).unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        (line, column)
+    };
+    let at = |program: &str, needle: &str| {
+        let (line, column) = position(program, needle);
+        format!("top.sv:{line}:{column}")
+    };
+    let on_line = |program: &str, needle: &str| {
+        let (line, _) = position(program, needle);
+        format!("top.sv:{line}:")
+    };
+    for name in ["u.P", "top.P", "g.G"] {
+        for construct in [
+            format!("{{{name}}}"),
+            format!("f({name})"),
+            format!("S.getc({name})"),
+            format!("{{S.getc({name})}}"),
+        ] {
+            for expression in [
+                construct.clone(),
+                format!("1 ? {construct} : 42"),
+                format!("1 ? 42 : {construct}"),
+            ] {
+                let program = source.replace("EXPR", &expression);
+                let found = systemverilog(&program);
+                let errors = problems(&found, Severity::Error);
+                assert_eq!(
+                    errors,
+                    [format!("{}: `{name}` {RULE}", at(&program, name))],
+                    "{expression}\n{}",
+                    found.render()
+                );
+                let Some(diagnostic) = found.diagnostics.first() else {
+                    panic!("{expression}\n{}", found.render())
+                };
+                // An error of the design at the name, which stays without
+                // a value: no construct is left unread.
+                assert_eq!(diagnostic.code, Code::Parameter, "{expression}");
+                assert!(
+                    found.unsupported().next().is_none(),
+                    "{expression}\n{}",
+                    found.render()
+                );
+                assert_eq!(top_parameter(&found, "N"), None, "{expression}");
+            }
+        }
+    }
+    // A call through a hierarchy is the same rule, for a callee the scope
+    // knows and for one it does not.
+    for (call, callee) in [
+        ("u.f(1)", "u.f"),
+        ("top.f(1)", "top.f"),
+        ("g.f(1)", "g.f"),
+        ("u.S.len()", "u.S.len"),
+    ] {
+        for expression in [
+            call.to_owned(),
+            format!("{{{call}}}"),
+            format!("f({call})"),
+            format!("1 ? 42 : f({call})"),
+            format!("S.getc({call})"),
+        ] {
+            let program = source.replace("EXPR", &expression);
+            let found = systemverilog(&program);
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors,
+                [format!("{}: `{callee}` {RULE}", at(&program, callee))],
+                "{expression}\n{}",
+                found.render()
+            );
+            let Some(diagnostic) = found.diagnostics.first() else {
+                panic!("{expression}\n{}", found.render())
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{expression}");
+            assert!(
+                found.unsupported().next().is_none(),
+                "{expression}\n{}",
+                found.render()
+            );
+        }
+    }
+    // The controls: what the receiver names decides.
+    for (expression, message) in [
+        ("S.getc(OK)", None),
+        ("1 ? 42 : S.getc(OK)", None),
+        ("{S.getc(OK)}", None),
+        ("f(S.getc(OK))", None),
+        ("1 ? 42 : f(S.getc(OK))", None),
+        ("f(OK.x)", Some("`logic signed [31:0]` has no member `x`")),
+        (
+            "1 ? 42 : f(OK.x)",
+            Some("`logic signed [31:0]` has no member `x`"),
+        ),
+        ("f(v.x)", Some("`v` is a variable")),
+        ("1 ? 42 : f(v.x)", Some("`v` is a variable")),
+        ("{v.x}", Some("`v` is a variable")),
+        ("f(v[0])", Some("`v` is a variable")),
+        ("1 ? 42 : f(v[0])", Some("`v` is a variable")),
+    ] {
+        let program = source.replace("EXPR", expression);
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        let line = on_line(&program, expression);
+        let reported = errors
+            .iter()
+            .filter(|error| error.starts_with(&line))
+            .cloned()
+            .collect::<Vec<_>>();
+        match message {
+            None => assert!(reported.is_empty(), "{expression}: {reported:?}"),
+            Some(message) => {
+                assert_eq!(reported.len(), 1, "{expression}: {reported:?}");
+                assert!(reported[0].contains(message), "{expression}: {reported:?}");
+            }
+        }
+        assert!(
+            !errors.iter().any(|error| error.contains("`error`")),
+            "{expression}: {errors:?}"
+        );
+    }
+    // A name a package qualifies stays a construct not read yet, in the
+    // words of neither rule.
+    let packaged = format!("package pkg; localparam K = 4; endpackage\n{source}");
+    for expression in ["{pkg::K}", "f(pkg::K)", "1 ? 42 : f(pkg::K)"] {
+        let found = systemverilog(&packaged.replace("EXPR", expression));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            has(&errors, "not elaborated yet"),
+            "{expression}: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.contains("hierarchical") || error.contains("`error`")),
+            "{expression}: {errors:?}"
+        );
+    }
+}
+
 /// A `$display` probe reads the arguments of a method of a string where the
 /// call stands: a parameter of the block around it hides the module's
 /// (IEEE 1364-2005 §12.2.1), and a specparam is read as a process reads it
