@@ -19595,6 +19595,599 @@ fn returned_class_randomization_methods_check_the_receiver() {
     }
 }
 
+// ---- a member read after parentheses or a cast (A.8.1, §6.24)
+
+/// The members of the typedef `name` of the compilation unit, through its
+/// declaration in the design.
+fn members_of(design: &Design, name: &str) -> std::collections::BTreeMap<String, SymbolId> {
+    match design.symbol(design.symbols_of(design.unit())[name]).kind {
+        SymbolKind::Typedef { members } => design
+            .symbols_of(members.expect("an aggregate typedef"))
+            .clone(),
+        _ => panic!("`{name}` is a typedef"),
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose() {
+    // A parenthesized expression is the expression it encloses, so a member
+    // after it is read as the member of the value that expression denotes
+    // is: of a variable of a struct type, through nested parentheses, of an
+    // indexed element of an array of structs, of a class handle a method is
+    // called on, and of the result of a call (§13.4.1). A variable of the
+    // module that has the name of the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; endclass\n",
+        "class C; D d; function D f(); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  s_t arr[4];\n",
+        "  C c;\n",
+        "  int a, x;\n",
+        "  initial $display((v).a, ((v)).b, (arr[0]).a, (c).f().x, (c).d, (make()).d.x);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(v).a", s_t["a"]),
+        ("((v)).b", s_t["b"]),
+        ("(arr[0]).a", s_t["a"]),
+        ("(c).f", symbol_of(&design, "C", "f")),
+        ("(c).f().x", symbol_of(&design, "D", "x")),
+        ("(c).d", symbol_of(&design, "C", "d")),
+        ("(make()).d", symbol_of(&design, "C", "d")),
+        ("(make()).d.x", symbol_of(&design, "D", "x")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The names in parentheses are read where they are written, as the
+    // same names without parentheses are.
+    for (name, symbol) in [("v", "v"), ("arr[0]", "arr"), ("c", "c")] {
+        let Target::Symbol(found) = target(&design, name) else {
+            panic!("{name} names its declaration");
+        };
+        assert_eq!(found, symbol_of(&design, "top", symbol), "{name}");
+    }
+}
+
+#[test]
+fn parentheses_preserve_the_specialization_of_a_dotted_name() {
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "module top; Box#(D) b; int x;\n",
+        "  initial $display(b.value.x, (b).value.x, (b.value).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Target::Member(symbol_of(&design, "D", "x"));
+    assert_eq!(target(&design, "b.value.x"), field);
+    for chain in ["(b).value.x", "(b.value).x"] {
+        assert_eq!(after_call(program, &design, chain), Some(field), "{chain}");
+    }
+}
+
+#[test]
+fn parentheses_preserve_module_instance_bindings_of_a_dotted_name() {
+    let source = concat!(
+        "typedef struct packed { int x; } DefaultT;\n",
+        "typedef struct packed { int x; } ActualT;\n",
+        "class Box #(type E=int); E value; endclass\n",
+        "module leaf #(parameter type T=DefaultT); Box#(T) b;\n",
+        "  initial $display((b).value.x, (b.value).x); endmodule\n",
+        "module top; leaf#(ActualT) u(); initial $display((u.b.value).x); endmodule\n",
+    );
+    for default in ["DefaultT", "int"] {
+        let program = source.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "ActualT")["x"]));
+        for chain in ["(b).value.x", "(b.value).x", "(u.b.value).x"] {
+            assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+        }
+    }
+    let program = source.replace("leaf#(ActualT) u();", "leaf#(ActualT) u(); leaf v();");
+    for default in ["DefaultT", "int"] {
+        let program = program.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        if default == "DefaultT" {
+            clean(&design);
+        } else {
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        }
+        for chain in ["(b).value.x", "(b.value).x"] {
+            let start = program.find(chain).unwrap() + chain.len() - 1;
+            let member = design
+                .references()
+                .iter()
+                .find(|reference| reference.node.text_range().as_usize().0 == start)
+                .unwrap();
+            assert_eq!(member.sites.len(), 2);
+            for (instance, ty) in [("top.u", "ActualT"), ("top.v", default)] {
+                let field = (ty != "int").then(|| Target::Member(members_of(&design, ty)["x"]));
+                assert!(
+                    member.sites.iter().any(|site| {
+                        site.instance == instance_at(&design, instance) && site.target == field
+                    }),
+                    "{chain} in {instance}"
+                );
+            }
+            if default == "int" {
+                assert!(design.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.range == member.node.text_range()
+                        && diagnostic.message.contains("has no member `x`")
+                        && diagnostic.message.contains("in the instance `top.v`")
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays() {
+    let head = concat!(
+        "typedef struct packed { int k; } K; typedef int Map[K];\n",
+        "module top; Map map; int q[$]; int k;\n",
+    );
+    for receiver in ["map", "Map'(map)", "(Map'(map))"] {
+        for suffix in [
+            "(item.index).k",
+            "(item.index()).k",
+            "(item).index().k",
+            "((item).index()).k",
+        ] {
+            let program =
+                format!("{head}  initial q = {receiver}.find() with ({suffix} > 0); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                after_call(&program, &design, suffix),
+                Some(Target::Member(members_of(&design, "K")["k"])),
+                "{receiver}: {suffix}"
+            );
+            one_error_at(
+                &program.replace(".k >", ".missing >"),
+                3,
+                "missing",
+                &["the iterator index has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn casts_preserve_specialized_iterator_key_types() {
+    let head = concat!(
+        "typedef struct packed { int k; } K;\n",
+        "class G #(type T=int); typedef int Map[T];\n",
+        "  Map map; int q[$]; function void f();\n",
+        "    q = Map'(map).find() with ((item.index()).k > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(K) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    assert_eq!(
+        after_call(head, &design, "(item.index()).k"),
+        Some(Target::Member(members_of(&design, "K")["k"]))
+    );
+    one_error_at(
+        &head.replace("G#(K)", "G#(int)"),
+        4,
+        "k >",
+        &["the iterator index has no member `k`".into()],
+    );
+}
+
+#[test]
+fn parentheses_preserve_array_iterator_element_and_key_types() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "typedef S [1:0] Keys; typedef int Map[S];\n",
+        "function automatic Queue make(Queue q); return q; endfunction\n",
+        "function automatic Map make_map(Map m); return m; endfunction\n",
+        "module top; Queue rows, good; Map map; int maps[Keys], keys[$]; int item, n, x;\n",
+    );
+    for (method, iterator) in [("find()", "item"), ("find(n)", "n")] {
+        for (receiver, result, suffix) in [
+            ("rows", "good", ""),
+            ("make(rows)", "good", ""),
+            ("map", "keys", ".index"),
+            ("make_map(map)", "keys", ".index"),
+            ("maps", "keys", ".index[0]"),
+        ] {
+            let mut expressions = vec![
+                format!("({iterator}{suffix}).x"),
+                format!("(({iterator}{suffix})).x"),
+            ];
+            if !suffix.is_empty() {
+                expressions.extend([
+                    format!("({iterator}){suffix}.x"),
+                    format!("(({iterator}){suffix}).x"),
+                ]);
+            }
+            for expression in expressions {
+                let program = format!(
+                    "{head}  initial {result} = {receiver}.{method} with ({expression} > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    after_call(&program, &design, &expression),
+                    Some(Target::Member(members_of(&design, "S")["x"])),
+                    "{expression}"
+                );
+                if expression.contains(&format!("({iterator})")) {
+                    assert_eq!(target(&design, iterator), Target::Builtin);
+                    if !suffix.is_empty() {
+                        assert_eq!(
+                            after_call(&program, &design, &format!("({iterator}).index")),
+                            Some(Target::Builtin)
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        target(&design, &format!("{iterator}{suffix}")),
+                        Target::Builtin
+                    );
+                }
+                one_error_at(
+                    &program.replace(".x >", ".missing >"),
+                    6,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parenthesized_array_iterators_keep_class_specializations() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "class G #(type T=int, type K=int);\n",
+        "  typedef int Map[K]; function T rows(); endfunction function Map map(); endfunction\n",
+        "  function void f(); T q; int keys[$];\n",
+        "    q = rows().find(n) with ((n).x > 0);\n",
+        "    keys = map().find() with ((item.index).x > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(Queue, S) g; endmodule\n",
+    );
+    for key in ["(item.index).x", "(item).index.x", "((item).index).x"] {
+        let program = head.replace("(item.index).x", key);
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "S")["x"]));
+        for expression in ["(n).x", key] {
+            assert_eq!(after_call(&program, &design, expression), field);
+        }
+        one_error_at(
+            &program.replace("G#(Queue, S)", "G#(Queue, int)"),
+            6,
+            "x >",
+            &["the iterator index has no member `x`".into()],
+        );
+    }
+}
+
+#[test]
+fn parentheses_preserve_array_iterator_selects() {
+    let head = concat!(
+        "typedef struct packed { int x, index; } S; typedef S [1:0] Pair;\n",
+        "module top; Pair rows[$], good[$]; int map[Pair]; int keys[$];\n",
+    );
+    for (receiver, result, iterator) in [("rows", "good", "item"), ("map", "keys", "item.index")] {
+        let expression = format!("({iterator}[0]).x");
+        let program = format!(
+            "{head}  initial {result} = {receiver}.find() with ({expression} > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &expression),
+            Some(Target::Member(members_of(&design, "S")["x"]))
+        );
+        let field = format!("({iterator}[0]).index");
+        let program_with_field = program.replace(&expression, &field);
+        let design = resolve(&program_with_field);
+        clean(&design);
+        assert_eq!(
+            after_call(&program_with_field, &design, &field),
+            Some(Target::Member(members_of(&design, "S")["index"]))
+        );
+        let range = format!("({iterator}[0][7:4]).x");
+        one_error_at(
+            &program.replace(&expression, &range),
+            3,
+            "x >",
+            &["has no member `x`".into(), range],
+        );
+    }
+}
+
+#[test]
+fn a_parenthesized_type_name_still_names_no_object() {
+    let types = "typedef struct packed {int x;} S; class C; int x; endclass";
+    for (name, kind) in [("S", "a type"), ("C", "a class")] {
+        one_error_at(
+            &format!("{types}\nmodule top; initial $display(({name}).x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "is not read after `{name}`, which names {kind} and no object"
+            )],
+        );
+    }
+}
+
+#[test]
+fn parentheses_continue_a_member_or_select_of_a_call_result() {
+    let program = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; endclass\n",
+        "function C make(); endfunction function rows_t rows(); endfunction\n",
+        "module top; initial $display((make().p).x, ((make()).p).x, (rows()[0]).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(make().p).x", "((make()).p).x", "(rows()[0]).x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(members_of(&design, "S")["x"])),
+            "{chain}"
+        );
+    }
+}
+
+#[test]
+fn a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name() {
+    // What the parentheses enclose names the value in the diagnostic, as it
+    // does without the parentheses.
+    let head = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "s_t v; initial $display((v).nope);",
+            "nope)",
+            "`v` is a variable and has no member `nope` ((v).nope)",
+        ),
+        (
+            "int y; initial $display(((y)).a);",
+            "a)",
+            "`y` is a variable and has no member `a` (((y)).a)",
+        ),
+        (
+            "C c; initial $display((c).nope);",
+            "nope)",
+            "`c` is a variable and has no member `nope` ((c).nope)",
+        ),
+        (
+            "s_t arr[4]; initial $display((arr).a);",
+            "a)",
+            "`arr` is a variable and has no member `a` ((arr).a)",
+        ),
+        (
+            "initial $display((make().x).bad);",
+            "bad)",
+            "`x` is a variable and has no member `bad` ((make().x).bad)",
+        ),
+        (
+            "initial $display((make()).y);",
+            "y)",
+            "`make()` returns `C`, which has no member `y` ((make()).y)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
+    // A cast has the type written before its apostrophe (§6.24), so a
+    // member after it is read in that type as the member of a value of the
+    // type is: a field of the struct, a field of a field's type, a method
+    // of a class the typedef names, and the built-in methods of an enum
+    // type. The cast in parentheses reads the same, and a variable of the
+    // module named like the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} inner_t;\n",
+        "typedef struct packed {int a; inner_t n;} s_t;\n",
+        "typedef enum { RED, GREEN } color_t;\n",
+        "class C; int x; function int m(); return x; endfunction endclass\n",
+        "typedef C handle_t;\n",
+        "module top #(parameter type T=s_t);\n",
+        "  int y; C c; T v;\n",
+        "  int a;\n",
+        "  initial $display(s_t'(y).a, (s_t'(y)).n.b, s_t'((y)).n.a, color_t'(y).next(), handle_t'(y).m());\n",
+        "  initial $display(C'(c).x, T'(v).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    let inner = members_of(&design, "inner_t");
+    for (chain, member) in [
+        ("s_t'(y).a", s_t["a"]),
+        ("(s_t'(y)).n", s_t["n"]),
+        ("C'(c).x", symbol_of(&design, "C", "x")),
+        ("T'(v).a", s_t["a"]),
+        ("(s_t'(y)).n.b", inner["b"]),
+        ("s_t'((y)).n", s_t["n"]),
+        ("s_t'((y)).n.a", inner["a"]),
+        ("handle_t'(y).m", symbol_of(&design, "C", "m")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    assert_eq!(
+        after_call(program, &design, "color_t'(y).next"),
+        Some(Target::Builtin)
+    );
+    // The name of the type is read where it is written.
+    assert!(matches!(
+        reference(&design, "s_t").target,
+        Some(Target::Symbol(symbol)) if symbol == design.symbols_of(design.unit())["s_t"]
+    ));
+}
+
+#[test]
+fn a_cast_to_a_type_parameter_uses_the_selected_specialization() {
+    let program = concat!(
+        "typedef struct packed {int x;} S;\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "class G #(type T=int); function int f(T y); return T'(y).value.x; endfunction endclass\n",
+        "module leaf #(parameter type U=int); U v; initial $display(U'(v).x); endmodule\n",
+        "module top; G#(Box#(S)) g; leaf#(S) u(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Some(Target::Member(members_of(&design, "S")["x"]));
+    assert_eq!(after_call(program, &design, "T'(y).value.x"), field);
+    assert_eq!(after_call(program, &design, "U'(v).x"), field);
+}
+
+#[test]
+fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
+    // The diagnostic names the cast and its type, and points at the member.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "int y; initial $display(s_t'(y).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` (s_t'(y).nope)",
+        ),
+        (
+            "int y; initial $display((s_t'(y)).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` ((s_t'(y)).nope)",
+        ),
+        (
+            "int y; initial $display(s_t'(y).a.nope);",
+            "nope)",
+            "`a` is a variable and has no member `nope` (s_t'(y).a.nope)",
+        ),
+        (
+            "int y; initial $display(int'(y).a);",
+            "a)",
+            "`int'(y)` casts to `int`, which has no member `a` (int'(y).a)",
+        ),
+        (
+            "class C; int x; endclass C c; initial $display(C'(c).missing);",
+            "missing)",
+            "`C'(c)` casts to `C`, which has no member `missing` (C'(c).missing)",
+        ),
+        (
+            "parameter N=32; int i; initial $display(N'(i).bogus);",
+            "bogus)",
+            "`N'(i)` casts to a vector of `N` bits, which has no member `bogus` (N'(i).bogus)",
+        ),
+        (
+            "int y; initial $display(32'(y).a);",
+            "a)",
+            "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A type the cast names that is not declared is reported at its name,
+    // and the member after the cast is not read.
+    one_error_at(
+        "module top; int y; initial $display(nosuch'(y).a); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
+    // The type of a parenthesized expression that is neither a name nor a
+    // call, and of a cast that gives the operand its own type, is unknown.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  initial $display((v + v).a, (signed'(v)).a, (const'(v)).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v)).a"] {
+        assert_eq!(after_call(program, &design, chain), None, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_names_what_the_name_in_them_denotes() {
+    // A hierarchical name in parentheses is read through the instance as
+    // the name alone is, and `this` and `super` in parentheses name the
+    // object of the class the name is written in and the object of its
+    // base (§8.11, §8.15); outside a class, `this` in parentheses is
+    // reported as `this` is.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module leaf; s_t v; s_t arr[2]; endmodule\n",
+        "class A; int p; endclass\n",
+        "class B extends A;\n",
+        "  int q;\n",
+        "  function int f(); return (this).q + (super).p; endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  leaf u1();\n",
+        "  B b;\n",
+        "  int p, q;\n",
+        "  initial $display((u1.v).a, (u1.arr[1]).b, (b).q);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(u1.v).a", s_t["a"]),
+        ("(u1.arr[1]).b", s_t["b"]),
+        ("(b).q", symbol_of(&design, "B", "q")),
+        ("(this).q", symbol_of(&design, "B", "q")),
+        ("(super).p", symbol_of(&design, "A", "p")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    one_error_at(
+        "module top; initial $display((this).x); endmodule\n",
+        1,
+        "this)",
+        &["`this` is used outside a class ((this).x)".to_owned()],
+    );
+}
+
 // ---- a member read after a range select (§11.5.1)
 
 /// The diagnostic of the member `member` read after the range select
@@ -19917,6 +20510,39 @@ fn iterator_index_selects_apply_to_the_associative_key() {
     assert_eq!(
         target(&design, expression),
         Target::Member(design.symbols_of(fields)["x"])
+    );
+}
+
+#[test]
+fn range_selects_preserve_their_effect_after_parentheses_or_a_cast() {
+    // Parentheses preserve both element indices and bit ranges of a name.
+    // A select in a result chain applies to the member it follows, including
+    // when that chain starts with a parenthesized call or a cast.
+    let head = format!("{PACKED}  s_t v, arr[2]; s_t [1:0] pa;\n");
+    for (expression, receiver, member) in [
+        ("(v[7:4]).a", "(v[7:4])", "a"),
+        ("((arr[0][7:4])).b", "((arr[0][7:4]))", "b"),
+        ("(g()).s[7:0].a", "(g()).s[7:0]", "a"),
+        ("t_t'(0).s[7:0].b", "t_t'(0).s[7:0]", "b"),
+    ] {
+        let program = format!("{head}  initial $display({expression});\nendmodule\n");
+        member_reported(
+            &program,
+            10,
+            expression,
+            member,
+            range_select(receiver, "`s_t`", member, expression),
+        );
+        assert_eq!(after_call(&program, &resolve(&program), expression), None);
+    }
+
+    let expression = "(pa[1:0][0]).a";
+    let program = format!("{head}  initial $display({expression});\nendmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        after_call(&program, &design, expression),
+        Some(Target::Member(members_of(&design, "s_t")["a"]))
     );
 }
 
