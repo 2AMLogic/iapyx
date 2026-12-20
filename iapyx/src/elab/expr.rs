@@ -12,8 +12,8 @@ use iapyx_value::{Bit, Sign};
 
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
-    Type, UnaryOp,
+    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Section, Select,
+    TimeUnit, Type, UnaryOp, VectorKind,
 };
 use crate::typing::literal::{self, digits, MAX_WIDTH};
 use crate::typing::system::{string_operand, BitQuery};
@@ -259,8 +259,15 @@ impl Elaborator<'_> {
     /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
     fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
         let mut id = base;
-        for select in node.child_nodes(SELECT) {
+        let mut refused = false;
+        let unpacked = self.unpacked_dimensions(base);
+        for (index, select) in node.child_nodes(SELECT).enumerate() {
             let select_loc = self.loc(&select);
+            // The first select past the unpacked dimensions is a packed
+            // select; it is reported once for the name.
+            if !refused && index >= unpacked {
+                refused = self.refuse_select_of_vectored_net(base, select_loc);
+            }
             let kind = match self.select(ctx, &select, id) {
                 Some(select) => ExprKind::Select { base: id, select },
                 None => ExprKind::Unsupported,
@@ -274,6 +281,55 @@ impl Elaborator<'_> {
             });
         }
         id
+    }
+
+    /// The unpacked dimensions of the object `base` names, 0 for anything
+    /// else: a select of a `vectored` net reads a whole word before them.
+    fn unpacked_dimensions(&self, base: ExprId) -> usize {
+        match self.design().expr(base).kind {
+            ExprKind::Ref(object) => {
+                let ty = self.design().object(object).ty;
+                self.design().r#type(ty).unpacked.len()
+            }
+            _ => 0,
+        }
+    }
+
+    /// A bit or part select of a `vectored` net is refused: the standards
+    /// let an implementation restrict it (IEEE 1364-2005 §4.3.2; IEEE
+    /// 1800-2023 §6.9.2), and iapyx does. Reports it once and says whether
+    /// it did; the expression keeps the select.
+    fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) -> bool {
+        let name = match self.design().expr(base).kind {
+            ExprKind::Ref(object) if self.is_vectored_net(object) => {
+                self.design().object(object).name.clone()
+            }
+            _ => return false,
+        };
+        self.refuse_vectored_select(&name, loc);
+        true
+    }
+
+    /// Whether a net's declaration marks it `vectored`.
+    pub(crate) fn is_vectored_net(&self, object: ObjectId) -> bool {
+        self.design()
+            .object(object)
+            .net
+            .as_ref()
+            .and_then(|props| props.vector)
+            == Some(VectorKind::Vectored)
+    }
+
+    /// Reports a bit or part select of the `vectored` net `name`.
+    pub(crate) fn refuse_vectored_select(&mut self, name: &str, loc: Loc) {
+        self.error(
+            Code::Syntax,
+            loc,
+            format!(
+                "`{name}` is declared `vectored`: iapyx does not read a bit or part select of it \
+                 (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)"
+            ),
+        );
     }
 
     /// Array splitting needs the integer value in the enclosing instance.
