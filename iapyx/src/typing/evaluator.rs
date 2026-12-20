@@ -268,7 +268,7 @@ pub(crate) struct LookupSite {
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
-/// Operands supplied by a standalone elaboration scope.
+/// Operations a standalone elaboration scope provides without a function declaration.
 pub(crate) trait ConstantOperands {
     /// Read a literal in the caller's scope. Only an unbased literal needs
     /// a width from the surrounding expression.
@@ -276,7 +276,8 @@ pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
-    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>>;
+    /// Validate a callback at the expression site without executing its body.
+    fn check_call(&self, call: &ast::Call, name: &str) -> bool;
     /// Missing return types collected during a speculative type read.
     fn pending_calls(&self) -> usize;
     fn discard_pending_calls(&self, from: usize);
@@ -294,8 +295,8 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
-    /// Typing an operand reached by a conditional's value evaluation.
-    pub(super) call_value_for_type: bool,
+    /// A reached operand may use a value-only callback to obtain its return type.
+    pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,

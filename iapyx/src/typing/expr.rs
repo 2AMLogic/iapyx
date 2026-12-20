@@ -512,7 +512,7 @@ impl Evaluator<'_> {
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         match ast::expr_kind(node.clone()) {
-            Some(ExprKind::Number(number)) => self.number(&number, ctx),
+            Some(ExprKind::Number(number)) => self.number(&number, ctx, want),
             Some(ExprKind::Path(path)) if path.is_system() => {
                 self.system_function(&path, None, want)
             }
@@ -859,12 +859,16 @@ impl Evaluator<'_> {
         )
     }
 
-    fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
+    fn number(&mut self, number: &ast::Number, ctx: Context, want: bool) -> Evaluated {
         let node = number.syntax();
         let unbased = node
             .first_token()
             .is_some_and(|token| token.kind() == SyntaxKind::UNBASED);
         if let Some(operands) = self.constant_operands {
+            // A time literal an untaken operand holds is typed, not read.
+            if number.is_time_literal() && !want {
+                return Evaluated::new(DataType::realtime(), None);
+            }
             let width = ctx.width.filter(|_| unbased);
             let value = operands.literal(SyntaxElement::Node(node.clone()), width);
             return match value {

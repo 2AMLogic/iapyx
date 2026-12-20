@@ -439,10 +439,6 @@ impl Constants for Context<'_> {
             .is_some_and(|(_, declaration)| declaration.is_value_name())
     }
 
-    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        const_fn::operand_bits(self, node)
-    }
-
     fn evaluate_literal(
         &mut self,
         node: &SyntaxNode,
@@ -488,7 +484,7 @@ impl Constants for Context<'_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
-        const_fn::expression(self, node, target, want_value)
+        Some(const_fn::expression(self, node, target, want_value))
     }
 
     fn selection(

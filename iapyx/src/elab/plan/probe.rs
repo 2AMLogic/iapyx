@@ -17,7 +17,7 @@ use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
-    PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
+    VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use std::cell::{OnceCell, RefCell};
@@ -301,130 +301,6 @@ impl Probe<'_> {
         })
     }
 
-    /// The width of a `$bits` operand that names a variable of a block
-    /// around the call, from its declaration.
-    fn local_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let path = std::iter::once(node.clone())
-            .chain(node.descendants())
-            .find(|path| path.kind() == PATH_EXPR)?;
-        let name = {
-            let mut names = path.child_nodes(PATH_NAME);
-            let name = names.next()?;
-            names
-                .next()
-                .is_none()
-                .then(|| name.first_token_text().map(str::to_owned))
-                .flatten()?
-        };
-        let Local::Object { block, decl, item } =
-            self.local(&name, self.reference.start as usize)?
-        else {
-            return Some(Err(iapyx_syntax::Diagnostic::error(
-                path.text_range(),
-                super::super::block_value_error(&name),
-            )));
-        };
-        // A parameter of a block is a constant: the evaluator reads its
-        // value and type, so a select of it has the width of the select
-        // (IEEE 1800 §20.6.2).
-        if decl.kind() == PARAM_DECL {
-            return None;
-        }
-        let alone =
-            node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
-        if !alone {
-            let message = format!(
-                "`$bits` of the block variable `{name}`: only the bare name of a variable \
-                 is read in a probe, not a select or an expression of it"
-            );
-            return Some(Err(iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                message,
-            )));
-        }
-        if let Some(bits) = self.lowered_bits(block, item.child_text(NAME)?) {
-            return Some(Ok(bits));
-        }
-        Some(self.declared_bits(node, &name, &decl, &item))
-    }
-
-    /// Read the type already elaborated at the declaration, including bounds
-    /// that call constant functions. Partial designs use the syntax probe.
-    fn lowered_bits(&self, block: TextRange, name: &str) -> Option<u32> {
-        let (design, id) = self.lowered_object(block, name)?;
-        let object = design.object(id);
-        let ty = design.r#type(object.ty);
-        u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
-    }
-
-    /// The width of the variable `item` of the declaration `decl`, with the
-    /// names in scope where it is declared.
-    fn declared_bits(
-        &mut self,
-        node: &SyntaxNode,
-        name: &str,
-        decl: &SyntaxNode,
-        item: &SyntaxNode,
-    ) -> Result<u32, iapyx_syntax::Diagnostic> {
-        let fail = |what: &str| {
-            Err(iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                format!("`$bits` of the block variable `{name}`: {what}"),
-            ))
-        };
-        let element = match decl.kind() {
-            VAR_DECL => {
-                let declaration = iapyx_syntax::ast::VarDecl::from_syntax(decl.clone());
-                match declaration.type_keyword() {
-                    Some("reg" | "logic" | "bit") => Some(1u64),
-                    Some("integer" | "int") => Some(32),
-                    Some("byte") => Some(8),
-                    Some("shortint") => Some(16),
-                    Some("longint" | "time" | "real" | "realtime") => Some(64),
-                    _ => None,
-                }
-                .map(|bits| (bits, declaration.ranges().collect::<Vec<_>>()))
-            }
-            _ => None,
-        };
-        let Some((mut bits, packed)) = element else {
-            return fail("the type is not read in a probe");
-        };
-        let unpacked: Vec<SyntaxNode> = item
-            .children()
-            .filter(|child| matches!(child.kind(), UNPACKED_DIMENSION | SELECT))
-            .collect();
-        for dimension in packed.iter().chain(unpacked.iter()) {
-            let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(dimension).collect();
-            // Resolve each bound where it appears. An unpacked dimension can
-            // name an earlier declarator of the same declaration.
-            let at = super::loc(self.design.scopes[self.scope].file, dimension.text_range());
-            let previous = std::mem::replace(&mut self.reference, at);
-            let values: Vec<_> = bounds
-                .iter()
-                .map(|bound| eval::eval(self, bound).to_i128())
-                .collect();
-            self.reference = previous;
-            let size = match values.as_slice() {
-                [Some(left), Some(right)] => (left - right).unsigned_abs() + 1,
-                [_, _] => return fail("a bound is not constant"),
-                [Some(count)] if *count > 0 => count.unsigned_abs(),
-                [_] => return fail("a size is not constant"),
-                _ => return fail("a dimension is not read in a probe"),
-            };
-            bits = match u64::try_from(size)
-                .ok()
-                .and_then(|size| bits.checked_mul(size))
-            {
-                Some(bits) => bits,
-                None => return fail("the width overflows"),
-            };
-        }
-        u32::try_from(bits).map_err(|_| {
-            iapyx_syntax::Diagnostic::error(node.text_range(), "`$bits` overflows".to_owned())
-        })
-    }
-
     fn display_path(&self) -> String {
         // The simulators omit the escape markers when printing %m.
         let path = render_path(
@@ -586,7 +462,7 @@ impl Constants for ScopeConstants<'_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
-            dimensions: None,
+            ty: None,
         }
     }
 
@@ -603,7 +479,7 @@ impl Constants for ScopeConstants<'_> {
         Some(eval::Called {
             value: result.value,
             two_state: result.two_state,
-            dimensions: result.dimensions,
+            ty: None,
         })
     }
 
@@ -618,7 +494,7 @@ impl Constants for ScopeConstants<'_> {
         // which reads no specparam either.
         let read = self.typed(|site| {
             expression_resolved(self.design, self.scope, node, target, want_value, site)
-        })?;
+        });
         Some(TypedExpression {
             value: read.value,
             two_state: read.two_state,
@@ -715,10 +591,6 @@ impl Constants for Probe<'_> {
         }
     }
 
-    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        self.local_bits(node)
-    }
-
     fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
         let result = self
             .typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site));
@@ -775,7 +647,7 @@ impl Constants for Probe<'_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
-            dimensions: None,
+            ty: None,
         }
     }
 
@@ -799,7 +671,7 @@ impl Constants for Probe<'_> {
         Some(eval::Called {
             value: result.value,
             two_state: result.two_state,
-            dimensions: result.dimensions,
+            ty: None,
         })
     }
 
@@ -811,7 +683,7 @@ impl Constants for Probe<'_> {
     ) -> Option<TypedExpression> {
         let read = self.typed(|site| {
             expression_resolved(self.design, self.scope, node, target, want_value, site)
-        })?;
+        });
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }

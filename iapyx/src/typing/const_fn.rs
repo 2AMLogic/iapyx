@@ -231,7 +231,7 @@ impl Evaluator<'_> {
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {
-        match validate::constant_expression(node, self.scope, evaluated) {
+        match validate::constant_expression(node, self.scope, evaluated, self.constant_operands) {
             Ok(()) => true,
             Err(error) => {
                 self.invalid_function_body(error);
