@@ -8681,7 +8681,7 @@ fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
     let errors = problems(&found, Severity::Error);
     for message in [
         "top.sv:9:23: `P` is a variable",
-        "top.sv:10:20: `hidden` names a declaration that is not a function",
+        "top.sv:10:20: `hidden` is a value of type",
         "top.sv:11:23: `hidden` is a value of type",
     ] {
         assert!(has(&errors, message), "{}", found.render());
@@ -8723,7 +8723,7 @@ endmodule"
         ));
         assert_eq!(
             problems(&found, Severity::Error),
-            ["top.sv:5:20: `width` names a declaration that is not a function"],
+            ["top.sv:5:20: `width` is not a function this scope knows"],
             "{block}: {}",
             found.render()
         );
@@ -8798,7 +8798,7 @@ endmodule"
         assert_eq!(
             has(
                 &errors,
-                "top.sv:6:20: `width` names a declaration that is not a function"
+                "top.sv:6:20: `width` is not a function this scope knows"
             ),
             hides,
             "{process}: {}",
@@ -9287,7 +9287,7 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:3:18: `missing` does not name a function declared in this scope"
+            "top.sv:3:18: `missing` is not a function this scope knows"
         ),
         "{}",
         found.render()
@@ -21313,7 +21313,10 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// `inside` expression and a streaming concatenation (#526) are read by the
 /// typing evaluator alone, by `==` against each candidate and by the bits
 /// the slice size names (IEEE 1800-2017 §11.4.13, §11.4.14), and `$bits` of
-/// `type(...)` counts the type (§6.23, §20.6). Each migrated family is held
+/// `type(...)` counts the type (§6.23, §20.6). A call of a constant
+/// function goes to that evaluator whole as well (#521, IEEE 1800-2017
+/// §13.4): a bare call gives one value as a parameter initializer and
+/// inside a constant function. Each migrated family is held
 /// to one value in a parameter and a constant function.
 ///
 /// The same holds for number, string and unbased literals (#513):
@@ -21548,6 +21551,9 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "rfun(1.0)",
                 "f(X)",
                 "{f(1), f(2)}",
+                "(f(3))",
+                "byteat(\"abc\", 1)",
+                "f(.n(3))",
             ],
         ),
         (
@@ -21623,6 +21629,7 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                         "selects"
                             | "$bits and $clog2"
                             | "array query functions"
+                            | "constant functions"
                             | "`inside` and streaming concatenation"
                     ))
             {

@@ -1063,11 +1063,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
             "`top.X` is a hierarchical name: a constant expression reads none \
              (IEEE 1800-2017 §6.20.2, §11.2.1)",
         ),
-        (
-            16,
-            17,
-            "`func` does not name a function declared in this scope",
-        ),
+        (16, 17, "`func` is not a function this scope knows"),
     ] {
         let expected = format!("top.sv:{line}:{column}: error: {message}");
         assert!(
