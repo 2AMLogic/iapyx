@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
+use iapyx_syntax::SyntaxKind::{ARG_LIST, DECL_ITEM, PORT};
 use iapyx_syntax::TextRange;
 
 use super::SourceFile;
@@ -63,6 +64,7 @@ pub struct Definition {
     /// program are no place to declare one.
     pub specparams: Vec<Declared>,
     has_parameter_ports: bool,
+    /// Identifier keys for the objects visible from the port list.
     port_names: Vec<String>,
     ports: Option<ast::PortList>,
     /// The items of the body, in order.
@@ -402,15 +404,25 @@ impl Plan {
                     definition.ports = header.ports();
                     if let Some(ports) = &definition.ports {
                         for port in ports.ports() {
-                            if let Some(name) = ast::Port::cast(port.clone())
-                                .and_then(|port| port.name().map(str::to_owned))
-                            {
-                                definition.port_names.push(name);
+                            if port.kind() == PORT {
+                                // Only the internal name of `.EXT(sig)` is in module scope.
+                                let object = if port.child_node(ARG_LIST).is_some() {
+                                    match super::port_object(&port) {
+                                        super::PortObject::Name(name)
+                                        | super::PortObject::Select(name) => Some(name),
+                                        _ => None,
+                                    }
+                                } else {
+                                    super::selected_name(&port).map(|(name, _)| name)
+                                };
+                                definition
+                                    .port_names
+                                    .extend(object.as_deref().map(simple_name));
                             }
                             definition.port_names.extend(
-                                port.child_nodes(iapyx_syntax::SyntaxKind::DECL_ITEM)
+                                port.child_nodes(DECL_ITEM)
                                     .filter_map(ast::DeclItem::cast)
-                                    .filter_map(|decl| decl.name().map(str::to_owned)),
+                                    .filter_map(|decl| decl.name().map(simple_name)),
                             );
                         }
                     }
