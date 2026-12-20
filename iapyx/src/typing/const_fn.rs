@@ -23,7 +23,8 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{
-    integral_bits, signs_together, value_selections, variable_read, ReadPath, Selected, Selection,
+    integral_bits, signs_together, value_selections, variable_read, Bound, ReadPath, Selected,
+    Selection,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
@@ -2321,7 +2322,7 @@ impl Frame {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, mut path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, mut path) = self.selection_path(evaluator, &name, &steps, operator.is_none())?;
         let new = if let Some(operator) = operator {
             // The left-hand side is read before a pop that is the whole
             // right-hand side removes its element (§7.10.2), as the two
@@ -2412,7 +2413,7 @@ impl Frame {
         // What stands before the method's own name names the string.
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         if ty != DataType::String {
             return report(
                 evaluator,
@@ -2461,7 +2462,7 @@ impl Frame {
         let steps = value_selections(callee.syntax(), 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
-        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
+        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1], false)?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
         if ty.array().is_none() {
             return Ok(false);
@@ -2664,7 +2665,7 @@ impl Frame {
                 .runtime_value_error(at, variable_read(&variable));
             return Err(());
         }
-        let (ty, mut target) = self.selection_path(evaluator, &variable, &steps)?;
+        let (ty, mut target) = self.selection_path(evaluator, &variable, &steps, false)?;
         self.refit(&variable, &mut target);
         if !evaluator.check_iterator_assignment(method, &path, &ty, &index) {
             return Err(());
@@ -2809,7 +2810,7 @@ impl Frame {
         }
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         let Some(Method::Array(method)) = method_of(&ty, text) else {
             return Ok(None);
         };
@@ -3022,19 +3023,23 @@ impl Frame {
     /// struct, then the bits of the integral value they lead to. A member of
     /// a packed struct is a part select of its bits. The next index of a
     /// queue with room to grow selects a new element. Further selections
-    /// apply to its default value.
+    /// apply to its default value. Where `slice` is set, a slice of a queue
+    /// as the last select is what the assignment writes (IEEE 1800-2017
+    /// §7.10.1). The right-hand side is read in the type of an unbounded
+    /// queue of the same elements so its length is preserved.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         steps: &[SyntaxNode],
+        slice: bool,
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
         // A bit select leaves one bit, which no select writes again (IEEE
         // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
-        for step in steps {
+        for (position, step) in steps.iter().enumerate() {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if bit && !member {
                 return report(
@@ -3111,14 +3116,29 @@ impl Frame {
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
                 // A slice is a value of its own, not part of a variable
-                // the function can write (§7.10.1).
-                Selected::Slice(..) => {
-                    evaluator.diags.unsupported(
-                        step.text_range(),
-                        "a slice of a queue as what a method is called on or an assignment \
-                         writes",
-                    );
-                    return Err(());
+                // the function can write (§7.10.1), but as the last select
+                // of what an assignment writes it gives the queue's elements
+                // the right-hand side holds.
+                Selected::Slice(low, high) => {
+                    if !slice || position + 1 != steps.len() || !path.bits.is_empty() {
+                        evaluator.diags.unsupported(
+                            step.text_range(),
+                            "a slice of a queue as what a method is called on, as a select of \
+                             the left-hand side that another follows, or as what a compound \
+                             assignment or an increment writes",
+                        );
+                        return Err(());
+                    }
+                    path.parts.push(Part::Slice(SliceTarget {
+                        low,
+                        high,
+                        range: step.text_range(),
+                    }));
+                    // Keep all source elements until write_slice checks
+                    // their count. Only the outer queue bound is removed.
+                    if let DataType::Array(array) = &mut ty {
+                        array.dims[0] = ArrayDimension::Queue { bound: None };
+                    }
                 }
             }
         }
@@ -3311,7 +3331,7 @@ impl Frame {
         range: TextRange,
     ) -> Ran {
         let (name, steps) = self.target(evaluator, lvalue)?;
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
@@ -3411,7 +3431,7 @@ impl Frame {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
                 Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
-                Part::Element(_) | Part::Last { .. } => {
+                Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
                 }
                 Part::Member(index) => match &reached_ty {
@@ -3477,6 +3497,17 @@ impl Frame {
                     putc(bytes, *index, byte.to_u64().ok_or(())? as u8);
                     return Ok(Flow::Next);
                 }
+                (Part::Slice(slice), Value::Array(elements)) => {
+                    Self::write_slice(
+                        evaluator,
+                        elements,
+                        *slice,
+                        &value,
+                        &reached_ty,
+                        size.as_mut(),
+                    )?;
+                    return Ok(Flow::Next);
+                }
                 _ => return Err(()),
             };
         }
@@ -3494,6 +3525,68 @@ impl Frame {
             Selection::store(&path.bits, base, value.bits().ok_or(())?);
         }
         Ok(Flow::Next)
+    }
+
+    /// A slice of a queue as the last select of the left-hand side of an
+    /// assignment gives the elements at the indices from its low to its high
+    /// bound those of the right-hand side, a `$` in a bound naming the last
+    /// element the queue holds when the write happens (IEEE 1800-2017
+    /// §7.10.1). The slice lies within the queue and the right-hand side
+    /// gives as many elements as it names. A slice that reaches past the
+    /// elements the queue holds, one whose bounds are reversed and a
+    /// right-hand side of another count are reported as unsupported at the
+    /// slice.
+    fn write_slice(
+        evaluator: &mut Evaluator<'_>,
+        elements: &mut [Value],
+        slice: SliceTarget,
+        value: &Value,
+        element: &DataType,
+        size: Option<&mut AggregateSize>,
+    ) -> Result<(), ()> {
+        let SliceTarget { low, high, range } = slice;
+        let unsupported = |evaluator: &mut Evaluator<'_>| {
+            evaluator.diags.unsupported(
+                range,
+                "a slice of a queue on the left-hand side of an assignment that reaches past \
+                 the elements the queue holds, whose bounds are reversed, or that takes a \
+                 right-hand side of another number of elements than it names",
+            );
+            Err(())
+        };
+        let len = elements.len() as i128;
+        let (Some(low), Some(high)) = (low.index(elements.len()), high.index(elements.len()))
+        else {
+            return unsupported(evaluator);
+        };
+        let count = high
+            .checked_sub(low)
+            .filter(|&width| low >= 0 && high < len && width >= 0)
+            .and_then(|width| usize::try_from(width).ok())
+            .and_then(|width| width.checked_add(1));
+        let Some(count) = count else {
+            return unsupported(evaluator);
+        };
+        let Value::Array(values) = value else {
+            return unsupported(evaluator);
+        };
+        if values.len() != count {
+            return unsupported(evaluator);
+        }
+        let written = low as usize..=high as usize;
+        if let Some(size) = size {
+            // Check the width of the completed write before replacing any
+            // elements. A shrinking element can offset a growing one.
+            let mut added = 0;
+            for (old, new) in elements[written.clone()].iter().zip(values) {
+                added += new.unaccounted_bits_of(element, size.declared) as i128
+                    - old.unaccounted_bits_of(element, size.declared) as i128;
+            }
+            size.grow_by(added)
+                .map_err(|message| evaluator.diags.error(range, message))?;
+        }
+        elements[written].clone_from_slice(values);
+        Ok(())
     }
 }
 
@@ -3711,6 +3804,19 @@ enum Part {
     Key(Option<Value>, DataType),
     /// A character of a string. Only packed selects can follow it.
     StringByte(Option<i128>),
+    /// A slice `q[lo:hi]` of a queue as the last select of the left-hand
+    /// side of an assignment (IEEE 1800-2017 §7.10.1).
+    Slice(SliceTarget),
+}
+
+/// The slice of a queue a left-hand side ends with: where it is written and
+/// what its bounds name, a `$` being read from what the queue holds when the
+/// write is stored.
+#[derive(Clone, Copy)]
+struct SliceTarget {
+    low: Bound,
+    high: Bound,
+    range: TextRange,
 }
 
 impl Part {
