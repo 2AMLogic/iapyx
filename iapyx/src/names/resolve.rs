@@ -175,6 +175,20 @@ fn is_range(select: &SyntaxNode) -> bool {
         .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
 }
 
+/// The text of `node` without white space, as a diagnostic quotes a path.
+fn compact(node: &SyntaxNode) -> String {
+    node.text().replace(char::is_whitespace, "")
+}
+
+/// The return type the header of a function writes before its name (IEEE
+/// 1800 A.2.7), for a diagnostic.
+struct ReturnType {
+    /// The header declares `void`, so the function returns no value.
+    void: bool,
+    /// How the type is written, or that none is.
+    written: String,
+}
+
 /// Where a hierarchical name has got to.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Cursor {
@@ -2788,6 +2802,17 @@ impl Builder {
                     SymbolKind::Covergroup => {
                         for &declared in &pending.symbols {
                             self.type_bindings.insert(declared, symbol);
+                            // A function returning the covergroup type gives
+                            // the result of a call its coverage items (§19.3).
+                            if self.symbols[declared].kind == SymbolKind::Function {
+                                self.named_types.insert(
+                                    declared,
+                                    TypeRef {
+                                        name: TypeName::Symbol(symbol),
+                                        arguments: Vec::new(),
+                                    },
+                                );
+                            }
                         }
                     }
                     SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
@@ -6180,66 +6205,11 @@ impl Builder {
     ) {
         match child.kind() {
             PATH_EXPR => self.reference(scope, file, child, false),
+            // A member or a method read after the argument list of a call
+            // (IEEE 1800 A.8.1), read in the type the call returns.
+            MEMBER_EXPR if self.wildcard_uses.is_none() => self.result_member(scope, file, &child),
             CALL => {
-                // A selection of a bin of a coverpoint or of a cross that
-                // is a name, `cp with (...)`, names that coverpoint or that
-                // cross (§19.5.1.1, §19.6.1.2), and `binsof ( a )` names a
-                // coverpoint the cross lists, or a bin of one (§19.6.1).
-                let bins = self.in_bins;
-                let argument = bins
-                    .filter(|&owner| self.symbols[owner].kind == SymbolKind::Cross)
-                    .and_then(|_| binsof_argument(&child));
-                let filter = bins.and_then(|_| item_filter(&child));
-                if let Some(argument) = argument {
-                    self.binsof(bins.unwrap(), scope, file, &argument);
-                    // A `with` filter of a cross bin reads the crossed
-                    // values, which are variables (§19.6.1.2).
-                    if let Some(expression) = child
-                        .child_node(WITH_CLAUSE)
-                        .and_then(|filter| filter.child_node(EXPR))
-                    {
-                        self.walk_filter(scope, file, &expression, bins);
-                    }
-                } else if let Some((written, name, filter)) = filter {
-                    self.coverpoint_named(scope, file, &written, &name, bins);
-                    if let Some(expression) = filter {
-                        self.walk_filter(scope, file, &expression, bins);
-                    }
-                } else {
-                    let mut callees = Callees::default();
-                    for inner in child.children() {
-                        if inner.kind() == PATH_EXPR {
-                            let before = self.references.len();
-                            self.reference(scope, file, inner, true);
-                            callees = self.references[before..]
-                                .last()
-                                .map(callees_of)
-                                .unwrap_or_default();
-                        } else {
-                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                                let callee = child.child_node(PATH_EXPR);
-                                let system = callee
-                                    .as_ref()
-                                    .and_then(only_child)
-                                    .and_then(|name| name.first_token())
-                                    .is_some_and(|token| token.kind() == SYSTEM_IDENT);
-                                if system {
-                                    self.system_type_operand(scope, file, &inner);
-                                }
-                                let held = callee.and_then(|path| {
-                                    let last = path.child_nodes(PATH_NAME).last()?;
-                                    self.dependent_members.get_mut(&Use::at(file, &last))
-                                });
-                                if let Some(member) = held {
-                                    member.arguments = Some(inner.clone());
-                                } else {
-                                    self.named_arguments(scope, file, &inner, &callees);
-                                }
-                            }
-                            self.walk(scope, file, &inner);
-                        }
-                    }
-                }
+                self.read_call(scope, file, &child);
             }
             GENERATE_ITEM if conditional => {
                 // A conditional nested in a conditional is read as deep as
@@ -6305,6 +6275,412 @@ impl Builder {
             }
             _ => queue(pending, scope, child),
         }
+    }
+
+    /// A call: its callee is read as a call, and its arguments, a `with`
+    /// clause included, where it is written. A selection of a bin of a
+    /// coverpoint or of a cross that is a name, `cp with (...)`, names that
+    /// coverpoint or that cross (§19.5.1.1, §19.6.1.2), and `binsof ( a )`
+    /// names a coverpoint the cross lists, or a bin of one (§19.6.1).
+    /// Returns what the callee resolved to.
+    fn read_call(&mut self, scope: ScopeId, file: FileId, call: &SyntaxNode) -> Option<Target> {
+        let bins = self.in_bins;
+        let argument = bins
+            .filter(|&owner| self.symbols[owner].kind == SymbolKind::Cross)
+            .and_then(|_| binsof_argument(call));
+        let filter = bins.and_then(|_| item_filter(call));
+        if let Some(argument) = argument {
+            self.binsof(bins.unwrap(), scope, file, &argument);
+            // A `with` filter of a cross bin reads the crossed
+            // values, which are variables (§19.6.1.2).
+            if let Some(expression) = call
+                .child_node(WITH_CLAUSE)
+                .and_then(|filter| filter.child_node(EXPR))
+            {
+                self.walk_filter(scope, file, &expression, bins);
+            }
+            return None;
+        }
+        if let Some((written, name, filter)) = filter {
+            self.coverpoint_named(scope, file, &written, &name, bins);
+            if let Some(expression) = filter {
+                self.walk_filter(scope, file, &expression, bins);
+            }
+            return None;
+        }
+        let mut callee = None;
+        let mut callees = Callees::default();
+        for inner in call.children() {
+            if inner.kind() == PATH_EXPR {
+                let before = self.references.len();
+                self.reference(scope, file, inner, true);
+                let read = &self.references[before..];
+                callee = read.last().and_then(|reference| reference.target);
+                callees = read.last().map(callees_of).unwrap_or_default();
+            } else {
+                if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
+                    let callee = call.child_node(PATH_EXPR);
+                    let system = callee
+                        .as_ref()
+                        .and_then(only_child)
+                        .and_then(|name| name.first_token())
+                        .is_some_and(|token| token.kind() == SYSTEM_IDENT);
+                    if system {
+                        self.system_type_operand(scope, file, &inner);
+                    }
+                    let held = callee.and_then(|path| {
+                        let last = path.child_nodes(PATH_NAME).last()?;
+                        self.dependent_members.get_mut(&Use::at(file, &last))
+                    });
+                    if let Some(member) = held {
+                        member.arguments = Some(inner.clone());
+                    } else {
+                        self.named_arguments(scope, file, &inner, &callees);
+                    }
+                }
+                self.walk(scope, file, &inner);
+            }
+        }
+        callee
+    }
+
+    /// A member, or a method, read after the argument list of a call (IEEE
+    /// 1800 A.8.1: a `select` may follow a `function_subroutine_call`):
+    /// `make().x`, `u.f(1).g()` and `make().x.y`. The first of them is read
+    /// in the type of the value the call returns (§13.4.1) and each one
+    /// after it in the type of the member before it, as a member of a value
+    /// is. A select of a result, `make()[0].x`, keeps that type. The parser
+    /// nests each member within the one after it, so the chain is collected
+    /// whole and read from the call outward without one stack frame per
+    /// link. A member of a result whose type is not known, the result of no
+    /// function of the design, is not read.
+    fn result_member(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        // Each member of the chain, outermost first, with the nodes that
+        // follow its receiver in it and the text of all that follows; a
+        // select of a result holds its indices there.
+        let mut chain = Vec::new();
+        let mut current = node.clone();
+        let receiver = loop {
+            let mut children = current
+                .children_with_tokens()
+                .filter(|element| !element.is_trivia());
+            let inner = match children.next() {
+                Some(SyntaxElement::Node(inner)) => Some(inner),
+                _ => None,
+            };
+            let rest: Vec<SyntaxElement> = children.collect();
+            let written: String = rest
+                .iter()
+                .map(|element| match element {
+                    SyntaxElement::Node(node) => compact(node),
+                    SyntaxElement::Token(token) => token.text().to_owned(),
+                })
+                .collect();
+            let rest: Vec<SyntaxNode> = rest
+                .into_iter()
+                .filter_map(SyntaxElement::into_node)
+                .collect();
+            let member = (current.kind() == MEMBER_EXPR).then(|| current.clone());
+            chain.push((member, rest, written));
+            match inner {
+                Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
+                other => break other,
+            }
+        };
+        let mut text = String::new();
+        // The name read first is a member of what the call returns.
+        let mut returned = match receiver {
+            Some(call) if call.kind() == CALL => {
+                text.push_str(&compact(&call));
+                self.read_call(scope, file, &call)
+                    .and_then(|callee| match callee {
+                        Target::Symbol(id) | Target::Member(id) => matches!(
+                            self.symbols[id].kind,
+                            SymbolKind::Function | SymbolKind::Task
+                        )
+                        .then_some(id),
+                        _ => None,
+                    })
+            }
+            Some(other) => {
+                self.walk(scope, file, &other);
+                None
+            }
+            None => None,
+        };
+        let mut value: Option<Cursor> = None;
+        let mut bindings: ClassBindings = Vec::new();
+        for (member, rest, written) in chain.into_iter().rev() {
+            text.push_str(&written);
+            if member.is_none() {
+                for part in rest {
+                    self.walk(scope, file, &part);
+                }
+                continue;
+            }
+            let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME).cloned() else {
+                for part in rest {
+                    self.walk(scope, file, &part);
+                }
+                continue;
+            };
+            let segment = Segment {
+                text: path::identifier_text(name.text()).to_owned(),
+                node: name.clone(),
+                system: false,
+                keyword: None,
+                selects: Vec::new(),
+                assignment: None,
+            };
+            let is_call = rest.iter().any(|part| part.kind() == ARG_LIST);
+            let at = Use::at(file, &name);
+            let (stepped, given) = match returned.take() {
+                Some(subprogram) => {
+                    self.returned_member(subprogram, &segment, file, &text, is_call, scope)
+                }
+                None => {
+                    let cursor = value.clone();
+                    let stepped = match cursor {
+                        None => None,
+                        Some(Cursor::Builtin | Cursor::CoverageOption(..)) => Some(Cursor::Builtin),
+                        Some(Cursor::Symbol(symbol) | Cursor::Member(symbol)) => self
+                            .member_of_value(
+                                symbol, &segment, file, &text, is_call, &bindings, scope,
+                            ),
+                        _ => None,
+                    };
+                    let given = if matches!(stepped, Some(Cursor::Member(_))) {
+                        cursor
+                            .map_or_else(Vec::new, |cursor| self.type_bindings(&cursor, &bindings))
+                    } else {
+                        Vec::new()
+                    };
+                    (stepped, given)
+                }
+            };
+            let held = self.dependent_members.contains_key(&at);
+            let target = match &stepped {
+                Some(Cursor::Member(symbol)) => Some(Target::Member(*symbol)),
+                Some(Cursor::Builtin | Cursor::CoverageOption(..)) => Some(Target::Builtin),
+                _ => None,
+            };
+            self.references.push(Reference {
+                node: name.clone(),
+                scope,
+                file,
+                target,
+                instance: None,
+                sites: Vec::new(),
+            });
+            if !held {
+                if let Some(Cursor::Member(member)) = &stepped {
+                    self.check_member_access(*member, scope, file, &name, &text, || None);
+                }
+            }
+            let callees = Callees {
+                found: match stepped {
+                    Some(Cursor::Member(symbol))
+                        if is_call
+                            && matches!(
+                                self.symbols[symbol].kind,
+                                SymbolKind::Function | SymbolKind::Task
+                            ) =>
+                    {
+                        vec![(symbol, Vec::new())]
+                    }
+                    _ => Vec::new(),
+                },
+            };
+            for part in rest {
+                if part.kind() == ARG_LIST {
+                    if let Some(member) = self.dependent_members.get_mut(&at) {
+                        member.arguments = Some(part.clone());
+                    } else {
+                        self.named_arguments(scope, file, &part, &callees);
+                    }
+                }
+                self.walk(scope, file, &part);
+            }
+            bindings = given;
+            value = stepped;
+        }
+    }
+
+    /// The member `segment` of the value a call of `subprogram` returns
+    /// (IEEE 1800 §13.4.1): the result of a function has the type its
+    /// header declares, and its members are read as those of a value of the
+    /// type are. A task returns no value (§13.3), nor does a function
+    /// declared `void`. Returns what the member denotes and what the type
+    /// parameters of its type denote.
+    fn returned_member(
+        &mut self,
+        subprogram: SymbolId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+        written_in: ScopeId,
+    ) -> (Option<Cursor>, ClassBindings) {
+        let called = format!("{}()", self.symbols[subprogram].name);
+        let name = &segment.text;
+        let task = self.symbols[subprogram].kind == SymbolKind::Task;
+        let declared = self.return_type(subprogram);
+        if task || declared.void {
+            let what = if task {
+                "is a call of a task, which"
+            } else {
+                "is declared `void`, which"
+            };
+            self.error(
+                file,
+                segment.node.text_range(),
+                format!(
+                    "`{called}` {what} returns no value, so it has no member `{name}` ({text})"
+                ),
+            );
+            return (None, Vec::new());
+        }
+        // What members the result has can depend on what a type parameter
+        // of the generic class enclosing the function is given (§8.25): the
+        // read is held until the specializations the design uses are known.
+        let mut held = false;
+        if let Some(reference) = self
+            .named_types
+            .get(&subprogram)
+            .filter(|_| self.wildcard_uses.is_none())
+        {
+            let parameters = self.type_parameters_read(reference, &[], written_in, 0);
+            held = !parameters.is_empty();
+            if held {
+                self.dependent_members.insert(
+                    Use::at(file, &segment.node),
+                    DependentMember {
+                        range: segment.node.text_range(),
+                        scope: written_in,
+                        file,
+                        node: segment.node.clone(),
+                        handle: subprogram,
+                        name: name.clone(),
+                        owner: called.clone(),
+                        what: "the result of a function call".to_owned(),
+                        call: is_call,
+                        arguments: None,
+                        text: text.to_owned(),
+                        parameters,
+                    },
+                );
+            }
+        }
+        // A type the header names that resolved to none is reported at its
+        // name; what members the result has is not known here.
+        let names_type = self.symbols[subprogram]
+            .node
+            .child_node(DATA_TYPE)
+            .is_some_and(|data_type| data_type.child_node(PATH_EXPR).is_some());
+        if names_type && !self.named_types.contains_key(&subprogram) {
+            return (None, Vec::new());
+        }
+        let denoted = self
+            .named_types
+            .get(&subprogram)
+            .and_then(|reference| self.denoted(reference, &[]));
+        let members = denoted.as_ref().map(|(members, _)| *members);
+        // The result of a covergroup type has the built-in structures of
+        // a covergroup (§19.7), as a variable of the type has.
+        let coverage = members
+            .filter(|&members| self.scopes[members].kind == ScopeKind::Covergroup)
+            .map(|_| ScopeKind::Covergroup);
+        let selected = self
+            .built_in_cursor(coverage, is_call, name)
+            .or_else(|| self.value_member(subprogram, members, name, is_call));
+        if held || selected.is_some() {
+            return (
+                selected,
+                denoted.map_or_else(Vec::new, |(_, bindings)| bindings),
+            );
+        }
+        let message = if let Some(enumeration) =
+            members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
+        {
+            let guidance =
+                self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
+            format!(
+                "`{called}` returns a value of {} and has no member `{name}`: {guidance} ({text})",
+                self.enum_type_name(enumeration)
+            )
+        } else {
+            format!(
+                "`{called}` returns {}, which has no member `{name}` ({text})",
+                declared.written
+            )
+        };
+        self.error(file, segment.node.text_range(), message);
+        (None, Vec::new())
+    }
+
+    /// The return type the header of `function` writes before its name (IEEE
+    /// 1800 A.2.7), for a diagnostic: whether it is `void`, and how the
+    /// type is written. A header that writes none returns the implicit
+    /// one-bit type.
+    fn return_type(&self, function: SymbolId) -> ReturnType {
+        let elements: Vec<SyntaxElement> = self.symbols[function]
+            .node
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .skip_while(|element| element.kind() != KW_function)
+            .skip(1)
+            .take_while(|element| element.kind() != NAME)
+            .collect();
+        let data_type = elements.iter().find_map(|element| match element {
+            SyntaxElement::Node(node) if node.kind() == DATA_TYPE => Some(node),
+            _ => None,
+        });
+        let written = match data_type.map(|node| (node, node.children().next())) {
+            Some((_, Some(aggregate))) if aggregate.kind() == STRUCT_DECL => {
+                "a struct written in place".to_owned()
+            }
+            Some((_, Some(aggregate))) if aggregate.kind() == UNION_DECL => {
+                "a union written in place".to_owned()
+            }
+            Some((_, Some(aggregate))) if aggregate.kind() == ENUM_DECL => {
+                "an enum type written in place".to_owned()
+            }
+            Some((node, _)) => self
+                .named_types
+                .get(&function)
+                .and_then(|reference| self.spelled_type(reference))
+                .map_or_else(
+                    || format!("`{}`", compact(node)),
+                    |name| format!("`{name}`"),
+                ),
+            None if elements.is_empty() => "a one-bit value".to_owned(),
+            None => {
+                let written: String = elements
+                    .iter()
+                    .map(|element| match element {
+                        SyntaxElement::Node(node) => compact(node),
+                        SyntaxElement::Token(token) => token.text().to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("`{written}`")
+            }
+        };
+        ReturnType {
+            void: elements.iter().any(|element| element.kind() == KW_void),
+            written,
+        }
+    }
+
+    /// `the enum type `E``, or `an enum type` for one written in place.
+    fn enum_type_name(&self, enumeration: ScopeId) -> String {
+        self.scopes[enumeration]
+            .owner
+            .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
+            .map_or_else(
+                || "an enum type".to_owned(),
+                |id| format!("the enum type `{}`", self.symbols[id].name),
+            )
     }
 
     /// A constructor declared `local` is called in its class alone, and one
@@ -12060,6 +12436,12 @@ impl Builder {
                     self.denoted_at(own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
                 })
             }
+            // The result of a function of a covergroup type has the
+            // covergroup's coverage items (§19.3).
+            SymbolKind::Covergroup => self.symbols[named]
+                .members
+                .filter(|&scope| self.scopes[scope].kind == ScopeKind::Covergroup)
+                .map(|scope| (scope, Vec::new())),
             SymbolKind::TypeParam { .. } => {
                 // `C#(D)::T` reads `T` in the specialization written (§8.25.1).
                 if let Some((_, given)) = reference
@@ -12282,16 +12664,12 @@ impl Builder {
         let message = if let Some(enumeration) =
             members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
         {
-            let declared = self.scopes[enumeration]
-                .owner
-                .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
-                .map_or_else(
-                    || "an enum type".to_owned(),
-                    |id| format!("the enum type `{}`", self.symbols[id].name),
-                );
             let guidance =
                 self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
-            format!("`{owner}` is a value of {declared} and has no member `{name}`: {guidance} ({text})")
+            format!(
+                "`{owner}` is a value of {} and has no member `{name}`: {guidance} ({text})",
+                self.enum_type_name(enumeration)
+            )
         } else {
             format!("`{owner}` is {what} and has no member `{name}` ({text})")
         };
@@ -12315,16 +12693,29 @@ impl Builder {
         if let Some(member) = members.and_then(|scope| self.member_in(handle, scope, name)) {
             return Some(Cursor::Member(member));
         }
-        let coverage = self.coverage_level(handle);
-        if self.built_in_member(coverage, call, name) {
-            return Some(match (name, coverage) {
-                ("option" | "type_option", Some(level)) => {
-                    Cursor::CoverageOption(name == "type_option", level)
-                }
-                _ => Cursor::Builtin,
-            });
+        if let Some(cursor) = self.built_in_cursor(self.coverage_level(handle), call, name) {
+            return Some(cursor);
         }
         (call && (enum_method || BUILTIN_METHODS.contains(&name))).then_some(Cursor::Builtin)
+    }
+
+    /// The cursor of a member every value at a coverage `level` has, when
+    /// `name` is one of them; `None` when it is not.
+    fn built_in_cursor(
+        &self,
+        coverage: Option<ScopeKind>,
+        call: bool,
+        name: &str,
+    ) -> Option<Cursor> {
+        if !self.built_in_member(coverage, call, name) {
+            return None;
+        }
+        Some(match (name, coverage) {
+            ("option" | "type_option", Some(level)) => {
+                Cursor::CoverageOption(name == "type_option", level)
+            }
+            _ => Cursor::Builtin,
+        })
     }
 
     /// The member named `name` of what the scope `members` holds: a class

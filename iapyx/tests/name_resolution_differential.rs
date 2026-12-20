@@ -7673,3 +7673,151 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Icarus Verilog 13.0 refuses a member after the argument list of a call
+/// at syntax, `make().x` included, so Verilator 5.054 is the one reference
+/// for it (IEEE 1800 A.8.1). The result of a function has the type its
+/// header declares (§13.4.1), and Verilator reads the member in that type:
+/// a property of a class returned, a method called on the result and on the
+/// result of a method, a field of a struct and of a struct written in place
+/// as the return type, and a select of a result. It refuses a member the
+/// type lacks, a member of a built-in type, a member of a member of a
+/// built-in type, a member that is `local` (§8.18) and a member of the
+/// result of a task, which returns no value (§13.3); the resolver refuses
+/// the same programs, which `members_after_a_call_agree_with_verilator`
+/// holds both to.
+#[test]
+fn members_after_a_call_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_of_a_class_returned",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_method_called_on_the_result",
+            concat!(
+                "class C; int x; function int m(); return x; endfunction endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().m()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_field_of_a_struct_returned",
+            concat!(
+                "typedef struct packed {int a; int b;} S;\n",
+                "function S make(); make = 0; endfunction\n",
+                "module top; initial $display(make().a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_struct_written_in_place_as_the_return_type",
+            concat!(
+                "function struct packed {int a; int b;} make(); make = 0; endfunction\n",
+                "module top; initial $display(make().a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_method_called_on_the_result_of_a_method",
+            concat!(
+                "class D; function int g(); return 1; endfunction endclass\n",
+                "class C; D d; function D f(int a); return d; endfunction endclass\n",
+                "module top; C u; initial $display(u.f(1).g()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_select_of_a_result",
+            concat!(
+                "function [7:0] f(); f = 8'h12; endfunction\n",
+                "module top; wire [3:0] w = f()[3:0]; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_type_returned_lacks",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().y); endmodule\n",
+            ),
+            &["Member 'y' not found in class 'C'"],
+            &["top.sv:3:37: error: `make()` returns `C`, which has no member `y` (make().y)"],
+        ),
+        (
+            "a_member_of_a_built_in_type_returned",
+            concat!(
+                "function int make(); return 1; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["top.sv:2:37: error: `make()` returns `int`, which has no member `x` (make().x)"],
+        ),
+        (
+            "a_member_of_a_member_of_a_built_in_type",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().x.y); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["top.sv:3:39: error: `x` is a variable and has no member `y` (make().x.y)"],
+        ),
+        (
+            "a_local_member_read_through_the_result",
+            concat!(
+                "class C; local int s; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().s); endmodule\n",
+            ),
+            &["'s' is hidden as 'local' within this context"],
+            &["top.sv:3:37: error: `s` is `local` in the class `C`"],
+        ),
+        (
+            "a_member_of_the_result_of_a_task",
+            concat!(
+                "task t(); $display(\"t\"); endtask\n",
+                "module top; initial $display(t().x); endmodule\n",
+            ),
+            &["Cannot call a task/void-function as a function: 't'"],
+            &["top.sv:2:34: error: `t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "member-after-call");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

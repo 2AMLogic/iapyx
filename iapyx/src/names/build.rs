@@ -1966,9 +1966,27 @@ impl Builder {
         // A named return type is a use of that type even if no variable of
         // that type is declared in the subprogram.
         if kind == ScopeKind::Function {
-            let ty = node.child_node(DATA_TYPE).and_then(DataType::cast);
-            if ty.as_ref().is_some_and(|ty| ty.type_name().is_some()) {
-                self.bind_declared_type(inner, file, ty, vec![symbol]);
+            if let Some(ty) = node.child_node(DATA_TYPE).and_then(DataType::cast) {
+                if ty.type_name().is_some() {
+                    self.bind_declared_type(inner, file, Some(ty), vec![symbol]);
+                } else if let Some(members) = self.inline_members(inner, file, Some(symbol), &ty) {
+                    // An aggregate written in place as the return type gives
+                    // the result of a call its members (§7.2, §6.19), read
+                    // through the type of the result alone: the subprogram's
+                    // own scope stays what its name denotes.
+                    let node = ty.syntax().clone();
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            name: TypeName::Inline {
+                                scope: inner,
+                                node,
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
             }
         }
         for list in node

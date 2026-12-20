@@ -17413,3 +17413,376 @@ fn an_external_method_body_can_activate_a_wildcard_reexport() {
          module top; pk::T t; endmodule\n",
     ));
 }
+
+// ---- a member read after a call (A.8.1, §13.4.1)
+
+/// What the member that ends `chain` resolved to, the chain being written
+/// once in `program`: `x` of `make().x`, or `q` of `make().d.q`.
+fn after_call(program: &str, design: &Design, chain: &str) -> Option<Target> {
+    let end = program.find(chain).expect("the chain is written") + chain.len();
+    let name = chain.rsplit('.').next().unwrap().split('(').next().unwrap();
+    let start = end - name.len();
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text_range().as_usize().0 == start)
+        .map(|reference| reference.target)
+        .unwrap_or_else(|| panic!("no name {name:?} written {chain:?}"))
+}
+
+#[test]
+fn a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns() {
+    // A select may follow a function call (IEEE 1800 A.8.1), and the result
+    // has the type the header of the function declares (§13.4.1): the
+    // member is read in it as the member of a value is. A property, a
+    // method called on the result, a method called on the result of a
+    // method, the field of a struct, a type named through a typedef, a
+    // function of a package, a static method after `::`, a method declared
+    // outside its class, a struct written in place as the return type, a
+    // select of a result and the member of a member.
+    let program = concat!(
+        "class D; int q; endclass\n",
+        "class C;\n",
+        "  int x;\n",
+        "  D d;\n",
+        "  function int m(int a); return x; endfunction\n",
+        "  static function C again(); again = new; endfunction\n",
+        "  extern function C once();\n",
+        "endclass\n",
+        "function C C::once(); once = new; endfunction\n",
+        "package p; class P; int y; endclass function P make(); make = new; endfunction endpackage\n",
+        "module top;\n",
+        "  typedef C H;\n",
+        "  typedef struct packed {int a; int b;} S;\n",
+        "  typedef struct packed {int y;} T;\n",
+        "  typedef struct packed {T x[2];} U;\n",
+        "  function H make(); make = new; endfunction\n",
+        "  function S pack(); pack = 0; endfunction\n",
+        "  function S packs[2](); endfunction\n",
+        "  function U bundle(); endfunction\n",
+        "  function struct packed {int c; int e;} inline(); endfunction\n",
+        "  C c;\n",
+        "  int i;\n",
+        "  initial $display(make().x, make().m(1), c.once().d.q, C::again().x, p::make().y);\n",
+        "  initial $display(pack().a, packs()[i].b, bundle().x[i].y, inline().e);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let fields = |typedef: &str| match design.symbol(symbol_of(&design, "top", typedef)).kind {
+        SymbolKind::Typedef { members } => members.expect("an aggregate typedef"),
+        _ => panic!("`{typedef}` is a typedef"),
+    };
+    for (chain, member) in [
+        ("make().x", symbol_of(&design, "C", "x")),
+        ("make().m", symbol_of(&design, "C", "m")),
+        ("c.once().d", symbol_of(&design, "C", "d")),
+        ("c.once().d.q", symbol_of(&design, "D", "q")),
+        ("C::again().x", symbol_of(&design, "C", "x")),
+        (
+            "p::make().y",
+            design.symbols_of(design.element_by_id(named_element(&design, "P")).scope)["y"],
+        ),
+        ("pack().a", design.symbols_of(fields("S"))["a"]),
+        ("packs()[i].b", design.symbols_of(fields("S"))["b"]),
+        ("bundle().x[i].y", design.symbols_of(fields("T"))["y"]),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The members of a struct written in place belong to the type of the
+    // result, and to no other name of the function: a hierarchical name
+    // still reads what the function declares.
+    assert!(after_call(program, &design, "inline().e").is_some());
+    let design = resolve(concat!(
+        "function struct packed {int a; int b;} make(); int c; make.c = 1; endfunction\n",
+        "module top; initial $display(make.c, make().a); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name() {
+    // What the call returns names the type in the diagnostic: the type the
+    // header names, a built-in type as the header writes it, or that none
+    // is written, which is a one-bit value (IEEE 1364-2005 §10.3.1).
+    let class = concat!(
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    one_error_at(
+        &format!("{class}module top; initial $display(make().y); endmodule\n"),
+        3,
+        "y)",
+        &["`make()` returns `C`, which has no member `y` (make().y)"].map(str::to_owned),
+    );
+    // A member after a member is read in the type of that member, and
+    // reported as the member of a value is when it lacks it.
+    one_error_at(
+        &format!("{class}module top; initial $display(make().x.y); endmodule\n"),
+        3,
+        "y)",
+        &["`x` is a variable and has no member `y` (make().x.y)"].map(str::to_owned),
+    );
+    for (header, called, written) in [
+        (
+            "function int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`[7:0]`",
+        ),
+        (
+            "function signed [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`signed [7:0]`",
+        ),
+        (
+            "function string make(); make = \"a\"; endfunction\n",
+            "make()",
+            "`string`",
+        ),
+        (
+            "function make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+    ] {
+        one_error_at(
+            &format!("{header}module top; initial $display(make().x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "`{called}` returns {written}, which has no member `x` (make().x)"
+            )],
+        );
+    }
+    one_error_at(
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {int a; int b;} S;\n",
+            "  function S make(); make = 0; endfunction\n",
+            "  initial $display(make().c);\n",
+            "endmodule\n",
+        ),
+        4,
+        "c)",
+        &["`make()` returns `S`, which has no member `c` (make().c)".to_owned()],
+    );
+    for (aggregate, kind) in [("struct", "a struct"), ("union", "a union")] {
+        one_error_at(
+            &format!(
+                "module top;\n  function {aggregate} packed {{int a; int b;}} make(); make = 0; endfunction\n  initial $display(make().c);\nendmodule\n"
+            ),
+            3,
+            "c)",
+            &[format!("`make()` returns {kind} written in place, which has no member `c` (make().c)")],
+        );
+    }
+    // A member of the result of a method is read in the type that method
+    // returns.
+    one_error_at(
+        concat!(
+            "class D; function int g(); return 1; endfunction endclass\n",
+            "class C; D d; function D f(int a); return d; endfunction endclass\n",
+            "module top; C u; initial $display(u.f(1).h()); endmodule\n",
+        ),
+        3,
+        "h()",
+        &["`f()` returns `D`, which has no member `h` (u.f(1).h())".to_owned()],
+    );
+    // A type the header names that resolved to none is reported at its
+    // name alone, and the member of the result is not read.
+    one_error_at(
+        "module top; int v; function v f(); endfunction initial $display(f().x); endmodule\n",
+        1,
+        "v f",
+        &["`v` is a variable, not a type".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported() {
+    // A task returns no value (IEEE 1800 §13.3), and neither does a function
+    // declared `void` (§13.4.1), so a name read after the call is no member.
+    one_error_at(
+        "task t(); $display(\"t\"); endtask\nmodule top; initial $display(t().x); endmodule\n",
+        2,
+        "x)",
+        &["`t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"]
+            .map(str::to_owned),
+    );
+    one_error_at(
+        "function void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
+        2,
+        "x)",
+        &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
+            .map(str::to_owned),
+    );
+}
+
+#[test]
+fn a_member_of_the_result_follows_the_access_rules_of_its_class() {
+    // The result is an object of the class the function returns, so a
+    // member declared `local` or `protected` is read in the classes that
+    // may read it alone (§8.18).
+    for (qualifier, readers) in [
+        ("local", "that class alone"),
+        ("protected", "that class and in a class derived from it"),
+    ] {
+        one_error_at(
+            &format!(
+                "class B; {qualifier} int p; endclass\nfunction B make(); make = new; endfunction\nmodule top; initial $display(make().p); endmodule\n"
+            ),
+            3,
+            "p)",
+            &[format!(
+                "`p` is `{qualifier}` in the class `B`, so it is read in {readers}, and this name is written in module `top` (make().p)"
+            )],
+        );
+    }
+    let program = concat!(
+        "class C;\n",
+        "  local int s;\n",
+        "  function C make(); make = new; endfunction\n",
+        "  function void f(); make().s = 1; endfunction\n",
+        "endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().s"),
+        Some(Target::Member(symbol_of(&design, "C", "s")))
+    );
+}
+
+#[test]
+fn a_named_argument_of_a_method_called_on_a_result_names_its_formal() {
+    // A method called on the result of a call is a call like another: a
+    // named argument names a formal of that method (§13.5.2.1).
+    let head = concat!(
+        "class C; function int m(int a); return a; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top; int q;\n",
+    );
+    let design = resolve(&format!(
+        "{head}  initial $display(make().m(.a(q)));\nendmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q"),
+        Target::Symbol(symbol_of(&design, "top", "q"))
+    );
+    one_error_at(
+        &format!("{head}  initial $display(make().m(.b(q)));\nendmodule\n"),
+        4,
+        "b(",
+        &["argument `b` is not declared by `m`".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_a_result_whose_type_a_type_parameter_gives_is_read_in_each_specialization() {
+    // What members the result has depends on what a type parameter of the
+    // generic class enclosing the function is given (§8.25): the member is
+    // read in each specialization the design uses, and one a specialization
+    // lacks is reported for it alone.
+    let class = concat!(
+        "class G #(type T = int);\n",
+        "  T x;\n",
+        "  function T make();\n",
+        "  endfunction\n",
+        "  function void f(); make().a = 1; endfunction\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{class}module top; G #(struct packed {{int a;}}) s; initial $display(1); endmodule\n"
+    ));
+    clean(&design);
+    assert!(after_call(class, &design, "make().a").is_some());
+    for instances in ["G g;", "G g; G #(struct packed {int a;}) s;"] {
+        one_error_at(
+            &format!("{class}module top; {instances} initial $display(1); endmodule\n"),
+            5,
+            "a = 1",
+            &["`make()` is the result of a function call and has no member `a` where `T` is `int` (make().a)"]
+                .map(str::to_owned),
+        );
+    }
+}
+
+#[test]
+fn the_coverage_members_of_a_result_of_a_covergroup_type_are_read() {
+    // The result of a function of a covergroup type has the built-in
+    // structures of a covergroup (§19.7), as a variable of the type has.
+    let design = resolve(concat!(
+        "covergroup cg; endgroup\n",
+        "function cg make(); make = new; endfunction\n",
+        "module top; initial make().sample(); initial $display(make().get_coverage()); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "get_coverage"), Target::Builtin);
+    one_error_at(
+        concat!(
+            "covergroup cg; endgroup\n",
+            "function cg make(); make = new; endfunction\n",
+            "module top; initial $display(make().nosuch()); endmodule\n",
+        ),
+        3,
+        "nosuch",
+        &["`make()` returns `cg`, which has no member `nosuch` (make().nosuch())".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_a_call_of_no_function_is_not_read() {
+    // Nothing is known of the result of a call that names no function of
+    // the design, so the member after it is not read: the callee that did
+    // not resolve is reported, and an instance called is left to the type
+    // system.
+    one_error_at(
+        "module top; initial $display(nosuch().x); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+    let program =
+        "module leaf(); endmodule\nmodule top; leaf u(); initial $display(u().x); endmodule\n";
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(after_call(program, &design, "u().x"), None);
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack() {
+    // Each member of the chain is read in the type of the one before it.
+    // The chain is collected before it is read, from the call outward, so
+    // no link costs a frame of the stack, and the diagnostic of each quotes
+    // a text built link by link.
+    let n = 20_000;
+    let source = format!(
+        "class C; C c; int x; endclass\nfunction C make(); make = new; endfunction\nmodule top; initial $display(make(){}.x); endmodule\n",
+        ".c".repeat(n),
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        clean(design);
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.kind() == iapyx_syntax::SyntaxKind::PATH_NAME)
+            .collect();
+        assert_eq!(members.len(), n + 1, "one name per link and the last");
+        assert!(
+            members.iter().all(|reference| reference.target.is_some()),
+            "{}",
+            design.render()
+        );
+    });
+}

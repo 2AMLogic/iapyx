@@ -259,13 +259,16 @@ impl Builder {
         // resolved target, and check every selected declaration above.
         if !targets.is_empty() {
             for reference in &mut self.references {
-                if reference.node.kind() != PATH_EXPR {
-                    continue;
-                }
-                if let Some(last) = reference.node.child_nodes(PATH_NAME).last() {
-                    if let Some(target) = targets.get(&Use::at(reference.file, &last)) {
-                        reference.target = *target;
-                    }
+                // A member read after a call, `make().x`, is its own reference.
+                let last = match reference.node.kind() {
+                    PATH_EXPR => reference.node.child_nodes(PATH_NAME).last(),
+                    PATH_NAME => Some(reference.node.clone()),
+                    _ => continue,
+                };
+                if let Some(target) =
+                    last.and_then(|last| targets.get(&Use::at(reference.file, &last)))
+                {
+                    reference.target = *target;
                 }
             }
         }
@@ -361,7 +364,7 @@ impl Builder {
     }
 
     /// How a type given to a type parameter is written.
-    fn spelled_type(&self, reference: &TypeRef) -> Option<String> {
+    pub(super) fn spelled_type(&self, reference: &TypeRef) -> Option<String> {
         match &reference.name {
             TypeName::Symbol(named) => Some(self.symbols[*named].name.clone()),
             TypeName::Inline { node, .. } => {
