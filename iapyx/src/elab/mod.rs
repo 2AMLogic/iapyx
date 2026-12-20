@@ -863,14 +863,6 @@ impl Elaborator<'_> {
                     }
                     ports.push(port);
                 }
-                PORT if node.first_token().is_none() => {
-                    ports.push(Port {
-                        name: String::new(),
-                        object: None,
-                        direction: None,
-                        loc: self.loc(&node),
-                    });
-                }
                 PORT => {
                     // `bus` is a port for the object, and `bus[1]` a port
                     // for that bit of it (IEEE 1364-2005 §12.3.2). A select
@@ -898,7 +890,7 @@ impl Elaborator<'_> {
                                 });
                             }
                         }
-                        None => {
+                        None if node.child_node(CONCAT).is_some() => {
                             for name in node.descendants().filter(|found| found.kind() == PATH_NAME)
                             {
                                 let name = name.first_token_text().unwrap_or_default().to_owned();
@@ -909,6 +901,22 @@ impl Elaborator<'_> {
                                     loc: self.loc(&node),
                                 });
                             }
+                        }
+                        None => {
+                            let loc = self.loc(&node);
+                            if node.first_token().is_some() {
+                                self.error(
+                                    Code::Port,
+                                    loc,
+                                    "a port reference must be a simple name with an optional bit or part select".to_owned(),
+                                );
+                            }
+                            ports.push(Port {
+                                name: String::new(),
+                                object: None,
+                                direction: None,
+                                loc,
+                            });
                         }
                     }
                 }

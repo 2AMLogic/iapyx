@@ -433,12 +433,16 @@ impl Elaborator<'_> {
 
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
-    pub(super) fn bind_ref_ports(&mut self, ctx: Ctx, ports: &[Port]) {
+    pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
         // Several slots can bind one formal. Publish their bindings only
         // after comparing the ultimate storage owners of all valid actuals.
         let mut owners = HashMap::new();
         let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
+            if let Some(selects) = self.port_selects.get(&(def, index)).cloned() {
+                self.bind_selected_port(ctx, index, port, &selects);
+                continue;
+            }
             if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
                 continue;
             }

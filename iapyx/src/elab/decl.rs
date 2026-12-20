@@ -20,8 +20,8 @@ use super::{
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
-    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Type,
-    TypeId,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Severity,
+    Type, TypeId,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::identifier_key;
@@ -445,23 +445,35 @@ impl Elaborator<'_> {
                 self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
             self.declare(object);
         }
-        // The ports a select of the header binds to part of their object
-        // (IEEE 1364-2005 §12.3.2), read with the parameters of the
-        // instance once the object is declared.
-        for (index, port) in ports.iter().enumerate() {
-            let Some(selects) = self.port_selects.get(&(def, index)).cloned() else {
-                continue;
-            };
-            let name = port.object_name().to_owned();
-            let Some(object) = self.design().lookup(ctx.scope, &name) else {
-                continue;
-            };
-            if let Some(select) = self.port_select(ctx, &name, object, &selects, port.loc) {
-                self.builder.bind_port_select(ctx.instance, index, select);
-            }
-        }
-        self.bind_ref_ports(ctx, &ports);
+        self.bind_ports(ctx, def, &ports);
         self.builder.sort_scope(ctx.scope);
+    }
+
+    /// Binds the selected part after the instance has declared the whole object.
+    pub(super) fn bind_selected_port(
+        &mut self,
+        ctx: Ctx,
+        index: usize,
+        port: &Port,
+        selects: &[SyntaxNode],
+    ) {
+        let name = port.object_name();
+        let Some(object) = self.design().lookup(ctx.scope, name) else {
+            return;
+        };
+        if port.direction == Some(Direction::Ref) {
+            self.unsupported(
+                Section::Ports,
+                port.loc,
+                &format!("a select of `{name}` in a ref port of the header"),
+            );
+            if index < self.design().instance(ctx.instance).connections.len() {
+                self.builder
+                    .bind_ref_port(ctx.instance, index, object, None);
+            }
+        } else if let Some(select) = self.port_select(ctx, name, object, selects, port.loc) {
+            self.builder.bind_port_select(ctx.instance, index, select);
+        }
     }
 
     /// The part of `object` a select in a non-ANSI header binds its port
@@ -554,7 +566,7 @@ impl Elaborator<'_> {
                     );
                     return None;
                 }
-                Select::Bit(self.lower_expr(ctx, index))
+                Select::Bit(self.port_bound_expr(value, index))
             }
             [first, last] => {
                 let (left, right) = (
@@ -585,8 +597,8 @@ impl Elaborator<'_> {
                     return None;
                 }
                 Select::Part {
-                    left: self.lower_expr(ctx, first),
-                    right: self.lower_expr(ctx, last),
+                    left: self.port_bound_expr(left, first),
+                    right: self.port_bound_expr(right, last),
                 }
             }
             _ => {
@@ -606,6 +618,15 @@ impl Elaborator<'_> {
             kind: ExprKind::Select { base, select: kind },
             loc,
         }))
+    }
+
+    /// Store the same signed index that passed the instance's range check.
+    fn port_bound_expr(&mut self, value: i64, source: &SyntaxNode) -> ExprId {
+        let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Const(Const::int(value as u64, width, true)),
+            loc: self.loc(source),
+        })
     }
 
     /// Declares what a net, variable or event declaration names, or keeps
@@ -1112,10 +1133,11 @@ impl Elaborator<'_> {
         what: &str,
     ) -> Option<i64> {
         if expr.kind() == EXPR {
-            return expr
-                .children()
-                .next()
-                .and_then(|inner| self.bound_as(ctx, &inner, site, what));
+            // A string literal is a token directly inside EXPR. Let the
+            // constant evaluator read its packed value.
+            if let Some(inner) = expr.children().find(|child| child.kind() != ATTRIBUTE) {
+                return self.bound_as(ctx, &inner, site, what);
+            }
         }
         let loc = self.loc(expr);
         let value = match expr.kind() {
@@ -1135,6 +1157,18 @@ impl Elaborator<'_> {
             return value;
         }
         match self.declaration_constant(ctx, expr, site) {
+            // Keep a specific error on the operand. When the evaluator
+            // reported only the failing parameter or function declaration,
+            // also explain why this port has no binding.
+            Value::Error if matches!(site, ConstantSite::PortSelect) => {
+                if !self.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.severity == Severity::Error
+                        && diagnostic.loc.is_some_and(|at| loc.contains(at))
+                }) {
+                    self.error(site.code(), loc, format!("{what} could not be evaluated"));
+                }
+                None
+            }
             Value::Error => None,
             value => value
                 .to_i128()

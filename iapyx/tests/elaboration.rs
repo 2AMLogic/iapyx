@@ -10340,40 +10340,6 @@ fn selects(found: &Elaborated, path: &str) -> Vec<Option<String>> {
         .collect()
 }
 
-/// The value of the index or of a bound of a select of a port, which the
-/// header writes as a parameter of the instance.
-fn select_values(found: &Elaborated, path: &str, port: usize) -> Vec<i64> {
-    let design = &found.design;
-    let Some(select) = design.port_select(instance(found, path), port) else {
-        panic!("`{path}` port {port} binds no select");
-    };
-    let ExprKind::Select { select, .. } = &design.expr(select).kind else {
-        panic!("`{path}` port {port} binds no select");
-    };
-    let operands: Vec<ExprId> = match select {
-        Select::Bit(index) => vec![*index],
-        Select::Part { left, right } => vec![*left, *right],
-        _ => panic!("`{path}` port {port} selects otherwise"),
-    };
-    let value = |value: &iapyx_value::Vec4| {
-        i64::try_from(value.to_u128().expect("a known index")).expect("a small index")
-    };
-    operands
-        .into_iter()
-        .map(|operand| match &design.expr(operand).kind {
-            ExprKind::Const(Const::Int { value: bits, .. }) => value(bits),
-            Ref(parameter) => match &design.object(*parameter).kind {
-                ObjKind::Param {
-                    value: Some(Const::Int { value: bits, .. }),
-                    ..
-                } => value(bits),
-                kind => panic!("{kind:?} is no integer parameter"),
-            },
-            kind => panic!("{kind:?} is no index of a select"),
-        })
-        .collect()
-}
-
 #[test]
 fn a_select_in_a_port_of_the_header_binds_the_selected_bits() {
     // The verdicts are Icarus Verilog 13.0's on 2026-12-20. It reads a
@@ -10394,8 +10360,9 @@ fn a_select_in_a_port_of_the_header_binds_the_selected_bits() {
         "  reg [7:0] w;\n",
         "  wire z;\n",
         "  wire [1:0] t;\n",
-        "  leaf u(x[0], x[3:2], .SEL(w), .OUT(z), .IO(t));\n",
-        "  leaf v(1'b1, 2'b10, .SEL(8'h55), .OUT(), .IO());\n",
+        "  leaf u(x[0], x[3:2], w, z, t);\n",
+        "  leaf v(1'b1, 2'b10, 8'h55, , );\n",
+        "  leaf named(.SEL(w), .OUT(z), .IO(t));\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -10526,6 +10493,16 @@ fn a_select_in_a_port_of_the_header_binds_the_selected_bits() {
             Some("t".to_owned()),
         ]
     );
+    assert_eq!(
+        connections(&found, "top.named"),
+        [
+            None,
+            None,
+            Some("w".into()),
+            Some("z".into()),
+            Some("t".into())
+        ]
+    );
     let again = connections(&found, "top.v");
     assert_eq!(
         (
@@ -10576,19 +10553,15 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete(), "{}", found.render());
-    for (path, values) in [
-        ("top.u", [vec![2], vec![3, 1], vec![3]]),
-        ("top.v", [vec![1], vec![2, 1], vec![2]]),
+    for (path, bound) in [
+        ("top.u", ["bus[2]", "v[3:1]", "w[3]"]),
+        ("top.v", ["bus[1]", "v[2:1]", "w[2]"]),
     ] {
-        let written = ["bus[I]".to_owned(), "v[W:1]".to_owned(), "w[W]".to_owned()];
-        assert_eq!(selects(&found, path), written.map(Some), "{path}");
-        for (port, value) in values.into_iter().enumerate() {
-            assert_eq!(
-                select_values(&found, path, port),
-                value,
-                "{path} port {port}"
-            );
-        }
+        assert_eq!(
+            selects(&found, path),
+            bound.map(|s| Some(s.to_owned())),
+            "{path}"
+        );
     }
     // An index a parameter of one instance puts beyond the range is
     // reported in that instance alone, at the index.
@@ -10608,8 +10581,129 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
         ["top.v:1:36: index 7 of the port reference `bus` is out of range: 3 to 0".to_owned()],
         "{errors:#?}"
     );
-    assert_eq!(selects(&found, "top.u"), [Some("bus[I]".to_owned())]);
+    assert_eq!(selects(&found, "top.u"), [Some("bus[1]".to_owned())]);
     assert_eq!(selects(&found, "top.v"), [None]);
+}
+
+#[test]
+fn header_port_selects_evaluate_string_literals_as_packed_integers() {
+    let found = plain(r#"module leaf(bus["A"], .SEL(bus["B":"A"])); input [66:0] bus; endmodule"#);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        selects(&found, "leaf"),
+        [Some("bus[65]".into()), Some("bus[66:65]".into())]
+    );
+
+    let source = r#"module leaf(bus["ABCDEFGHI"]); input [66:0] bus; endmodule"#;
+    let found = plain(source);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(error.code, Code::Port);
+    assert!(error.message.contains("must be a known 64-bit integer"));
+    let loc = error.loc.unwrap();
+    assert_eq!(
+        &source[loc.start as usize..loc.end as usize],
+        r#""ABCDEFGHI""#
+    );
+    assert_eq!(selects(&found, "leaf"), [None]);
+}
+
+#[test]
+fn header_port_selects_report_failed_evaluation_at_the_operand() {
+    let source = "module leaf(bus[f(1)]); input [3:0] bus;
+        function integer f(input integer x); f = missing; endfunction endmodule";
+    let found = systemverilog(source);
+    assert!(
+        found.diagnostics.iter().any(|error| {
+            error.code == Code::Port
+                && error
+                    .loc
+                    .is_some_and(|loc| &source[loc.start as usize..loc.end as usize] == "f(1)")
+        }),
+        "{}",
+        found.render()
+    );
+    assert_eq!(selects(&found, "leaf"), [None]);
+}
+
+#[test]
+fn header_port_selects_bind_constant_casts_and_calls_per_instance() {
+    let found = systemverilog(
+        "module leaf #(parameter I=1)(bus[int'(I)], .SEL(bus[int'(I+1):next_bit(I-1)]));
+           input [3:0] bus;
+           function integer next_bit(input integer v); next_bit = v+1; endfunction
+         endmodule
+         module top; wire x; wire [1:0] y; leaf a(x,y); leaf #(2) b(x,y); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, bit, part) in [
+        ("top.a", "bus[1]", "bus[2:1]"),
+        ("top.b", "bus[2]", "bus[3:2]"),
+    ] {
+        assert_eq!(selects(&found, path), [Some(bit.into()), Some(part.into())]);
+    }
+}
+
+#[test]
+fn header_port_selects_on_ref_formals_leave_the_actual_unbound() {
+    let found = systemverilog(
+        "module leaf(p[1], .SEL(q[2:1]), .WHOLE(r));
+           ref logic [3:0] p, q, r;
+         endmodule
+         module top; logic [3:0] a; logic b; leaf u(a,b,a); leaf v(b,a,a); endmodule",
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::Ports; 2],
+        "{}",
+        found.render()
+    );
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(connections(&found, path), [None, None, Some("a".into())]);
+        for name in ["p", "q"] {
+            assert_eq!(
+                found
+                    .design
+                    .variable_storage(object(&found, &format!("{path}.{name}"))),
+                None
+            );
+        }
+        assert_eq!(
+            found
+                .design
+                .variable_storage(object(&found, &format!("{path}.r"))),
+            Some(object(&found, "top.a"))
+        );
+    }
+}
+
+#[test]
+fn header_port_selects_reject_hierarchical_paths_without_splitting_the_port() {
+    let source = "module leaf(a.b[1], ok); input a, b, ok; endmodule";
+    let found = plain(source);
+    assert!(
+        found.diagnostics.iter().any(|error| {
+            error.code == Code::Port
+                && error
+                    .loc
+                    .is_some_and(|loc| &source[loc.start as usize..loc.end as usize] == "a.b[1]")
+        }),
+        "{}",
+        found.render()
+    );
+    let design = &found.design;
+    let ports = &design
+        .def(design.instance(instance(&found, "leaf")).def)
+        .ports;
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.object_name())
+            .collect::<Vec<_>>(),
+        ["", "ok"]
+    );
 }
 
 #[test]
@@ -10785,8 +10879,10 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
         "module top; reg r, s; leaf u(r, s); endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert_eq!(select_values(&found, "top.u", 0), [1]);
-    assert_eq!(select_values(&found, "top.u", 1), [2]);
+    assert_eq!(
+        selects(&found, "top.u"),
+        [Some("a[1]".into()), Some("b[2]".into())]
+    );
     // A port nothing gives a direction is reported by the name of its object.
     let found = plain("module leaf(bus[1]); wire [3:0] bus; endmodule");
     let errors = problems(&found, Severity::Error);

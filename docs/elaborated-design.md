@@ -153,16 +153,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `bus[3:0]` or `.SEL(bus[1])`, and binds the port to that part of the
   object (IEEE 1364-2005 §12.3.2). The object is declared whole;
   `Design::port_select` gives, for each instance, the part a port binds
-  as an lvalue in the scope of the instance, its index or its bounds read
-  with the parameters of the instance as a range bound reads them. They
-  shall be known integers within the range the declaration gives the
-  object, and a part select shall run as that range does; an indexed
+  as an lvalue in the scope of the instance. The index or bounds are
+  evaluated with the instance's parameters and stored as integer constants.
+  Each must lie within the declared range, and a part select must follow
+  the direction of that range. An indexed
   part select and a second select are refused, as both references refuse
   them. A plain select port `bus[1]` has no name, as Icarus Verilog reads
   it: an instance connects it by position alone, a named connection
   `.bus(x)` is refused, and `.*` connects nothing to it. `.SEL(bus[1])`
-  connects by `SEL`. A concatenation, an empty pair of parentheses or
-  another expression in place of `sig` is reported as unread.
+  connects by `SEL`. A select in a `ref` formal is reported as unsupported
+  and leaves that connection unbound. A concatenation, an empty pair of
+  parentheses or another expression in place of `sig` is reported as unread.
   An input declared in an ANSI-style module header can have a default,
   such as `input logic [7:0] a = D` (IEEE 1800 §23.2.2.4). An instance
   that leaves the input unconnected takes that default. Elaboration
