@@ -186,7 +186,8 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "ports",
-            UNREAD("module m({a, b}); output a; output b; endmodule\n"),
+            // A concatenation port whose references differ in direction.
+            UNREAD("module m({a, b}); input a; output b; endmodule\n"),
         ),
         (
             "parameters",

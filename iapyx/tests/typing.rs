@@ -8,8 +8,8 @@
 mod common;
 
 use common::{
-    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, scope_of_sv, typed,
-    typed_diags, with_scope,
+    bin, dec, declared_in, eval, eval_in, eval_sv, eval_sv_diags, expr, hex, scope_of, scope_of_sv,
+    typed, typed_diags, typed_sv, with_scope,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, DataType, Diagnostics, Evaluator, MapScope, Options, Range, Sign,
@@ -415,13 +415,31 @@ fn a_net_keeps_its_range_and_signing() {
 /// after it as unpacked ones: `reg [7:0] mem [0:3]` is four elements of
 /// eight bits, as `logic [7:0] mem [0:3]` is in IEEE 1800, so the array
 /// queries answer for the array first and for its element next (IEEE
-/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions.
+/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions. The
+/// array query functions are of IEEE 1800 alone, so they read these
+/// declarations as IEEE 1800; in Verilog-2005 each is an error.
 #[test]
 fn a_memory_keeps_its_element_type_and_unpacked_range() {
-    let scope = scope_of(
-        "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; wire [7:0] bus [3:0]; \
-         localparam integer W = 4; reg [W-1:0] word [0:W];",
-    );
+    let declarations = "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; \
+         wire [7:0] bus [3:0]; localparam integer W = 4; reg [W-1:0] word [0:W];";
+    let scope = scope_of(declarations);
+    let queries = scope_of_sv(declarations);
+    for expression in ["$size(mem)", "$left(mem)", "$dimensions(grid)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression} in Verilog-2005"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("requires SystemVerilog")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
     let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
     let fixed = |left: i128, right: i128| ArrayDimension::Fixed(Range::new(left, right));
     assert_eq!(
@@ -477,12 +495,12 @@ fn a_memory_keeps_its_element_type_and_unpacked_range() {
         ("$bits(word)", 20),
     ] {
         assert_eq!(
-            eval(&scope, expression).to_i128(),
+            eval_sv(&queries, expression).to_i128(),
             Some(expected),
             "{expression}"
         );
         assert_eq!(
-            typed(&scope, expression),
+            typed_sv(&queries, expression),
             DataType::int(),
             "the type of `{expression}`"
         );
@@ -1414,10 +1432,11 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
 /// elements, as the same declaration is when it is read as IEEE 1800
 /// (IEEE 1364-2005 §3.10, §10.3.5): a select names an element, of the
 /// declaration's type, `$bits` and `$size` count the array, and an element
-/// assigned in the function is read the same way in either notation.
+/// assigned in the function is read the same way in either notation. The
+/// declarations are read as IEEE 1800, since `$size` is of IEEE 1800 alone.
 #[test]
 fn a_constant_function_local_keeps_its_unpacked_range() {
-    let scope = scope_of(
+    let scope = scope_of_sv(
         "function integer bits_of; integer L[0:2]; begin bits_of = $bits(L); end endfunction \
          function integer size_of; integer L[0:2]; begin size_of = $size(L); end endfunction \
          function integer element; input integer i; integer L[0:2]; \
@@ -1429,13 +1448,13 @@ fn a_constant_function_local_keeps_its_unpacked_range() {
          localparam integer E = element(0); localparam [7:0] D = word(1); localparam integer R = row(0);",
     );
     for (name, expected) in [("B", 96), ("S", 3), ("E", 32), ("R", 2)] {
-        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
     }
     assert_eq!(
-        typed(&scope, "word(1)"),
+        typed_sv(&scope, "word(1)"),
         DataType::vector(8, Sign::Unsigned)
     );
-    assert_eq!(eval(&scope, "D").to_string(), "8'bxxxxxxxx");
+    assert_eq!(eval_sv(&scope, "D").to_string(), "8'bxxxxxxxx");
     let function = "function integer f; input integer i; integer L[0:2]; \
                     begin L[0] = 7; L[1] = 8; L[2] = 9; f = L[i]; end endfunction";
     let call = |language: Language, scope: &MapScope| {

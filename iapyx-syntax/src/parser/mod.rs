@@ -1090,7 +1090,13 @@ impl<'s> Parser<'s> {
             }
             self.complete(item);
             self.complete(mark);
-        } else if self.at(DOT) {
+        } else {
+            self.non_ansi_port();
+        }
+    }
+
+    fn non_ansi_port(&mut self) {
+        if self.at(DOT) {
             let mark = self.start(PORT);
             self.bump();
             self.port_name_and_value();

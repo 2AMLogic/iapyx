@@ -843,22 +843,8 @@ impl<'s> Parser<'s> {
                 self.sv_header_port_item();
             }
             self.complete(mark);
-        } else if self.at(DOT) {
-            let mark = self.start(PORT);
-            self.bump();
-            self.port_name_and_value();
-            self.complete(mark);
-        } else if self.at(LBRACE) {
-            let mark = self.start(PORT);
-            self.concat(ConcatContext::Bare);
-            self.complete(mark);
-        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            let mark = self.start(PORT);
-            self.path_or_call();
-            self.complete(mark);
         } else {
-            self.error(format!("expected a port, found {}", self.found()));
-            self.recover_until_comma_or_close();
+            self.non_ansi_port();
         }
     }
 
