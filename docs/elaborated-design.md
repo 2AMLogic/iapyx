@@ -299,9 +299,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   §28.3.6, numbered as Verilator 5.054 cites them). The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
   another width is an error at the connection, reported once for the
-  array, and the port or the terminal is left unconnected: Icarus Verilog
-  13.0 refuses it with `Port expression width 2 does not match expected
-  width 4 or 1.` and Verilator 5.054 with `requires 1 or 4 bits`. An
+  array, and the port or the terminal is left unconnected. Both references
+  reject a two-bit actual on a four-element module array with scalar ports.
+  For a three-bit actual on a one-element module array with a scalar port,
+  Icarus Verilog 13.0 warns and truncates. Elaboration follows Verilator
+  5.054 and rejects it. An unpacked formal port is reported and left
+  unconnected. A scalar wire cannot be selected. A wire declared `[0:0]`
+  can be selected at index zero. An
   operator expression or a call as the actual is read by both references
   and reported here as not elaborated yet: the bits a process expression
   holds are not known until it is typed. Selects of unpacked array words

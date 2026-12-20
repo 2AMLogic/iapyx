@@ -115,6 +115,8 @@ pub(crate) struct Ctx {
     plan_scope: plan::ScopeId,
     /// Resolve variable references at their source position throughout a process.
     in_process: bool,
+    /// Read select operands and replication counts for an instance-array actual.
+    array_actual: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +197,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
+    /// Self-determined values of compound operands in instance-array connections.
+    /// The design keeps the original expression when a port takes it whole.
+    array_constants: HashMap<ExprId, i128>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
@@ -246,6 +251,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
+        array_constants: HashMap::new(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -1123,6 +1129,7 @@ impl Elaborator<'_> {
                         scope: block,
                         plan_scope: id,
                         in_process: false,
+                        array_actual: false,
                     },
                     None,
                 )
@@ -1167,9 +1174,13 @@ impl Elaborator<'_> {
                     }
                 };
                 let (connections, params) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => {
-                        self.instance_inputs(parent, def, node, instantiation)
-                    }
+                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
+                        parent,
+                        def,
+                        node,
+                        instantiation,
+                        scope.element.is_some(),
+                    ),
                     _ => (Vec::new(), Vec::new()),
                 };
                 let instance = self.builder.add_instance(Instance {
@@ -1202,6 +1213,7 @@ impl Elaborator<'_> {
                     scope: own_scope,
                     plan_scope: id,
                     in_process: false,
+                    array_actual: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);

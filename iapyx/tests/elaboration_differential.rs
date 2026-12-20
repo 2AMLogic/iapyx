@@ -103,8 +103,8 @@
 //! A twenty-fourth pins the ports and the terminals of an instance array: both
 //! references read a gate array and an array of modules, each element taking
 //! its share of an actual from the left bound as written, and elaboration
-//! binds the same bits. A twenty-fifth pins an actual of another width: both
-//! references refuse it, and elaboration reports it at the connection.
+//! binds the same bits. A twenty-fifth checks width mismatches, including
+//! the one-element module array for which the references disagree.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -7334,13 +7334,16 @@ endmodule
 module top;
   reg [1:0] a;
   reg [2:7] asc;
+  reg [7:0] x;
   wire [1:0] y;
   wire [2:7] z;
   leaf u[2](a);
   buf b[2](y, a);
+  leaf s[1:0](x[(2'd3 + 2'd1) +: 2]);
+  leaf r[3:0]({(2'd3 + 2'd3){2'b10}});
   pair p[1:0](asc[3:6], z[3:6]);
   initial begin
-    a = 2'b10; asc = 6'b010110;
+    a = 2'b10; asc = 6'b010110; x = 8'b11010010;
     #1 $display("y=%b z[3]=%b z[6]=%b", y, z[3], z[6]);
   end
 endmodule"#;
@@ -7354,6 +7357,11 @@ endmodule"#;
     assert_eq!(connections_of(&found, "top.b[1]"), ["y[0]", "a[0]"]);
     assert_eq!(connections_of(&found, "top.p[1]"), ["asc[3:4]", "z[3:4]"]);
     assert_eq!(connections_of(&found, "top.p[0]"), ["asc[5:6]", "z[5:6]"]);
+    assert_eq!(connections_of(&found, "top.s[1]"), ["x[1]"]);
+    assert_eq!(connections_of(&found, "top.s[0]"), ["x[0]"]);
+    for (index, bit) in [(3, "1'd1"), (2, "1'd0"), (1, "1'd1"), (0, "1'd0")] {
+        assert_eq!(connections_of(&found, &format!("top.r[{index}]")), [bit]);
+    }
     let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     for (simulator, _, version) in &references {
@@ -7367,6 +7375,12 @@ endmodule"#;
             [
                 "top.p[0] a=11",
                 "top.p[1] a=10",
+                "top.r[0] a=0",
+                "top.r[1] a=1",
+                "top.r[2] a=0",
+                "top.r[3] a=1",
+                "top.s[0] a=0",
+                "top.s[1] a=1",
                 "top.u[0] a=1",
                 "top.u[1] a=0",
                 "y=10 z[3]=1 z[6]=1",
@@ -7376,24 +7390,23 @@ endmodule"#;
     }
 }
 
-/// An actual of an instance array is as wide as the port, or as the port
-/// times the elements, and nothing else. Icarus Verilog 13.0 and Verilator
-/// 5.054 each refuse another width, at the port of an array of modules and
-/// at the terminal of a gate array, and elaboration reports the connection
-/// once and leaves the port or the terminal unconnected. Measured on
-/// 2026-12-20; Verilator names the clauses it reads, IEEE 1800-2023 §23.3.3
-/// and §28.3.6.
+/// Both pinned references reject these multi-element width mismatches.
+/// For a one-element module array Icarus warns and drops the high bits.
+/// Elaboration follows Verilator's reading of IEEE 1800-2023 §23.3.3.
 #[test]
-fn an_actual_of_an_instance_array_of_another_width_is_rejected_as_the_references_reject_it() {
+fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "instance-array-width");
-    let cases: [(&str, &str, &str, &str); 2] = [
+    let cases = [
         (
             "module leaf(input a, output y); assign y = ~a; endmodule\n\
              module top; wire [3:0] a, y; leaf u[3:0] (a[1:0], y); endmodule\n",
             "the port `a` of an instance array of 4 elements takes `1` bits, to each element, \
              or `4` bits, split between them, and `a[1:0]` has 2",
-            "Port expression width 2 does not match expected width 4 or 1.",
+            (
+                false,
+                "Port expression width 2 does not match expected width 4 or 1.",
+            ),
             "Input port connection 'a' as part of a module instance array requires 1 or 4 bits, \
              but connection's SEL generates 2 bits. (IEEE 1800-2023 23.3.3)",
         ),
@@ -7401,12 +7414,23 @@ fn an_actual_of_an_instance_array_of_another_width_is_rejected_as_the_references
             "module top; wire [3:0] y, a; buf b[3:0] (y, a[1:0]); endmodule\n",
             "a terminal of a gate array of 4 gates takes `1` bit, to each gate, or `4` bits, \
              split between them, and `a[1:0]` has 2",
-            "Expression width 2 does not match width 4 of logic gate array port 2.",
+            (
+                false,
+                "Expression width 2 does not match width 4 of logic gate array port 2.",
+            ),
             "Gate primitive connection expects 4 bits or 1 bit on the gate port, but the \
              connection generates 2 bits (IEEE 1800-2023 28.3.6)",
         ),
+        (
+            "module leaf(input a); endmodule\n\
+             module top; wire [2:0] x; leaf u[0:0](x); endmodule\n",
+            "the port `a` of an instance array of 1 elements takes `1` bits, to each element, \
+             or `1` bits, split between them, and `x` has 3",
+            (true, "Pruning 2 high bits of the expression."),
+            "Input port connection 'a' as part of a module instance array requires 1 or 1 bits",
+        ),
     ];
-    for (index, (program, ours, icarus, verilator)) in cases.iter().enumerate() {
+    for (index, (program, ours, icarus, verilator)) in cases.into_iter().enumerate() {
         let parsed = Language::Verilog2005.parse(program);
         assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
         let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
@@ -7416,7 +7440,7 @@ fn an_actual_of_an_instance_array_of_another_width_is_rejected_as_the_references
             .filter(|diagnostic| diagnostic.severity == Severity::Error)
             .map(|diagnostic| diagnostic.message.clone())
             .collect();
-        assert_eq!(errors, [*ours], "{}", found.render());
+        assert_eq!(errors, [ours], "{}", found.render());
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
@@ -7433,13 +7457,13 @@ fn an_actual_of_an_instance_array_of_another_width_is_rejected_as_the_references
             };
             let model = work.path().join(format!("case{index}.vvp"));
             let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
-            let refused = if *simulator == "iverilog" {
+            let (expected_acceptance, message) = if *simulator == "iverilog" {
                 icarus
             } else {
-                verilator
+                (false, verilator)
             };
             assert!(
-                !accepted && printed.contains(refused),
+                accepted == expected_acceptance && printed.contains(message),
                 "{simulator} {version} reads an actual of another width otherwise; make the \
                  record in docs/elaboration-coverage.md again: {printed}"
             );

@@ -2521,6 +2521,92 @@ fn instance_arrays_preserve_the_direction_of_packed_slices() {
 }
 
 #[test]
+fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module group #(parameter [1:0] N = 0) (input [7:0] x);
+           leaf s[1:0](x[(N + 2'd1) +: 2]);
+         endmodule
+         module top;
+           wire [7:0] x;
+           wire [1:0] y;
+           group #(3) wrap(x);
+           group #(1) nowrap(x);
+           leaf r[3:0]({(2'd3 + 2'd3){2'b10}});
+           buf g[1:0](y, x[(2'sb11 + 3'd1) +: 2]);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, bit) in [
+        ("top.wrap.s[1]", "x[1]"),
+        ("top.wrap.s[0]", "x[0]"),
+        ("top.nowrap.s[1]", "x[3]"),
+        ("top.nowrap.s[0]", "x[2]"),
+        ("top.r[3]", "1'd1"),
+        ("top.r[2]", "1'd0"),
+        ("top.r[1]", "1'd1"),
+        ("top.r[0]", "1'd0"),
+    ] {
+        assert_eq!(connected(&found, path), [bit], "{path}");
+    }
+    assert_eq!(connected(&found, "top.g[1]"), ["y[1]", "x[5]"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["y[0]", "x[4]"]);
+}
+
+#[test]
+fn instance_arrays_leave_an_unpacked_formal_unconnected() {
+    let found = systemverilog(
+        "module leaf(input wire [1:0] a[0:1], input b); endmodule
+         module top; wire [3:0] x; wire [1:0] y; leaf u[1:0](x, y); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("port `a`"), "{}", found.render());
+    assert!(errors[0].contains("unpacked"), "{}", found.render());
+    assert!(!found.design.is_complete());
+    assert_eq!(connected(&found, "top.u[1]"), ["<unconnected>", "y[1]"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["<unconnected>", "y[0]"]);
+}
+
+#[test]
+fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module top;
+           wire x;
+           wire [0:0] v;
+           wire [1:0] y;
+           leaf bad[1:0](x[0]);
+           leaf nested[1:0](y[x[0]]);
+           leaf good[1:0](v[0]);
+           buf g[1:0](y, {x, v[0]});
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("cannot select from scalar `x`")),
+        "{}",
+        found.render()
+    );
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.bad[{index}]")),
+            ["<unconnected>"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.nested[{index}]")),
+            ["<unconnected>"]
+        );
+        assert_eq!(connected(&found, &format!("top.good[{index}]")), ["v[0]"]);
+    }
+    assert_eq!(connected(&found, "top.g[1]"), ["y[1]", "x"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["y[0]", "v[0]"]);
+}
+
+#[test]
 fn instance_arrays_report_selects_they_cannot_split() {
     let found = systemverilog(concat!(
         "module leaf(input a); endmodule\n",
@@ -2575,7 +2661,7 @@ fn instance_arrays_report_selects_they_cannot_split() {
 #[test]
 fn an_actual_of_an_instance_array_of_another_width_is_an_error() {
     // An actual is as wide as the port, or as the port times the elements,
-    // and nothing else: both references refuse another width. It is
+    // and nothing else. Both references refuse the multi-element cases below. It is
     // reported once at the connection, whatever the elements, and the port
     // or the terminal is left unconnected.
     let found = plain(concat!(

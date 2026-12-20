@@ -209,12 +209,20 @@ impl Elaborator<'_> {
         def: DefId,
         node: &SyntaxNode,
         instantiation: &ast::Instantiation,
+        array_actual: bool,
     ) -> (Vec<Connection>, Vec<Override>) {
         let instance = ast::Instance::from_syntax(node.clone());
         let connections = if self.design().def(def).kind == DefKind::Udp {
             self.terminals(ctx, &instance)
         } else {
-            self.connections(ctx, &instance, def)
+            self.connections(
+                Ctx {
+                    array_actual,
+                    ..ctx
+                },
+                &instance,
+                def,
+            )
         };
         (connections, self.overrides(ctx, instantiation))
     }
@@ -605,6 +613,10 @@ impl Elaborator<'_> {
                 format!("the gate `{}` {takes}, and has {count}", kind.name()),
             );
         }
+        let ctx = Ctx {
+            array_actual: element.is_some(),
+            ..ctx
+        };
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
@@ -693,13 +705,10 @@ impl Elaborator<'_> {
                         expr: Some(part),
                         ..terminal
                     },
-                    array::Share::Unread(what) => {
-                        self.unsupported(Section::InstanceArrays, loc, &what);
-                        Connection {
-                            expr: None,
-                            ..terminal
-                        }
-                    }
+                    array::Share::Unconnected => Connection {
+                        expr: None,
+                        ..terminal
+                    },
                     array::Share::Mismatch(found) => {
                         let text = self.design().expr_text(actual);
                         self.error(

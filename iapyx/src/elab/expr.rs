@@ -174,7 +174,7 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
         let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => (self.lower_expr(ctx, &count), operand),
+            (Some(count), Some(operand)) => (self.select_or_count_operand(ctx, &count), operand),
             _ => {
                 self.unsupported(Section::Expressions, loc, "a replication");
                 return self.unread_expr(loc);
@@ -256,6 +256,24 @@ impl Elaborator<'_> {
         id
     }
 
+    /// Array splitting needs the integer value in the enclosing instance.
+    /// Evaluate the syntax while its scope and Verilog operand types are
+    /// available, without replacing the expression in a whole connection.
+    fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let expr = self.lower_expr(ctx, node);
+        if ctx.array_actual
+            && !matches!(
+                self.design().expr(expr).kind,
+                ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Unsupported
+            )
+        {
+            if let Some(value) = self.hierarchy.constant(ctx.plan_scope, node) {
+                self.array_constants.insert(expr, value);
+            }
+        }
+        expr
+    }
+
     /// What one `[ ... ]` after a name selects. In a process expression a
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
@@ -263,7 +281,7 @@ impl Elaborator<'_> {
         let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
         let mut operands = Vec::new();
         for bound in &bounds {
-            operands.push(self.lower_expr(ctx, bound));
+            operands.push(self.select_or_count_operand(ctx, bound));
         }
         match operands.as_slice() {
             [index] => Some(Select::Bit(*index)),

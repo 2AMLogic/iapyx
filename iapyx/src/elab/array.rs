@@ -10,8 +10,7 @@ use iapyx_value::{Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    BinaryOp, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section,
-    Select, UnaryOp,
+    Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
 use crate::elab::decl::constant_of;
 
@@ -23,7 +22,7 @@ pub(super) enum Share {
     /// The element's share of an actual as wide as the whole array.
     Part(ExprId),
     /// The bits the actual holds are not read; the port is left unconnected.
-    Unread(String),
+    Unconnected,
     /// The actual is as wide neither as the port nor as the whole array: an
     /// error of the design, and the port is left unconnected. The bits the
     /// actual holds.
@@ -54,8 +53,17 @@ impl Elaborator<'_> {
             // every element takes it whole (IEEE 1800 §5.7.1).
             return Share::Whole;
         }
+        if let Some(object) = self.selected_scalar(actual) {
+            let name = &self.design().object(object).name;
+            self.error(
+                Code::Connection,
+                loc,
+                format!("cannot select from scalar `{name}`"),
+            );
+            return Share::Unconnected;
+        }
         let Some(found) = self.connection_width(actual) else {
-            return self.unread(actual);
+            return self.unread(actual, loc);
         };
         if found == width {
             return Share::Whole;
@@ -68,16 +76,39 @@ impl Elaborator<'_> {
         let low = width * (element.count - 1 - element.ordinal) as u64;
         match self.array_part(actual, low, width, loc) {
             Some(part) => Share::Part(part),
-            None => self.unread(actual),
+            None => self.unread(actual, loc),
         }
     }
 
-    /// An actual whose bits elaboration does not read.
-    fn unread(&self, actual: ExprId) -> Share {
+    /// An explicit select requires an indexable declaration, including when
+    /// the select is nested in a concatenation, index or replication count.
+    fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {
+        let design = self.design();
+        let expr = design.expr(expr);
+        if let ExprKind::Select { base, .. } = expr.kind {
+            if let ExprKind::Ref(object) = design.expr(base).kind {
+                let ty = design.r#type(design.object(object).ty);
+                if ty.unpacked.is_empty()
+                    && ty.packed.is_empty()
+                    && matches!(ty.element, Element::Logic | Element::Bit)
+                {
+                    return Some(object);
+                }
+            }
+        }
+        expr.operands()
+            .into_iter()
+            .find_map(|operand| self.selected_scalar(operand))
+    }
+
+    fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {
         let text = self.design().expr_text(actual);
-        Share::Unread(format!(
-            "an actual of an instance array of another kind, `{text}`"
-        ))
+        self.unsupported(
+            Section::InstanceArrays,
+            loc,
+            &format!("an actual of an instance array of another kind, `{text}`"),
+        );
+        Share::Unconnected
     }
 
     /// The bits an actual holds, counted from its least significant bit;
@@ -114,22 +145,23 @@ impl Elaborator<'_> {
                     _ => self.select_offset(object, select).map(|(_, width)| width),
                 }
             }
-            ExprKind::Concat(parts) => parts.iter().try_fold(0u64, |width, part| {
-                width.checked_add(self.connection_width(*part)?)
-            }),
+            ExprKind::Concat(parts) => self.parts_width(parts),
             ExprKind::Replicate { count, parts } => {
                 let count = u64::try_from(self.design_constant(*count)?).ok()?;
-                let one = parts.iter().try_fold(0u64, |width, part| {
-                    width.checked_add(self.connection_width(*part)?)
-                })?;
-                count.checked_mul(one)
+                count.checked_mul(self.parts_width(parts)?)
             }
             _ => None,
         }
     }
 
-    /// An expression of the design that is a known integer: a literal, a
-    /// parameter, a sign and the arithmetic on them.
+    fn parts_width(&self, parts: &[ExprId]) -> Option<u64> {
+        parts.iter().try_fold(0u64, |width, part| {
+            width.checked_add(self.connection_width(*part)?)
+        })
+    }
+
+    /// Literals and parameter values carry their own type. Compound operands
+    /// were evaluated in their original scope during expression lowering.
     fn design_constant(&self, expr: ExprId) -> Option<i128> {
         match &self.design().expr(expr).kind {
             ExprKind::Const(Const::Int { value, signed }) => plan::Value::Int(
@@ -142,26 +174,7 @@ impl Elaborator<'_> {
             )
             .to_i128(),
             ExprKind::Ref(object) => constant_of(self.design(), *object)?.value.to_i128(),
-            ExprKind::Unary { op, operand } => {
-                let value = self.design_constant(*operand)?;
-                match op {
-                    UnaryOp::Plus => Some(value),
-                    UnaryOp::Minus => value.checked_neg(),
-                    _ => None,
-                }
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let (left, right) = (self.design_constant(*lhs)?, self.design_constant(*rhs)?);
-                match op {
-                    BinaryOp::Add => left.checked_add(right),
-                    BinaryOp::Sub => left.checked_sub(right),
-                    BinaryOp::Mul => left.checked_mul(right),
-                    BinaryOp::Div => left.checked_div(right),
-                    BinaryOp::Rem => left.checked_rem(right),
-                    _ => None,
-                }
-            }
-            _ => None,
+            _ => self.array_constants.get(&expr).copied(),
         }
     }
 
@@ -189,9 +202,7 @@ impl Elaborator<'_> {
             }
             ExprKind::Concat(parts) => self.parts_share(&parts, low, width, loc),
             ExprKind::Replicate { parts, .. } => {
-                let one = parts.iter().try_fold(0u64, |width, part| {
-                    width.checked_add(self.connection_width(*part)?)
-                })?;
+                let one = self.parts_width(&parts)?;
                 if one == 0 {
                     return None;
                 }
@@ -298,9 +309,7 @@ impl Elaborator<'_> {
     }
 
     /// The range the declaration gives the bits of `object`: its packed
-    /// range, or the bits of an atom type, or the one bit of a scalar.
-    /// `None` for an object of several packed dimensions, of an unpacked
-    /// array, or of a type that holds no bits.
+    /// range, or the bits of an integer atom type. A scalar has no index.
     fn bit_range(&self, object: ObjectId) -> Option<Dim> {
         let ty = self.design().r#type(self.design().object(object).ty);
         if ty.is_error() || !ty.unpacked.is_empty() || ty.packed.len() > 1 {
@@ -313,7 +322,7 @@ impl Elaborator<'_> {
             return (range.size() == u128::from(bits)).then_some(*range);
         }
         match ty.element {
-            Element::Logic | Element::Bit => Some(Dim::new(0, 0)),
+            Element::Logic | Element::Bit => None,
             _ => Some(Dim::new(i64::try_from(bits.checked_sub(1)?).ok()?, 0)),
         }
     }
@@ -329,7 +338,6 @@ impl Elaborator<'_> {
         width: u64,
         loc: Loc,
     ) -> Option<ExprId> {
-        let range = self.bit_range(object)?;
         let bits = self
             .design()
             .r#type(self.design().object(object).ty)
@@ -340,6 +348,7 @@ impl Elaborator<'_> {
         if width == 0 || low.checked_add(width)? > bits {
             return None;
         }
+        let range = self.bit_range(object)?;
         // Step from the declared right bound towards the left, preserving
         // the declaration's direction even for a multi-bit share.
         let index = |above: u64| -> Option<i64> {
@@ -377,19 +386,30 @@ impl Elaborator<'_> {
 
     /// The bits the port of an instance takes in the scope `ctx` declares:
     /// those of its object, or of the select or the concatenation its header
-    /// binds. `None` for a port whose object is not declared or not read.
-    fn port_width(&self, ctx: Ctx, def: DefId, index: usize, port: &Port) -> Option<u64> {
+    /// binds, or the reason its width cannot be used for array binding.
+    fn port_width(
+        &self,
+        ctx: Ctx,
+        def: DefId,
+        index: usize,
+        port: &Port,
+    ) -> Result<u64, &'static str> {
         if self.port_selects.contains_key(&(def, index)) {
             return self
                 .design()
                 .port_select(ctx.instance, index)
-                .and_then(|select| self.connection_width(select));
+                .and_then(|select| self.connection_width(select))
+                .ok_or("whose selected width is unknown");
         }
-        let object = self.design().lookup(ctx.scope, port.object_name())?;
+        let object = self
+            .design()
+            .lookup(ctx.scope, port.object_name())
+            .ok_or("without a declared object")?;
         let ty = self.design().r#type(self.design().object(object).ty);
-        (!ty.is_error() && ty.unpacked.is_empty())
-            .then_some(ty.width())
-            .flatten()
+        if !ty.unpacked.is_empty() {
+            return Err("with unpacked dimensions");
+        }
+        ty.width().ok_or("without a packed integral width")
     }
 
     /// Gives each element of an instance array its share of the actual of
@@ -407,27 +427,27 @@ impl Elaborator<'_> {
             let Some(actual) = connection.expr else {
                 continue;
             };
-            // A port whose bits are not read keeps its connection: the
-            // binding of the port reports it.
-            let Some(width) = self.port_width(ctx, def, index, port) else {
-                continue;
-            };
             let loc = connection.loc;
+            let width = match self.port_width(ctx, def, index, port) {
+                Ok(width) => width,
+                Err(reason) => {
+                    self.builder.set_connection(ctx.instance, index, None);
+                    let what = format!(
+                        "binding an instance-array actual to {} {reason}",
+                        port_description(port)
+                    );
+                    self.unsupported(Section::InstanceArrays, loc, &what);
+                    continue;
+                }
+            };
             match self.array_share(actual, width, element, loc) {
                 Share::Whole => {}
                 Share::Part(part) => self.builder.set_connection(ctx.instance, index, Some(part)),
-                Share::Unread(what) => {
-                    self.builder.set_connection(ctx.instance, index, None);
-                    self.unsupported(Section::InstanceArrays, loc, &what);
-                }
+                Share::Unconnected => self.builder.set_connection(ctx.instance, index, None),
                 Share::Mismatch(found) => {
                     self.builder.set_connection(ctx.instance, index, None);
                     let text = self.design().expr_text(actual);
-                    let port = if port.name.is_empty() {
-                        "a port".to_owned()
-                    } else {
-                        format!("the port `{}`", port.name)
-                    };
+                    let port = port_description(port);
                     self.error(
                         Code::Connection,
                         loc,
@@ -440,5 +460,13 @@ impl Elaborator<'_> {
                 }
             }
         }
+    }
+}
+
+fn port_description(port: &Port) -> String {
+    if port.name.is_empty() {
+        "a port".to_owned()
+    } else {
+        format!("the port `{}`", port.name)
     }
 }
