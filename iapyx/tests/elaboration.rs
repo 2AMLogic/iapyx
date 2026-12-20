@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
-    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp,
+    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1887,10 +1887,10 @@ fn a_port_declaration_of_the_body_is_reported_once_per_module() {
 #[test]
 fn an_unread_location_is_recorded_once_for_a_repeated_module() {
     let found = plain(concat!(
-        "module leaf; wire scalared [1:0] v; endmodule\n",
+        "module leaf; wire [1:0] w [2]; endmodule\n",
         "module top; leaf a(); leaf b(); endmodule\n",
     ));
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Nets]);
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Arrays]);
     assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
 }
 
@@ -13808,31 +13808,215 @@ fn disable_of_an_escaped_block_name_round_trips() {
     );
 }
 
+/// A `vectored` or `scalared` declaration preserves the net's type, range
+/// and access modifier (IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2).
+/// A one-bit range such as `[0:0]` satisfies the packed dimension requirement.
 #[test]
-fn vectored_and_scalared_net_modifiers_are_reported() {
+fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
     let found = plain(concat!(
         "module m;\n",
         "  wire vectored [3:0] v1;\n",
         "  wire scalared [3:0] v2;\n",
         "  wire [3:0] plain_net;\n",
+        "  wire vectored [0:0] v3;\n",
+        "  trireg (small) scalared [1:0] #1 v4;\n",
         "endmodule\n",
     ));
-    assert!(!found.design.is_complete());
-    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
-    for (diagnostic, (keyword, position)) in found
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net", "v3", "v4"]);
+    let vector = |name: &str| {
+        found
+            .design
+            .object(object(&found, &format!("m.{name}")))
+            .net
+            .as_ref()
+            .and_then(|props| props.vector)
+    };
+    assert_eq!(vector("v1"), Some(VectorKind::Vectored));
+    assert_eq!(vector("v2"), Some(VectorKind::Scalared));
+    assert_eq!(vector("v3"), Some(VectorKind::Vectored));
+    assert_eq!(vector("v4"), Some(VectorKind::Scalared));
+    assert_eq!(vector("plain_net"), None);
+    for (name, width) in [("v1", 4), ("v2", 4), ("v3", 1), ("v4", 2)] {
+        let ty = found
+            .design
+            .r#type(found.design.object(object(&found, &format!("m.{name}"))).ty);
+        assert_eq!(ty.width(), Some(width), "{name}");
+    }
+    let v4 = found
+        .design
+        .object(object(&found, "m.v4"))
+        .net
+        .clone()
+        .unwrap();
+    assert_eq!(v4.charge, Some(iapyx::design::Charge::Small));
+    assert!(v4.delay.is_some());
+    assert!(matches!(
+        found.design.object(object(&found, "m.v4")).kind,
+        ObjKind::Net(NetType::Trireg)
+    ));
+}
+
+/// `vectored` and `scalared` stand only in a declaration with a range
+/// (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax 6-2
+/// note 16): a net without one is reported at the keyword, and the net is
+/// still declared.
+#[test]
+fn a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored v;\n",
+        "  wire scalared s;\n",
+        "  wire vectored [0:0] ok;\n",
+        "endmodule\n",
+    ));
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            "top.v:2:8: `vectored` needs a range: a net declared `vectored` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+            "top.v:3:8: `scalared` needs a range: a net declared `scalared` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+        ]
+    );
+    assert_eq!(names(&found, "m"), ["v", "s", "ok"]);
+}
+
+#[test]
+fn a_typed_vectored_or_scalared_net_requires_a_packed_dimension() {
+    let found = systemverilog(concat!(
+        "module top #(parameter type T = logic, parameter type Word = logic [3:0]);\n",
+        "  wire vectored logic v;\n",
+        "  wire scalared bit s;\n",
+        "  wire vectored T t;\n",
+        "  wire vectored logic [0:0] one;\n",
+        "  wire vectored Word word_net;\n",
+        "endmodule\n",
+    ));
+    let expected = [(2, "vectored"), (3, "scalared"), (4, "vectored")].map(|(line, keyword)| {
+        format!(
+            "top.sv:{line}:8: `{keyword}` needs a range: a net declared `{keyword}` has at least one \
+             packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+        )
+    });
+    assert_eq!(problems(&found, Severity::Error), expected);
+    for (name, range) in [("one", Dim::new(0, 0)), ("word_net", Dim::new(3, 0))] {
+        let net = found.design.object(object(&found, &format!("top.{name}")));
+        assert_eq!(found.design.r#type(net.ty).packed, [range]);
+    }
+}
+
+/// A select of an unpacked array of `vectored` nets reads a whole word
+/// before the packed dimension; only a select of the word is refused, once,
+/// at the first packed select.
+#[test]
+fn a_select_of_an_array_of_vectored_nets_is_refused_only_past_the_unpacked_dimensions() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored [3:0] words [0:1];\n",
+        "  wire [3:0] a = words[0];\n",
+        "  wire b = words[1][2];\n",
+        "  wire c = words[1][2][0];\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:4:20: `words` {rule}"),
+            format!("top.v:5:20: `words` {rule}"),
+        ]
+    );
+}
+
+/// A select of a port of a non-ANSI header that names a `vectored` net is
+/// refused as a select in an expression is, and the port binds nothing.
+#[test]
+fn a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused() {
+    let found = plain(concat!(
+        "module leaf(v[1], .SEL(v[2:1]), y);\n",
+        "  wire vectored [3:0] v;\n",
+        "  output y;\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported: Vec<String> = problems(&found, Severity::Error)
+        .into_iter()
+        .filter(|problem| problem.ends_with(rule))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:1:14: `v` {rule}"),
+            format!("top.v:1:25: `v` {rule}"),
+        ]
+    );
+    assert_eq!(selects(&found, "leaf"), [None, None, None]);
+}
+
+/// iapyx chooses to reject packed selects of a `vectored` net, as permitted
+/// by IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2. Packed selects of
+/// `scalared` nets and nets with no modifier are accepted.
+/// The select is reported once at each place it is written, in a continuous
+/// assignment, a gate terminal, a port connection and a process statement,
+/// and the expression keeps it.
+#[test]
+fn a_select_of_a_vectored_net_is_an_error_at_the_select() {
+    let found = plain(concat!(
+        "module leaf(input [1:0] a, output y); assign y = ^a; endmodule\n",
+        "module top(input [3:0] a, output [1:0] q, output r, output [3:0] s, output [1:0] t);\n",
+        "  wire vectored [3:0] v;\n",
+        "  wire scalared [3:0] c;\n",
+        "  wire [3:0] p;\n",
+        "  assign v = a;\n",
+        "  assign c = a;\n",
+        "  assign p = a;\n",
+        "  assign q = v[1:0];\n",
+        "  assign r = c[2] ^ p[1] ^ v[3];\n",
+        "  buf g1 (s[3], v[2]);\n",
+        "  leaf u(.a(v[1:0]), .y(t[0]));\n",
+        "  initial t[1] = v[1:0][1];\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:9:15: `v` {rule}"),
+            format!("top.v:10:29: `v` {rule}"),
+            format!("top.v:11:18: `v` {rule}"),
+            format!("top.v:12:14: `v` {rule}"),
+            format!("top.v:13:19: `v` {rule}"),
+        ]
+    );
+    assert!(found
         .diagnostics
         .iter()
-        .zip([("vectored", "top.v:2:8"), ("scalared", "top.v:3:8")])
-    {
-        assert_eq!(diagnostic.code, Code::Unsupported);
-        assert_eq!(diagnostic.section, Some(Section::Nets));
-        assert!(diagnostic.message.contains(keyword));
-        let loc = diagnostic.loc.unwrap();
-        assert!(found.design.unread().contains(&loc));
-        assert_eq!(found.design.sources().text(loc), Some(keyword));
-        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
-    }
-    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
+        .all(|diagnostic| diagnostic.code == Code::Syntax));
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u"), ["v[1:0]", "t[0]"]);
+    let kept: Vec<String> = assigns(&found, "top")
+        .iter()
+        .map(|(lhs, rhs)| {
+            format!(
+                "{} = {}",
+                found.design.expr_text(*lhs),
+                found.design.expr_text(*rhs)
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "v = a",
+            "c = a",
+            "p = a",
+            "q = v[1:0]",
+            "r = c[2] ^ p[1] ^ v[3]",
+        ]
+    );
 }
 
 #[test]
@@ -18630,49 +18814,6 @@ fn array_queries_of_empty_strings_use_the_packed_string_width() {
     }
 }
 
-/// A relational comparison of two strings is a form both references read,
-/// and read differently: Icarus Verilog 13.0 compares the characters as
-/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives, Table
-/// 6-9 permitting two strings or a string and a string literal. The
-/// standard decides, and the operator is the typing evaluator's reading
-/// wherever elaboration reads a constant (#517): a parameter initializer
-/// and a constant function give one value, and a prefix is less.
-#[test]
-fn a_relation_of_two_strings_is_read_in_an_initializer_and_in_a_constant_function() {
-    let found = systemverilog(
-        "module top;\n  localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    // The comparison gives one bit; a function of `int` widens it.
-    for name in ["T", "V"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(1, 1, false)),
-            "{name}"
-        );
-    }
-    for name in ["N", "K"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(1, 32, true)),
-            "{name}"
-        );
-    }
-    assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
-    // The typing layer reads each the same way.
-    let scope = typing::scope_of_sv(
-        "localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\n",
-    );
-    for name in ["T", "V", "N", "K"] {
-        assert_eq!(
-            typing::eval_sv(&scope, name).to_i128(),
-            Some(1),
-            "{name} in the typing layer"
-        );
-    }
-    assert_eq!(typing::eval_sv(&scope, "M").to_i128(), Some(0));
-}
-
 #[test]
 fn an_instance_array_written_as_a_size_elaborates_from_zero() {
     // "[size] becomes the same as [0:size-1]" (IEEE 1800-2017 §7.4.2).
@@ -21355,44 +21496,35 @@ fn a_display_probe_reads_a_concatenation_in_the_scope_of_the_call() {
     }
 }
 
-/// `inside` with a string and a `case` with a string selector are forms the
-/// references read (Icarus Verilog 13.0 reads no `inside` and aborts on the
-/// `case`). The elaborator's own evaluator has yet to read them: a
-/// parameter initializer that writes one is reported as not elaborated yet,
-/// and not as an error of the design. In a constant function, which the
-/// typing evaluator runs, each is read, as `$bits` of a string value is
-/// everywhere (IEEE 1800-2017 §20.6, §6.16): 8 for each character.
+/// `inside` with a string and a `case` with a string selector are forms
+/// Verilator 5.054 reads and Icarus Verilog 13.0 does not (it reads no
+/// `inside` and aborts on the `case`). Both are read by the typing layer's
+/// evaluator, which runs a constant function and, since #526, the
+/// initializer of a parameter too: `inside` compares its left operand with
+/// each candidate by `==` (IEEE 1800-2017 §11.4.13), a string among them,
+/// and the `case` takes the first arm that matches (§12.5).
 #[test]
-fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_constant_function() {
-    for (source, text, message) in [
+fn a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function() {
+    for (declarations, expression) in [
         (
-            "module top;\n  localparam string S = \"ab\";\n  localparam B = S inside {\"ab\", \"c\"};\nendmodule",
+            "localparam string S = \"ab\";\n  ",
             "S inside {\"ab\", \"c\"}",
-            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
         ),
-        (
-            "module top;\n  localparam B = 8'h61 inside {\"a\", 8'h62};\nendmodule",
-            "8'h61 inside {\"a\", 8'h62}",
-            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
+        ("", "8'h61 inside {\"a\", 8'h62}"),
     ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render())
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-        assert_eq!(
-            diagnostic.section,
-            Some(Section::Typing),
-            "{}",
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}localparam B = {expression};\nendmodule\n"
+        ));
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "`{expression}`: {}",
             found.render()
         );
-        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert!(found.design.is_complete(), "`{expression}`");
         assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(text),
-            "{}",
-            found.render()
+            top_parameter(&found, "B"),
+            Some(Const::int(1, 1, false)),
+            "`{expression}` as a parameter"
         );
     }
 
@@ -21405,6 +21537,156 @@ fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_co
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
     assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
     assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
+}
+
+/// An `inside` expression (IEEE 1800-2017 §11.4.13) and a streaming
+/// concatenation (§11.4.14) are the typing evaluator's reading wherever
+/// elaboration reads a constant (#526): a parameter initializer, a range
+/// bound, a generate condition, a case selector, a loop limit and a defparam
+/// value. Until #526 the elaborator reported each as not elaborated yet
+/// where it stood alone, and read it only inside an operator or a constant
+/// function. Verilator 5.054 prints 0 for `parameter PROBE = P inside {1,
+/// 2}` with `P = 8`, 1 for `8 inside {1, [7:9]}`, 165 for `{>>{V}}` and 90
+/// for `{<<4{V}}` with `V = 8'hA5`; Icarus Verilog 13.0 reads no `inside`.
+#[test]
+fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
+    let found = systemverilog(concat!(
+        "module child; parameter Q = 0; parameter [7:0] R = 0; endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] V = 8'hA5;\n",
+        "  localparam A = 8 inside {1, [7:9]};\n",
+        "  localparam B = {<<4{V}};\n",
+        "  wire [0:(1'b1 inside {1'b1})] w;\n",
+        "  wire [{<<2{2'b11}}:0] s;\n",
+        "  generate if (V inside {8'hA5}) begin : g wire g1; end endgenerate\n",
+        "  generate case (8'hA5 inside {8'hA5}) 1: begin : t wire t1; end endcase endgenerate\n",
+        "  genvar i;\n",
+        "  generate for (i = 0; i < (8 inside {1, 8}); i += 1) begin : f wire f1; end endgenerate\n",
+        "  child u ();\n",
+        "  defparam u.R = {<<4{8'hA5}};\n",
+        "endmodule\n",
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "A"), Some(Const::int(1, 1, false)));
+    assert_eq!(top_parameter(&found, "B"), Some(Const::int(0x5A, 8, false)));
+    // The bounds as they are declared: `[0:1]` and `[3:0]`.
+    for (name, bound) in [("top.w", Dim::new(0, 1)), ("top.s", Dim::new(3, 0))] {
+        let ty = found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty);
+        assert_eq!(ty.packed, [bound], "{name}");
+    }
+    for path in ["top.g", "top.t", "top.f[0]"] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+    assert!(found.design.find("top.f[1]").is_none());
+    assert_eq!(
+        top_parameter(&found, "u.R"),
+        Some(Const::int(0x5A, 8, false)),
+        "a defparam value"
+    );
+}
+
+/// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
+/// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
+/// layer's evaluator, in its words, wherever elaboration reads a constant
+/// (#526). Icarus Verilog 13.0 and Verilator 5.054 reject each too. The two
+/// layers gave them different words; a parameter initializer, a range bound
+/// and a generate condition now take the typing layer's.
+#[test]
+fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words() {
+    use iapyx::typing::{Diagnostics, Evaluator};
+
+    let declarations = "localparam P = 8; ";
+    for (expression, message, initializer) in [
+        (
+            "P matches 8",
+            "a `matches` expression is not supported yet",
+            None,
+        ),
+        (
+            // A parameter initializer is read by the parameter's own reader
+            // of patterns, which says the parameter takes none.
+            "'{1, 2}",
+            "an assignment pattern is not supported yet",
+            Some(
+                "the parameter `B` of `top` takes no assignment pattern: a pattern gives values to \
+                 the elements of an unpacked array, a packed array, a vector or an integer atom \
+                 type",
+            ),
+        ),
+        (
+            "type(P)",
+            "`type ( expression )` is a type, not a value: it is compared with another `type ( \
+             expression )` by `==` or `!=`",
+            None,
+        ),
+    ] {
+        // The typing layer's own words for the expression.
+        let scope = typing::scope_of_sv(declarations);
+        let mut diagnostics = Diagnostics::new();
+        let own =
+            Evaluator::new(&scope, &mut diagnostics).evaluate(&typing::expr_sv(expression), None);
+        assert_eq!(own, None, "`{expression}` in the typing layer");
+        assert_eq!(
+            diagnostics.messages(),
+            [message.to_owned()],
+            "`{expression}` in the typing layer"
+        );
+        // An unsupported construct is reported under the section of the
+        // expression that writes it.
+        let elaborated = match message.strip_suffix(" is not supported yet") {
+            Some(what) => format!(
+                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+            ),
+            None => message.to_owned(),
+        };
+
+        // The words elaboration gives, where a constant stands alone.
+        let mut places = vec![
+            (format!("wire [{expression}:0] w;"), "a range bound", elaborated.clone()),
+            (
+                format!("generate if ({expression}) begin : g wire w1; end endgenerate"),
+                "a generate condition",
+                elaborated.clone(),
+            ),
+        ];
+        places.push((
+            format!("localparam B = {expression};"),
+            "a parameter initializer",
+            initializer.unwrap_or(&elaborated).to_owned(),
+        ));
+        for (item, statement, expected) in places {
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}{item}\nendmodule\n"
+            ));
+            let reported = problems(&found, Severity::Error);
+            let [diagnostic] = reported.as_slice() else {
+                panic!("{statement} `{expression}`: {}", found.render())
+            };
+            assert!(
+                diagnostic.ends_with(&expected),
+                "{statement} `{expression}`: {diagnostic}"
+            );
+            let [at] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render())
+            };
+            assert_eq!(
+                found
+                    .design
+                    .sources()
+                    .text(at.loc.unwrap())
+                    .map(str::to_owned),
+                Some(expression.to_owned()),
+                "{statement} `{expression}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -22399,9 +22681,12 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// the same way, as are selects of a named constant (#515), casts and signedness functions (#520), bit-vector
 /// queries (#522), string methods (#525), and `$bits`, `$clog2` and the
 /// array query functions (#523), which read a net, a variable, an array, a
-/// string and a type parameter with a packed dimension by their types. Each
-/// migrated family is held to one value in a parameter and a constant
-/// function.
+/// string and a type parameter with a packed dimension by their types. An
+/// `inside` expression and a streaming concatenation (#526) are read by the
+/// typing evaluator alone, by `==` against each candidate and by the bits
+/// the slice size names (IEEE 1800-2017 §11.4.13, §11.4.14), and `$bits` of
+/// `type(...)` counts the type (§6.23, §20.6). Each migrated family is held
+/// to one value in a parameter and a constant function.
 ///
 /// The same holds for number, string and unbased literals (#513):
 /// `number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
@@ -22504,6 +22789,15 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "V || P",
                 "P -> V",
                 "P <-> V",
+                // Two strings or a string and a string literal compare in
+                // lexicographic order (IEEE 1800-2017 §6.16, Table 6-9), and
+                // a prefix is less. Icarus Verilog 13.0 compares the
+                // characters as vectors; the standard decides.
+                "S < \"b\"",
+                "S < \"abd\"",
+                "S < \"ab\"",
+                "\"ab\" < S",
+                "\"b\" < S",
                 "S.len() + P",
                 "f(P) + N",
                 "rfun(1.0) + R",
@@ -22652,6 +22946,19 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             "parentheses, min:typ:max and attributes",
             &["(1:2:3)", "1 + (* attr *) 2", "((V))", "(P ? 1 : 2) + 0"],
         ),
+        (
+            "`inside` and streaming concatenation",
+            &[
+                "P inside {1, 2}",
+                "8 inside {1, [7:9]}",
+                "1'b1 inside {1'b1}",
+                "V inside {8'hA5, 8'h5A}",
+                "{>>{V}}",
+                "{<<4{V}}",
+                "{<<{V}}",
+                "$bits(type(T))",
+            ],
+        ),
     ];
     for (family, expressions) in probes {
         for expression in *expressions {
@@ -22685,7 +22992,10 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 || (!nested_call
                     && matches!(
                         *family,
-                        "selects" | "$bits and $clog2" | "array query functions"
+                        "selects"
+                            | "$bits and $clog2"
+                            | "array query functions"
+                            | "`inside` and streaming concatenation"
                     ))
             {
                 a_constant_function_gives_the_parameter_s_value(
