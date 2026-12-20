@@ -236,6 +236,52 @@ impl ResultReceiver {
     }
 }
 
+/// The selects written on a receiver before a member of it is read.
+#[derive(Clone, Default)]
+struct ReceiverSelects {
+    /// The element indices: each selects one element of a dimension.
+    indices: usize,
+    /// For each range select, the element indices written before it. A range
+    /// select written after every dimension is indexed selects bits of the
+    /// element, and the value is then a vector of them (§11.5.1).
+    ranges: Vec<usize>,
+    /// The receiver as written, its selects included: `v[7:4]`.
+    written: String,
+}
+
+impl ReceiverSelects {
+    /// The selects written after the name `name`. The receiver is written
+    /// out only when a range select is among them, as only a diagnostic of
+    /// a range select quotes it.
+    fn after(name: &str, selects: &[SyntaxNode]) -> Self {
+        let mut written = Self::default();
+        for select in selects {
+            written.push(select);
+        }
+        if !written.ranges.is_empty() {
+            written.written.insert_str(0, name);
+        }
+        written
+    }
+
+    /// The receiver as written before its selects are read, `name` alone.
+    fn named(name: &str) -> Self {
+        Self {
+            written: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, select: &SyntaxNode) {
+        if is_range(select) {
+            self.ranges.push(self.indices);
+        } else {
+            self.indices += 1;
+        }
+        self.written.push_str(&compact(select));
+    }
+}
+
 /// The remainder of a result chain after a (possibly deferred) lookup.
 struct ResultTail {
     text: String,
@@ -249,8 +295,8 @@ struct ResultStep {
     /// When reading a field of `item.index`, the array dimension being iterated,
     /// counted from the outside. Subsequent selects apply to the key itself.
     index_dimension: Option<usize>,
-    /// Element selects on the receiver before this member.
-    receiver_indices: usize,
+    /// The selects written on the receiver before this member.
+    selects: ReceiverSelects,
     call: bool,
     written: String,
     arguments: Option<SyntaxNode>,
@@ -277,6 +323,19 @@ struct ValueMembers {
     bindings: ClassBindings,
     unpacked_rank: usize,
     packed_rank: usize,
+}
+
+impl ValueMembers {
+    /// Whether a range select among the selects of a receiver selects bits
+    /// of the element of this type: written after each unpacked and each
+    /// packed dimension was indexed, it leaves a vector of those bits, which
+    /// has no member (§11.5.1). A range select of a packed dimension selects
+    /// a subarray and keeps the dimension.
+    fn bits_selected(&self, ranges: &[usize]) -> bool {
+        ranges
+            .iter()
+            .any(|&before| before >= self.unpacked_rank + self.packed_rank)
+    }
 }
 
 fn result_target(cursor: &Cursor) -> Option<Target> {
@@ -6603,17 +6662,19 @@ impl Builder {
         };
         let mut steps = Vec::new();
         let mut suffix = String::new();
-        let mut receiver_indices = 0;
+        let mut selects = ReceiverSelects::named(&text);
         for (rest, written) in chain.into_iter().rev() {
             suffix.push_str(&written);
-            receiver_indices += rest
-                .iter()
-                .filter(|part| part.kind() == SELECT && !is_range(part))
-                .count();
+            for part in rest.iter().filter(|part| part.kind() == SELECT) {
+                selects.push(part);
+            }
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
             let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
             if let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME) {
+                // The member read, with what is written after it, is the
+                // receiver of the member that follows it.
+                let receiver = format!("{}{written}", selects.written);
                 steps.push(ResultStep {
                     segment: Segment {
                         text: path::identifier_text(name.text()).to_owned(),
@@ -6625,11 +6686,12 @@ impl Builder {
                     },
                     index_dimension: None,
                     written: std::mem::take(&mut suffix),
-                    receiver_indices: std::mem::take(&mut receiver_indices),
+                    selects: std::mem::take(&mut selects),
                     call: arguments.is_some() || filter.is_some(),
                     arguments: arguments.cloned().filter(|_| iterator.is_none()),
                     filter: filter.cloned().zip(iterator.clone()),
                 });
+                selects = ReceiverSelects::named(&receiver);
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
@@ -6704,7 +6766,7 @@ impl Builder {
                     filter.clone(),
                     iterator.clone(),
                     receivers.clone(),
-                    step.receiver_indices,
+                    step.selects.indices,
                 );
             }
             // The wildcard pass needs only lexical uses in the receiver,
@@ -6841,9 +6903,9 @@ impl Builder {
             None
         };
         let next = if let Some(ty) = &key_type {
-            match self.value_member(ty, &segment.text, is_call, step.receiver_indices) {
-                Ok(cursor) => Some(cursor),
-                Err(_) => {
+            match self.value_member(ty, &segment.text, is_call, step.selects.indices) {
+                Ok(cursor) if !ty.bits_selected(&step.selects.ranges) => Some(cursor),
+                Ok(_) | Err(_) => {
                     self.error(
                         file,
                         segment.node.text_range(),
@@ -6863,7 +6925,7 @@ impl Builder {
                 file,
                 text,
                 is_call,
-                step.receiver_indices,
+                &step.selects,
                 scope,
                 bindings,
             )
@@ -6874,7 +6936,7 @@ impl Builder {
                 file,
                 text,
                 is_call,
-                step.receiver_indices,
+                &step.selects,
                 bindings,
                 scope,
             )
@@ -6981,7 +7043,7 @@ impl Builder {
                 owner,
                 what: what.to_owned(),
                 call: step.call,
-                receiver_indices: step.receiver_indices,
+                selects: step.selects.clone(),
                 index_dimension: step.index_dimension,
                 arguments: None,
                 tail: None,
@@ -7020,7 +7082,8 @@ impl Builder {
     /// (IEEE 1800 §13.4.1): the result of a function has the type its
     /// header declares, and its members are read as those of a value of the
     /// type are. A task returns no value (§13.3), nor does a function
-    /// declared `void`.
+    /// declared `void`. A range select of the bits of the result leaves a
+    /// vector, which has no member (§11.5.1).
     #[allow(clippy::too_many_arguments)]
     fn returned_member(
         &mut self,
@@ -7029,7 +7092,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
-        receiver_indices: usize,
+        selects: &ReceiverSelects,
         written_in: ScopeId,
         bindings: &ClassBindings,
     ) -> Option<Cursor> {
@@ -7062,7 +7125,12 @@ impl Builder {
             return None;
         }
         let ty = self.value_members(subprogram, bindings, None);
-        let members = match self.value_member(&ty, name, is_call, receiver_indices) {
+        if ty.bits_selected(&selects.ranges) {
+            let typed = self.enum_type_written(ty.scope).unwrap_or(declared.written);
+            self.range_select_member(&selects.written, &typed, segment, file, text);
+            return None;
+        }
+        let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => return Some(cursor),
             Err(members) => members,
         };
@@ -9076,25 +9144,35 @@ impl Builder {
             let first_field = if index_query { 2 } else { 1 };
             if parsed.segments.len() > first_field {
                 let iterator = iterator.clone();
-                let mut indices = if index_query {
-                    0
+                let text = if index_query {
+                    format!("{}.index", iterator.name)
                 } else {
-                    iterator.dimension + 1
+                    iterator.name
                 };
+                let mut receiver = text.clone();
                 let mut steps = Vec::new();
                 for (index, segment) in parsed.segments.iter().enumerate().skip(first_field) {
-                    indices += parsed.segments[index - 1]
-                        .selects
-                        .iter()
-                        .filter(|select| !is_range(select))
-                        .count();
+                    let mut selects = ReceiverSelects::default();
+                    if index == first_field && !index_query {
+                        selects.indices = iterator.dimension + 1;
+                    }
+                    // Each field uses the selects on the preceding segment,
+                    // including those on `index` when the receiver is the key.
+                    for select in &parsed.segments[index - 1].selects {
+                        selects.push(select);
+                    }
+                    let written = format!("{}.{}", selects.written, segment.text);
+                    if !selects.ranges.is_empty() {
+                        selects.written.insert_str(0, &receiver);
+                    }
+                    receiver.push_str(&written);
                     steps.push(ResultStep {
                         segment: segment.clone(),
                         index_dimension: (index_query && index == first_field)
                             .then_some(iterator.dimension),
-                        receiver_indices: std::mem::take(&mut indices),
+                        selects,
                         call: is_call && index + 1 == parsed.segments.len(),
-                        written: format!(".{}", segment.text),
+                        written,
                         arguments: None,
                         filter: if index + 1 == parsed.segments.len() {
                             predicate.take()
@@ -9104,11 +9182,7 @@ impl Builder {
                     });
                 }
                 let tail = ResultTail {
-                    text: if index_query {
-                        format!("{}.index", iterator.name)
-                    } else {
-                        iterator.name
-                    },
+                    text,
                     steps,
                     path_node: Some(node),
                 };
@@ -9595,7 +9669,7 @@ impl Builder {
                         file,
                         text,
                         false,
-                        0,
+                        &ReceiverSelects::default(),
                         &bindings,
                         read_in.scope,
                     ) {
@@ -9734,11 +9808,7 @@ impl Builder {
                         file,
                         text,
                         call,
-                        previous
-                            .selects
-                            .iter()
-                            .filter(|select| !is_range(select))
-                            .count(),
+                        &ReceiverSelects::after(&previous.text, &previous.selects),
                         &bindings,
                         read_in.scope,
                     )
@@ -12597,7 +12667,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
-        receiver_indices: usize,
+        selects: &ReceiverSelects,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
     ) -> Option<Cursor> {
@@ -12930,14 +13000,7 @@ impl Builder {
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => self
                 .member_of_value(
-                    symbol,
-                    segment,
-                    file,
-                    text,
-                    is_call,
-                    receiver_indices,
-                    bindings,
-                    written_in,
+                    symbol, segment, file, text, is_call, selects, bindings, written_in,
                 ),
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
@@ -13324,7 +13387,7 @@ impl Builder {
         file: FileId,
         text: &str,
         is_call: bool,
-        receiver_indices: usize,
+        selects: &ReceiverSelects,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
     ) -> Option<Cursor> {
@@ -13357,7 +13420,7 @@ impl Builder {
                         owner: owner.clone(),
                         what: what.to_owned(),
                         call: is_call,
-                        receiver_indices,
+                        selects: selects.clone(),
                         index_dimension: None,
                         arguments: None,
                         tail: None,
@@ -13367,7 +13430,16 @@ impl Builder {
                 );
             }
         }
-        let members = match self.value_member(&ty, &segment.text, is_call, receiver_indices) {
+        // A range select of the bits of the value leaves a vector, which has
+        // no member (§11.5.1). A held read is reported per specialization.
+        if ty.bits_selected(&selects.ranges) {
+            if !held {
+                let typed = self.value_type_written(symbol, ty.scope);
+                self.range_select_member(&selects.written, &typed, segment, file, text);
+            }
+            return None;
+        }
+        let members = match self.value_member(&ty, &segment.text, is_call, selects.indices) {
             Ok(cursor) => return Some(cursor),
             Err(_) if held => return None,
             Err(members) => members,
@@ -13387,6 +13459,59 @@ impl Builder {
         };
         self.error(file, segment.node.text_range(), message);
         None
+    }
+
+    /// A member read after a range select of the bits of its receiver (IEEE
+    /// 1800 §11.5.1): the range select yields a vector of those bits, which
+    /// has no member.
+    fn range_select_member(
+        &mut self,
+        receiver: &str,
+        typed: &str,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) {
+        let message = Self::range_select_problem(receiver, typed, &segment.text, text);
+        self.error(file, segment.node.text_range(), message);
+    }
+
+    fn range_select_problem(receiver: &str, typed: &str, name: &str, text: &str) -> String {
+        format!(
+            "`{receiver}` is a range select of {typed} and has no member `{name}`: a range select selects bits, not members ({text})"
+        )
+    }
+
+    /// How the type of the value `symbol` is written, for a diagnostic: an
+    /// enum type, the name of a named type, an aggregate written in place,
+    /// a class, or a built-in type.
+    fn value_type_written(&self, symbol: SymbolId, members: Option<ScopeId>) -> String {
+        if let Some(enumeration) = self.enum_type_written(members) {
+            return enumeration;
+        }
+        if let Some(reference) = self.named_types.get(&symbol) {
+            if let Some(name) = self.spelled_type(reference) {
+                return format!("`{name}`");
+            }
+        }
+        match members.map(|scope| self.scopes[scope].kind) {
+            Some(ScopeKind::Struct) => "a struct written in place".to_owned(),
+            Some(ScopeKind::Class) => members
+                .and_then(|scope| self.scopes[scope].element)
+                .map_or_else(
+                    || "a class".to_owned(),
+                    |class| format!("the class `{}`", self.elements[class].name),
+                ),
+            _ => "a built-in type".to_owned(),
+        }
+    }
+
+    /// `the enum type `E``, or `an enum type` for one written in place,
+    /// when `members` is the scope of the names of an enum.
+    fn enum_type_written(&self, members: Option<ScopeId>) -> Option<String> {
+        members
+            .filter(|&scope| self.scopes[scope].kind == ScopeKind::Enum)
+            .map(|enumeration| self.enum_type_name(enumeration))
     }
 
     /// Find the key as written, before substitution can replace an enclosing
