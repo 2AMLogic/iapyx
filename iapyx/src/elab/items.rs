@@ -448,9 +448,7 @@ impl Elaborator<'_> {
                         references,
                         bindable,
                     } => {
-                        if bindable {
-                            self.bind_concatenated_port(ctx, index, port, &references);
-                        }
+                        self.bind_concatenated_port(ctx, index, port, &references, bindable);
                     }
                 }
                 continue;

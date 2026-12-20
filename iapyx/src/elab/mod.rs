@@ -186,6 +186,10 @@ pub(crate) struct Elaborator<'a> {
     /// What a net or variable declaration of a body says about a port, by
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
+    /// The ports of an instance whose net or variable declarations
+    /// disagree, by instance and name: a concatenation port that has one
+    /// as a reference binds nothing.
+    port_conflicts: std::collections::HashSet<(InstanceId, String)>,
     /// What the port expression of a non-ANSI header writes beside a
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
@@ -239,6 +243,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         units: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
+        port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),

@@ -11939,6 +11939,47 @@ fn an_unbound_concatenation_port_keeps_its_declared_objects_in_every_instance() 
 }
 
 #[test]
+fn a_concatenation_port_binds_nothing_after_a_conflicting_or_shadowed_member() {
+    for (body, message) in [
+        (
+            "module leaf(.C({a,b})); input a,b; wire [1:0] a; wire a; endmodule",
+            "declared twice",
+        ),
+        (
+            "module leaf #(parameter a=0)(.C({a,b})); input a,b; endmodule",
+            "declared twice",
+        ),
+    ] {
+        let source = format!("{body} module top; wire [1:0] w; leaf u(w), v(w); endmodule");
+        let found = plain(&source);
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(message)),
+            "{source}: {}",
+            found.render()
+        );
+        for path in ["top.u", "top.v"] {
+            assert_eq!(selects(&found, path), [None], "{source}: {path}");
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_reports_every_bad_select_once() {
+    let source = "module leaf(.C({a[5],b[6]})); input [1:0] a,b; endmodule module top; wire [3:0] w; leaf u(w); endmodule";
+    let found = plain(source);
+    let bad = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == Code::Port)
+        .count();
+    assert_eq!(bad, 2, "{}", found.render());
+    assert_eq!(selects(&found, "top.u"), [None]);
+}
+
+#[test]
 fn a_concatenation_in_a_ref_port_of_the_header_is_reported() {
     // As a select in a ref formal is: reported as unsupported, with the
     // connection left unbound (`header_port_selects_on_ref_formals_leave_the_actual_unbound`).

@@ -495,8 +495,9 @@ impl Elaborator<'_> {
         index: usize,
         port: &Port,
         references: &[PortReference],
+        bindable: bool,
     ) {
-        if port.direction == Some(Direction::Ref) {
+        if bindable && port.direction == Some(Direction::Ref) {
             self.unsupported(
                 Section::Ports,
                 port.loc,
@@ -513,10 +514,20 @@ impl Elaborator<'_> {
             return;
         }
         let mut parts = Vec::with_capacity(references.len());
+        let mut complete = bindable;
         for (name, reference) in port.members.iter().zip(references) {
             let path = &reference.path;
-            let Some(object) = self.design().lookup(ctx.scope, name) else {
-                return;
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            // A member binds only as the object of a port this instance
+            // declared; a parameter or a conflicting declaration is not.
+            let object = self
+                .design()
+                .lookup(ctx.scope, name)
+                .filter(|&id| self.design().object(id).port.is_some())
+                .filter(|_| !self.port_conflicts.contains(&key));
+            let Some(object) = object else {
+                complete = false;
+                continue;
             };
             let loc = self.loc(path);
             let written = path.child_nodes(SELECT).collect::<Vec<_>>();
@@ -527,10 +538,14 @@ impl Elaborator<'_> {
                 }));
                 continue;
             }
-            let Some(select) = self.port_select(ctx, name, object, &written, loc) else {
-                return;
-            };
-            parts.push(select);
+            // Every select is read, so each bad one is reported.
+            match self.port_select(ctx, name, object, &written, loc) {
+                Some(select) => parts.push(select),
+                None => complete = false,
+            }
+        }
+        if !complete {
+            return;
         }
         let concatenation = self.builder.add_expr(Expr {
             kind: ExprKind::Concat(parts.into_boxed_slice()),
@@ -733,8 +748,14 @@ impl Elaborator<'_> {
         view: View,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-            self.port_data
-                .insert((ctx.instance, identifier_key(name).to_owned()), view);
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            if let Some(first) = self.port_data.get(&key).map(|first| first.loc) {
+                // The first declaration stays; the port binds nothing.
+                self.duplicate_object(name, view.loc, first);
+                self.port_conflicts.insert(key);
+            } else {
+                self.port_data.insert(key, view);
+            }
         } else {
             self.declare(Object {
                 name: name.to_owned(),
