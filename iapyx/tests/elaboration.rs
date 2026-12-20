@@ -9125,11 +9125,494 @@ fn a_single_pull_strength_is_kept() {
     );
 }
 
+/// What an instance connects to each port of its definition, in order.
+fn connections(found: &Elaborated, path: &str) -> Vec<Option<String>> {
+    found
+        .design
+        .instance(instance(found, path))
+        .connections
+        .iter()
+        .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+        .collect()
+}
+
 #[test]
-fn a_non_ansi_port_alias_is_reported_and_the_design_is_incomplete() {
-    let found = plain("module c(.MY(a)); input a; endmodule");
-    assert!(!found.design.is_complete());
-    assert!(found.render().contains("MY"), "{}", found.render());
+fn a_port_named_apart_from_its_object_binds_the_object() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-19. Verilator 5.050
+    // refuses the header form with `Unsupported: complex ports`.
+    let found = plain(concat!(
+        "module leaf(.EXT(a), .OUT(y), .DATA(d), .same(same), e);\n",
+        "  input a;\n",
+        "  output reg y;\n",
+        "  input [3:0] d;\n",
+        "  input same;\n",
+        "  input e;\n",
+        "  always @* y = a ^ d[0] ^ same ^ e;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg src, same_in, e_in;\n",
+        "  wire [3:0] data;\n",
+        "  reg out;\n",
+        "  leaf u(.EXT(src), .OUT(out), .DATA(data), .same(same_in), .e(e_in));\n",
+        "  leaf v(src, out, data, same_in, e_in);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    let leaf = design.def(design.instance(instance(&found, "top.u")).def);
+    let ports = |leaf: &iapyx::design::Def| -> Vec<(String, Option<String>, Option<Direction>)> {
+        leaf.ports
+            .iter()
+            .map(|port| (port.name.clone(), port.object.clone(), port.direction))
+            .collect()
+    };
+    assert_eq!(
+        ports(leaf),
+        [
+            (
+                "EXT".to_owned(),
+                Some("a".to_owned()),
+                Some(Direction::Input)
+            ),
+            (
+                "OUT".to_owned(),
+                Some("y".to_owned()),
+                Some(Direction::Output)
+            ),
+            (
+                "DATA".to_owned(),
+                Some("d".to_owned()),
+                Some(Direction::Input)
+            ),
+            ("same".to_owned(), None, Some(Direction::Input)),
+            ("e".to_owned(), None, Some(Direction::Input)),
+        ]
+    );
+    // The object is the one the body declares under the internal name, with
+    // the type and the direction of its declarations.
+    for (path, kind, ty, direction) in [
+        (
+            "top.u.a",
+            ObjKind::Net(NetType::Wire),
+            "logic",
+            Direction::Input,
+        ),
+        ("top.u.y", ObjKind::Var, "logic", Direction::Output),
+        (
+            "top.u.d",
+            ObjKind::Net(NetType::Wire),
+            "logic [3:0]",
+            Direction::Input,
+        ),
+        (
+            "top.u.same",
+            ObjKind::Net(NetType::Wire),
+            "logic",
+            Direction::Input,
+        ),
+        (
+            "top.u.e",
+            ObjKind::Net(NetType::Wire),
+            "logic",
+            Direction::Input,
+        ),
+    ] {
+        let object = design.object(object(&found, path));
+        assert_eq!(
+            (&object.kind, object.port),
+            (&kind, Some(direction)),
+            "{path}"
+        );
+        assert_eq!(design.r#type(object.ty).to_string(), ty, "{path}");
+    }
+    // The name an instance connects the port by names no object.
+    for external in ["top.u.EXT", "top.u.OUT", "top.u.DATA"] {
+        assert!(design.find(external).is_none(), "{external}");
+    }
+    assert_eq!(names(&found, "top.u"), ["a", "y", "d", "same", "e"]);
+    // An instance connects the port by the name of the port, and the
+    // connection reaches the object: the design is the one the header
+    // that repeats the object's names gives.
+    assert_eq!(
+        connections(&found, "top.u"),
+        [
+            Some("src".to_owned()),
+            Some("out".to_owned()),
+            Some("data".to_owned()),
+            Some("same_in".to_owned()),
+            Some("e_in".to_owned()),
+        ]
+    );
+    assert_eq!(connections(&found, "top.u"), connections(&found, "top.v"));
+    // The processes of each instance name the objects of that instance.
+    for path in ["top.u", "top.v"] {
+        let (_, body) = procedural(&found, path, 0);
+        let StmtKind::Event {
+            body: Some(inner), ..
+        } = found.design.stmt(body).kind
+        else {
+            panic!("expected the event control of {path}");
+        };
+        let StmtKind::Assign { lhs, rhs, .. } = found.design.stmt(inner).kind else {
+            panic!("expected the assignment of {path}");
+        };
+        assert_eq!(found.design.stmt_text(inner), "y = a ^ d[0] ^ same ^ e;");
+        let mut pending = vec![lhs, rhs];
+        let mut read = Vec::new();
+        while let Some(id) = pending.pop() {
+            match &found.design.expr(id).kind {
+                Ref(object) => read.push(format!("{path}.{}", found.design.object(*object).name)),
+                ExprKind::Select { base, .. } => pending.push(*base),
+                _ => pending.extend(found.design.expr(id).operands()),
+            }
+        }
+        read.sort();
+        read.dedup();
+        let wanted: Vec<String> = ["a", "d", "e", "same", "y"]
+            .map(|name| format!("{path}.{name}"))
+            .to_vec();
+        assert_eq!(read, wanted, "{path}");
+    }
+}
+
+#[test]
+fn a_port_named_apart_from_its_object_agrees_with_the_declarations_of_the_object() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-19.
+    let agreed = [
+        (
+            "module leaf(.EXT(a)); input a; wire a; endmodule",
+            "leaf.a",
+            "wire logic input",
+        ),
+        (
+            "module leaf(.EXT(a)); input [3:0] a; wire [3:0] a; endmodule",
+            "leaf.a",
+            "wire logic [3:0] input",
+        ),
+        (
+            "module leaf(.EXT(a)); input a; tri a; endmodule",
+            "leaf.a",
+            "tri logic input",
+        ),
+        (
+            "module leaf(.OUT(y)); output y; reg y; endmodule",
+            "leaf.y",
+            "var logic output",
+        ),
+        (
+            "module leaf(.OUT(y)); output reg [3:0] y; endmodule",
+            "leaf.y",
+            "var logic [3:0] output",
+        ),
+        (
+            "module leaf(.IO(z)); inout wire z; endmodule",
+            "leaf.z",
+            "wire logic inout",
+        ),
+    ];
+    for (text, path, wanted) in agreed {
+        let found = plain(text);
+        assert!(!found.has_errors(), "{text}: {}", found.render());
+        assert!(found.design.is_complete(), "{text}: {}", found.render());
+        let object = found.design.object(object(&found, path));
+        assert_eq!(
+            format!(
+                "{} {} {}",
+                match &object.kind {
+                    ObjKind::Net(net) => net.to_string(),
+                    ObjKind::Var => "var".to_owned(),
+                    kind => panic!("{kind:?}"),
+                },
+                found.design.r#type(object.ty),
+                object
+                    .port
+                    .map_or_else(String::new, |port| port.to_string())
+            ),
+            wanted,
+            "{text}"
+        );
+    }
+    // Two ports may bind one object, as Icarus Verilog reads them.
+    let found = plain(concat!(
+        "module leaf(.EXT(a), .OTHER(a), .THIRD(a)); input a; endmodule\n",
+        "module top; reg x, y, z; leaf u(.EXT(x), .OTHER(y), .THIRD(z)); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(names(&found, "top.u"), ["a"]);
+    assert_eq!(
+        connections(&found, "top.u"),
+        [
+            Some("x".to_owned()),
+            Some("y".to_owned()),
+            Some("z".to_owned())
+        ]
+    );
+    let leaf = found
+        .design
+        .def(found.design.instance(instance(&found, "top.u")).def);
+    assert_eq!(
+        leaf.ports
+            .iter()
+            .map(|port| (port.object.as_deref(), port.direction))
+            .collect::<Vec<_>>(),
+        [(Some("a"), Some(Direction::Input)); 3]
+    );
+    // The object is declared under the internal name alone: the body
+    // declares that one, and an instance connects the port by the other.
+    for (text, wanted) in [
+        (
+            "module leaf(.EXT(a)); input c; endmodule",
+            "top.v:1:29: `c` is not in the port list of the module",
+        ),
+        (
+            "module leaf(.EXT(a)); input c; endmodule",
+            "top.v:1:13: the port `EXT` has no input, output or inout declaration",
+        ),
+        (
+            "module leaf(.EXT(a)); input EXT; endmodule",
+            "top.v:1:29: `EXT` is not in the port list of the module",
+        ),
+        (
+            "module leaf(.EXT(a)); input a; reg a; endmodule",
+            "top.v:1:36: the input port `a` is also declared as a variable",
+        ),
+        (
+            "module leaf(.EXT(a)); input [3:0] a; wire a; endmodule",
+            "top.v:1:43: the port `a` has a range in its input declaration and none in its net or variable declaration",
+        ),
+        (
+            "module leaf(.EXT(a)); input a; output a; endmodule",
+            "top.v:1:39: `a` is declared twice as a port",
+        ),
+        (
+            "module leaf(.EXT(a)); input a; endmodule module top; reg x; leaf u(.a(x)); endmodule",
+            "top.v:1:68: the module `leaf` has no port `a`",
+        ),
+        (
+            "module leaf(.EXT(a)); input a; wire w = a; initial $display(\"%b\", EXT); endmodule module top; reg x; leaf u(.EXT(x)); endmodule",
+            "top.v:1:67: nothing declares `EXT`",
+        ),
+    ] {
+        let found = plain(text);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error == wanted),
+            "{text}: wanted {wanted:?} in {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_port_named_apart_from_its_object_connects_by_the_port_name() {
+    // `.*` connects a port to the net or the variable of the port's name
+    // (IEEE 1800 clause 23), the external one, as Icarus Verilog 13.0 reads
+    // it; Verilator refuses the header form.
+    for found in [
+        systemverilog(concat!(
+            "module leaf(.EXT(a), .OUT(y));\n",
+            "  input logic a;\n",
+            "  output logic y;\n",
+            "  assign y = ~a;\n",
+            "endmodule\n",
+            "module top;\n",
+            "  logic EXT, OUT, src, out;\n",
+            "  leaf u(.*);\n",
+            "  leaf v(.EXT, .OUT);\n",
+            "  leaf w(src, out);\n",
+            "  leaf x(.OUT(out), .EXT(src));\n",
+            "endmodule\n",
+        )),
+        plain(concat!(
+            "module leaf(.EXT(a), .OUT(y));\n",
+            "  input a;\n",
+            "  output y;\n",
+            "  assign y = ~a;\n",
+            "endmodule\n",
+            "module top;\n",
+            "  wire EXT, OUT, src, out;\n",
+            "  leaf u(.EXT(EXT), .OUT(OUT));\n",
+            "  leaf v(.EXT, .OUT);\n",
+            "  leaf w(src, out);\n",
+            "  leaf x(.OUT(out), .EXT(src));\n",
+            "endmodule\n",
+        )),
+    ] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for path in ["top.u", "top.v"] {
+            assert_eq!(
+                connections(&found, path),
+                [Some("EXT".to_owned()), Some("OUT".to_owned())],
+                "{path}"
+            );
+        }
+        for path in ["top.w", "top.x"] {
+            assert_eq!(
+                connections(&found, path),
+                [Some("src".to_owned()), Some("out".to_owned())],
+                "{path}"
+            );
+        }
+    }
+    // The top-level instance and an instance in a generate block read the
+    // same.
+    let found = plain(concat!(
+        "module leaf(.EXT(a)); input a; wire y = ~a; endmodule\n",
+        "module top(.DATA(d));\n",
+        "  input d;\n",
+        "  wire w = d;\n",
+        "  generate if (1) begin : g leaf u(.EXT(d)); end endgenerate\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connections(&found, "top.g.u"), [Some("d".to_owned())]);
+    let input = found.design.object(object(&found, "top.d"));
+    assert_eq!(input.port, Some(Direction::Input));
+}
+
+#[test]
+fn a_ref_port_named_apart_from_its_object_binds_its_actual() {
+    let found = systemverilog(concat!(
+        "module leaf(.EXT(a)); ref int a; initial a = 1; endmodule\n",
+        "module top; int x; leaf u(.EXT(x)); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let formal = object(&found, "top.u.a");
+    assert_eq!(found.design.object(formal).port, Some(Direction::Ref));
+    assert_eq!(
+        found.design.variable_storage(formal),
+        Some(object(&found, "top.x"))
+    );
+    let (_, body) = procedural(&found, "top.u", 0);
+    let StmtKind::Assign { lhs, .. } = found.design.stmt(body).kind else {
+        panic!("expected the assignment of top.u");
+    };
+    assert_eq!(refers(&found, lhs), "a");
+}
+
+#[test]
+fn port_aliases_share_ref_storage_only_when_the_owners_agree() {
+    for (header, conflict) in [(".A(p), .B(p)", ".B(y)"), (".B(p), .A(p)", ".A(x)")] {
+        let source = format!(
+            "module leaf({header}); ref int p; initial p = 1; endmodule\n\
+             module mid(ref int x, y); leaf u(.A(x), .B(y)); endmodule\n\
+             module top; int a, b; mid same(a, a), different(a, b); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(error.code, Code::Connection);
+        assert!(error.message.contains("must connect to the same variable"));
+        let loc = error.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], conflict);
+        let storage = |path| found.design.variable_storage(object(&found, path));
+        assert_eq!(storage("top.same.u.p"), Some(object(&found, "top.a")));
+        assert_eq!(storage("top.different.u.p"), None);
+        assert_eq!(connections(&found, "top.different.u"), [None, None]);
+    }
+}
+
+#[test]
+fn port_aliases_reserve_only_the_object_name_for_generate_scopes() {
+    for (external, internal, block) in [
+        ("genblk1", "sig", "genblk1"),
+        ("sig", "genblk1", "genblk01"),
+        ("sig", "\\genblk1 ", "genblk01"),
+    ] {
+        let found = plain(&format!(
+            "module marker; endmodule\n\
+             module leaf(.{external}({internal})); input {internal};\n\
+               generate if (1) begin marker u(); end endgenerate\n\
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        instance(&found, &format!("leaf.{block}.u"));
+    }
+}
+
+#[test]
+fn port_aliases_match_escaped_names_in_declarations_and_connections() {
+    for (port, pin, object_name, direction, data) in [
+        ("E", "\\E ", "\\sig ", "sig", "sig"),
+        ("\\E ", "E", "sig", "\\sig ", "\\sig "),
+    ] {
+        let found = plain(&format!(
+            "module leaf(.{port}({object_name})); output [3:0] {direction}; reg [3:0] {data}; endmodule\n\
+             module top; wire [3:0] x; leaf u(.{pin}(x)); endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let obj = found.design.object(object(&found, "top.u.sig"));
+        assert_eq!(
+            (obj.port, &obj.kind),
+            (Some(Direction::Output), &ObjKind::Var)
+        );
+        assert_eq!(found.design.r#type(obj.ty).to_string(), "logic [3:0]");
+        assert_eq!(connections(&found, "top.u"), [Some("x".to_owned())]);
+    }
+}
+
+#[test]
+fn port_aliases_require_a_port_declaration_even_when_a_parameter_exists() {
+    let source = "module leaf(.EXT(P)); parameter P = 1; endmodule";
+    let found = plain(source);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(error.code, Code::Port);
+    assert!(error
+        .message
+        .contains("has no input, output or inout declaration"));
+    let loc = error.loc.unwrap();
+    assert_eq!(&source[loc.start as usize..loc.end as usize], ".EXT(P)");
+}
+
+#[test]
+fn port_aliases_reject_a_comma_between_the_parentheses() {
+    for arguments in ["q,", "q,q"] {
+        let source = format!("module leaf(.A({arguments})); input q; endmodule");
+        for found in [plain(&source), systemverilog(&source)] {
+            let error = found
+                .diagnostics
+                .iter()
+                .find(|error| error.code == Code::Syntax)
+                .unwrap_or_else(|| panic!("{}", found.render()));
+            let loc = error.loc.unwrap();
+            assert_eq!(&source[loc.start as usize..loc.end as usize], ",");
+        }
+    }
+}
+
+#[test]
+fn a_port_bound_to_a_select_a_concatenation_or_another_expression_is_reported() {
+    let found = plain(concat!(
+        "module leaf(.SEL(bus[1]), .CX({p, q}), .E(), .X(p + q), .IN(i));\n",
+        "  input [1:0] bus;\n",
+        "  input p, q, i;\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete(), "{}", found.render());
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 4]);
+    let reported = problems(&found, Severity::Error);
+    for message in [
+        "a bit or part select in a port of the header",
+        "a concatenated port expression",
+        "the port `.E` with an empty pair of parentheses",
+        "the port `.X` bound to an expression",
+    ] {
+        assert!(has(&reported, message), "{message} in {reported:#?}");
+    }
+    // A select keeps the object it selects from, as a port `bus[1]` does.
+    let leaf = found
+        .design
+        .def(found.design.instance(instance(&found, "leaf")).def);
+    let select = &leaf.ports[0];
+    assert_eq!(
+        (select.name.as_str(), select.object.as_deref()),
+        ("SEL", Some("bus"))
+    );
+    assert_eq!(names(&found, "leaf"), ["bus", "i"]);
 }
 
 #[test]
