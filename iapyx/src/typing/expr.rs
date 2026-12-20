@@ -512,7 +512,7 @@ impl Evaluator<'_> {
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         match ast::expr_kind(node.clone()) {
-            Some(ExprKind::Number(number)) => self.number(&number, ctx),
+            Some(ExprKind::Number(number)) => self.number(&number, ctx, want),
             Some(ExprKind::Path(path)) if path.is_system() => {
                 self.system_function(&path, None, want)
             }
@@ -859,7 +859,7 @@ impl Evaluator<'_> {
         )
     }
 
-    fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
+    fn number(&mut self, number: &ast::Number, ctx: Context, want: bool) -> Evaluated {
         let node = number.syntax();
         if node
             .first_token()
@@ -868,7 +868,7 @@ impl Evaluator<'_> {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
-            return self.time_literal(number);
+            return self.time_literal(number, want);
         }
         if number.is_real() {
             let text = node.first_token_text().unwrap_or_default();
@@ -945,7 +945,7 @@ impl Evaluator<'_> {
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
     /// time and rounded to its precision (IEEE 1800-2017 §5.8).
-    fn time_literal(&mut self, number: &ast::Number) -> Evaluated {
+    fn time_literal(&mut self, number: &ast::Number, want: bool) -> Evaluated {
         let node = number.syntax();
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
@@ -963,7 +963,17 @@ impl Evaluator<'_> {
         // A time literal is a realtime value in the unit of the scope, rounded
         // to its precision (IEEE 1800-2017 §5.8): `time` and integer targets
         // round it again when they take it.
-        let value = self.time_scale().in_unit(amount, unit);
+        let value = if let Some(operands) = self.constant_operands {
+            if !want {
+                return Evaluated::new(DataType::realtime(), None);
+            }
+            let Some(value) = operands.time_literal(node) else {
+                return Self::poison();
+            };
+            value
+        } else {
+            self.time_scale().in_unit(amount, unit)
+        };
         Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
     }
 

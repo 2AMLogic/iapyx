@@ -9,6 +9,7 @@ use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 use crate::typing::data_type::DataType;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
+use crate::typing::ConstantOperands;
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -94,15 +95,26 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
+/// Only the standalone expression site can resolve calls through callbacks.
+#[derive(Clone, Copy)]
+enum WalkSite<'a> {
+    Expression(Option<&'a dyn ConstantOperands>),
+    FunctionBody,
+}
+
 /// Check constant reads after evaluation. Called bodies and skipped
 /// conditional operands have already been checked by the evaluator.
-pub(super) fn constant_expression(node: &SyntaxNode, site: &dyn Resolver) -> Result<(), BodyError> {
+pub(super) fn constant_expression(
+    node: &SyntaxNode,
+    site: &dyn Resolver,
+    operands: Option<&dyn ConstantOperands>,
+) -> Result<(), BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        true,
+        WalkSite::Expression(operands),
         Some(&mut calls),
     )?;
     Ok(())
@@ -166,7 +178,7 @@ fn referenced_bodies(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
-                    false,
+                    WalkSite::FunctionBody,
                     Some(&mut callees),
                 )?;
             }
@@ -197,20 +209,17 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, false, calls)
+    walk(pending, locals, scope, WalkSite::FunctionBody, calls)
 }
 
-/// `at_site` reads the arguments of a call written where the expression
-/// stands, outside the body of any constant function; otherwise the walk
-/// reads the body of one, where no hierarchical name is read at all (IEEE
-/// 1364-2005 §10.3.5).
 fn walk(
     mut pending: Vec<Visit>,
     mut locals: Vec<(String, Local)>,
     scope: &dyn Resolver,
-    at_site: bool,
+    site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<DisableTargets, BodyError> {
+    let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
@@ -339,7 +348,7 @@ fn walk(
                 access,
                 &locals,
                 scope,
-                at_site,
+                site,
                 &mut pending,
                 calls.as_deref_mut(),
             )?,
@@ -462,7 +471,7 @@ fn call_children(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-    at_site: bool,
+    site: WalkSite<'_>,
     pending: &mut Vec<Visit>,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
@@ -492,7 +501,13 @@ fn call_children(
         } else {
             access
         };
-        check_path(callee.syntax(), access, locals, scope, at_site)?;
+        check_path(
+            callee.syntax(),
+            access,
+            locals,
+            scope,
+            matches!(site, WalkSite::Expression(_)),
+        )?;
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
             callee
@@ -505,6 +520,14 @@ fn call_children(
         // about to run is read by the evaluator, which reports a statement
         // where the call reaches it.
         check_system_call(name, call.syntax().text_range(), access, calls.is_some())?;
+    } else if let WalkSite::Expression(Some(operands)) = site {
+        if !operands.check_call(&call, name) {
+            return Err((
+                callee.syntax().text_range(),
+                format!("`{name}` is not a function this scope knows"),
+            )
+                .into());
+        }
     } else {
         let binding = local(locals, name);
         let function = match binding {
