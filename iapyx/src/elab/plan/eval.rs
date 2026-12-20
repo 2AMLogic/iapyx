@@ -33,13 +33,12 @@
 //! type takes from its value (§6.20.2).
 //!
 //! A constant system function is read with the definition the typing layer
-//! gives it (`crate::typing::system`): the mathematical functions, the
-//! array query functions, the conversions between an integer and a real,
-//! `$bits` and `$clog2`. An integral value becomes a real by its bits, an
-//! `x` or a `z` bit reading 0, as the references read it. The bit-vector
-//! queries and `$countbits` (IEEE 1800-2017 §20.9) are read by the typing
-//! layer's evaluator itself, through [`Constants::typed_expression`], as a
-//! call of a constant function is.
+//! gives it (`crate::typing::system`): the array query functions, `$bits`
+//! and `$clog2`. The mathematical functions, integer/real conversions,
+//! bit-vector queries and `$countbits` are read by the typing layer's
+//! evaluator itself through [`Constants::typed_expression`], in the scope
+//! of the call. An integral value becomes a real by its known bits, with
+//! an `x` or a `z` bit reading 0.
 //!
 //! A number, string or unbased literal is read by the typing layer's
 //! `Evaluator` over the scope the expression is written in (IEEE 1364-2005
@@ -72,10 +71,10 @@ use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::system::{
-    array_query as query_dimensions, bitstoreal, clog2_of, is_array_query, math_arguments,
-    math_value, rtoi, rtoi_integral, ArrayQuery, BitQuery, Dimension,
+    array_query as query_dimensions, clog2_of, is_array_query, is_integer_real_conversion,
+    math_arguments, ArrayQuery, BitQuery, Dimension,
 };
-use crate::typing::{Binding, Diagnostics, Evaluator, Resolver};
+use crate::typing::{Binding, Diagnostics, Evaluated, Evaluator, Resolver, Value as Typed};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -255,6 +254,16 @@ pub struct Called {
     pub dimensions: Option<Dimensions>,
 }
 
+impl Called {
+    fn error() -> Self {
+        Self {
+            value: Value::Error,
+            two_state: None,
+            dimensions: None,
+        }
+    }
+}
+
 /// A delegated constant expression's value and the state type of its result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedExpression {
@@ -348,9 +357,10 @@ pub trait Constants {
     }
 
     /// Read a constant expression through the typing evaluator in this scope.
-    /// Concatenations, replications, their selects and bit-vector queries
-    /// share this entry point. An untaken operand is checked without running
-    /// it. A scope without a typing evaluator returns `None`.
+    /// Concatenations, replications, their selects, bit-vector queries, math
+    /// functions and numeric conversions share this entry point. An untaken
+    /// operand is checked without running it. A scope without a typing
+    /// evaluator returns `None`.
     fn typed_expression(
         &mut self,
         _node: &SyntaxNode,
@@ -374,11 +384,7 @@ pub trait Constants {
             node,
             &format!("a call to the function `{name}` in a constant expression"),
         );
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+        Called::error()
     }
 
     /// Checks the call in an untaken arm. The value supplies only the
@@ -390,10 +396,61 @@ pub trait Constants {
         name: &str,
     ) -> Called {
         self.unsupported(node, &format!("the return type of the function `{name}`"));
+        Called::error()
+    }
+
+    /// A call of a constant system function the typing layer evaluates
+    /// alone: a mathematical function, or `$itor`, `$rtoi`, `$bitstoreal`
+    /// and `$realtobits` (IEEE 1364-2005 §17.11, §17.4; IEEE 1800-2017
+    /// §20.8, §20.4), read in this scope. `node` is the call, and
+    /// `want_value` is false in an untaken arm, where only the type is
+    /// read. The default supplies arguments through this scope's ordinary
+    /// expression reader. A scope with a typing resolver can evaluate the
+    /// whole call directly.
+    fn system_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> Called
+    where
+        Self: Sized,
+    {
+        let Some(callee) = call.callee() else {
+            self.report(node, "the call names nothing".into());
+            return Called::error();
+        };
+        let bare = name.strip_prefix('$').unwrap_or(name);
+        let mut cx = Preparation {
+            scope: self,
+            want_value,
+        };
+        let args = Evaluator::arguments(call);
+        let result = Evaluator::number_function(&callee, Some(call), bare, &args, |arg| {
+            cx.number_argument(arg)
+        });
+        let evaluated = match result {
+            Ok(evaluated) => evaluated,
+            Err(diagnostic) => {
+                self.report_range(diagnostic.range, diagnostic.message);
+                return Called::error();
+            }
+        };
+        let value = if want_value {
+            evaluated.value
+        } else {
+            Typed::initial(&evaluated.ty)
+        };
+        let value = match value {
+            Some(Typed::Int(bits, sign)) => Value::Int(bits, sign),
+            Some(Typed::Real(real)) => Value::Real(real),
+            _ => return Called::error(),
+        };
         Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
+            two_state: Some(evaluated.ty.is_integral() && evaluated.ty.is_two_state()),
+            dimensions: Some(dimensions_of(&evaluated.ty, &value)),
+            value,
         }
     }
 
@@ -515,6 +572,30 @@ impl<'a, C: Constants> Preparation<'a, C> {
         )
         .0;
         prepared.evaluate(width, self.scope)
+    }
+
+    /// Read a self-determined number-function argument through the caller's
+    /// scope. A literal supplies packed bytes, while a string parameter keeps
+    /// its string type (IEEE 1800-2017 §5.9, §6.16).
+    fn number_argument(&mut self, arg: &Arg) -> Result<Evaluated, &'static str> {
+        let value = match arg.expr() {
+            Some(Expr::Str(token)) => read_literal(self.scope, arg.syntax(), Some(&token)),
+            Some(Expr::Node(expr)) => self.operand(expr.syntax()),
+            _ => unsupported(
+                self.scope,
+                arg.syntax(),
+                "a number-function argument without an expression",
+            ),
+        };
+        match value {
+            Value::Int(bits, sign) => Ok(Evaluated::new(
+                DataType::vector(bits.width(), sign),
+                Some(Typed::Int(bits, sign)),
+            )),
+            Value::Real(real) => Ok(Evaluated::new(DataType::real(), Some(Typed::Real(real)))),
+            Value::Error => Ok(Evaluated::error()),
+            other => Err(kind(&other)),
+        }
     }
 
     fn operand(&mut self, node: &SyntaxNode) -> Value {
@@ -2313,6 +2394,22 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     if matches!(name, "$signed" | "$unsigned") {
         return sign_function(cx, &callee, &call, name);
     }
+    // The mathematical functions and the conversions between an integer
+    // and a real are read by the typing layer, in the scope of the call.
+    let bare = &name[1..];
+    if math_arguments(bare).is_some() || is_integer_real_conversion(bare) {
+        if let Some(read) = cx.scope.typed_expression(node, None, cx.want_value) {
+            let state = State::of_type(read.two_state, &read.value);
+            return (read.value, state);
+        }
+        let Called {
+            value, two_state, ..
+        } = cx.scope.system_function(node, &call, name, cx.want_value);
+        return (
+            value.clone(),
+            State::of_type(two_state.unwrap_or(false), &value),
+        );
+    }
     let value = system_call(cx, node, &call, &callee, name);
     let two_state = name
         .strip_prefix('$')
@@ -2451,10 +2548,8 @@ fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> 
 }
 
 /// A call of a system function in a constant expression: `$bits`, `$clog2`
-/// (IEEE 1800-2017 §20.6, §20.8), the bit-vector queries (§20.9), the
-/// mathematical functions (§20.8), the array query functions (§20.7) and
-/// `$itor`, `$rtoi`, `$bitstoreal` and `$realtobits` (§20.4). Any other is
-/// reported where it stands.
+/// (IEEE 1800-2017 §20.6, §20.8), the bit-vector queries (§20.9) and the
+/// array query functions (§20.7). Any other is reported where it stands.
 fn system_call(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
@@ -2478,21 +2573,8 @@ fn system_call(
             .unwrap_or_else(|| read_bit_query(cx.scope, node, cx.want_value));
     }
     let bare = &name[1..];
-    let math = math_arguments(bare);
-    if math.is_some() || matches!(bare, "itor" | "rtoi" | "bitstoreal" | "realtobits") {
-        if let Err(diagnostic) = BitQuery::validate_bare(callee, Some(call), name) {
-            cx.scope.report_range(diagnostic.range, diagnostic.message);
-            return Value::Error;
-        }
-    }
-    if let Some(expected) = math {
-        return math_function(cx, call, name, expected);
-    }
     if is_array_query(bare) {
         return array_query(cx, node, call, callee, name);
-    }
-    if matches!(bare, "itor" | "rtoi" | "bitstoreal" | "realtobits") {
-        return conversion(cx, call, name);
     }
     let arguments = match arguments_of(cx.scope, call, name, 1) {
         Ok(arguments) => arguments,
@@ -2597,11 +2679,6 @@ fn bits_of_type(cx: &mut impl Constants, at: &SyntaxNode, ty: &crate::design::Ty
     }
 }
 
-/// What an argument is when a system function needs a number, in the words
-/// of the typing layer.
-const NUMERIC: &str = "needs an integral or a real argument";
-const INTEGRAL: &str = "needs an integral argument";
-
 /// The arguments of a call that takes exactly `count` of them, none named
 /// and none omitted; an error of the design at the call, or at the named
 /// argument, otherwise.
@@ -2667,9 +2744,8 @@ fn argument_value(
 
 /// The real an integral value reads as where a constant expression makes
 /// it one: by its sign, an `x` or a `z` bit of it reading 0, as Icarus
-/// Verilog 13.0 and Verilator 5.054 read it (`$ln(8'hx1)` is the logarithm
-/// of 1, and `8'hx1 + 0.5` is 1.5). A real parameter and a cast to `real`
-/// read an integral value the same way.
+/// Verilog 13.0 and Verilator 5.054 read it (`8'hx1 + 0.5` is 1.5). A real
+/// parameter and a cast to `real` read an integral value the same way.
 fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     if bits.is_two_state() {
         crate::typing::value::real_of_bits(bits, sign)
@@ -2679,126 +2755,17 @@ fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
 }
 
 /// The real a value reads as where a constant expression makes it one: an
-/// integral value as [`real_of_bits`] reads it, as a system function, a
-/// real operator and a real conditional do; a real as it is; and a string
-/// by its bytes, the unsigned constant it stands for (IEEE 1364-2005
-/// §2.6.1), rounded once from the whole magnitude. A real parameter and a
-/// cast to `real` use this same conversion. `None` for a value that is no
-/// number.
+/// integral value as [`real_of_bits`] reads it, as a real operator and a
+/// real conditional do; a real as it is; and a string by its bytes, the
+/// unsigned constant it stands for (IEEE 1364-2005 §2.6.1), rounded once
+/// from the whole magnitude. A real parameter and a cast to `real` use
+/// this same conversion. `None` for a value that is no number.
 pub(super) fn real_of(value: &Value) -> Option<f64> {
     match value {
         Value::Int(bits, sign) => Some(real_of_bits(bits, *sign)),
         Value::Real(real) => Some(*real),
         Value::Str(bytes) => Some(real_of_bits(&string_bits(bytes), Sign::Unsigned)),
         Value::Type(_) | Value::Array { .. } | Value::Error => None,
-    }
-}
-
-/// A mathematical function: the real it gives of its arguments, each read
-/// as a real (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). It takes
-/// `expected` arguments, one or two.
-fn math_function(
-    cx: &mut Preparation<'_, impl Constants>,
-    call: &iapyx_syntax::ast::Call,
-    name: &str,
-    expected: usize,
-) -> Value {
-    let arguments = match arguments_of(cx.scope, call, name, expected) {
-        Ok(arguments) => arguments,
-        Err(value) => return value,
-    };
-    let mut numbers = [0.0f64; 2];
-    for (number, argument) in numbers.iter_mut().zip(&arguments) {
-        let Some((at, value)) = argument_value(cx, argument) else {
-            return invalid(
-                cx.scope,
-                argument.syntax(),
-                &format!("`{name}` {NUMERIC}, and this is a type"),
-            );
-        };
-        match real_of(&value) {
-            Some(real) => *number = real,
-            None if matches!(value, Value::Error) => return Value::Error,
-            None => {
-                return invalid(
-                    cx.scope,
-                    &at,
-                    &format!("`{name}` {NUMERIC}, and this is {}", kind(&value)),
-                )
-            }
-        }
-    }
-    Value::Real(math_value(&name[1..], numbers[0], numbers[1]))
-}
-
-/// `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20.4), each of one argument. `$itor` gives a
-/// real of an integral value, and of a real argument the integer it rounds
-/// to, away from zero at a half (§4.8.2), as Icarus Verilog 13.0 reads it.
-/// `$rtoi` truncates a real toward zero into a 32-bit `integer`. It extends
-/// a narrower integral argument according to its signedness and keeps the
-/// low 32 bits of a wider one. `$realtobits` gives the 64 bits of the real
-/// its argument reads as, and `$bitstoreal` the real of the low 64 bits of
-/// an integral argument.
-fn conversion(
-    cx: &mut Preparation<'_, impl Constants>,
-    call: &iapyx_syntax::ast::Call,
-    name: &str,
-) -> Value {
-    let arguments = match arguments_of(cx.scope, call, name, 1) {
-        Ok(arguments) => arguments,
-        Err(value) => return value,
-    };
-    let [argument] = arguments.as_slice() else {
-        unreachable!("one argument")
-    };
-    let bare = &name[1..];
-    let need = if bare == "bitstoreal" {
-        INTEGRAL
-    } else {
-        NUMERIC
-    };
-    let Some((at, value)) = argument_value(cx, argument) else {
-        return invalid(
-            cx.scope,
-            argument.syntax(),
-            &format!("`{name}` {need}, and this is a type"),
-        );
-    };
-    let bits_of =
-        |real: f64| Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned);
-    match value {
-        Value::Error => Value::Error,
-        Value::Real(real) => match bare {
-            "itor" => Value::Real(real.round()),
-            "rtoi" => Value::Int(rtoi(real), Sign::Signed),
-            "realtobits" => bits_of(real),
-            _ => invalid(
-                cx.scope,
-                &at,
-                &format!("`{name}` {INTEGRAL}, and this is a real"),
-            ),
-        },
-        Value::Int(bits, sign) => match bare {
-            "itor" => Value::Real(real_of_bits(&bits, sign)),
-            "rtoi" => Value::Int(rtoi_integral(&bits, sign), Sign::Signed),
-            "realtobits" => bits_of(real_of_bits(&bits, sign)),
-            _ => Value::Real(bitstoreal(&bits)),
-        },
-        Value::Str(bytes) => {
-            let constant = string_bits(&bytes);
-            match bare {
-                "itor" => Value::Real(real_of_bits(&constant, Sign::Unsigned)),
-                "rtoi" => Value::Int(rtoi_integral(&constant, Sign::Unsigned), Sign::Signed),
-                "realtobits" => bits_of(real_of_bits(&constant, Sign::Unsigned)),
-                _ => Value::Real(bitstoreal(&constant)),
-            }
-        }
-        other => invalid(
-            cx.scope,
-            &at,
-            &format!("`{name}` {need}, and this is {}", kind(&other)),
-        ),
     }
 }
 

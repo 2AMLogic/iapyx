@@ -19,6 +19,8 @@
 //! pins. The simulator versions are printed so a recorded run names them.
 
 mod common;
+#[path = "typing_common/mod.rs"]
+mod typing_common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,6 +31,7 @@ use iapyx::typing::{
 };
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
+use typing_common::POP_OPERANDS;
 
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
@@ -4923,6 +4926,78 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls of a method that writes an array, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A `pop_front` or `pop_back` written as an operand of a larger expression
+/// (IEEE 1800-2017 §7.10.2), the functions of [`POP_OPERANDS`] run by
+/// Verilator at run time: the pop is read where it is written, and the queue
+/// loses its element before an operand after it and before an element the
+/// assignment gives a value to. Verilator 5.054 reads `0` where a four-state
+/// element of a queue that holds none is popped, so that function is left
+/// to the rule test; Icarus Verilog 13.0 aborts on an assertion where it
+/// runs such bodies. All results have the return type `int`.
+#[test]
+fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare a pop as an operand of a larger expression",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: POP_OPERANDS,
+    };
+    let cases = cases_of(&[
+        "sum()",
+        "product()",
+        "return_sum()",
+        "both_ends()",
+        "with_size()",
+        "then_element()",
+        "compared()",
+        "empty()",
+        "narrowed()",
+        "condition()",
+        "taken_branch()",
+        "untaken_branch()",
+        "as_argument()",
+        "through_argument()",
+        "as_index()",
+        "in_loop()",
+        "member()",
+        "element()",
+        "queue_of_queues()",
+        "string_element()",
+        "bits_operand()",
+        "into_stale_slot()",
+        "into_stale_compound()",
+        "compound_destination()",
+        "or_skips_the_pop()",
+        "and_skips_the_pop()",
+        "or_reads_the_pop()",
+        "and_reads_the_pop()",
+        "index_of_the_same_queue()",
+        "index_of_member_queue()",
+        "index_of_inner_queue()",
+        "pop_in_both_indices()",
+        "last_inner_queue()",
+        "slice_after_pop()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "pop-operands");
+    let output = run_verilator(&dir, "pop_operands", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of a pop as an operand of a larger expression, {} mismatches",
         mismatches.len()
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));

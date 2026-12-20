@@ -25,6 +25,13 @@
 //! its names resolved. What is resolved and what is not is tracked by
 //! language section in `docs/name-resolution-coverage.md`.
 //!
+//! A long expression is no failure either: the tree is read with a work
+//! list and not with one stack frame per level of nesting, so a chain of
+//! operators, or of members, resolves however deep it is. The walk recurses
+//! only into what a function of its own reads, a call's arguments or a
+//! select's index, which the parser bounds; a nesting deeper still is a
+//! diagnostic, in place of a stack overflow.
+//!
 //! ```
 //! let design = iapyx::names::Design::resolve_one("top.sv", "module m; wire w; assign w = q; endmodule");
 //! assert_eq!(design.diagnostics().len(), 1);

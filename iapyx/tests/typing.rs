@@ -923,7 +923,9 @@ fn min_typ_max_gives_the_typical_value() {
 
 /// A real operand makes the result real; a real assigned to an integer
 /// rounds half away from zero; an integer assigned to a real is converted
-/// by its sign.
+/// by its sign. An `x` or a `z` bit of an integral operand reads 0 where
+/// it becomes a real (IEEE 1364-2005 §4.8.2), as Icarus Verilog 13.0 and
+/// Verilator 5.054 read `'x` as 0 and `1.0 + 'x` as 1.
 #[test]
 fn real_operands_make_a_real_result() {
     let scope = scope_of("localparam real r = 1.5; localparam integer i = -7; localparam [7:0] u = 8'hFF; localparam signed [7:0] s = -8'sd1;");
@@ -986,8 +988,8 @@ fn real_operands_make_a_real_result() {
         eval_in(&scope, "-1.9", "reg signed [31:0] s32").to_i128(),
         Some(-2)
     );
-    assert!(eval_in(&scope, "'x", "real r").as_real().unwrap().is_nan());
-    assert!(eval(&scope, "1.0 + 'x").as_real().unwrap().is_nan());
+    assert_eq!(eval_in(&scope, "'x", "real r"), Value::Real(0.0));
+    assert_eq!(eval(&scope, "1.0 + 'x"), Value::Real(1.0));
 }
 
 /// Where bits are needed, a real operand is an error (§5.1.5, §5.1.6,
@@ -1091,7 +1093,10 @@ fn clog2() {
     assert!(eval(&scope, "$clog2(u)").is_unknown());
 }
 
-/// The mathematical functions give a real from real or integral arguments.
+/// The mathematical functions give a real from real or integral
+/// arguments. An `x` or a `z` bit of an integral argument reads 0, as
+/// Icarus Verilog 13.0 and Verilator 5.054 read it (IEEE 1364-2005
+/// §4.8.2, §17.11).
 #[test]
 fn mathematical_functions() {
     let scope = scope_of(
@@ -1130,7 +1135,8 @@ fn mathematical_functions() {
     close("$hypot(3.0, 4.0)", 5.0);
     close("$acosh(1.0)", 0.0);
     assert!(eval(&scope, "$sqrt(-1.0)").as_real().unwrap().is_nan());
-    assert!(eval(&scope, "$ln(u)").as_real().unwrap().is_nan());
+    // `4'b1x00` reads 8.
+    close("$ln(u)", 8f64.ln());
 }
 
 /// `$itor` makes a real from an integer, `$rtoi` truncates a real toward
