@@ -151,6 +151,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The port's own name names no object, inside the module or below it.
   A select, a concatenation, an empty pair of parentheses or another
   expression in place of `sig` is reported as unread.
+  In a header of port declarations, a port expression such as a
+  concatenation, a select or `.EXT(sig)` is reported where it stands and
+  the design is incomplete (IEEE 1800 §23.2.2, A.2.1.2). A leading
+  `.EXT(sig)` keeps its name in the port list and has no direction of its
+  own.
   An input declared in an ANSI-style module header can have a default,
   such as `input logic [7:0] a = D` (IEEE 1800 §23.2.2.4). An instance
   that leaves the input unconnected takes that default. Elaboration
@@ -179,13 +184,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one
-  of them, and truncated to its size; an unsized one is at least 32 bits;
-  `?` is `z`. An unbased unsized literal keeps its fill bit for
+  of them, and truncated to its size; an unsized based one is at least 32
+  bits; `?` is `z`. An unbased unsized literal keeps its fill bit for
   context-dependent extension (IEEE 1800 §5.7.1). In a constant expression
   the typing layer's evaluator reads the literal, for the plan and for a
   constant function: an unsized decimal is 32 signed bits whatever its
   value (IEEE 1364-2005 §5.4.1, Table 5-22), and a time literal is a real
-  in the unit of the scale of time of its module (IEEE 1800 §5.8). A
+  in the unit of the scale of time of its module (IEEE 1800 §5.8). The
+  lowering pass reads an unsized decimal through the typing layer's reader
+  too, so a process expression and a net declaration assignment hold the
+  32 signed bits a parameter holds. A
   string's escape
   sequences are read by one reader, `iapyx_syntax::string::unescape`,
   which the typing layer, expression elaboration, the plan's constant
