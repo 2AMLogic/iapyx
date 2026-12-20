@@ -4974,6 +4974,11 @@ fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
         "or_reads_the_pop()",
         "and_reads_the_pop()",
         "index_of_the_same_queue()",
+        "index_of_member_queue()",
+        "index_of_inner_queue()",
+        "pop_in_both_indices()",
+        "last_inner_queue()",
+        "slice_after_pop()",
     ]);
     let source = module(&fixture, &cases);
     let runtime = source

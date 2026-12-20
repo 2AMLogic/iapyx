@@ -2133,7 +2133,7 @@ impl Frame {
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<Evaluated>, ()> {
-        if let Some(read) = self.read_only_pop(call) {
+        if let Some(read) = self.read_only_pop(evaluator, call) {
             return Ok(Some(read));
         }
         let Some(writing) = self.array_call(evaluator, call)? else {
@@ -2158,33 +2158,44 @@ impl Frame {
     /// untouched. A `const` variable is never written, and a pop a body
     /// runs is rejected where the body is checked. `None` when the call is
     /// no such pop.
-    fn read_only_pop(&self, call: &ast::Call) -> Option<Evaluated> {
+    fn read_only_pop(&self, evaluator: &mut Evaluator<'_>, call: &ast::Call) -> Option<Evaluated> {
         let callee = call.callee()?;
         let method = dotted_method_name(&callee)?;
-        let front = match identifier_key(method.first_token_text()?) {
-            "pop_front" => true,
-            "pop_back" => false,
-            _ => return None,
-        };
-        let segments: Vec<String> = callee.segments().collect();
-        let [base, _] = segments.as_slice() else {
+        let base = callee.name()?;
+        if !matches!(
+            self.bindings.borrow().get(identifier_key(base)),
+            Some(Local::ReadOnly(_))
+        ) {
             return None;
+        }
+        let receiver = evaluator.path_before(&callee, SELF, true, Some(&method));
+        if receiver.ty == DataType::Error {
+            return Some(receiver);
+        }
+        let text = method.first_token_text()?;
+        let Some(Method::Array(pop)) = method_of(&receiver.ty, identifier_key(text)) else {
+            return Some(evaluator.error(
+                method.text_range(),
+                format!(
+                    "`{text}` is not a method of a value of type `{}`",
+                    receiver.ty
+                ),
+            ));
         };
-        let bindings = self.bindings.borrow();
-        let Some(Local::ReadOnly(Binding::Value { ty, value })) =
-            bindings.get(identifier_key(base))
-        else {
-            return None;
-        };
-        let element = ty.array()?.element_type();
-        let held = match value {
+        if let Err(error) = evaluator.method_arguments(Method::Array(pop), &receiver.ty, call, true)
+        {
+            return Some(error);
+        }
+        let element = receiver.ty.array()?.element_type();
+        let held = match receiver.value {
             Some(Value::Array(elements)) => {
-                let at = if front {
-                    elements.first()
+                let mut elements = elements.into_iter();
+                let popped = if pop == ArrayMethod::PopFront {
+                    elements.next()
                 } else {
-                    elements.last()
+                    elements.next_back()
                 };
-                at.cloned().or_else(|| Value::initial(&element))
+                popped.or_else(|| Value::initial(&element))
             }
             _ => None,
         };

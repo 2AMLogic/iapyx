@@ -220,7 +220,13 @@ value the method is called on is read (`Evaluator::pops`, which the frame
 sets while it reads its body), so the receiver is resolved once, against
 the queue without the element, and the operands after it read the queue
 without it too: `q.pop_back() + q.size()` gives the element and a size
-one less. A branch of a conditional that is not taken pops nothing.
+one less. When an index or slice bound pops from its own receiver, the
+select uses the updated queue. This also applies to a queue in a struct
+member or an array element. Earlier indices are evaluated once. With
+`q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
+A string-width query such as `$bits(a[1].pop_front())` reads the selected
+string and preserves the queue when `a` is a const local.
+A branch of a conditional that is not taken pops nothing.
 `Frame::refit` checks the evaluated index
 of an assignment against the length of the queue after the pop, also
 after a pop written inside the right-hand side of a compound assignment:

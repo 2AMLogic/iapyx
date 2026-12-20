@@ -16445,9 +16445,39 @@ fn a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written() {
         ("or_reads_the_pop()", 11),
         ("and_reads_the_pop()", 11),
         ("index_of_the_same_queue()", 72),
+        ("index_of_member_queue()", 72),
+        ("index_of_inner_queue()", 72),
+        ("pop_in_both_indices()", 172),
+        ("last_inner_queue()", 11),
+        ("slice_after_pop()", 172),
         ("const_queue_in_a_query()", 241),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A string width query reads the selected queue element, preserving the
+/// const aggregate that contains it.
+#[test]
+fn bits_of_a_pop_from_a_const_aggregate() {
+    let scope = scope_of_sv(
+        r#"function automatic int const_inner_queue_in_a_query();
+          const string a[2][$] = '{'{"a"}, '{"xyz", "longer"}};
+          int n = $bits(a[1].pop_front());
+          return n * 10 + a[1].size();
+        endfunction
+        function automatic int const_member_queue_in_a_query();
+          typedef struct { string q[$]; } strings_t;
+          const strings_t s = '{q: '{"a", "xyz"}};
+          int n = $bits(s.q.pop_back());
+          return n * 10 + s.q.size();
+        endfunction"#,
+    );
+    for text in [
+        "const_inner_queue_in_a_query()",
+        "const_member_queue_in_a_query()",
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(242), "{text}");
     }
 }
 

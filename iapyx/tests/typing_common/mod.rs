@@ -458,6 +458,41 @@ pub const POP_OPERANDS: &str = r#"typedef struct { int q[$]; int z; } holder_t;
           int x = q[q.pop_front()];
           return x * 10 + q.size();
         endfunction
+        function automatic int index_of_member_queue();
+          holder_t s;
+          int x;
+          s.q = '{1, 3, 7};
+          x = s.q[s.q.pop_front()];
+          return x * 10 + s.q.size();
+        endfunction
+        function automatic int index_of_inner_queue();
+          int a[2][$];
+          int x;
+          a[0] = '{1, 3, 7};
+          x = a[0][a[0].pop_front()];
+          return x * 10 + a[0].size();
+        endfunction
+        function automatic int pop_in_both_indices();
+          int a[2][$];
+          int rows[$] = '{0, 1};
+          int x;
+          a[0] = '{1, 3, 7};
+          x = a[rows.pop_front()][a[0].pop_front()];
+          return 100 * rows.size() + 10 * x + a[0].size();
+        endfunction
+        function automatic int first_element(input int q[$]);
+          return q[0];
+        endfunction
+        function automatic int last_inner_queue();
+          int q[$][$] = '{'{0, 4}, '{1, 7}};
+          int x = q[$][first_element(q.pop_front())];
+          return 10 * x + q.size();
+        endfunction
+        function automatic int slice_after_pop();
+          int q[$] = '{1, 3, 7};
+          int r[$] = q[q.pop_front():$];
+          return 100 * r.size() + 10 * r[0] + q.size();
+        endfunction
         function automatic int const_queue_in_a_query();
           const string q[$] = '{"abc"};
           int n = $bits(q.pop_front());
