@@ -3931,6 +3931,59 @@ fn min_typ_max_with_an_unbased_literal_in_a_self_determined_operand() {
     }
 }
 
+/// A skipped call checks whether its conditional reads the runtime string
+/// without running the function itself (IEEE 1800-2017 §11.4.7, §11.4.11).
+#[test]
+fn skipped_function_bodies_check_the_selected_conditional_query() {
+    for query in ["$bits(s)", "$size(s)", "$high(s)"] {
+        for (arms, needs_value) in [
+            (format!("1 : {query}"), false),
+            (format!("{query} : 1"), true),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   string s;
+                   function automatic bit yes(); return 1'b1; endfunction
+                   function automatic int f(); return yes() ? {arms}; endfunction
+                   localparam DIRECT = f(), A = 0 && f(), B = 1 || f(), C = 0 -> f();
+                   if (DIRECT == 1) begin : direct_result leaf u(); end
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            if needs_value {
+                assert!(
+                    problems(&found, Severity::Error)
+                        .iter()
+                        .any(|error| error.contains("`s` is a variable")),
+                    "{arms}: {}",
+                    found.render()
+                );
+                for name in ["DIRECT", "A", "B", "C"] {
+                    assert_eq!(top_parameter(&found, name), None, "{arms} in {name}");
+                }
+            } else {
+                assert!(found.diagnostics.is_empty(), "{arms}: {}", found.render());
+            }
+            for block in [
+                "direct_result",
+                "and_result",
+                "or_result",
+                "implication_result",
+            ] {
+                assert_eq!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    !needs_value,
+                    "{arms} in {block}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
     const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
@@ -14276,6 +14329,73 @@ fn standalone_queries_type_all_three_min_typ_max_expressions() {
             "{expression}: {:?}",
             scope.0
         );
+    }
+}
+
+/// Only the typical arm can run a standalone callback for its value or
+/// return type (IEEE 1800-2017 §11.11).
+#[test]
+fn standalone_min_typ_max_only_runs_the_typical_call() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    struct Scope {
+        result: Value,
+        calls: Vec<String>,
+        reports: Vec<String>,
+    }
+
+    impl Constants for Scope {
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            self.calls.push(name.to_owned());
+            Called {
+                value: self.result.clone(),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.reports.push(message);
+        }
+    }
+
+    for result in [Value::int32(9), Value::Error] {
+        let mut scope = Scope {
+            result,
+            calls: Vec::new(),
+            reports: Vec::new(),
+        };
+        for (expr, expected) in [
+            ("(f():3:g())", 3),
+            ("+(f():3:g())", 3),
+            ("1 + (f():3:g())", 4),
+            ("^(f():3:g())", 0),
+            ("$countones((f():3:g()))", 2),
+            ("int'((f():3:g()))", 3),
+            ("+((1 ? f() : g()):3:g())", 3),
+        ] {
+            assert_eq!(
+                eval(&mut scope, &typing::expr_sv(expr)).to_i128(),
+                Some(expected),
+                "{expr}: {:?}",
+                scope.reports
+            );
+            assert!(scope.calls.is_empty(), "{expr}: {:?}", scope.calls);
+            assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+        }
+
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv("+(g():f():g())")),
+            scope.result
+        );
+        assert_eq!(scope.calls, ["f"]);
+        assert!(scope.reports.is_empty(), "{:?}", scope.reports);
     }
 }
 

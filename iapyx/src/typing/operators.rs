@@ -1546,10 +1546,29 @@ impl Evaluator<'_> {
         let Some(typical) = values.get(1).or_else(|| values.first()) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
         };
-        for value in &values {
-            if value != typical && self.element_type(value) == DataType::Error {
-                return Self::poison();
-            }
+        // The enclosing operator may run reached callbacks for their types.
+        // The minimum and maximum need only the types the scope can supply.
+        let saved = std::mem::take(&mut self.call_value_for_type);
+        let valid = values
+            .iter()
+            .filter(|value| *value != typical)
+            .all(|value| {
+                let pending = self
+                    .constant_operands
+                    .map(|operands| (operands, operands.pending_calls()));
+                let errors = self.diags.error_count();
+                let ty = self.element_type(value);
+                if let Some((operands, pending)) = pending {
+                    if operands.pending_calls() > pending && self.diags.error_count() == errors {
+                        operands.discard_pending_calls(pending);
+                        return true;
+                    }
+                }
+                ty != DataType::Error
+            });
+        self.call_value_for_type = saved;
+        if !valid {
+            return Self::poison();
         }
         let at = Context {
             zero_replication: false,

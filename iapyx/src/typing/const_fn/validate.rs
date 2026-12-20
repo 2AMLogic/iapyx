@@ -37,6 +37,9 @@ enum Local {
 enum Access {
     /// A value is read, so a variable of the scope is an error.
     Read,
+    /// A function body's untaken arm still has its usual static checks.
+    /// A query in it only needs its argument's type.
+    UntakenRead,
     /// A constant expression must also read constant values in its selects.
     Constant,
     /// A constant expression whose conditional operands were already checked.
@@ -55,7 +58,7 @@ enum Access {
 
 impl Access {
     fn reads_value(self) -> bool {
-        self == Self::Read || self.requires_constant()
+        matches!(self, Self::Read | Self::UntakenRead) || self.requires_constant()
     }
 
     fn requires_constant(self) -> bool {
@@ -279,12 +282,16 @@ fn walk(
         {
             continue;
         }
-        if access == Access::Constant
+        if matches!(access, Access::Read | Access::Constant)
             && site
                 .skipped_reads()
                 .is_some_and(|reads| reads.untaken_arms.contains(&node))
         {
-            access = Access::Names;
+            access = if access == Access::Read {
+                Access::UntakenRead
+            } else {
+                Access::Names
+            };
         }
         let message = match node.kind() {
             DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
@@ -358,14 +365,15 @@ fn walk(
             MIN_TYP_MAX => {
                 let values = crate::typing::expr::operands(&node);
                 let typical = values.get(1).or_else(|| values.first());
-                pending.extend(node.children().map(|child| {
-                    let access = if matches!(typical, Some(SyntaxElement::Node(value)) if value == &child) {
-                        access
-                    } else {
-                        Access::Names
-                    };
-                    Visit::Node(child, access)
-                }));
+                for child in node.children() {
+                    if matches!(typical, Some(SyntaxElement::Node(value)) if value == &child) {
+                        pending.push(Visit::Node(child, access));
+                    } else if access != Access::EvaluatedConstant {
+                        // The evaluator has already checked the types of
+                        // the unselected arms of an evaluated expression.
+                        pending.push(Visit::Node(child, Access::Names));
+                    }
+                }
             }
             TYPE_EXPR => pending.extend(
                 node.children()
@@ -615,9 +623,10 @@ fn call_children(
             .strip_prefix('$')
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
-        let needs_value = site
-            .skipped_reads()
-            .is_some_and(|reads| reads.needs_query_value(arg.syntax(), access.reads_value()));
+        let needs_value = access != Access::UntakenRead
+            && site
+                .skipped_reads()
+                .is_some_and(|reads| reads.needs_query_value(arg.syntax(), access.reads_value()));
         let operand = if type_query && index == 0 && !needs_value {
             Access::Names
         } else {
