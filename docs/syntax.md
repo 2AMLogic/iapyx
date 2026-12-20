@@ -420,6 +420,42 @@ the file still parses.
   one they do not read.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
+- A statement cannot open with `(`. The left-hand side of an assignment is
+  a `variable_lvalue` (A.8.5): an identifier with its selects, a braced
+  list, an assignment pattern or a streaming concatenation, never an
+  expression in parentheses. So `(a) = 1;` is no `blocking_assignment`
+  (A.6.2), and neither are `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an
+  `inc_or_dec_expression` (§11.4.1) that A.6.2 admits as a
+  `blocking_assignment` over a `variable_lvalue`. Verilator 5.054 refuses
+  each at its operator ("syntax error, unexpected `=`") and so does Icarus
+  Verilog 13.0 (`-g2012`), so this parser reports `a parenthesized
+  expression is not a left-hand side`, in Verilog-2005 as in IEEE 1800. A
+  member of, or a method called on, an expression in parentheses is not
+  read at the start of a statement either: `(v).a = 1;`, `(make()).x = 1;`
+  and `(c).m();` report `a member after a parenthesized expression at the
+  start of a statement is not read yet`. They build on a member after
+  parentheses in an expression (the `primary` row of
+  [grammar-coverage.md](grammar-coverage.md)) and follow it; its
+  `blocking_assignment` row names the forms with the verdicts of the
+  references. Verilator 5.054 reads the three: `(make()).x = 1;` up to the
+  member the struct does not have ("Member 'x' not found in structure"),
+  and `(make()).a = 1;` with a member it has without a diagnostic. Icarus
+  Verilog 13.0 reports a syntax error at each. Of the three, only
+  `(c).m();` is derived by Annex A, a subroutine call statement of §13, a
+  `subroutine_call_statement` (A.6.9) whose `method_call` takes the
+  parenthesized expression as its `method_call_root` (A.8.2, A.8.4); the
+  other two assign to what is not a `variable_lvalue`, as `(a) = 1;` does.
+  Two transcriptions of Annex A were read for this, the grammar of slang at
+  `d958dd0` and the grammar of Verible at `18044dc`
+  ([`sources.md`](sources.md)): the first gives
+  `method_call_root ::= primary | implicit_class_handle` with the argument
+  list optional in `method_call_body`, and derives no left-hand side in
+  parentheses; the second derives none of the forms, its left-hand side
+  being a name with extensions, a braced list, an assignment pattern or a
+  streaming concatenation. A statement that opens with `(` is reported
+  once, at its `(`, and skipped to its `;` as one error node, so the
+  statement after it is parsed on its own; a bare `(a);` reports `a
+  parenthesized expression is not a statement`.
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
   in a module body. The form is
   `checker name [ ( ports ) ] ; { item } endchecker [: name]`.

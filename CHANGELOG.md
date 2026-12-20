@@ -51,6 +51,14 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A statement that opens with `(`, such as `(v).a = 1;`, `(c).m();` or
+  `(a) = 1;`, is reported once, at its `(`, by a diagnostic that names the
+  form, and skipped to its `;` as one error node; the parser no longer
+  reports a second error at the token after the parentheses and splits the
+  statement around it. The forms are not read: a left-hand side in
+  parentheses is not in Annex A (IEEE 1800-2017 A.6.2, A.8.5) and neither
+  reference reads one, and a member after the parentheses follows a member
+  after parentheses in an expression (IEEE 1800-2017 A.6.9, A.8.2).
 - A statement that starts with `$unit::`, such as `$unit::x = 1;`, is read as
   an assignment to a name of the compilation unit and no longer as a system
   task enable (IEEE 1800-2017 §3.12.1, A.1.9 `variable_lvalue`).

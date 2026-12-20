@@ -70,8 +70,9 @@ totals below disagree with the table.
 | A.4.1 | `module_instantiation`, `hierarchical_instance`, `list_of_port_connections` with `.*`, `.name` and `.name(expr)` | done | | `instantiation`, `port_connections` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
 | A.4.2 | `generate_region`, `conditional_generate_construct`, `case_generate_construct`, `loop_generate_construct`, `generate_block`, `genvar_initialization`, in a region or directly in a body | done | | `generate_region`, `generate_if`, `generate_case`, `generate_for` | `tests/systemverilog.rs::generate_constructs_need_no_generate_keyword`, `tests/systemverilog.rs::a_loop_generate_header_takes_one_assignment_in_each_clause`, `tests/systemverilog.rs::a_case_generate_construct_takes_case_not_casez_or_casex` |
 | A.5 | `udp_declaration`, its `combinational_body` or `sequential_body`, its table and its entries | done | | `udp_decl`, `udp_table` | `tests/syntax.rs::a_primitive_with_a_list_of_port_names_and_separate_declarations_parses` |
-| A.6 | `statement` with its label, `seq_block`, `par_block` closing with `join`, `join_any` or `join_none` | done | | `statement`, `seq_block`, `par_block` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `statement` with its label, `seq_block`, `par_block` closing with `join`, `join_any` or `join_none` | partial | A statement that opens with a parenthesis: a method called on a receiver in parentheses, `(c).m();` (A.6.9), and the assignments of the `blocking_assignment` row below. Each is reported once, at its opening parenthesis | `statement`, `seq_block`, `par_block`, `paren_statement` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800`, `tests/systemverilog.rs::a_statement_that_opens_with_a_parenthesis_is_reported_once` |
 | A.6, A.1.9 | `blocking_assignment`, `nonblocking_assign`, `operator_assignment`, `inc_or_dec_assignment`, the procedural continuous assignments, `continuous_assign`; the `variable_lvalue` of an assignment statement that opens with the `package_scope` of `$unit ::` (§3.12.1), `$unit::x = 1;`, `$unit::x <= 2;`, `$unit::x[3] = 1;` and `$unit::x++`, which are not a system task enable | done | | `assignment_or_enable`, `inc_dec_stmt`, `cont_assign`, `at_unit_scope` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800`, `tests/systemverilog.rs::unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement` |
+| A.6 | `blocking_assignment` and a subroutine call at the start of a statement (A.6.2, A.6.9; A.8.5 variable_lvalue, A.8.2 method_call, A.8.4 primary) over a left-hand side or a receiver in parentheses | partial | A member after the parentheses, which builds on a member after parentheses in an expression and follows it; Verilator 5.054 reads each form and Icarus Verilog 13.0 refuses each: `(v).a = 1;`, `(c).m();`, `(make()).x = 1;`. A left-hand side in parentheses, which Annex A does not derive and both references refuse: `(a) = 1;` | `paren_statement` | `tests/systemverilog.rs::a_statement_that_opens_with_a_parenthesis_is_reported_once` |
 | A.6 | `if_statement` with `unique`, `unique0` or `priority`, `case_statement` with `inside`, `case ... matches`, the guard `&&&` of a pattern | done | | `if_stmt`, `case_stmt`, `paren_predicate`, `guard_terms`, `opt_pattern_guard` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800`, `tests/systemverilog.rs::a_pattern_guard_keeps_the_match_with_its_guard` |
 | A.8.4 | `pattern`: `tagged member [pattern]`, `.name`, `'{ ... }`, `*`, a constant expression, and `matches` | done | | `pattern`, `assign_pattern`, `tagged_pattern`, `opt_pattern_guard` | `tests/conformance.rs::every_systemverilog_test_of_the_covered_directories_parses`, `tests/systemverilog.rs::a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm` |
 | A.6 | `loop_statement`: `for` with a declaration in its header, `foreach`, `while`, `do ... while`, `repeat`, `forever` | done | | `for_stmt`, `foreach_stmt`, `do_while_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
@@ -96,7 +97,7 @@ totals below disagree with the table.
 
 ## Totals
 
-63 rows: 61 done, 2 partial, 0 not started.
+64 rows: 60 done, 4 partial, 0 not started.
 
 No construct of the verification half is left unread. A covergroup, a
 checker and the direct programming interface are read without a test of the
@@ -145,6 +146,12 @@ the whole probe.
 The A.1.8 `checker_or_generate_item` row uses a checker body for each
 probe. Each alternative must parse into a single `CHECKER_ITEM` that
 covers the whole probe.
+
+The A.6 `blocking_assignment` row of a statement that opens with a
+parenthesis holds one probe per form, the statement in the `initial` block
+of a module. An alternative the row reads must parse into a single
+assignment, increment or task enable that covers the whole probe; none is
+read, so every probe must report a diagnostic.
 
 A row gains probes with an entry in the test's
 `PROBED_ROWS`: the section and the production that find the row, what

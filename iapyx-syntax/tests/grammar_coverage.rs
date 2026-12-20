@@ -9,7 +9,7 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{
     parse_systemverilog,
-    SyntaxKind::{CHECKER_DECL, TYPEDEF_DECL},
+    SyntaxKind::{CHECKER_DECL, SEQ_BLOCK, TYPEDEF_DECL},
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -227,12 +227,69 @@ fn reads_checker_item(item: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `statement`, one statement of the `initial` block of a module,
+/// parses without a diagnostic into one assignment, increment or task
+/// enable that covers it whole (A.6.4 `statement_item`); otherwise, what
+/// the parser reports or reads instead.
+fn reads_statement_item(statement: &str) -> Result<(), String> {
+    let source = format!(
+        concat!(
+            "typedef struct packed {{int a;}} s_t;\n",
+            "class C; int x; function void m(); endfunction endclass\n",
+            "module m;\n",
+            "  s_t v;\n",
+            "  C c;\n",
+            "  int a;\n",
+            "  function s_t make(); s_t r; return r; endfunction\n",
+            "  initial begin\n",
+            "    {statement}\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        statement = statement
+    );
+    let parsed = parse_systemverilog(&source);
+    if !parsed.diagnostics().is_empty() {
+        return Err(format!("reports:\n{}", parsed.render("probe.sv")));
+    }
+    let Some(block) = parsed
+        .syntax()
+        .descendant(SEQ_BLOCK)
+        .and_then(ast::SeqBlock::cast)
+    else {
+        return Err("reads no block in the initial construct".to_string());
+    };
+    let read: Vec<ast::Stmt> = block.statements().collect();
+    let [read] = read.as_slice() else {
+        return Err(format!(
+            "reads {} statements in the initial block, not one",
+            read.len()
+        ));
+    };
+    if read.syntax().text() != statement {
+        return Err(format!(
+            "reads `{}`, not the probe whole",
+            read.syntax().text()
+        ));
+    }
+    match read.kind() {
+        ast::StmtKind::Blocking(_)
+        | ast::StmtKind::Nonblocking(_)
+        | ast::StmtKind::IncDec(_)
+        | ast::StmtKind::Task(_) => Ok(()),
+        kind => Err(format!("reads `{statement}` as {kind:?}")),
+    }
+}
+
 /// The rows with probes: the A.2 `typedef_declaration` row, whose
 /// alternatives are those of a forward `typedef` (§6.18), by name or by a
-/// keyword before the name; and the A.1.8 `checker_or_generate_item` row, whose
+/// keyword before the name; the A.1.8 `checker_or_generate_item` row, whose
 /// alternatives are what a checker's body admits, each written in a
-/// checker's body as the probe of it.
-const PROBED_ROWS: [ProbedRow; 2] = [
+/// checker's body as the probe of it; and the A.6 `blocking_assignment` row
+/// of a statement that opens with a parenthesis, whose alternatives are its
+/// forms, each the statement in the `initial` block of a module as the
+/// probe of it.
+const PROBED_ROWS: [ProbedRow; 3] = [
     ProbedRow {
         section: "A.2",
         production: "typedef_declaration",
@@ -302,6 +359,17 @@ const PROBED_ROWS: [ProbedRow; 2] = [
             ),
             ("generate_region", "generate\n    int q;\n  endgenerate"),
             ("elaboration_system_task", "$error(\"in checker\");"),
+        ],
+    },
+    ProbedRow {
+        section: "A.6",
+        production: "blocking_assignment",
+        reads: reads_statement_item,
+        alternatives: &[
+            ("(a) = 1;", "(a) = 1;"),
+            ("(v).a = 1;", "(v).a = 1;"),
+            ("(c).m();", "(c).m();"),
+            ("(make()).x = 1;", "(make()).x = 1;"),
         ],
     },
 ];
