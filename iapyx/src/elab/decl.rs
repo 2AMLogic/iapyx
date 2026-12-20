@@ -14,7 +14,8 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::plan::{eval, param, Value};
+use super::plan::param::{Expressions, Read};
+use super::plan::{param, Value};
 use super::{
     concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
     DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
@@ -1340,7 +1341,7 @@ impl Elaborator<'_> {
             site,
             defining: None,
         };
-        eval::eval(&mut constants, expr)
+        constants.expression(expr, None).value
     }
 
     fn literal_bound(&mut self, number: &SyntaxNode) -> Option<i64> {
@@ -1435,21 +1436,15 @@ struct RangeConstants<'a, 'plan> {
     defining: Option<String>,
 }
 
-/// The parameter an object is, as a constant expression reads it: its
-/// value, whether its type is two-state, and the type a query of it reads.
-/// `None` for an object that is not a parameter.
-pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
+/// The value of the parameter an object is, as a constant expression reads
+/// it. `None` for an object that is not a parameter.
+pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<Value> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
         return None;
     };
     let ty = design.r#type(object.ty);
-    let value = constant_value(design, ty, value.as_ref());
-    Some(eval::Constant {
-        two_state: !ty.element.is_four_state(),
-        ty: Some(super::plan::data_type(ty)),
-        value,
-    })
+    Some(constant_value(design, ty, value.as_ref()))
 }
 
 /// A parameter's value as the evaluator reads it: an array keeps the bounds
@@ -1516,10 +1511,10 @@ impl RangeConstants<'_, '_> {
                 if matches!(object.kind, ObjKind::Param { .. }) {
                     // A parameter of a block hides the module's of the same
                     // name, so an argument reads the value the block gave it.
-                    let constant = constant_of(design, id)?;
+                    let value = constant_of(design, id)?;
                     return Some(super::plan::Declaration::LoweredConstant {
                         ty: super::plan::data_type(design.r#type(object.ty)),
-                        value: constant.value,
+                        value,
                     });
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
@@ -1534,59 +1529,46 @@ impl RangeConstants<'_, '_> {
         }
     }
 
-    fn read_function(&mut self, call: &ast::Call, name: &str, want_value: bool) -> eval::Called {
-        let result = super::plan::call_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            call,
-            name,
-            want_value,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        );
-        self.read_by_typing(result)
-    }
-
-    fn read_method(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = super::plan::string_method_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            want_value,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        );
-        self.read_by_typing(result)
-    }
-
-    /// What the typing evaluator read of a constant expression of the
-    /// finished plan: its diagnostics are reported and the constant
-    /// functions it ran are recorded as read.
-    fn read_by_typing(&mut self, result: super::plan::CallResult) -> eval::Called {
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            ty: None,
-        }
-    }
-
     fn reference_position(&self) -> Option<Loc> {
         self.ctx.in_process.then_some(self.at)
     }
 
-    /// Reads a constant expression through the typing layer at its declaration site.
+    /// Reads a constant expression through the typing layer over the plan
+    /// scope, where the expression stands at its declaration site.
     fn typed<T>(&self, read: impl FnOnce(super::plan::Site<'_>) -> T) -> T {
         read(super::plan::Site {
             reference: self.reference_position(),
             in_specparam: self.site.allows_specparam_values(),
             declaration: &|name| self.site_declaration(name),
         })
+    }
+
+    /// What the typing evaluator read of a constant expression of the
+    /// finished plan: its diagnostics are reported and the constant
+    /// functions it ran are recorded as read.
+    fn record(&mut self, result: super::plan::ExpressionResult) -> Read {
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            // A construct elaboration does not read keeps its section, and
+            // an escape a literal writes is the literal's, reported once with
+            // the one the lowering of the expression reports; any other error
+            // of the language is the range's, the port's or the parameter's.
+            if diagnostic.code == Code::Unsupported {
+                self.elaborator.hierarchy_diagnostic(diagnostic);
+                continue;
+            }
+            let loc = diagnostic.loc.unwrap_or(self.at);
+            let message = diagnostic.message.clone();
+            let code = match diagnostic.code {
+                Code::Literal => Code::Literal,
+                _ => self.site.code(),
+            };
+            self.elaborator.error(code, loc, message);
+        }
+        Read {
+            value: result.value,
+            two_state: result.two_state,
+        }
     }
 
     fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
@@ -1596,37 +1578,35 @@ impl RangeConstants<'_, '_> {
     }
 }
 
-impl eval::Constants for RangeConstants<'_, '_> {
-    /// The constant a name denotes, read by the typing layer in the plan
-    /// scope, with what the blocks around the reference declare in front.
-    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<eval::Constant> {
-        let named = super::plan::name_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            path,
-            before,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        );
-        let constant = named.constant();
-        self.elaborator.constant_functions.extend(named.ran);
-        for diagnostic in named.diagnostics {
-            // A construct elaboration does not read keeps its section; an
-            // error of the name is the range's or the parameter's.
-            if diagnostic.code == Code::Unsupported {
-                self.elaborator.hierarchy_diagnostic(&diagnostic);
-            } else {
-                let loc = diagnostic.loc.unwrap_or(self.at);
-                self.elaborator
-                    .error(self.site.code(), loc, diagnostic.message);
-            }
-        }
-        constant
+impl Expressions for RangeConstants<'_, '_> {
+    fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let result = self.typed(|site| {
+            super::plan::expression_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                target,
+                site,
+            )
+        });
+        self.record(result)
     }
 
-    /// The value a parameter of this scope denotes, when the name is one;
-    /// reports nothing.
+    fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
+        let result = self.typed(|site| {
+            super::plan::in_width_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                width,
+                site,
+            )
+        });
+        self.record(result)
+    }
+
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one; reports nothing.
     fn lookup(&mut self, name: &str) -> Option<Value> {
         let mut ran = Vec::new();
         let value = super::plan::lookup_resolved(
@@ -1642,167 +1622,9 @@ impl eval::Constants for RangeConstants<'_, '_> {
         value
     }
 
-    fn has_value_name(&self, name: &str) -> bool {
-        self.is_defining(name)
-            || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
-    }
-
-    fn evaluate_literal(
-        &mut self,
-        node: &SyntaxNode,
-        string: Option<&iapyx_syntax::SyntaxToken>,
-        target: Option<&DataType>,
-    ) -> Option<Value> {
-        let read = super::plan::evaluate_literal_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            string,
-            target,
-        );
-        for diagnostic in &read.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        (!matches!(read.value, Value::Error)).then_some(read.value)
-    }
-
-    fn constant_function(
-        &mut self,
-        _node: &SyntaxNode,
-        call: &ast::Call,
-        name: &str,
-    ) -> eval::Called {
-        self.read_function(call, name, true)
-    }
-
-    fn constant_function_type(
-        &mut self,
-        _node: &SyntaxNode,
-        call: &ast::Call,
-        name: &str,
-    ) -> eval::Called {
-        self.read_function(call, name, false)
-    }
-
-    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        let result = self.typed(|site| {
-            super::plan::conditional_resolved(
-                self.elaborator.hierarchy,
-                self.ctx.plan_scope,
-                node,
-                read,
-                site,
-            )
-        });
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        result.read
-    }
-
-    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> eval::TypedExpression {
-        let result = self.typed(|site| {
-            super::plan::operator_resolved(
-                self.elaborator.hierarchy,
-                self.ctx.plan_scope,
-                node,
-                read,
-                site,
-            )
-        });
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        eval::TypedExpression {
-            value: result.value,
-            two_state: result.two_state,
-        }
-    }
-
-    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = super::plan::string_index_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-            want_value,
-        );
-        self.read_by_typing(result)
-    }
-
-    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
-        Some(self.read_method(node, want_value))
-    }
-
-    fn typed_expression(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&crate::typing::DataType>,
-        want_value: bool,
-    ) -> Option<eval::TypedExpression> {
-        self.typed_expression_with_state(node, target, want_value)
-            .map(|(read, _)| read)
-    }
-
-    fn typed_expression_with_state(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&crate::typing::DataType>,
-        want_value: bool,
-    ) -> Option<(eval::TypedExpression, bool)> {
-        let result = self.typed(|site| {
-            super::plan::expression_resolved(
-                self.elaborator.hierarchy,
-                self.ctx.plan_scope,
-                node,
-                target,
-                want_value,
-                site,
-            )
-        });
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        Some((
-            eval::TypedExpression {
-                value: result.value,
-                two_state: result.two_state,
-            },
-            result.operand_two_state,
-        ))
-    }
-
-    fn selection(
-        &mut self,
-        node: &SyntaxNode,
-        path: &SyntaxNode,
-        want_value: bool,
-    ) -> (Value, bool) {
-        let result = self.typed(|site| {
-            super::plan::selection_resolved(
-                self.elaborator.hierarchy,
-                self.ctx.plan_scope,
-                node,
-                path,
-                want_value,
-                site,
-            )
-        });
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        (result.value, result.two_state)
-    }
-
-    fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
+    fn report(&mut self, node: &SyntaxNode, message: String) {
         self.elaborator
-            .error(self.site.code(), self.elaborator.range(range), message);
+            .error(self.site.code(), self.elaborator.loc(node), message);
     }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
@@ -1814,20 +1636,6 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 .unsupported(Section::Parameters, self.elaborator.loc(node), what);
             return;
         }
-        self.unsupported(node, what);
-    }
-
-    fn undefined_escape(
-        &mut self,
-        _literal: &SyntaxNode,
-        backslash: iapyx_syntax::TextRange,
-        message: String,
-    ) {
-        self.elaborator
-            .error(Code::Literal, self.elaborator.range(backslash), message);
-    }
-
-    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
         self.elaborator
             .unsupported(Section::Typing, self.elaborator.loc(node), what);
     }

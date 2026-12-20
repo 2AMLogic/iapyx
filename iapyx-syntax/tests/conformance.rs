@@ -42,7 +42,10 @@
 //! call or a select written after the argument list of a call either, so
 //! the fourth test probes those forms by hand ([`POST_CALL_PROBES`]): every
 //! probe parses here, Verilator reads each and Icarus Verilog refuses each
-//! at syntax, as `docs/syntax.md` records.
+//! at syntax, as `docs/syntax.md` records. Nor one of a member or a method
+//! call written after a parenthesized expression or after a cast, which the
+//! fifth test probes by hand ([`PAREN_AND_CAST_PROBES`]) to the same
+//! verdict.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -1416,6 +1419,126 @@ fn every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part() {
         moved.is_empty(),
         "the references no longer part on a suffix after a call as `docs/syntax.md` \
          records:\n{}",
+        moved.join("\n")
+    );
+}
+
+// ---- a member or a method call after parentheses or a cast (§A.8.1, §6.24) ---
+//
+// The parentheses are the expression they enclose, and a cast has the type
+// written before its apostrophe, so a member after either is read as the
+// member of a value of that type is. The suite holds no test of the forms,
+// so they are probed by hand as the suffixes of a call are: the references
+// part on each, Verilator reading it and Icarus Verilog refusing it at
+// syntax, so Verilator is the reference, as `docs/syntax.md` records. Every
+// probe parses here, Verilator reads it and Icarus Verilog refuses it at
+// syntax.
+
+/// Probes of a member or a method call written after a parenthesized
+/// expression or after a cast in IEEE 1800 (§A.8.1 `primary`; §6.24), each
+/// with what it exercises.
+const PAREN_AND_CAST_PROBES: &[(&str, &str)] = &[
+    (
+        "a member of a parenthesized name, of a name in parentheses within \
+         parentheses and of an indexed element in parentheses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         s_t arr[4];\n\
+         initial $display((v).a, ((v)).b, (arr[0]).a);\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on a parenthesized handle, a method called on its \
+         result and a member of a parenthesized call result",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; int x; function D f(input int a); f = new; endfunction endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top;\n\
+         C c;\n\
+         initial begin\n\
+         $display((c).f(1).g(2));\n\
+         $display((make()).x);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a cast, read in the type the cast names, and of a cast \
+         in parentheses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         int y;\n\
+         wire [31:0] w = s_t'(y).a;\n\
+         initial $display(s_t'(y).b, (s_t'(y)).a);\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a cast the type does not have, which the reference \
+         reads and then refuses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         int y;\n\
+         initial $display(s_t'(y).nope);\n\
+         endmodule\n",
+    ),
+    (
+        "a member after parentheses in a property, and a method called \
+         through parentheses as a sequence match item",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         class C; function void t(int x); endfunction endclass\n\
+         module top(input logic clk, a, b);\n\
+         C h;\n\
+         s_t s;\n\
+         sequence q; first_match(a, (h).t(2)); endsequence\n\
+         assert property (@(posedge clk) (s).a |-> b);\n\
+         endmodule\n",
+    ),
+];
+
+#[test]
+fn every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in PAREN_AND_CAST_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a member or a method call after parentheses or a cast that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-cast");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in PAREN_AND_CAST_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a member after parentheses or a cast as \
+         `docs/syntax.md` records:\n{}",
         moved.join("\n")
     );
 }

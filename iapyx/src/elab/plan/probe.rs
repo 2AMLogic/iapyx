@@ -19,17 +19,13 @@ use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
     VAR_DECL,
 };
-use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
-use super::eval::{self, Constant, Constants, TypedExpression};
-use super::hierarchy::const_fn::{self, Declaration};
+use super::hierarchy::const_fn::{Declaration, ExpressionResult};
 use super::value::Value;
-use super::{
-    evaluate_literal_resolved, expression_resolved, render_path, selection_resolved, Plan, ScopeId,
-    Site,
-};
+use super::{expression_resolved, render_path, token_resolved, Plan, ScopeId, Site};
 use crate::typing::data_type::DataType;
 
 impl Plan {
@@ -120,7 +116,7 @@ impl Plan {
                     if !format.contains("%m") {
                         continue;
                     }
-                    let line = expand(&mut cx, call.syntax(), &format, arguments);
+                    let line = expand(&mut cx, &format, arguments);
                     if let Some(error) = cx.errors.into_iter().next() {
                         return Err(error);
                     }
@@ -137,7 +133,6 @@ impl Plan {
 /// Reads a format of `%m`, `%0d`, `%%` and text.
 fn expand(
     cx: &mut Probe<'_>,
-    call: &SyntaxNode,
     format: &str,
     mut arguments: impl Iterator<Item = iapyx_syntax::ast::Expr>,
 ) -> Option<String> {
@@ -151,7 +146,7 @@ fn expand(
         match characters.next() {
             Some('m') => out.push_str(&cx.display_path()),
             Some('0') if characters.next() == Some('d') => match arguments.next() {
-                Some(argument) => out.push_str(&cx.value(call, argument)?.format_decimal()),
+                Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
                 None => {
                     cx.errors
                         .push("a probe format with more `%0d` than arguments".to_owned());
@@ -273,10 +268,7 @@ impl Probe<'_> {
         if let Some((design, id)) = self.lowered_object(block, name) {
             let ty = super::data_type(design.r#type(design.object(id).ty));
             return Some(match crate::elab::decl::constant_of(design, id) {
-                Some(constant) => Declaration::LoweredConstant {
-                    ty,
-                    value: constant.value,
-                },
+                Some(value) => Declaration::LoweredConstant { ty, value },
                 None if decl.kind() == PARAM_DECL => unread(),
                 None => Declaration::LoweredVariable(ty),
             });
@@ -344,197 +336,64 @@ impl Probe<'_> {
 
     /// A `%0d` argument has its own type, so a string literal supplies the
     /// packed value of its bytes (IEEE 1800-2017 §5.9).
-    fn value(&mut self, call: &SyntaxNode, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
-        if let Some(token) = argument.string() {
-            return self.evaluate_literal(call, Some(token), None);
+    fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
+        let read = match (argument.string(), argument.node()) {
+            (Some(token), _) => probe_expression(self, |site| {
+                token_resolved(self.design, self.scope, token, site)
+            }),
+            (None, Some(node)) => probe_expression(self, |site| {
+                expression_resolved(self.design, self.scope, node, None, site)
+            }),
+            (None, None) => return None,
+        };
+        for diagnostic in &read.diagnostics {
+            self.errors.push(diagnostic.message.clone());
         }
-        let node = argument.node()?;
-        let value = eval::eval(self, node);
-        if matches!(value, Value::Error) {
-            None
-        } else {
-            Some(value)
-        }
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 }
 
-impl Plan {
-    fn has_value_name(&self, scope: ScopeId, name: &str) -> bool {
-        self.declaration(scope, name)
-            .is_some_and(|(_, declaration)| declaration.is_value_name())
-    }
+/// Where a `%0d` argument of a probe stands: source order applies in a
+/// procedural scope, the blocks around the call declare what it names, and
+/// a specparam gives its value, as a process expression reads one (IEEE
+/// 1364-2005 §17.1.1.2; IEEE 1800 §6.20.5). The read goes through the typing
+/// layer over the finished plan.
+fn probe_expression(
+    probe: &Probe<'_>,
+    read: impl FnOnce(Site<'_>) -> ExpressionResult,
+) -> ExpressionResult {
+    read(Site {
+        reference: Some(probe.reference),
+        in_specparam: true,
+        declaration: &|name| probe.site_declaration(name),
+    })
+}
 
+impl Plan {
     /// The value of the constant expression `node` as the scope `scope` of
     /// the plan reads it, which is as a range bound or a generate condition
     /// reads one (IEEE 1364-2005 §3.12, §12.2.2): a parameter or a loop index
-    /// gives it, a specparam does not. `None` when the scope gives it none or
+    /// gives it, a specparam does not. The read's reports are dropped, as the
+    /// caller asks only for a value. `None` when the scope gives it none or
     /// the value is not an integer.
     pub(crate) fn constant(&self, scope: ScopeId, node: &SyntaxNode) -> Option<i128> {
-        let mut cx = ScopeConstants {
-            design: self,
+        match expression_resolved(
+            self,
             scope,
-        };
-        match eval::eval(&mut cx, node) {
+            node,
+            None,
+            Site {
+                reference: None,
+                in_specparam: false,
+                declaration: &|_| None,
+            },
+        )
+        .value
+        {
             Value::Error => None,
             value => value.to_i128(),
         }
     }
-}
-
-/// A scope of a finished plan, asked for the constants written in it.
-struct ScopeConstants<'a> {
-    design: &'a Plan,
-    scope: ScopeId,
-}
-
-impl ScopeConstants<'_> {
-    /// Read an expression of the scope over the finished plan.
-    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
-        read(Site {
-            reference: None,
-            in_specparam: false,
-            declaration: &|_| None,
-        })
-    }
-}
-
-impl Constants for ScopeConstants<'_> {
-    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
-        const_fn::name_resolved(
-            self.design,
-            self.scope,
-            path,
-            before,
-            None,
-            &|_| None,
-            false,
-        )
-        .constant()
-    }
-
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one; reports nothing.
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        const_fn::lookup_resolved(
-            self.design,
-            self.scope,
-            name,
-            None,
-            &|_| None,
-            false,
-            |_| {},
-        )
-    }
-
-    fn has_value_name(&self, name: &str) -> bool {
-        self.design.has_value_name(self.scope, name)
-    }
-
-    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        self.typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site))
-            .read
-    }
-
-    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> TypedExpression {
-        // The plan's reports are dropped here, as its `report_range` drops
-        // them: the caller asks only for a value, as a range bound does.
-        let read =
-            self.typed(|site| super::operator_resolved(self.design, self.scope, node, read, site));
-        TypedExpression {
-            value: read.value,
-            two_state: read.two_state,
-        }
-    }
-
-    fn evaluate_literal(
-        &mut self,
-        node: &SyntaxNode,
-        string: Option<&SyntaxToken>,
-        target: Option<&DataType>,
-    ) -> Option<Value> {
-        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
-        (!matches!(read.value, Value::Error)).then_some(read.value)
-    }
-
-    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = super::string_index_resolved(
-            self.design,
-            self.scope,
-            node,
-            None,
-            &|_| None,
-            false,
-            want_value,
-        );
-        eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            ty: None,
-        }
-    }
-
-    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
-        let result = super::string_method_resolved(
-            self.design,
-            self.scope,
-            node,
-            want_value,
-            None,
-            &|_| None,
-            false,
-        );
-        Some(eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            ty: None,
-        })
-    }
-
-    fn typed_expression(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&DataType>,
-        want_value: bool,
-    ) -> Option<TypedExpression> {
-        self.typed_expression_with_state(node, target, want_value)
-            .map(|(read, _)| read)
-    }
-
-    fn typed_expression_with_state(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&DataType>,
-        want_value: bool,
-    ) -> Option<(TypedExpression, bool)> {
-        // The plan's reports are dropped here, as its `report_range` drops
-        // them: the caller asks only for a value, as a range bound does,
-        // which reads no specparam either.
-        let read = self.typed(|site| {
-            expression_resolved(self.design, self.scope, node, target, want_value, site)
-        });
-        Some((
-            TypedExpression {
-                value: read.value,
-                two_state: read.two_state,
-            },
-            read.operand_two_state,
-        ))
-    }
-
-    fn selection(
-        &mut self,
-        node: &SyntaxNode,
-        path: &SyntaxNode,
-        want_value: bool,
-    ) -> (Value, bool) {
-        // The reader reports nothing, as it reports no name.
-        let read = self.typed(|site| {
-            selection_resolved(self.design, self.scope, node, path, want_value, site)
-        });
-        (read.value, read.two_state)
-    }
-
-    fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
 }
 
 impl Probe<'_> {
@@ -543,205 +402,7 @@ impl Probe<'_> {
     /// no value. A parameter of a block hides a parameter of the module and
     /// gives the value of the instance the process stands in; a variable or
     /// an event gives its declared type.
-    fn site(&self, name: &str) -> Option<Declaration> {
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
         self.local_declaration(name, self.reference.start as usize)
-    }
-}
-
-impl Probe<'_> {
-    /// Reads an expression of the probe through the typing layer over the
-    /// finished plan: a probe is a process expression, which reads the value
-    /// of a specparam (IEEE 1364-2005 §17.1.1.2).
-    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
-        read(Site {
-            reference: Some(self.reference),
-            in_specparam: true,
-            declaration: &|name| self.site(name),
-        })
-    }
-}
-
-impl Constants for Probe<'_> {
-    /// The value a parameter, a type parameter or a loop index denotes, when
-    /// the name is one; reports nothing. A parameter of a block gives the
-    /// value the instance the process stands in gave it.
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        const_fn::lookup_resolved(
-            self.design,
-            self.scope,
-            name,
-            Some(self.reference),
-            &|name| self.site(name),
-            true,
-            |_| {},
-        )
-    }
-
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it: a loop index at its iteration, a parameter, or a
-    /// specparam, which a process expression may read.
-    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
-        let reference = super::loc(self.design.scopes[self.scope].file, path.text_range());
-        let named = const_fn::name_resolved(
-            self.design,
-            self.scope,
-            path,
-            before,
-            Some(reference),
-            &|name| self.site(name),
-            true,
-        );
-        let messages: Vec<_> = named
-            .diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.message.clone())
-            .collect();
-        self.errors.extend(messages);
-        named.constant()
-    }
-
-    fn has_value_name(&self, name: &str) -> bool {
-        match self.local(name, self.reference.start as usize) {
-            Some(Local::Object { .. }) => true,
-            Some(Local::Block) => false,
-            None => self
-                .design
-                .declaration_at(self.scope, &super::simple_name(name), Some(self.reference))
-                .is_some_and(|(_, declaration)| declaration.is_value_name()),
-        }
-    }
-
-    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
-        let result = self
-            .typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site));
-        self.errors.extend(
-            result
-                .diagnostics
-                .into_iter()
-                .map(|diagnostic| diagnostic.message),
-        );
-        result.read
-    }
-
-    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> TypedExpression {
-        let result =
-            self.typed(|site| super::operator_resolved(self.design, self.scope, node, read, site));
-        for diagnostic in result.diagnostics {
-            self.errors.push(diagnostic.message);
-        }
-        TypedExpression {
-            value: result.value,
-            two_state: result.two_state,
-        }
-    }
-
-    fn evaluate_literal(
-        &mut self,
-        node: &SyntaxNode,
-        string: Option<&SyntaxToken>,
-        target: Option<&DataType>,
-    ) -> Option<Value> {
-        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
-        for diagnostic in read.diagnostics {
-            self.errors.push(diagnostic.message);
-        }
-        (!matches!(read.value, Value::Error)).then_some(read.value)
-    }
-
-    fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
-        let result = super::string_index_resolved(
-            self.design,
-            self.scope,
-            node,
-            Some(self.reference),
-            &|name| self.site(name),
-            true,
-            want_value,
-        );
-        self.errors.extend(
-            result
-                .diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.message.clone()),
-        );
-        eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            ty: None,
-        }
-    }
-
-    fn string_method(&mut self, node: &SyntaxNode, want_value: bool) -> Option<eval::Called> {
-        let result = super::string_method_resolved(
-            self.design,
-            self.scope,
-            node,
-            want_value,
-            Some(self.reference),
-            // A block around the call may declare what an argument names.
-            &|name| self.site(name),
-            // A probe is a process expression: it reads the value of a specparam.
-            true,
-        );
-        let messages = result
-            .diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.message.clone());
-        self.errors.extend(messages);
-        Some(eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            ty: None,
-        })
-    }
-
-    fn typed_expression(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&DataType>,
-        want_value: bool,
-    ) -> Option<TypedExpression> {
-        self.typed_expression_with_state(node, target, want_value)
-            .map(|(read, _)| read)
-    }
-
-    fn typed_expression_with_state(
-        &mut self,
-        node: &SyntaxNode,
-        target: Option<&DataType>,
-        want_value: bool,
-    ) -> Option<(TypedExpression, bool)> {
-        let read = self.typed(|site| {
-            expression_resolved(self.design, self.scope, node, target, want_value, site)
-        });
-        for diagnostic in read.diagnostics {
-            self.errors.push(diagnostic.message);
-        }
-        Some((
-            TypedExpression {
-                value: read.value,
-                two_state: read.two_state,
-            },
-            read.operand_two_state,
-        ))
-    }
-
-    fn selection(
-        &mut self,
-        node: &SyntaxNode,
-        path: &SyntaxNode,
-        want_value: bool,
-    ) -> (Value, bool) {
-        let read = self.typed(|site| {
-            selection_resolved(self.design, self.scope, node, path, want_value, site)
-        });
-        for diagnostic in read.diagnostics {
-            self.errors.push(diagnostic.message);
-        }
-        (read.value, read.two_state)
-    }
-
-    fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
-        self.errors.push(message);
     }
 }

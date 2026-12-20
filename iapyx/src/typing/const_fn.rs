@@ -248,18 +248,6 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
 }
 
 impl Evaluator<'_> {
-    /// Type an unevaluated operand and check the constant functions it references
-    /// without running them (IEEE 1800-2017 §11.4.11, §13.4.3).
-    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
-        let typed = self.eval(operand, SELF, false);
-        if typed.ty == DataType::Error
-            || !self.check_untaken_expression(&SyntaxElement::Node(operand.clone()))
-        {
-            return Self::poison();
-        }
-        typed
-    }
-
     /// Check constant reads after evaluation, permitting type-query operands
     /// to name variables. The evaluator itself checks conditional operands in
     /// their selected or unevaluated contexts.
@@ -357,28 +345,8 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Type-check select bounds in either arm. Only a selected operand
-    /// needs a value for a variable-position index (IEEE 1800-2017 §11.4.11).
-    pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
-        let mut selected = self
-            .with_elaboration_constant(|evaluator| evaluator.value_of_node(path, SELF, want_value));
-        if selected.ty == DataType::Error {
-            return selected;
-        }
-        if want_value {
-            if !self.check_constant_expression(path) {
-                return Self::poison();
-            }
-        } else if self.check_untaken_expression(&SyntaxElement::Node(path.clone())) {
-            selected.value = Value::initial(&selected.ty);
-        } else {
-            return Self::poison();
-        }
-        selected
-    }
-
-    /// The conditional has already typed both operands. Check the skipped
-    /// operand's referenced function bodies without evaluating it.
+    /// Check the functions referenced by an already typed, unselected arm
+    /// of a conditional or min:typ:max without evaluating the arm.
     pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;

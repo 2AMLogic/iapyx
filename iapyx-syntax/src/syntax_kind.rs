@@ -553,9 +553,9 @@ pub enum SyntaxKind {
     PATH_EXPR,
     /// A segment of a hierarchical name.
     PATH_NAME,
-    /// A member of the value of an expression, `make().x`, or a method
-    /// called on it, `u.f(1).g()`: the receiver, the name and the arguments
-    /// (§A.8.1).
+    /// A member of the value of an expression, `make().x`, `(v).a` or
+    /// `s_t'(y).a`, or a method called on it, `u.f(1).g()`: the receiver,
+    /// the name and the arguments (§A.8.1).
     MEMBER_EXPR,
     /// A select of the value of an expression, `f()[3:0]`: the receiver and
     /// its `SELECT` (§A.8.1).

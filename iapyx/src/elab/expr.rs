@@ -344,7 +344,7 @@ impl Elaborator<'_> {
             )
         {
             let value = self.with_array_operand_site(ctx, |site| {
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, true, site)
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, site)
                     .value
                     .to_i128()
             });
