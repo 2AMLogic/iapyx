@@ -345,9 +345,13 @@ pub(super) struct SkippedSite {
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
+    /// Dimension expressions needing a call's actual argument or local values.
+    pub deferred_dimensions: Vec<SyntaxNode>,
     pub untaken_arms: Vec<SyntaxNode>,
     /// The call completed in a private frame without an invalid value read.
     pub checked_body_reads: bool,
+    /// Invalid value reads found by running this call in a private frame.
+    pub probe_diagnostics: Option<Diagnostics>,
 }
 
 impl SkippedReads {
@@ -378,8 +382,37 @@ impl SkippedReads {
         self.sites.iter().any(|(path, site)| {
             path.starts_with(&self.path)
                 && !site.checked_body_reads
-                && (!site.value_query_args.is_empty() || !site.deferred_query_args.is_empty())
+                && (!site.value_query_args.is_empty()
+                    || !site.deferred_query_args.is_empty()
+                    || !site.deferred_dimensions.is_empty())
         })
+    }
+
+    pub fn dimension_is_deferred(&self, dimension: &SyntaxNode) -> bool {
+        self.fold_predicates && self.unbound.deferred_dimensions.contains(dimension)
+    }
+
+    /// A deferred dimension needs a bound call even when its array has a
+    /// fixed shape and the declaration walk found no invalid value read.
+    pub fn fold_deferred_dimensions(&mut self) -> bool {
+        if self.fold_predicates
+            || !self
+                .at(&[])
+                .is_some_and(|site| !site.deferred_dimensions.is_empty())
+        {
+            return false;
+        }
+        self.begin_predicate_fold();
+        true
+    }
+
+    fn begin_predicate_fold(&mut self) {
+        self.fold_predicates = true;
+        if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
+            self.unbound = self.sites.swap_remove(index).1;
+        }
+        self.visited_query_args.get_mut().clear();
+        self.sites.clear();
     }
 
     pub fn is_untaken(&self, path: &[SyntaxNode], arm: &SyntaxNode) -> bool {
@@ -399,6 +432,13 @@ impl SkippedReads {
         self.sites
             .iter()
             .any(|(caller, site)| site.checked_body_reads && path.starts_with(caller))
+    }
+
+    pub fn probe_diagnostics(&self, path: &[SyntaxNode]) -> Option<&Diagnostics> {
+        if self.probe_checked(path) {
+            return None;
+        }
+        self.at(path)?.probe_diagnostics.as_ref()
     }
 
     pub fn needs_query_value(
@@ -428,19 +468,21 @@ impl SkippedReads {
     /// Resolve conditional reachability before evaluating any deferred
     /// query selector: the entire query may be in an untaken arm.
     pub fn retry(&mut self, range: TextRange) -> bool {
-        let visited = self.visited_query_args.get_mut();
         if self.has_deferred_predicate && !self.fold_predicates {
-            self.fold_predicates = true;
-            if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
-                self.unbound = self.sites.swap_remove(index).1;
-            }
-        } else if let Some(arg) = visited
+            self.begin_predicate_fold();
+            return true;
+        }
+        let visited = self.visited_query_args.get_mut();
+        if let Some(arg) = visited
             .iter()
             .rev()
             .find(|(_, arg)| arg.text_range().contains(range.start))
             // An omitted default may put the diagnostic outside the argument.
             .or_else(|| visited.last())
         {
+            if self.required_query_args.contains(arg) {
+                return false;
+            }
             self.required_query_args.push(arg.clone());
         } else {
             return false;

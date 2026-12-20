@@ -218,6 +218,8 @@ pub(super) struct SkippedCallProbe {
     functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
     statements: RefCell<HashSet<TextRange>>,
     returned: Cell<bool>,
+    /// A reached array query rejected its dimension during the probe.
+    pub(super) invalid_dimension: Cell<bool>,
 }
 
 /// Reports and fails.
@@ -286,7 +288,11 @@ impl Evaluator<'_> {
                 break Self::poison();
             }
             match self.check_skipped_reads(node, &reads) {
-                Ok(true) => break typed,
+                Ok(true) => {
+                    if !reads.borrow_mut().fold_deferred_dimensions() {
+                        break typed;
+                    }
+                }
                 Ok(false) => break Self::poison(),
                 Err(error) => {
                     let (validate::BodyError::Invalid(range, _)
@@ -316,7 +322,9 @@ impl Evaluator<'_> {
             validate::skipped_operand(node, self.scope, &reads.borrow())?;
             return Ok(true);
         }
-        let saved = self.skipped_reads.take();
+        // Recursive references and type-only calls can have no call-specific
+        // frame. Their declaration checks must also defer unbound dimensions.
+        let saved = self.skipped_reads.replace(Rc::default());
         let valid = self.check_call_bodies(Ok(bodies));
         self.skipped_reads = saved;
         Ok(valid)
@@ -598,13 +606,12 @@ impl Evaluator<'_> {
         return_type: DataType,
     ) -> Evaluated {
         let probe = self.skipped_call_probe;
-        let arguments: Vec<Binding> = variables.values().cloned().collect();
         if probe.is_some_and(|probe| {
             probe
                 .functions
                 .borrow()
                 .iter()
-                .any(|(active, bound)| active == function && *bound == arguments)
+                .any(|(active, bound)| active == function && bound.iter().eq(variables.values()))
         }) {
             return self.error(range, "the skipped call's value depends on recursion");
         }
@@ -636,7 +643,7 @@ impl Evaluator<'_> {
             probe
                 .functions
                 .borrow_mut()
-                .push((function.clone(), arguments));
+                .push((function.clone(), variables.values().cloned().collect()));
         }
         let result = match self.check_foreach_headers(function) {
             Ok(parameters) => {
@@ -730,7 +737,16 @@ impl Evaluator<'_> {
         );
         let mut reads = reads.borrow_mut();
         let site = reads.site();
-        if result.value.is_some() && diagnostics.is_empty() {
+        // Keep value-read errors from the bound call, including those from
+        // recursive helpers without their own declaration-walk frame. The
+        // caller's reachability check decides whether this call is taken.
+        // Other failures, including endless recursion, need only the usual
+        // static body checks.
+        if diagnostics.has_errors()
+            && (!diagnostics.failed_constant_probe() || probe.invalid_dimension.get())
+        {
+            site.probe_diagnostics = Some(diagnostics);
+        } else if result.value.is_some() && diagnostics.is_empty() {
             site.checked_body_reads = true;
         } else if probe.returned.get() {
             // Even when a reached return's value cannot be read, control

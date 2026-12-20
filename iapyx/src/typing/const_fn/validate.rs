@@ -219,6 +219,17 @@ fn referenced_bodies(
             body_path.push(call.node.clone());
             reads.has_site(&body_path).then_some((*reads, body_path))
         });
+        if let Some((reads, path)) = &body {
+            if let Some(diagnostics) = reads.probe_diagnostics(path) {
+                if let Some(error) = diagnostics.errors().first() {
+                    return Err(if diagnostics.failed_constant_probe() {
+                        BodyError::Invalid(error.range, error.message.clone())
+                    } else {
+                        BodyError::VariableRead(error.range, error.message.clone())
+                    });
+                }
+            }
+        }
         if body.is_some() || !checked.contains(call.function.syntax()) {
             scope
                 .enter_constant_function(&call.function)

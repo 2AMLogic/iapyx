@@ -4936,32 +4936,160 @@ fn a_skipped_array_query_reads_a_formal_dimension_from_the_call() {
         ("high", 7),
         ("increment", 1),
     ] {
-        let found = systemverilog(&format!(
-            "module leaf; endmodule
+        for (body, actual) in [
+            (format!("return ${query}(data, axis);"), 1),
+            (format!("axis++; return ${query}(data, axis);"), 0),
+            (
+                format!("if (axis > 1) return f(axis - 1); return ${query}(data, axis);"),
+                3,
+            ),
+            (
+                format!("if (axis == 0) return {value}; return ${query}(data, axis);"),
+                0,
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
              module top;
                function automatic int f(input int axis);
                  logic [7:0] data;
-                 return ${query}(data, axis);
+                 {body}
                endfunction
-               localparam D = f(1), A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+               localparam D = f({actual}), A = 0 && f({actual}),
+                          B = 1 || f({actual}), C = 0 -> f({actual});
                if (D == {value}) begin : direct_result leaf u(); end
                if (A == 0) begin : and_result leaf u(); end
                if (B == 1) begin : or_result leaf u(); end
                if (C == 1) begin : implication_result leaf u(); end
              endmodule"
-        ));
-        assert!(found.diagnostics.is_empty(), "{query}: {}", found.render());
-        for block in [
-            "direct_result",
-            "and_result",
-            "or_result",
-            "implication_result",
-        ] {
+            ));
             assert!(
-                found.design.find(&format!("top.{block}.u")).is_some(),
-                "{query} in {block}: {}",
+                found.diagnostics.is_empty(),
+                "{body} with {actual}: {}",
                 found.render()
             );
+            for block in [
+                "direct_result",
+                "and_result",
+                "or_result",
+                "implication_result",
+            ] {
+                assert!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    "{body} with {actual} in {block}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
+/// The deferred dimension must be checked with the actual argument even
+/// when the surrounding logical operator skips the call (§20.7).
+#[test]
+fn skipped_array_queries_reject_invalid_bound_dimensions() {
+    for query in ["size", "left", "right", "low", "high", "increment"] {
+        for (body, actual) in [
+            (format!("return ${query}(data, axis);"), 0),
+            (format!("return ${query}(data, axis);"), 2),
+            (format!("axis++; return ${query}(data, axis);"), 1),
+            (
+                format!("if (axis > 2) return f(axis - 1); return ${query}(data, axis);"),
+                3,
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   function automatic int f(input int axis);
+                     logic [7:0] data;
+                     {body}
+                   endfunction
+                   localparam A = 0 && f({actual}), B = 1 || f({actual}), C = 0 -> f({actual});
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            let message = if actual == 0 {
+                "dimension shall be a positive constant"
+            } else {
+                "has 1 dimension, not 2"
+            };
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| error.contains(message))
+                    .count(),
+                1,
+                "{body} with {actual}: {}",
+                found.render()
+            );
+            for (name, block) in [
+                ("A", "and_result"),
+                ("B", "or_result"),
+                ("C", "implication_result"),
+            ] {
+                assert_eq!(top_parameter(&found, name), None, "{body} in {name}");
+                assert!(found.design.find(&format!("top.{block}.u")).is_none());
+            }
+        }
+    }
+}
+
+/// A recursive call can reach a query through a helper. The query's value
+/// read remains required even when the enclosing operator skips the call.
+#[test]
+fn skipped_recursive_calls_check_runtime_queries_in_helpers() {
+    for (query, legal) in [
+        ("$bits(s)", false),
+        ("$size(s)", false),
+        ("$high(s)", false),
+        ("$left(s)", false),
+        ("8", true),
+    ] {
+        for (wrapper, call) in [
+            ("", "f"),
+            (
+                "function automatic int w(input int n); return f(n); endfunction",
+                "w",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   string s;
+                   function automatic int width_of_s(); return {query}; endfunction
+                   function automatic int f(input int n);
+                     if (n == 0) return width_of_s();
+                     return f(n - 1);
+                   endfunction
+                   {wrapper}
+                   localparam A = 0 && {call}(1), B = 1 || {call}(1), C = 0 -> {call}(1);
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.len(),
+                if legal { 0 } else { 1 },
+                "{query} in {call}: {}",
+                found.render()
+            );
+            assert!(errors
+                .iter()
+                .all(|error| error.contains("`s` is a variable")));
+            for block in ["and_result", "or_result", "implication_result"] {
+                assert_eq!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    legal,
+                    "{query} in {call}: {}",
+                    found.render()
+                );
+            }
         }
     }
 }

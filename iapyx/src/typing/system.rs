@@ -1149,11 +1149,18 @@ impl Evaluator<'_> {
         let number = match rest {
             [] => None,
             [dimension] => {
-                let mut runs =
-                    want || !Self::calls_a_function(dimension)
+                let deferred = !want
+                    && self.skipped_reads.as_ref().is_some_and(|reads| {
+                        let reads = reads.borrow();
+                        reads.dimension_is_deferred(dimension.syntax())
+                            && !reads.requires_query_selector(arg.syntax())
+                    });
+                let mut runs = !deferred
+                    && (want
+                        || !Self::calls_a_function(dimension)
                         || self.skipped_reads.as_ref().is_some_and(|reads| {
                             reads.borrow().requires_query_selector(arg.syntax())
-                        });
+                        }));
                 let mut trial_read = None;
                 if runs && !want && self.skipped_reads.is_some() {
                     // While a skipped call's declaration is typed, its formals
@@ -1183,7 +1190,7 @@ impl Evaluator<'_> {
                         "the dimension shall be a positive constant",
                     );
                 }
-                if !runs && evaluated.value.is_none() {
+                if deferred || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
                         // One is the only positive one-bit dimension number.
                         let count = if evaluated.ty.bit_width() == Some(1) {
@@ -1198,6 +1205,9 @@ impl Evaluator<'_> {
                         let first = bounds.next().unwrap_or(false);
                         let mut reads = reads.borrow_mut();
                         let site = reads.site();
+                        if self.scope.is_constant_function() {
+                            site.deferred_dimensions.push(dimension.syntax().clone());
+                        }
                         let mixed = bounds.any(|needs_length| needs_length != first);
                         if mixed {
                             site.deferred_query_args.push(arg.syntax().clone());
@@ -1215,9 +1225,10 @@ impl Evaluator<'_> {
                 {
                     Some(number) if number > 0 => Some(number),
                     _ => {
-                        return self.error(
+                        return self.array_dimension_error(
                             dimension.syntax().text_range(),
                             "the dimension shall be a positive constant",
+                            want,
                         )
                     }
                 }
@@ -1240,7 +1251,7 @@ impl Evaluator<'_> {
                     evaluated.ty
                 )
             };
-            return self.error(arg.syntax().text_range(), message);
+            return self.array_dimension_error(arg.syntax().text_range(), message, want);
         }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
@@ -1288,7 +1299,7 @@ impl Evaluator<'_> {
                     evaluated.ty
                 ),
             ),
-            ArrayQuery::Fewer { count } => self.error(
+            ArrayQuery::Fewer { count } => self.array_dimension_error(
                 arg.syntax().text_range(),
                 format!(
                     "`{}` has {count} dimension{}, not {}",
@@ -1296,8 +1307,23 @@ impl Evaluator<'_> {
                     if count == 1 { "" } else { "s" },
                     number.unwrap_or(1)
                 ),
+                want,
             ),
         }
+    }
+
+    fn array_dimension_error(
+        &mut self,
+        range: TextRange,
+        message: impl Into<String>,
+        want: bool,
+    ) -> Evaluated {
+        if want {
+            if let Some(probe) = self.skipped_call_probe {
+                probe.invalid_dimension.set(true);
+            }
+        }
+        self.error(range, message)
     }
 
     /// Read the value only for a bound that depends on it. A runtime
