@@ -136,6 +136,25 @@ impl Value {
         }
     }
 
+    /// The real a value reads as where a constant expression makes it one:
+    /// an integral value by its known bits, as the typing layer converts it,
+    /// with an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus
+    /// Verilog 13.0 and Verilator 5.054 read `8'hx1 + 0.5` as 1.5; a real as
+    /// it is; and a string by its bytes, the unsigned constant it stands for
+    /// (IEEE 1364-2005 §2.6.1). A real parameter and a real generate-case
+    /// comparison use this conversion. `None` for a value that is no number.
+    pub(super) fn real(&self) -> Option<f64> {
+        use crate::typing::Value as Typed;
+        match self {
+            Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign).as_real(),
+            Value::Real(real) => Some(*real),
+            Value::Str(bytes) => {
+                Typed::Int(Typed::byte_string_bits(bytes), Sign::Unsigned).as_real()
+            }
+            Value::Type(_) | Value::Array { .. } | Value::Error => None,
+        }
+    }
+
     /// Whether a value is true: `x` when an unknown bit makes the answer
     /// ambiguous (IEEE 1364-2005 §5.1.9). A string is an unsigned vector in
     /// an expression, eight bits a character, so it is true when a byte is

@@ -2427,7 +2427,12 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
                     "module top;\n  localparam [7:0] v = 8'h42;\n  localparam n = {call};\n\
                      initial $display(\"%m n=%0d\", n);\nendmodule\n"
                 ),
-                format!("top.sv:3:18: error: the system function `{written}`"),
+                // The typing evaluator reads the call in either form, and
+                // names the function meant in its own words (IEEE 1800-2017
+                // §5.6.3: a system function is named as written).
+                format!(
+                    "top.sv:3:18: error: `{written}` is not a system function; did you mean `{meant}`?"
+                ),
             ),
             (
                 "a constant function",

@@ -1119,10 +1119,9 @@ impl Evaluator<'_> {
 
     /// The name a path starts with, read as a value on its own and without
     /// the selects from `before` on: a select of the path, or the name a
-    /// method call writes after the receiver. The elaborator reads the
-    /// selects of a named constant itself (`crate::elab::plan::eval`) and
-    /// asks here for the constant the name denotes. A system name is read
-    /// whole.
+    /// method call writes after the receiver. Elaboration asks here for the
+    /// constant a name on its own denotes (`crate::elab::plan::hierarchy::const_fn`).
+    /// A system name is read whole.
     pub(crate) fn path_name(
         &mut self,
         path: &SyntaxNode,
