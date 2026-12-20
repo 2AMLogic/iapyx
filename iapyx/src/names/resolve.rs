@@ -250,6 +250,9 @@ struct ResultTail {
 
 struct ResultStep {
     segment: Segment,
+    /// When reading a field of `item.index`, the array dimension being iterated,
+    /// counted from the outside. Subsequent selects apply to the key itself.
+    index_dimension: Option<usize>,
     /// Element selects on the receiver before this member.
     receiver_indices: usize,
     call: bool,
@@ -265,7 +268,19 @@ pub(super) struct ArrayIterator {
     range: TextRange,
     name: String,
     receivers: Vec<ResultReceiver>,
-    receiver_indices: usize,
+    /// Zero-based dimension of the array on which the locator was invoked.
+    dimension: usize,
+}
+
+/// The type on which a member lookup operates. An iterator index has a type
+/// of its own, independent of the declaration supplying the array.
+#[derive(Default)]
+struct ValueMembers {
+    declaration: Option<SymbolId>,
+    scope: Option<ScopeId>,
+    bindings: ClassBindings,
+    unpacked_rank: usize,
+    packed_rank: usize,
 }
 
 fn result_target(cursor: &Cursor) -> Option<Target> {
@@ -6317,7 +6332,7 @@ impl Builder {
             }
             // A member or a method read after the argument list of a call
             // (IEEE 1800 A.8.1), read in the type the call returns.
-            MEMBER_EXPR if self.wildcard_uses.is_none() => self.result_member(scope, file, &child),
+            MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {
                 self.read_call(scope, file, &child);
             }
@@ -6337,11 +6352,8 @@ impl Builder {
                     queue(pending, inner, child);
                 }
             }
-            TYPEDEF_DECL => {
-                for path in child
-                    .child_nodes(UNPACKED_DIMENSION)
-                    .filter_map(|node| dimension_path(&node))
-                {
+            UNPACKED_DIMENSION => {
+                if let Some(path) = dimension_path(&child) {
                     self.actual_uses
                         .insert((file, path.text_range()), PathUse::TypeQuery);
                 }
@@ -6548,6 +6560,7 @@ impl Builder {
                         selects: Vec::new(),
                         assignment: None,
                     },
+                    index_dimension: None,
                     written: std::mem::take(&mut suffix),
                     receiver_indices: std::mem::take(&mut receiver_indices),
                     call: arguments.is_some() || filter.is_some(),
@@ -6607,10 +6620,15 @@ impl Builder {
                     range: filter.text_range(),
                     name: iterator.clone(),
                     receivers: receivers.clone(),
-                    receiver_indices: step.receiver_indices + 1,
+                    dimension: step.receiver_indices,
                 });
                 self.walk(scope, file, filter);
                 self.array_iterators.pop();
+            }
+            // The wildcard pass needs only lexical uses in the receiver,
+            // arguments, selects and iterator predicate.
+            if self.wildcard_uses.is_some() {
+                continue;
             }
             self.step_result_receivers(&mut receivers, &step, scope, file, &text);
             let sites: Vec<_> = receivers
@@ -6731,9 +6749,32 @@ impl Builder {
             }
         }
         receiver.previous = Some(segment.clone());
-        // A subprogram selected through a call result is a method call;
-        // its argument list may be omitted (IEEE 1800 A.8.1).
-        let next = if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
+        let key_type = if let Some(dimension) = step.index_dimension {
+            let Some(array) = symbol else {
+                // A built-in receiver supplies no declared key type.
+                return;
+            };
+            Some(self.value_members(array, bindings, Some(dimension)))
+        } else {
+            None
+        };
+        let next = if let Some(ty) = &key_type {
+            match self.value_member(ty, &segment.text, is_call, step.receiver_indices) {
+                Ok(cursor) => Some(cursor),
+                Err(_) => {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "the iterator index has no member `{}` ({text})",
+                            segment.text
+                        ),
+                    );
+                    None
+                }
+            }
+        } else if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
+            // A method can omit its argument list (IEEE 1800 A.8.1).
             self.returned_member(
                 function,
                 segment,
@@ -6760,10 +6801,18 @@ impl Builder {
         let Some(Cursor::Member(member)) = receiver.value else {
             return;
         };
-        let given = self.type_bindings(&value, bindings);
-        if let Some(path) = &mut receiver.qualifier {
-            path.handles.extend(symbol);
-        }
+        let given = if let Some(ty) = key_type {
+            receiver.qualifier = Some(HandlePath {
+                arguments: ty.bindings.clone(),
+                handles: Vec::new(),
+            });
+            ty.bindings
+        } else {
+            if let Some(path) = &mut receiver.qualifier {
+                path.handles.extend(symbol);
+            }
+            self.type_bindings(&value, bindings)
+        };
         if let Some(enclosing) = &receiver.enclosing {
             if let Some(problem) = self.specialized_visibility(
                 member,
@@ -6802,13 +6851,21 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let Some(reference) = self.named_types.get(&symbol) else {
-            return false;
+        let array_type = self.named_types.get(&symbol);
+        let key_type = step
+            .index_dimension
+            .and_then(|dimension| self.declared_index_key(symbol, dimension));
+        let parameters_read = |bindings: &[(SymbolId, ClassArgument)], scope| {
+            array_type
+                .into_iter()
+                .chain(key_type)
+                .flat_map(|ty| self.type_parameters_read(ty, bindings, scope, 0))
+                .collect::<Vec<_>>()
         };
-        let mut parameters = self.type_parameters_read(reference, &receiver.bindings, scope, 0);
+        let mut parameters = parameters_read(&receiver.bindings, scope);
         let mut qualified = None;
         if let Some(path) = &receiver.qualifier {
-            let declared = self.type_parameters_read(reference, &[], self.symbols[symbol].scope, 0);
+            let declared = parameters_read(&[], self.symbols[symbol].scope);
             // A handle declared G#(U) must be read in the caller's specialization.
             // G#(Item) already supplies a concrete type, even in an unused generic class.
             if !declared.is_empty() && self.path_uses_type_parameter(path, scope) {
@@ -6843,6 +6900,7 @@ impl Builder {
                 what: what.to_owned(),
                 call: step.call,
                 receiver_indices: step.receiver_indices,
+                index_dimension: step.index_dimension,
                 arguments: None,
                 tail: None,
                 text: text.to_owned(),
@@ -6921,19 +6979,8 @@ impl Builder {
         if names_type && !self.named_types.contains_key(&subprogram) {
             return None;
         }
-        let denoted = self
-            .named_types
-            .get(&subprogram)
-            .and_then(|reference| self.denoted(reference, bindings));
-        let members = denoted.as_ref().map(|(members, _)| *members);
-        let members = match self.value_member(
-            subprogram,
-            members,
-            name,
-            is_call,
-            receiver_indices,
-            bindings,
-        ) {
+        let ty = self.value_members(subprogram, bindings, None);
+        let members = match self.value_member(&ty, name, is_call, receiver_indices) {
             Ok(cursor) => return Some(cursor),
             Err(members) => members,
         };
@@ -8918,13 +8965,18 @@ impl Builder {
             }
             // The iterator itself supplies its index (§7.12.4). A selected
             // element or a nested field named `index` uses normal member lookup.
-            let index_query = matches!(parsed.segments.as_slice(), [head, member]
+            let index_query = matches!(parsed.segments.as_slice(), [head, member, ..]
                 if head.selects.is_empty() && member.text == "index");
-            if parsed.segments.len() > 1 && !index_query {
+            let first_field = if index_query { 2 } else { 1 };
+            if parsed.segments.len() > first_field {
                 let iterator = iterator.clone();
-                let mut indices = iterator.receiver_indices;
+                let mut indices = if index_query {
+                    0
+                } else {
+                    iterator.dimension + 1
+                };
                 let mut steps = Vec::new();
-                for (index, segment) in parsed.segments.iter().enumerate().skip(1) {
+                for (index, segment) in parsed.segments.iter().enumerate().skip(first_field) {
                     indices += parsed.segments[index - 1]
                         .selects
                         .iter()
@@ -8932,6 +8984,8 @@ impl Builder {
                         .count();
                     steps.push(ResultStep {
                         segment: segment.clone(),
+                        index_dimension: (index_query && index == first_field)
+                            .then_some(iterator.dimension),
                         receiver_indices: std::mem::take(&mut indices),
                         call: is_call && index + 1 == parsed.segments.len(),
                         written: format!(".{}", segment.text),
@@ -8940,7 +8994,11 @@ impl Builder {
                     });
                 }
                 let tail = ResultTail {
-                    text: parsed.segments[0].text.clone(),
+                    text: if index_query {
+                        format!("{}.index", iterator.name)
+                    } else {
+                        iterator.name
+                    },
                     steps,
                     path_node: Some(node),
                 };
@@ -13021,7 +13079,7 @@ impl Builder {
                 let mut ty = self.substituted(own, enclosing, depth + 1);
                 ty.shape
                     .unpacked
-                    .extend(self.typedef_dimensions(named, enclosing, depth + 1));
+                    .extend(self.declared_dimensions(named, enclosing, depth + 1));
                 ty
             }
             SymbolKind::TypeParam { .. } => {
@@ -13111,13 +13169,8 @@ impl Builder {
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
-        let denoted = self
-            .named_types
-            .get(&symbol)
-            .and_then(|reference| self.denoted(reference, bindings));
-        let members = denoted
-            .map(|(members, _)| members)
-            .or(self.symbols[symbol].members);
+        let mut ty = self.value_members(symbol, bindings, None);
+        ty.scope = ty.scope.or(self.symbols[symbol].members);
         // What members the value has depends on what a type parameter of
         // the generic class is given (§8.25): the read is held until the
         // specializations the design uses are known.
@@ -13144,6 +13197,7 @@ impl Builder {
                         what: what.to_owned(),
                         call: is_call,
                         receiver_indices,
+                        index_dimension: None,
                         arguments: None,
                         tail: None,
                         text: text.to_owned(),
@@ -13152,14 +13206,7 @@ impl Builder {
                 );
             }
         }
-        let members = match self.value_member(
-            symbol,
-            members,
-            &segment.text,
-            is_call,
-            receiver_indices,
-            bindings,
-        ) {
+        let members = match self.value_member(&ty, &segment.text, is_call, receiver_indices) {
             Ok(cursor) => return Some(cursor),
             Err(_) if held => return None,
             Err(members) => members,
@@ -13181,27 +13228,84 @@ impl Builder {
         None
     }
 
+    /// Find the key as written, before substitution can replace an enclosing
+    /// type parameter with its default. A declarator's dimensions surround
+    /// any contributed by its typedefs.
+    fn declared_index_key(&self, mut handle: SymbolId, mut dimension: usize) -> Option<&TypeRef> {
+        for _ in 0..=32 {
+            let dimensions = self.dimensions_of(handle);
+            if let Some(node) = dimensions.get(dimension) {
+                return self.dimension_key(handle, node);
+            }
+            dimension -= dimensions.len();
+            handle = self.named_types.get(&handle)?.symbol()?;
+            if !matches!(self.symbols[handle].kind, SymbolKind::Typedef { .. }) {
+                break;
+            }
+        }
+        None
+    }
+
+    fn dimension_key(&self, symbol: SymbolId, node: &SyntaxNode) -> Option<&TypeRef> {
+        let path = dimension_path(node)?;
+        self.class_type_uses
+            .get(&source_loc(self.symbols[symbol].file, &path))
+            .map(|(_, key)| key)
+    }
+
+    fn value_members(
+        &self,
+        handle: SymbolId,
+        bindings: &[(SymbolId, ClassArgument)],
+        index_dimension: Option<usize>,
+    ) -> ValueMembers {
+        let reference = self.named_types.get(&handle);
+        let mut shape = reference
+            .map(|ty| self.substituted(ty, bindings, 0).shape)
+            .unwrap_or_default();
+        if let Some(dimension) = index_dimension {
+            shape
+                .unpacked
+                .extend(self.declared_dimensions(handle, bindings, 0));
+            let Some(build::UnpackedDimension::IndexType(key)) =
+                shape.unpacked.into_iter().rev().nth(dimension)
+            else {
+                // An ordinary array index is an integer and has no fields.
+                return ValueMembers::default();
+            };
+            let (scope, bindings) = self.denoted(&key, bindings).unzip();
+            return ValueMembers {
+                declaration: None,
+                scope,
+                bindings: bindings.unwrap_or_default(),
+                unpacked_rank: key.shape.unpacked.len(),
+                packed_rank: key.shape.packed.len(),
+            };
+        }
+        let (scope, bindings) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
+        ValueMembers {
+            declaration: Some(handle),
+            scope,
+            bindings: bindings.unwrap_or_default(),
+            unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(handle),
+            packed_rank: shape.packed.len(),
+        }
+    }
+
     /// Resolve a value member, or return the scope searched for diagnostics.
     /// Unpacked array methods take precedence over element lookup. A packed
     /// array exposes aggregate fields only after indexing down to the element.
     fn value_member(
         &self,
-        handle: SymbolId,
-        members: Option<ScopeId>,
+        ty: &ValueMembers,
         name: &str,
         call: bool,
         receiver_indices: usize,
-        bindings: &[(SymbolId, ClassArgument)],
     ) -> Result<Cursor, Option<ScopeId>> {
+        let members = ty.scope;
         let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
         let array_call = call && (array_method || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
-        let shape = self
-            .named_types
-            .get(&handle)
-            .map(|reference| self.substituted(reference, bindings, 0).shape)
-            .unwrap_or_default();
-        let unpacked = self.hierarchy_rank(handle) + shape.unpacked.len();
-        if receiver_indices < unpacked {
+        if receiver_indices < ty.unpacked_rank {
             return (array_method || array_call)
                 .then_some(Cursor::Builtin)
                 .ok_or(None);
@@ -13211,8 +13315,8 @@ impl Builder {
         let aggregate = members.is_some_and(|scope| {
             matches!(self.scopes[scope].kind, ScopeKind::Struct | ScopeKind::Enum)
         });
-        if (aggregate || !shape.packed.is_empty())
-            && receiver_indices - unpacked != shape.packed.len()
+        if (aggregate || ty.packed_rank > 0)
+            && receiver_indices - ty.unpacked_rank != ty.packed_rank
         {
             return Err(None);
         }
@@ -13225,11 +13329,21 @@ impl Builder {
         if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
             return Ok(Cursor::Builtin);
         }
-        if let Some(member) = members.and_then(|scope| self.member_in(handle, scope, name)) {
+        if let Some(member) = members.and_then(|scope| self.member_in(ty.declaration, scope, name))
+        {
             return Ok(Cursor::Member(member));
         }
-        if let Some(cursor) = self.built_in_cursor(self.coverage_level(handle), call, name) {
+        if let Some(cursor) = self.built_in_cursor(
+            ty.declaration.and_then(|id| self.coverage_level(id)),
+            call,
+            name,
+        ) {
             return Ok(cursor);
+        }
+        if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Class)
+            && (name == "get_randstate" || (call && name == "set_randstate"))
+        {
+            return Ok(Cursor::Builtin);
         }
         // When no declared member matches, recognize known built-ins as
         // before. Which methods apply to a concrete type is checked by
@@ -13266,11 +13380,16 @@ impl Builder {
     /// looks through its base classes (§8.25), a covergroup in its coverage
     /// items, which its formal arguments are not reached through (§19.3),
     /// and any other scope in its names.
-    fn member_in(&self, handle: SymbolId, members: ScopeId, name: &str) -> Option<SymbolId> {
+    fn member_in(
+        &self,
+        handle: Option<SymbolId>,
+        members: ScopeId,
+        name: &str,
+    ) -> Option<SymbolId> {
         match self.scopes[members].kind {
             ScopeKind::Enum => {
                 // Preserve lookup through a declaration of a class-local enum type.
-                let class_enum = self.symbols[handle].members == Some(members)
+                let class_enum = handle.is_some_and(|id| self.symbols[id].members == Some(members))
                     && self.scopes[members]
                         .parent
                         .is_some_and(|p| self.scopes[p].kind == ScopeKind::Class);

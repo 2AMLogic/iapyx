@@ -18607,3 +18607,106 @@ fn call_result_local_access_compares_associative_key_types() {
         }
     }
 }
+
+#[test]
+fn call_result_locator_iterator_shadows_wildcard_candidates() {
+    for (method, iterator) in [("find(n)", "n"), ("find", "item")] {
+        let program = format!(
+            "package p; parameter int {iterator} = 1, limit = 1; endpackage\n\
+             typedef int Q[$]; function automatic Q make(Q q); return q; endfunction\n\
+             module top; import p::*; Q q;\n\
+               initial q = make(q).{method} with ({iterator} > limit);\n\
+               int {iterator}; endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "p", "limit"))
+        );
+
+        // A genuine wildcard use inside the same predicate still imports its name.
+        let conflicting = program.replace(
+            &format!("int {iterator}; endmodule"),
+            "int limit; endmodule",
+        );
+        one_error_at(&conflicting, 5, "limit", &["limit".into(), "import".into()]);
+    }
+}
+
+#[test]
+fn call_result_locator_index_members_use_the_associative_key() {
+    for (method, iterator) in [("find", "item"), ("find(n)", "n")] {
+        for receiver in ["make(m)", "holder(h).map", "g.get()", "make_rows(r)[0]"] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} Key; typedef int Map[Key];\n\
+                 function automatic Map make(Map m); return m; endfunction\n\
+                 class H; int map[Key]; endclass function H holder(H h); return h; endfunction\n\
+                 typedef Map Rows[2]; function automatic Rows make_rows(Rows r); return r; endfunction\n\
+                 class G #(type T = int); function T get(); endfunction endclass\n\
+                 module top; Map m; H h; G#(Map) g; Rows r; int q[$];\n\
+                   initial q = {receiver}.{method} with ({iterator}.index.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let key = design.symbols_of(design.unit())["Key"];
+            let fields = design.symbol(key).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.index.x")),
+                Target::Member(design.symbols_of(fields)["x"])
+            );
+            one_error_at(
+                &program.replace(".index.x", ".index.missing"),
+                7,
+                "missing",
+                &["has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_index_uses_the_specialized_key() {
+    let program = concat!(
+        "typedef struct packed { int x; } Key;\n",
+        "class G #(type K = int); typedef int Map[K]; function Map get(); endfunction\n",
+        "  function void f(); int q[$]; q = get().find with (item.index.x > 0); endfunction endclass\n",
+        "module top; G#(Key) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let key = design.symbols_of(design.unit())["Key"];
+    let fields = design.symbol(key).members.unwrap();
+    assert_eq!(
+        target(&design, "item.index.x"),
+        Target::Member(design.symbols_of(fields)["x"])
+    );
+    one_error_at(
+        &program.replace("G#(Key)", "G#(int)"),
+        3,
+        "x >",
+        &["has no member `x`".into()],
+    );
+}
+
+#[test]
+fn call_result_class_random_state_methods_resolve_to_builtins() {
+    let program = concat!(
+        "class C; endclass function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; string s; initial begin\n",
+        "  s = make(c).get_randstate(); make(c).set_randstate(s); make(c).srandom(1);\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for name in ["get_randstate", "set_randstate", "srandom"] {
+        assert_eq!(target(&design, name), Target::Builtin);
+    }
+    one_error_at(
+        &program.replace("get_randstate", "no_such_method"),
+        3,
+        "no_such_method",
+        &["has no member `no_such_method`".into()],
+    );
+}

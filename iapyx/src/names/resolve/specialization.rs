@@ -103,6 +103,7 @@ pub(in crate::names) struct DependentMember {
     pub(super) what: String,
     pub(super) call: bool,
     pub(super) receiver_indices: usize,
+    pub(super) index_dimension: Option<usize>,
     /// Named arguments must bind to the method selected by each specialization.
     pub(super) arguments: Option<SyntaxNode>,
     /// Selections after this member, to read against each concrete target.
@@ -373,21 +374,11 @@ impl Builder {
             .as_ref()
             .and_then(|path| self.handle_specialization(path, enclosing));
         let receiver = selected.as_ref().unwrap_or(enclosing);
-        let denoted = self
-            .named_types
-            .get(&member.handle)
-            .and_then(|reference| self.denoted(reference, receiver));
-        let members = denoted.as_ref().map(|(scope, _)| *scope);
-        match self.value_member(
-            member.handle,
-            members,
-            &member.name,
-            member.call,
-            member.receiver_indices,
-            receiver,
-        ) {
+        let ty = self.value_members(member.handle, receiver, member.index_dimension);
+        match self.value_member(&ty, &member.name, member.call, member.receiver_indices) {
             Ok(super::Cursor::Member(symbol)) => {
-                let (scope, given) = denoted.expect("a declared member has a member scope");
+                let scope = ty.scope.expect("a declared member has a member scope");
+                let given = ty.bindings;
                 let given = match self.scopes[scope].element {
                     Some(class) => self.specialization_bindings(class, &given, receiver),
                     None => given,
@@ -456,6 +447,12 @@ impl Builder {
                 )
             })
             .unwrap_or_default();
+        if member.index_dimension.is_some() {
+            return format!(
+                "the iterator index has no member `{}`{given}{guidance} ({})",
+                member.name, member.text
+            );
+        }
         format!(
             "`{}` is {} and has no member `{}`{given}{guidance} ({})",
             member.owner, member.what, member.name, member.text
@@ -1012,8 +1009,8 @@ impl Builder {
             })
     }
 
-    /// Evaluate a typedef's unpacked dimensions where the typedef was declared.
-    pub(super) fn typedef_dimensions(
+    /// Evaluate the unpacked dimensions where their declaration was written.
+    pub(super) fn declared_dimensions(
         &self,
         symbol: SymbolId,
         enclosing: &[(SymbolId, ClassArgument)],
@@ -1030,10 +1027,7 @@ impl Builder {
             .iter()
             .rev()
             .map(|node| {
-                if let Some((_, key)) = super::dimension_path(node).and_then(|path| {
-                    self.class_type_uses
-                        .get(&super::source_loc(self.symbols[symbol].file, &path))
-                }) {
+                if let Some(key) = self.dimension_key(symbol, node) {
                     return UnpackedDimension::IndexType(self.substituted(key, enclosing, depth));
                 }
                 let mut diagnostics = Diagnostics::new();

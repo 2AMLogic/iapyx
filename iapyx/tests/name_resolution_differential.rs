@@ -8010,6 +8010,53 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "locator_iterators_shadow_wildcard_candidates",
+            concat!(
+                "package p; parameter int item = 1, n = 1, limit = 1; endpackage\n",
+                "typedef int Q[$]; function automatic Q make(Q q); return q; endfunction\n",
+                "module top; import p::*; Q q; initial begin\n",
+                "  q = make(q).find with (item > limit);\n",
+                "  q = make(q).find(n) with (n > limit);\n",
+                "end int item, n; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_index_field",
+            concat!(
+                "typedef struct packed { int x; } Key; typedef int Map[Key];\n",
+                "function automatic Map make(Map m); return m; endfunction\n",
+                "module top; Map m; int q[$]; initial begin\n",
+                "  q = make(m).find with (item.index.x > 0);\n",
+                "  q = make(m).find(n) with (n.index.x > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "unknown_locator_index_field",
+            concat!(
+                "typedef struct packed { int x; } Key; typedef int Map[Key];\n",
+                "function automatic Map make(Map m); return m; endfunction\n",
+                "module top; Map m; int q[$]; initial q = make(m).find with (item.index.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "random_state_of_a_returned_object",
+            concat!(
+                "class C; endclass function automatic C make(C c); return c; endfunction\n",
+                "module top; C c; string s; initial begin\n",
+                "  s = make(c).get_randstate(); make(c).set_randstate(s); make(c).srandom(1);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
             "locator_index_and_package_qualifier",
             concat!(
                 "package n; parameter int limit = 0; endpackage\n",
