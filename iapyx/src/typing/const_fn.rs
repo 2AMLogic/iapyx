@@ -11,7 +11,8 @@
 mod validate;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -74,7 +75,15 @@ enum FrameMode {
     Execute,
     CheckConstant,
     CheckRuntime,
+    // A constant call checks every foreach header before execution, even
+    // when its body will not run.
+    CheckForeach,
 }
+
+type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
+/// Separate syntax trees can contain function declarations at the same range.
+pub(super) type CheckedForeachHeaders =
+    HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
 /// The bindings of a function body.
 struct Frame {
@@ -85,6 +94,9 @@ struct Frame {
     /// while that expression is read.
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
+    /// Parameter declarations resolved while checking the foreach headers of
+    /// this function. Rebind them in the same lexical scopes during execution.
+    parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
     constant_function: bool,
 }
@@ -356,7 +368,7 @@ impl Evaluator<'_> {
         for index in 0.. {
             let function = calls.borrow().get(index).cloned();
             let Some(function) = function else { break };
-            inner.check_body_types(&function, FrameMode::CheckRuntime);
+            let _ = inner.check_body_types(&function, FrameMode::CheckRuntime);
         }
     }
 
@@ -427,9 +439,10 @@ impl Evaluator<'_> {
         bodies: Result<Vec<ast::FunctionDecl>, validate::BodyError>,
     ) -> bool {
         match bodies {
-            Ok(functions) => functions
-                .iter()
-                .all(|function| self.check_body_types(function, FrameMode::CheckConstant)),
+            Ok(functions) => functions.iter().all(|function| {
+                self.check_body_types(function, FrameMode::CheckConstant)
+                    .is_ok()
+            }),
             Err(error) => {
                 self.invalid_function_body(error);
                 false
@@ -439,16 +452,28 @@ impl Evaluator<'_> {
 
     /// Type the declarations and expressions in their lexical scopes without
     /// executing any statements of the referenced function (§13.4.3).
-    fn check_body_types(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> bool {
-        let Some(name) = function.name() else {
-            return true;
-        };
+    fn check_body_types(
+        &mut self,
+        function: &ast::FunctionDecl,
+        mode: FrameMode,
+    ) -> Result<ResolvedParameters, ()> {
         let errors = self.diags.error_count();
+        let parameters = if let Some(mut frame) = self.typing_frame(function, mode) {
+            frame.check_statement_types(self, function, mode)?;
+            frame.parameters
+        } else {
+            ResolvedParameters::default()
+        };
+        (self.diags.error_count() == errors)
+            .then_some(parameters)
+            .ok_or(())
+    }
+
+    fn typing_frame(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> Option<Frame> {
+        function.name()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let Some(port_types) = self.port_types(function, &ports) else {
-            return self.diags.error_count() == errors;
-        };
+        let port_types = self.port_types(function, &ports)?;
         let variables = ports
             .iter()
             .zip(port_types)
@@ -466,19 +491,16 @@ impl Evaluator<'_> {
             .in_scope(declaring_scope)
             .function_return_type(function);
         if return_type == DataType::Error {
-            return self.diags.error_count() == errors;
+            return None;
         }
-        let Some(mut frame) = self.frame(
+        self.frame(
             function,
-            name,
             variables,
             &return_type,
             validate::DisableTargets::new(),
             mode,
-        ) else {
-            return self.diags.error_count() == errors;
-        };
-        frame.check_statement_types(self, function).is_ok() && self.diags.error_count() == errors
+            ResolvedParameters::default(),
+        )
     }
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
@@ -544,20 +566,65 @@ impl Evaluator<'_> {
             Ok(targets) => targets,
             Err(error) => return self.invalid_function_body(error),
         };
-        // A declaration's initializer can call another constant function too.
+        // Declarations can call another constant function too, including
+        // while typing the foreach headers.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let result = self
-            .frame(
-                function,
-                name,
-                variables,
-                &return_type,
-                disable_targets,
-                FrameMode::Execute,
-            )
-            .and_then(|mut frame| frame.run(self, function));
+        let result = match self.check_foreach_headers(function) {
+            Ok(parameters) => {
+                let value = self
+                    .frame(
+                        function,
+                        variables,
+                        &return_type,
+                        disable_targets,
+                        FrameMode::Execute,
+                        parameters,
+                    )
+                    .and_then(|mut frame| frame.run(self, function));
+                Evaluated::new(return_type, value)
+            }
+            Err(()) => Self::poison(),
+        };
         self.spendings.calls.set(self.spendings.calls.get() - 1);
-        Evaluated::new(return_type, result)
+        result
+    }
+
+    /// Header validity and local parameters depend on declarations in the
+    /// function's scope. Calls still bind fresh variables and execute the body.
+    fn check_foreach_headers(
+        &mut self,
+        function: &ast::FunctionDecl,
+    ) -> Result<ResolvedParameters, ()> {
+        let range = function.syntax().text_range();
+        if let Some((_, parameters)) = self
+            .checked_foreach_headers
+            .borrow()
+            .get(&range)
+            .and_then(|entries| entries.iter().find(|(decl, _)| decl == function))
+        {
+            return Ok(Rc::clone(parameters));
+        }
+
+        let parameters = if function
+            .syntax()
+            .descendant(SyntaxKind::FOREACH_STMT)
+            .is_some()
+        {
+            // Nested calls made while checking declarations share the same
+            // allowance, including calls that check headers of their own.
+            let checking = std::mem::replace(&mut self.checking_foreach_headers, true);
+            let result = self.check_body_types(function, FrameMode::CheckForeach);
+            self.checking_foreach_headers = checking;
+            result?
+        } else {
+            ResolvedParameters::default()
+        };
+        self.checked_foreach_headers
+            .borrow_mut()
+            .entry(range)
+            .or_default()
+            .push((function.clone(), Rc::clone(&parameters)));
+        Ok(parameters)
     }
 
     /// Match positional and named actuals to their ports before reading any
@@ -698,12 +765,13 @@ impl Evaluator<'_> {
     fn frame(
         &mut self,
         function: &ast::FunctionDecl,
-        name: &str,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
         mode: FrameMode,
+        parameters: ResolvedParameters,
     ) -> Option<Frame> {
+        let name = function.name()?;
         let mut frame = Frame {
             name: name.to_owned(),
             bindings: RefCell::new(
@@ -713,6 +781,7 @@ impl Evaluator<'_> {
                     .collect(),
             ),
             shadowed: Vec::new(),
+            parameters,
             disable_targets,
             constant_function: mode != FrameMode::CheckRuntime,
         };
@@ -730,7 +799,7 @@ impl Evaluator<'_> {
             let decl = match ast::Item::from_node(item) {
                 ast::Item::Var(decl) => decl,
                 ast::Item::Param(decl) => {
-                    frame.declare_parameters(self, &decl).ok()?;
+                    frame.declare_parameters(self, &decl, mode).ok()?;
                     continue;
                 }
                 ast::Item::Typedef(decl) => {
@@ -766,9 +835,11 @@ impl Evaluator<'_> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        frame.read_declarations(self, |inner| {
-                            inner.check_assignment(&init, &item_type);
-                        });
+                        if mode != FrameMode::CheckForeach {
+                            frame.read_declarations(self, |inner| {
+                                inner.check_assignment(&init, &item_type);
+                            });
+                        }
                         if decl.is_const() {
                             frame.seal(declared_name);
                         }
@@ -840,7 +911,15 @@ impl Frame {
         &mut self,
         evaluator: &mut Evaluator<'_>,
         decl: &ast::ParamDecl,
+        mode: FrameMode,
     ) -> Result<(), ()> {
+        let range = decl.syntax().text_range();
+        if let Some(parameters) = self.parameters.get(&range).cloned() {
+            for (name, binding) in parameters {
+                self.bind(&name, Local::ConstantOrType(binding));
+            }
+            return Ok(());
+        }
         let (signing, written) = self.read_declarations(evaluator, |inner| {
             let signing = inner.signing_only(decl.syntax());
             let written = if signing.is_none() {
@@ -850,13 +929,20 @@ impl Frame {
             };
             (signing, written)
         });
+        let mut parameters = Vec::new();
         for assign in decl.assignments() {
             let (name, binding) = self
                 .read_declarations(evaluator, |inner| {
                     inner.parameter(&assign, written.as_ref(), signing)
                 })
                 .ok_or(())?;
+            if mode == FrameMode::CheckForeach {
+                parameters.push((name.clone(), binding.clone()));
+            }
             self.bind(&name, Local::ConstantOrType(binding));
+        }
+        if mode == FrameMode::CheckForeach {
+            Rc::make_mut(&mut self.parameters).insert(range, parameters);
         }
         Ok(())
     }
@@ -1030,8 +1116,13 @@ impl Frame {
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let steps = evaluator.spendings.steps.get() + 1;
-        evaluator.spendings.steps.set(steps);
+        let spent = if evaluator.checking_foreach_headers {
+            &evaluator.spendings.foreach_steps
+        } else {
+            &evaluator.spendings.steps
+        };
+        let steps = spent.get() + 1;
+        spent.set(steps);
         if steps > evaluator.options.max_steps {
             evaluator.diags.evaluation_limited = true;
             fail(
@@ -1090,10 +1181,13 @@ impl Frame {
 
     /// Visit each statement once, including both arms of a branch and the
     /// body of a loop. Blocks and loop headers introduce lexical bindings.
+    /// Before execution, check just the foreach headers and resolve the
+    /// declarations they can reference.
     fn check_statement_types(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         function: &ast::FunctionDecl,
+        mode: FrameMode,
     ) -> Result<(), ()> {
         use SyntaxKind::*;
         enum Visit {
@@ -1115,17 +1209,22 @@ impl Frame {
                     self.shadowed.push(Vec::new());
                     pending.push(Visit::LeaveScope);
                     if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
-                        let ty = foreach.array().map(|array| {
-                            self.read_declarations(evaluator, |inner| inner.type_of(array.syntax()))
-                        });
-                        for (dimension, slot) in loop_variable_slots(&node).into_iter().enumerate()
-                        {
+                        let Some(array) = foreach.array() else {
+                            return report(
+                                evaluator,
+                                node.text_range(),
+                                "`foreach` names no array",
+                            );
+                        };
+                        let ty = self
+                            .read_declarations(evaluator, |inner| inner.type_of(array.syntax()));
+                        let names = loop_variable_slots(&node);
+                        self.foreach_header(evaluator, array.syntax(), &ty, &names)?;
+                        for (dimension, slot) in names.into_iter().enumerate() {
                             let Some(name) = slot else {
                                 continue;
                             };
-                            let ty = ty
-                                .as_ref()
-                                .map_or_else(DataType::int, |ty| loop_variable_type(ty, dimension));
+                            let ty = loop_variable_type(&ty, dimension);
                             self.bind(name.text(), Local::Variable(Binding::variable(ty), None));
                         }
                         if let Some(body) = foreach.body() {
@@ -1135,7 +1234,10 @@ impl Frame {
                     }
                 }
                 BLOCK_ITEM | VAR_DECL => {
-                    self.declare(evaluator, &node, true)?;
+                    self.declare(evaluator, &node, mode)?;
+                    continue;
+                }
+                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT if mode == FrameMode::CheckForeach => {
                     continue;
                 }
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
@@ -1157,14 +1259,15 @@ impl Frame {
                 DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
                 _ if ast::is_expr(&node) => {
                     // A pattern, constructor or type operand needs its enclosing context.
-                    if !std::iter::once(node.clone())
-                        .chain(node.descendants())
-                        .any(|child| {
-                            matches!(
-                                child.kind(),
-                                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
-                            )
-                        })
+                    if mode != FrameMode::CheckForeach
+                        && !std::iter::once(node.clone())
+                            .chain(node.descendants())
+                            .any(|child| {
+                                matches!(
+                                    child.kind(),
+                                    ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+                                )
+                            })
                     {
                         self.read_declarations(evaluator, |inner| inner.type_of(&node));
                     }
@@ -1185,12 +1288,12 @@ impl Frame {
         &mut self,
         evaluator: &mut Evaluator<'_>,
         item: &SyntaxNode,
-        type_only: bool,
+        mode: FrameMode,
     ) -> Ran {
         let declaration = match ast::Item::from_node(item.clone()) {
             ast::Item::Var(decl) => Some(decl),
             ast::Item::Param(decl) => {
-                self.declare_parameters(evaluator, &decl)?;
+                self.declare_parameters(evaluator, &decl, mode)?;
                 return Ok(Flow::Next);
             }
             ast::Item::Typedef(decl) => {
@@ -1218,13 +1321,14 @@ impl Frame {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if type_only => {
+                _ if mode == FrameMode::CheckForeach => None,
+                Some(init) if mode != FrameMode::Execute => {
                     self.read_declarations(evaluator, |inner| {
                         inner.check_assignment(&init, &item_type)
                     });
                     None
                 }
-                None if type_only => None,
+                None if mode != FrameMode::Execute => None,
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),
             };
@@ -1257,7 +1361,7 @@ impl Frame {
             }
             ast::StmtKind::Seq(block) => self.scoped(|frame| {
                 for item in block.items() {
-                    frame.declare(evaluator, &item, false)?;
+                    frame.declare(evaluator, &item, FrameMode::Execute)?;
                 }
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
@@ -1575,7 +1679,7 @@ impl Frame {
                     _ => self.assign(evaluator, &assignment, clause.text_range()),
                 }
             }
-            SyntaxKind::VAR_DECL => self.declare(evaluator, clause, false),
+            SyntaxKind::VAR_DECL => self.declare(evaluator, clause, FrameMode::Execute),
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
@@ -1585,6 +1689,73 @@ impl Frame {
                 "a clause of a `for` header is an assignment, a declaration or an increment",
             ),
         }
+    }
+
+    /// The header constraints depend only on the declared dimensions, so
+    /// they are checked even when the loop or its enclosing call is untaken.
+    fn foreach_header(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        array: &SyntaxNode,
+        ty: &DataType,
+        names: &[Option<SyntaxNode>],
+    ) -> Result<Vec<Iterated>, ()> {
+        if *ty == DataType::Error {
+            return Err(());
+        }
+        let dimensions = foreach_dimensions(ty);
+        let mut unindexed = false;
+        for (index, name) in names.iter().enumerate() {
+            let Some(variable) = name else {
+                unindexed = true;
+                continue;
+            };
+            let Some(dimension) = dimensions.get(index) else {
+                let at = if index == 0 { array } else { variable };
+                let named = names.iter().flatten().count();
+                return report(
+                    evaluator,
+                    at.text_range(),
+                    format!(
+                        "a `foreach` names no more loop variables than its array has dimensions: \
+                         `{}` has {}, and this one names {named} loop variables",
+                        array.text(),
+                        dimensions.len()
+                    ),
+                );
+            };
+            // These limitations apply to constant evaluation of the loop.
+            if !self.constant_function {
+                continue;
+            }
+            let unsupported = match dimension {
+                Iterated::Values(Values::Associative) if index != 0 => {
+                    "`foreach` over an associative array, nested in another dimension of \
+                     its array, in a constant function"
+                        .to_owned()
+                }
+                Iterated::Values(Values::Associative)
+                    if !matches!(
+                        ty.array().and_then(|array| array.dims.first()),
+                        Some(ArrayDimension::Associative(_))
+                    ) =>
+                {
+                    "`foreach` over an associative array with the index type `*` in \
+                     a constant function"
+                        .to_owned()
+                }
+                Iterated::Values(kind) if unindexed => format!(
+                    "`foreach` over a {kind}, nested after an empty loop variable, in \
+                     a constant function"
+                ),
+                _ => continue,
+            };
+            evaluator
+                .diags
+                .unsupported(variable.text_range(), unsupported);
+            return Err(());
+        }
+        Ok(dimensions)
     }
 
     /// `foreach ( a [ i, j ] ) body`: each loop variable takes, in nested
@@ -1603,13 +1774,8 @@ impl Frame {
             return fail(evaluator, range, "`foreach` names no array");
         };
         let ty = self.read(evaluator, |inner| inner.type_of(path.syntax()));
-        if ty == DataType::Error {
-            return Err(());
-        }
-        let iterated = path.syntax().text().to_owned();
-        let dimensions = foreach_dimensions(&ty);
         let names = loop_variable_slots(statement.syntax());
-        let named = names.iter().filter(|name| name.is_some()).count();
+        let dimensions = self.foreach_header(evaluator, path.syntax(), &ty, &names)?;
         let mut slots = Vec::new();
         let mut holds_none = false;
         for (index, name) in names.into_iter().enumerate() {
@@ -1624,29 +1790,11 @@ impl Frame {
                     // The keys of an associative array are read from its
                     // value when the loop starts, in the order of its index
                     // type, and the loop variable has that type (IEEE
-                    // 1800-2017 §12.7.5, §7.8). Only the outermost dimension
-                    // is read: the others are not gone into for each pass of
-                    // the loop over it, as a dynamic array or a queue is not.
-                    if index != 0 {
-                        evaluator.diags.unsupported(
-                            variable.text_range(),
-                            "`foreach` over an associative array, nested in another dimension of \
-                             its array, in a constant function",
-                        );
-                        return Err(());
-                    }
+                    // 1800-2017 §12.7.5, §7.8). The header has already been
+                    // checked for the supported associative dimensions.
                     let index_type = match ty.array().and_then(|array| array.dims.first()) {
                         Some(ArrayDimension::Associative(index)) => (**index).clone(),
-                        // The keys of a wildcard array have no one type to
-                        // order them by (§7.8.1).
-                        _ => {
-                            evaluator.diags.unsupported(
-                                variable.text_range(),
-                                "`foreach` over an associative array with the index type `*` in \
-                                 a constant function",
-                            );
-                            return Err(());
-                        }
+                        _ => return Err(()),
                     };
                     let value = self.value_of(evaluator, path.syntax(), None).ok();
                     let Some(Value::Assoc(entries)) = value else {
@@ -1661,22 +1809,22 @@ impl Frame {
                 }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
-                // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
-                // loop variable of their own only when the dimension is the
-                // first the loop variables name.
-                Some(Iterated::Values(kind)) => {
-                    let value = if index == 0 {
-                        self.value_of(evaluator, path.syntax(), None).ok()
-                    } else {
-                        None
-                    };
+                // §12.7.5, §7.5.1, §7.10.1). In the first dimension the loop
+                // variables name, they are read once, here; in a later one,
+                // the loop over it starts at each pass of the loop before,
+                // and reads the elements the loop variables of those select
+                // then (`foreach_elements`).
+                Some(Iterated::Values(_)) => {
+                    if index != 0 {
+                        slots.push(Slot::Elements(variable));
+                        continue;
+                    }
+                    let value = self.value_of(evaluator, path.syntax(), None).ok();
                     let Some(Value::Array(elements)) = value else {
                         evaluator.diags.unsupported(
                             variable.text_range(),
-                            format!(
-                                "`foreach` over a {kind}, nested in another dimension of its array, \
-                                 in a constant function"
-                            ),
+                            "`foreach` over a dynamic array or a queue that holds no constant value \
+                             in a constant function",
                         );
                         return Err(());
                     };
@@ -1692,35 +1840,22 @@ impl Frame {
                         Range::new(0, elements.len() as i128 - 1),
                     ));
                 }
-                None => {
-                    // What has no dimension for its loop variable: the array
-                    // itself when it has none, else the first extra one.
-                    let at = if index == 0 {
-                        path.syntax().text_range()
-                    } else {
-                        variable.text_range()
-                    };
-                    return fail(
-                        evaluator,
-                        at,
-                        format!(
-                            "a `foreach` names no more loop variables than its array has dimensions: \
-                             `{iterated}` has {}, and this one names {named} loop variables",
-                            dimensions.len()
-                        ),
-                    );
-                }
+                None => return Err(()),
             }
         }
         if holds_none
-            || !slots
-                .iter()
-                .any(|slot| matches!(slot, Slot::Variable(..) | Slot::Key(..)))
+            || !slots.iter().any(|slot| {
+                matches!(
+                    slot,
+                    Slot::Variable(..) | Slot::Elements(..) | Slot::Key(..)
+                )
+            })
         {
             return Ok(Flow::Next);
         }
         let loops = Loops {
             statement,
+            array: path.syntax().clone(),
             slots,
             range,
         };
@@ -1749,6 +1884,14 @@ impl Frame {
         };
         let (variable, bound) = match slot {
             Slot::Key(..) => return self.foreach_keys(evaluator, loops, level),
+            // The elements of a dynamic array or a queue in a later
+            // dimension are counted each time the loop over it starts.
+            Slot::Elements(variable) => {
+                let Some(bound) = self.foreach_elements(evaluator, loops, level)? else {
+                    return Ok(Flow::Next);
+                };
+                (variable, bound)
+            }
             Slot::Variable(variable, bound) => (variable, *bound),
             Slot::Skipped => return Err(()),
         };
@@ -1774,6 +1917,58 @@ impl Frame {
                 break Ok(Flow::Next);
             }
             index = next;
+        }
+    }
+
+    /// The range of the loop variable of a slot whose dimension is a
+    /// dynamic array or a queue nested in another dimension of the array of
+    /// the `foreach` (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): the elements
+    /// the array holds when the loop over it starts, read from 0, at the
+    /// element the loop variables of the slots before it select at that
+    /// time. The bound is kept for the loop, as the one of the first
+    /// dimension is. `Ok(None)` when it holds none, or when a loop variable
+    /// before it selects no element, so that the body runs not at all.
+    fn foreach_elements(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Result<Option<Range>, ()> {
+        let Some(mut value) = self.value_of(evaluator, &loops.array, None).ok() else {
+            return Err(());
+        };
+        for slot in &loops.slots[..level] {
+            let selected = match slot {
+                Slot::Variable(variable, _) | Slot::Elements(variable) => self
+                    .value(variable.text())
+                    .and_then(|index| index.to_i128())
+                    .and_then(|index| match slot {
+                        Slot::Variable(_, bound) => bound.position(index),
+                        _ => usize::try_from(index).ok(),
+                    })
+                    .and_then(|position| match &value {
+                        Value::Array(elements) => elements.get(position).cloned(),
+                        _ => None,
+                    }),
+                Slot::Key(variable, ..) => {
+                    self.value(variable.text()).and_then(|key| match &value {
+                        Value::Assoc(entries) => Value::entry(entries, &key).cloned(),
+                        _ => None,
+                    })
+                }
+                // A dimension whose array holds none is not gone into.
+                Slot::Skipped => None,
+            };
+            let Some(selected) = selected else {
+                return Ok(None);
+            };
+            value = selected;
+        }
+        match value {
+            Value::Array(elements) if !elements.is_empty() => {
+                Ok(Some(Range::new(0, elements.len() as i128 - 1)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -3401,6 +3596,9 @@ impl AggregateSize {
 /// What the nested loops of one `foreach` share.
 struct Loops<'a> {
     statement: &'a ast::ForeachStmt,
+    /// The array the header names, whose value the elements of a dynamic
+    /// array or a queue in a later dimension are counted from.
+    array: SyntaxNode,
     /// One slot of the header, in order.
     slots: Vec<Slot>,
     range: TextRange,
@@ -3413,6 +3611,12 @@ enum Slot {
     /// The name of a loop variable, and the range of the dimension it
     /// iterates.
     Variable(SyntaxNode, Range),
+    /// The name of a loop variable over the elements of a dynamic array or
+    /// a queue in a dimension after the first the loop variables name: they
+    /// are counted each time the loop over that dimension starts, at the
+    /// element the loop variables before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.5.1, §7.10.1).
+    Elements(SyntaxNode),
     /// The name of a loop variable over the keys of an associative array,
     /// the index type it has, and the keys in the order of that type, as
     /// the array holds them when the loop starts (IEEE 1800-2017 §12.7.5,

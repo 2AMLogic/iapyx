@@ -517,3 +517,202 @@ function automatic int temporary_key();
   return 10*found + a.num();
 endfunction
 "#;
+
+/// A constant of two dynamic dimensions and the functions of a `foreach`
+/// whose loop variable takes the elements of a dynamic array or a queue
+/// nested in another dimension of its array (IEEE 1800-2017 §12.7.5). A
+/// function whose result is a count of passes returns small numbers; one
+/// that reads the elements returns `1000 * passes + their sum` or a
+/// product of digits of them. `resized_before`, `bound_at_start` and
+/// `outer_replaced` change the size of an array while a loop over it runs,
+/// of which IEEE 1800-2017 §12.7.5 leaves the results undefined, and
+/// Verilator reads them differently: they are compared with nothing.
+pub const NESTED_ROWS: &str = r#"localparam int A[][] = '{'{1, 2}, '{3}};
+           typedef struct { int d[][]; } rows_t;
+           function automatic int passes();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[i + 1];
+             foreach (d[i, j]) n++;
+             return n;
+           endfunction
+           function automatic int written();
+             int d[][]; int s = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[i + 1];
+             foreach (d[i, j]) d[i][j] = 10 * i + j;
+             foreach (d[i, j]) s += d[i][j];
+             return 1000 * d[2].size() + s;
+           endfunction
+           function automatic int fixed_outer();
+             int a[3][]; int n = 0; int s = 0;
+             foreach (a[i]) a[i] = new[i + 1];
+             foreach (a[i, j]) begin n++; a[i][j] = 10 * i + j; end
+             foreach (a[i, j]) s += a[i][j];
+             return 1000 * n + s;
+           endfunction
+           function automatic int fixed_offset();
+             int a[4:5][]; int n = 0;
+             a[4] = new[1]; a[5] = new[2];
+             foreach (a[i, j]) n = 10 * n + i + 1;
+             return n;
+           endfunction
+           function automatic int fixed_negative();
+             int q[-2:-1][$]; int n = 0;
+             q[-2] = '{1}; q[-1] = '{2, 3};
+             foreach (q[i, j]) n = 10 * n + i + 3;
+             return n;
+           endfunction
+           function automatic int fixed_descending();
+             int a[1:0][]; int n = 0;
+             a[1] = new[1]; a[0] = new[2];
+             foreach (a[i, j]) n = 10 * n + i + 1;
+             return n;
+           endfunction
+           function automatic int fixed_middle();
+             int a[][3:2][]; int n = 0;
+             a = new[2];
+             a[0][3] = new[1]; a[0][2] = new[2]; a[1][3] = new[3];
+             foreach (a[i, j, k]) n = 10 * n + i * 3 + j - 1;
+             return n;
+           endfunction
+           function automatic int queue_rows();
+             int q[$][$]; int t[$]; int n = 0; int s = 0;
+             t = '{1, 2}; q.push_back(t);
+             t = '{1, 2, 3}; q.push_back(t);
+             foreach (q[i, j]) begin n++; q[i][j] = 10 * i + j; end
+             foreach (q[i, j]) s += q[i][j];
+             return 1000 * n + s;
+           endfunction
+           function automatic int fixed_inner();
+             int d[][3]; int n = 0; int s = 0;
+             d = new[2];
+             foreach (d[i, j]) begin n++; d[i][j] = 10 * i + j; end
+             foreach (d[i, j]) s += d[i][j];
+             return 100 * n + s;
+           endfunction
+           function automatic int three_levels();
+             int d[][][]; int n = 0; int s = 0;
+             d = new[2];
+             foreach (d[i]) begin d[i] = new[2]; foreach (d[i][k]) d[i][k] = new[k + 1]; end
+             foreach (d[i, j, k]) begin n++; d[i][j][k] = 100 * i + 10 * j + k; end
+             foreach (d[i, j, k]) s += d[i][j][k];
+             return 1000 * n + s;
+           endfunction
+           function automatic int of_member();
+             rows_t h; int n = 0; int s = 0;
+             h.d = new[2];
+             foreach (h.d[i]) h.d[i] = new[i + 2];
+             foreach (h.d[i, j]) begin n++; h.d[i][j] = 10 * i + j; end
+             foreach (h.d[i, j]) s += h.d[i][j];
+             return 100 * n + s;
+           endfunction
+           function automatic int over_argument(input int a[][]);
+             int n = 0; int s = 0;
+             foreach (a[i, j]) begin n++; a[i][j] = 10 * i + j; end
+             foreach (a[i, j]) s += a[i][j];
+             return 100 * n + s;
+           endfunction
+           function automatic int of_constant();
+             int n = 0; int s = 0;
+             foreach (A[i, j]) begin n++; s = s * 10 + A[i][j]; end
+             return 100 * n + s;
+           endfunction
+           function automatic int keyed_outer();
+             int a[int][]; int n = 0; int s = 0;
+             a[5] = '{1, 2};
+             a[2] = '{3};
+             foreach (a[i, j]) begin n++; s = s * 100 + 10 * i + j; end
+             return 100 * n + s;
+           endfunction
+           function automatic int none();
+             int d[][]; int n = 7;
+             foreach (d[i, j]) n++;
+             return n;
+           endfunction
+           function automatic int empty_rows();
+             int d[][]; int n = 7;
+             d = new[3];
+             foreach (d[i, j]) n++;
+             return n;
+           endfunction
+           function automatic int resized_before();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[2];
+             foreach (d[i, j]) begin n++; if (i == 0 && j == 0) d[1] = new[4]; end
+             return n;
+           endfunction
+           function automatic int bound_at_start();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[2];
+             foreach (d[i, j]) begin n++; if (j == 0) d[i] = new[5]; end
+             return n;
+           endfunction
+           function automatic int outer_replaced();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[2];
+             foreach (d[i, j]) begin n++; if (i == 0 && j == 0) d = new[1]; end
+             return n;
+           endfunction
+           function automatic int assigned_variable();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[5];
+             foreach (d[i, j]) begin n++; if (j == 1) j = 3; end
+             return n;
+           endfunction
+           function automatic int leaves();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[3];
+             foreach (d[i, j]) begin
+               if (j == 1) continue;
+               if (i == 1) break;
+               n++;
+             end
+             return n;
+           endfunction
+           function automatic int leaves_with_return();
+             int d[][]; int n = 0;
+             d = new[3];
+             foreach (d[i]) d[i] = new[3];
+             foreach (d[i, j]) begin
+               n++;
+               if (10 * i + j == 21) return 100 + n;
+             end
+             return n;
+           endfunction
+           function automatic int untaken(input int c);
+             int d[][]; int n = 0;
+             d = new[2];
+             foreach (d[i]) d[i] = new[2];
+             if (c) foreach (d[i, j]) n += d[i][j];
+             return n;
+           endfunction
+           function automatic int fixed_queue();
+             int q[2][$]; int n = 0; int s = 0;
+             foreach (q[i]) q[i] = '{1, 2, 3, 4};
+             q[1].delete();
+             foreach (q[i, j]) begin n++; q[i][j] = 10 * i + j; end
+             foreach (q[i, j]) s += q[i][j];
+             return 100 * n + s;
+           endfunction
+           function automatic int dyn_queue();
+             int d[][$]; int n = 0; int s = 0;
+             d = new[2];
+             d[0] = '{1, 2};
+             d[1] = '{1, 2, 3};
+             foreach (d[i, j]) begin n++; d[i][j] = 10 * i + j; end
+             foreach (d[i, j]) s += d[i][j];
+             return 100 * n + s;
+           endfunction
+           function automatic int packed_after();
+             logic [3:0] d[][]; int n = 0;
+             d = new[2];
+             foreach (d[i]) d[i] = new[i + 1];
+             foreach (d[i, j, k]) n++;
+             return n;
+           endfunction"#;
