@@ -1026,12 +1026,13 @@ const STRING_METHODS: [&str; 7] = [
 /// none (IEEE 1800-2017 §6.20.2), the operands of a constant expression are
 /// the ones §11.2.1 lists, and elaboration computes parameter values before
 /// it resolves hierarchical names (§23.10.4). So a hierarchical name is an
-/// error at the name. The first name of the path tells it from a member
-/// select (§23.7): a first name that is a value of the scope makes the path
-/// a member select of that value or a method call on it. A method of a
-/// string among [`STRING_METHODS`], called on a value that is a string, is
-/// read by the typing layer over the scope; any other stays where it
-/// stands.
+/// error at the name, in the words the typing evaluator gives it too
+/// ([`crate::typing::scope::hierarchical_name_error`]). The first name tells
+/// a path from a member select (§23.7): a first name that is a value of the
+/// scope makes the path a member select of that value or a method call on
+/// it. A method of a string among [`STRING_METHODS`], called on a value
+/// that is a string, is read by the typing layer over the scope; any other
+/// stays where it stands.
 fn joined_name(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
@@ -1039,7 +1040,7 @@ fn joined_name(
     call: Option<&iapyx_syntax::ast::Call>,
 ) -> (Value, State) {
     if let Some(message) =
-        crate::typing::scope::hierarchical_name_error(node, |name| cx.scope.has_value_name(name))
+        crate::typing::scope::hierarchical_name_error(node, |name| !cx.scope.has_value_name(name))
     {
         return (invalid(cx.scope, node, &message), State::FOUR_STATE);
     }
@@ -2373,6 +2374,10 @@ struct ConstantResolver<'a, C> {
 }
 
 impl<C: Constants> Resolver for ConstantResolver<'_, C> {
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        !self.scope.borrow().has_value_name(name)
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else { return None };
         let node = self.expression.descendants().find(|node| {
@@ -2470,8 +2475,6 @@ fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> 
             expression: node,
         };
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-        let has_value_name = |name: &str| resolver.scope.borrow().has_value_name(name);
-        evaluator.has_value_name = Some(&has_value_name);
         if want {
             let value = evaluator.evaluate(node, None);
             value.filter(|_| evaluator.check_constant_expression(node, false))
