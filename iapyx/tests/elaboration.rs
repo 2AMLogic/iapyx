@@ -1288,6 +1288,84 @@ fn ports_of_a_header_of_names_agree_with_their_declarations() {
     assert_eq!(lines(&twice)[1], "top.v:1:20: note: it was declared here");
 }
 
+/// An output whose type is `integer` or `time`, declared in the body of a
+/// module whose header lists names, declares an output variable of that type
+/// (IEEE 1364-2005 §12.3.3; A.2.1.2 `output output_variable_type
+/// list_of_variable_port_identifiers ;`, A.2.2.1 `output_variable_type ::=
+/// integer | time`). Read as IEEE 1800, the declaration gives the same port.
+/// Icarus Verilog 13.0 reads it under `-g2005` on 2026-12-20, and refuses a
+/// range or a signing before the type, and an `input` or an `inout` of that
+/// type; the parser refuses each as well.
+#[test]
+fn an_output_of_an_integer_or_a_time_type_declares_an_output_variable() {
+    let source = concat!(
+        "module leaf(y);\n",
+        "  output integer y;\n",
+        "endmodule\n",
+        "module top; wire [3:0] z; leaf u(z); endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let y = found.design.object(object(&found, "top.u.y"));
+        assert_eq!((&y.kind, y.port), (&ObjKind::Var, Some(Direction::Output)));
+        let ty = found.design.r#type(y.ty);
+        assert_eq!(
+            (ty.element, ty.to_string().as_str()),
+            (Element::Integer, "integer")
+        );
+    }
+    // A list of names, the two types, and `output reg`, each read alike in
+    // the two languages.
+    let source = concat!(
+        "module m(y, t, a, b, q);\n",
+        "  output integer y, a;\n",
+        "  output time t, b;\n",
+        "  output reg [3:0] q;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (name, kind, ty) in [
+            ("y", ObjKind::Var, "integer"),
+            ("a", ObjKind::Var, "integer"),
+            ("t", ObjKind::Var, "time"),
+            ("b", ObjKind::Var, "time"),
+            ("q", ObjKind::Var, "logic [3:0]"),
+        ] {
+            let port = found.design.object(object(&found, &format!("m.{name}")));
+            assert_eq!(
+                (
+                    &port.kind,
+                    port.port,
+                    found.design.r#type(port.ty).to_string()
+                ),
+                (&kind, Some(Direction::Output), ty.to_owned()),
+                "{name}: {}",
+                found.render()
+            );
+        }
+    }
+    // A net declared for the same port disagrees with the variable.
+    let found = plain("module m(y); output integer y; wire y; endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:1:37: the output port `y` is also declared as a net"]
+    );
+    // The standard gives the type to an `output` alone, with neither a
+    // signing nor a range.
+    for text in [
+        "module m(y); input integer y; endmodule",
+        "module m(y); input time y; endmodule",
+        "module m(y); inout integer y; endmodule",
+        "module m(y); output integer [3:0] y; endmodule",
+        "module m(y); output signed integer y; endmodule",
+        "module m(y); output time [3:0] y; endmodule",
+    ] {
+        let found = plain(text);
+        assert!(found.has_errors(), "{text}: {}", found.render());
+    }
+}
+
 #[test]
 fn a_port_declaration_of_the_body_is_reported_once_per_module() {
     let found = plain(concat!(
