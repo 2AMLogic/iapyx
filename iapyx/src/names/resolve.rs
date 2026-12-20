@@ -18,7 +18,7 @@ use specialization::MemberPrefix;
 pub(super) use specialization::ScopedMember;
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
-use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
@@ -1512,6 +1512,40 @@ fn shortest_cycle(set: &[ElementId], bases: &[BaseList]) -> Vec<ElementId> {
         }
     }
     unreachable!("each class of a set that extends one another is on a cycle")
+}
+
+/// The deepest the walk recurses into a construct that a function of its own
+/// reads, as a call's arguments and a select's index are. The parser bounds
+/// the nesting of those at 200 levels, and this leaves room for the walks
+/// that enclose them; a chain of operators or of members is read without
+/// recursing, however long, and never counts. A nesting past the limit is
+/// reported, not read, in place of overflowing the stack.
+pub(super) const MAX_WALK_DEPTH: usize = 256;
+
+/// A node whose children the walk is still reading, in `scope`.
+struct Level {
+    scope: ScopeId,
+    node: SyntaxNode,
+    children: SyntaxNodeChildren,
+}
+
+/// Queues the children of `node`, to be read in order before what was
+/// queued earlier.
+fn queue(pending: &mut Vec<Level>, scope: ScopeId, node: SyntaxNode) {
+    pending.push(Level {
+        scope,
+        children: node.children(),
+        node,
+    });
+}
+
+/// Whether a name of `names`, which are in source order, is written under
+/// `node`.
+fn written_under(names: &[SyntaxNode], node: &SyntaxNode) -> bool {
+    let range = node.text_range();
+    names
+        .get(names.partition_point(|name| name.text_range().start < range.start))
+        .is_some_and(|name| name.text_range().start < range.end)
 }
 
 impl Builder {
@@ -4765,7 +4799,9 @@ impl Builder {
     }
 
     /// `walk`, with the names `in_parent` resolved starting in the scopes of
-    /// `selected`.
+    /// `selected`. The names are in source order. The nodes still to read
+    /// sit in a work list, as in [`Self::walk`]: a chain of operations on
+    /// one of those names is a tree as deep as it is long.
     fn walk_in_parent(
         &mut self,
         scope: ScopeId,
@@ -4774,51 +4810,89 @@ impl Builder {
         node: &SyntaxNode,
         in_parent: &[SyntaxNode],
     ) {
-        for child in node.children() {
-            if child.kind() == PATH_EXPR {
-                // Each index is an expression of its own. Resolve it once,
-                // with the same per-name choice of configuration or parent scope.
-                for select in child.child_nodes(SELECT) {
-                    self.walk_in_parent(scope, selected, file, &select, in_parent);
+        /// The children of a node still to read, or a path, once the selects
+        /// written after it are read.
+        enum Reading {
+            Children(SyntaxNode, SyntaxNodeChildren),
+            Path(SyntaxNode, bool),
+        }
+        let mut readings = vec![Reading::Children(node.clone(), node.children())];
+        while let Some(reading) = readings.pop() {
+            match reading {
+                Reading::Path(written, callee) => {
+                    self.path_in_parent(scope, selected, file, &written, callee, in_parent)
                 }
-                let callee =
-                    node.kind() == CALL && node.child_node(PATH_EXPR).as_ref() == Some(&child);
-                if !in_parent.contains(&child) {
-                    self.reference_path(scope, file, child, callee);
-                    continue;
+                Reading::Children(node, mut children) => {
+                    let Some(child) = children.next() else {
+                        continue;
+                    };
+                    readings.push(Reading::Children(node.clone(), children));
+                    if child.kind() == PATH_EXPR {
+                        // Each index is an expression of its own. Resolve it
+                        // once, with the same per-name choice of
+                        // configuration or parent scope.
+                        let callee = node.kind() == CALL
+                            && node.child_node(PATH_EXPR).as_ref() == Some(&child);
+                        readings.push(Reading::Path(child.clone(), callee));
+                        let selects: Vec<SyntaxNode> = child.child_nodes(SELECT).collect();
+                        readings.extend(
+                            selects
+                                .into_iter()
+                                .rev()
+                                .map(|select| Reading::Children(select.clone(), select.children())),
+                        );
+                    } else if written_under(in_parent, &child) {
+                        readings.push(Reading::Children(child.clone(), child.children()));
+                    } else {
+                        self.walk_child(scope, file, &node, child);
+                    }
                 }
-                let parsed = path::parse(&child);
-                self.config_name(
-                    &selected.parents,
-                    selected,
-                    file,
-                    &child,
-                    |this, read_in| {
-                        let target = this.reference_path(read_in, file, child.clone(), callee);
-                        let Some(found) = target.filter(|_| !callee) else {
-                            return;
-                        };
-                        let [name] = parsed.segments.as_slice() else {
-                            return;
-                        };
-                        if let Some(what) = this.config_non_parameter(found, Some(read_in)) {
-                            this.error(
-                                file,
-                                name.node.text_range(),
-                                format!(
-                                    "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
-                                    name.text
-                                ),
-                            );
-                        }
-                    },
-                );
-            } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
-                self.walk_in_parent(scope, selected, file, &child, in_parent);
-            } else {
-                self.walk_child(scope, file, node, child);
             }
         }
+    }
+
+    /// A path of the value of an override (IEEE 1800 §33.4.3): as any path
+    /// where the configuration declares it, and starting in the scopes of
+    /// the selected instance where it does not.
+    fn path_in_parent(
+        &mut self,
+        scope: ScopeId,
+        selected: &Selection<'_>,
+        file: FileId,
+        written: &SyntaxNode,
+        callee: bool,
+        in_parent: &[SyntaxNode],
+    ) {
+        if !in_parent.contains(written) {
+            self.reference_path(scope, file, written.clone(), callee);
+            return;
+        }
+        let parsed = path::parse(written);
+        self.config_name(
+            &selected.parents,
+            selected,
+            file,
+            written,
+            |this, read_in| {
+                let target = this.reference_path(read_in, file, written.clone(), callee);
+                let Some(found) = target.filter(|_| !callee) else {
+                    return;
+                };
+                let [name] = parsed.segments.as_slice() else {
+                    return;
+                };
+                if let Some(what) = this.config_non_parameter(found, Some(read_in)) {
+                    this.error(
+                        file,
+                        name.node.text_range(),
+                        format!(
+                            "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
+                            name.text
+                        ),
+                    );
+                }
+            },
+        );
     }
 
     /// Generate activity at a specific configured occurrence. Without a
@@ -5854,13 +5928,79 @@ impl Builder {
     /// Resolves every name under `node` as written in `scope`, and does not
     /// enter a construct that opens a scope: that scope is walked on its
     /// own.
+    ///
+    /// The nodes still to read sit in a work list, not in one stack frame
+    /// per level of nesting: a chain of left-associative operators, or of
+    /// members, is a tree as deep as it is long, which the parser reads
+    /// without a limit. The walk recurses only where a construct is read by
+    /// a function of its own, as a call's arguments and a select's index
+    /// are, which the parser bounds; past [`MAX_WALK_DEPTH`] such a nesting
+    /// is reported and not read.
     fn walk(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        for child in node.children() {
-            self.walk_child(scope, file, node, child);
+        if self.walk_depth >= self.walk_depth_limit {
+            if !self.depth_reported {
+                self.depth_reported = true;
+                let limit = self.walk_depth_limit;
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the names under this construct are not resolved: it is nested more than {limit} levels, deeper than the resolver reads without overflowing the stack"
+                    ),
+                );
+            }
+            return;
+        }
+        self.walk_depth += 1;
+        let mut pending = Vec::new();
+        queue(&mut pending, scope, node.clone());
+        self.read_queued(file, &mut pending);
+        self.walk_depth -= 1;
+        if self.walk_depth == 0 {
+            self.depth_reported = false;
         }
     }
 
+    /// [`Self::walk`] for `child`, a child of `node`.
     fn walk_child(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode, child: SyntaxNode) {
+        let mut pending = Vec::new();
+        let conditional = Self::is_generate_conditional(node);
+        self.read_child(scope, file, conditional, child, &mut pending);
+        self.read_queued(file, &mut pending);
+    }
+
+    /// Whether `node` is a generate conditional, which holds the conditionals
+    /// nested in it without a block of their own.
+    fn is_generate_conditional(node: &SyntaxNode) -> bool {
+        matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT)
+    }
+
+    /// Reads the children of each node queued, then what reading them
+    /// queues.
+    fn read_queued(&mut self, file: FileId, pending: &mut Vec<Level>) {
+        while let Some(level) = pending.last_mut() {
+            let Some(child) = level.children.next() else {
+                pending.pop();
+                continue;
+            };
+            let conditional = Self::is_generate_conditional(&level.node);
+            let scope = level.scope;
+            self.read_child(scope, file, conditional, child, pending);
+        }
+    }
+
+    /// Reads `child` of a node that is a generate conditional when
+    /// `conditional` is set. A construct that a function of its own reads is
+    /// read here; any other queues its children, which [`Self::read_queued`]
+    /// reads once the nodes before them are read.
+    fn read_child(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        conditional: bool,
+        child: SyntaxNode,
+        pending: &mut Vec<Level>,
+    ) {
         match child.kind() {
             PATH_EXPR => self.reference(scope, file, child, false),
             CALL => {
@@ -5907,17 +6047,20 @@ impl Builder {
                     }
                 }
             }
-            GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
-                for conditional in child
+            GENERATE_ITEM if conditional => {
+                // A conditional nested in a conditional is read as deep as
+                // the generate items nest.
+                let nested: Vec<SyntaxNode> = child
                     .children()
                     .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
-                {
-                    self.walk(scope, file, &conditional);
+                    .collect();
+                for conditional in nested.into_iter().rev() {
+                    queue(pending, scope, conditional);
                 }
             }
             GENERATE_FOR => {
                 if let Some(inner) = self.loop_scope(&child) {
-                    self.walk(inner, file, &child);
+                    queue(pending, inner, child);
                 }
             }
             MODULE_HEADER => self.walk_header(scope, file, &child),
@@ -5966,7 +6109,7 @@ impl Builder {
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
-            _ => self.walk(scope, file, &child),
+            _ => queue(pending, scope, child),
         }
     }
 

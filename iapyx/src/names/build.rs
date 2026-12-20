@@ -357,6 +357,15 @@ pub(crate) struct Builder {
     /// written: one with no name has a symbol too, which no name reaches
     /// (IEEE 1800 §19.5, §19.6).
     pub(super) coverage_owner: BTreeMap<(FileId, TextSize), SymbolId>,
+    /// How deep the walk of names recurses at this point. A chain of
+    /// operators or of members is read without recursing; the depth counts
+    /// the constructs a function of their own reads.
+    pub(super) walk_depth: usize,
+    /// The deepest the walk recurses: `MAX_WALK_DEPTH`, which a test lowers.
+    pub(super) walk_depth_limit: usize,
+    /// Whether this walk reported a nesting past the limit, so that it
+    /// reports one once.
+    pub(super) depth_reported: bool,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -443,6 +452,9 @@ impl Builder {
             in_bins: None,
             coverage_options: BTreeSet::new(),
             coverage_owner: BTreeMap::new(),
+            walk_depth: 0,
+            walk_depth_limit: resolve::MAX_WALK_DEPTH,
+            depth_reported: false,
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -2217,9 +2229,87 @@ impl Builder {
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
+    ///
+    /// The nodes still to read sit in a work list, one level of the tree
+    /// per entry, and not in a stack frame per level: every node under a
+    /// statement is read down to its operands, and a chain of operators is
+    /// as deep as it is long.
     pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        for child in node.children() {
-            self.statement_node(scope, file, child);
+        let mut levels = vec![(scope, node.children())];
+        while let Some((scope, children)) = levels.last_mut() {
+            let Some(child) = children.next() else {
+                levels.pop();
+                continue;
+            };
+            let scope = *scope;
+            // The scope the children of `child` are read in, with `child`.
+            let next = match child.kind() {
+                FOR_STMT
+                    if !child
+                        .child_node(FOR_SPEC)
+                        .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+                {
+                    Some((scope, child))
+                }
+                FOR_STMT | FOREACH_STMT => {
+                    let inner = self.new_scope(
+                        ScopeKind::Block,
+                        None,
+                        Some(scope),
+                        Some(child.clone()),
+                        file,
+                    );
+                    if child.kind() == FOR_STMT {
+                        if let Some(spec) = child.child_node(FOR_SPEC) {
+                            for var in spec.child_nodes(VAR_DECL) {
+                                self.declare_var(inner, file, &VarDecl::from_syntax(var));
+                            }
+                        }
+                    } else if let Some(foreach) = ast::ForeachStmt::cast(child.clone()) {
+                        for name in foreach.loop_variables() {
+                            self.declare(inner, name, SymbolKind::Var, child.clone(), file);
+                        }
+                    }
+                    Some((inner, child))
+                }
+                STMT => {
+                    let statement = ast::Stmt::from_syntax(child.clone());
+                    match statement.block_scope() {
+                        None => Some((scope, child)),
+                        Some((block, label_node)) => {
+                            let label = label_node.as_ref().and_then(path::identifier);
+                            let inner = self.new_scope(
+                                ScopeKind::Block,
+                                label.clone(),
+                                Some(scope),
+                                Some(block.clone()),
+                                file,
+                            );
+                            if let Some((label, label_node)) = label.as_ref().zip(label_node) {
+                                let declaration_scope = self.block_label_scope(scope);
+                                if let Some(symbol) = self.declare(
+                                    declaration_scope,
+                                    label,
+                                    SymbolKind::Scope,
+                                    label_node,
+                                    file,
+                                ) {
+                                    self.symbols[symbol].members = Some(inner);
+                                }
+                            }
+                            for item in block.child_nodes(BLOCK_ITEM) {
+                                self.declare_item(inner, file, Item::from_node(item));
+                            }
+                            Some((inner, block.clone()))
+                        }
+                    }
+                }
+                FUNCTION_DECL | TASK_DECL | CLASS_DECL => None,
+                _ => Some((scope, child)),
+            };
+            if let Some((scope, node)) = next {
+                levels.push((scope, node.children()));
+            }
         }
     }
 
@@ -2240,72 +2330,6 @@ impl Builder {
             scope = parent;
         }
         scope
-    }
-
-    fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
-        match node.kind() {
-            FOR_STMT
-                if !node
-                    .child_node(FOR_SPEC)
-                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-            {
-                self.walk_statements(scope, file, &node);
-            }
-            FOR_STMT | FOREACH_STMT => {
-                let inner = self.new_scope(
-                    ScopeKind::Block,
-                    None,
-                    Some(scope),
-                    Some(node.clone()),
-                    file,
-                );
-                if node.kind() == FOR_STMT {
-                    if let Some(spec) = node.child_node(FOR_SPEC) {
-                        for var in spec.child_nodes(VAR_DECL) {
-                            self.declare_var(inner, file, &VarDecl::from_syntax(var));
-                        }
-                    }
-                } else if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
-                    for name in foreach.loop_variables() {
-                        self.declare(inner, name, SymbolKind::Var, node.clone(), file);
-                    }
-                }
-                self.walk_statements(inner, file, &node);
-            }
-            STMT => {
-                let statement = ast::Stmt::from_syntax(node.clone());
-                if let Some((block, label_node)) = statement.block_scope() {
-                    let label = label_node.as_ref().and_then(path::identifier);
-                    let inner = self.new_scope(
-                        ScopeKind::Block,
-                        label.clone(),
-                        Some(scope),
-                        Some(block.clone()),
-                        file,
-                    );
-                    if let Some((label, label_node)) = label.as_ref().zip(label_node) {
-                        let declaration_scope = self.block_label_scope(scope);
-                        if let Some(symbol) = self.declare(
-                            declaration_scope,
-                            label,
-                            SymbolKind::Scope,
-                            label_node,
-                            file,
-                        ) {
-                            self.symbols[symbol].members = Some(inner);
-                        }
-                    }
-                    for item in block.child_nodes(BLOCK_ITEM) {
-                        self.declare_item(inner, file, Item::from_node(item));
-                    }
-                    self.walk_statements(inner, file, block);
-                    return;
-                }
-                self.walk_statements(scope, file, &node);
-            }
-            FUNCTION_DECL | TASK_DECL | CLASS_DECL => {}
-            _ => self.walk_statements(scope, file, &node),
-        }
     }
 
     /// Gives every scope the element it is written in, and the element the
@@ -2505,6 +2529,94 @@ mod tests {
         assert_eq!(
             diagnostic.message,
             "`x` is a property of the class `Owner` that is not static, so it is read through an object, not after `::` outside the class (Owner::x)"
+        );
+    }
+
+    /// Fails unless every use of the name `text` resolved.
+    fn all_resolved(builder: &Builder, text: &str) {
+        let uses: Vec<_> = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == text)
+            .collect();
+        assert!(!uses.is_empty(), "no name {text:?} in the design");
+        assert!(
+            uses.iter().all(|reference| reference.target.is_some()),
+            "{text:?} did not resolve: {:?}",
+            builder.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_nesting_past_the_depth_limit_of_the_walk_is_reported_once() {
+        // The arguments of a call are read by a walk of their own, so calls
+        // nested three deep recurse three levels. Past a limit of two the
+        // outermost argument list is reported once, where the nesting is too
+        // deep, and what it holds is not read; every name around it is. No
+        // tree the parser accepts reaches `MAX_WALK_DEPTH`, so the limit is
+        // lowered here to reach the report.
+        let source = concat!(
+            "module m; int w; function int f(int x); return x; endfunction\n",
+            "initial w = f(f(f(1)));\n",
+            "endmodule\n",
+            "module n; int q; assign r = q; endmodule\n",
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
+        builder.walk_depth_limit = 2;
+        builder.resolve();
+
+        let [depth, undeclared] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        let too_deep = source.find("(f(f(1)))").unwrap();
+        assert_eq!(depth.range.as_usize(), (too_deep, too_deep + 9));
+        assert_eq!(
+            depth.message,
+            "the names under this construct are not resolved: it is nested more than 2 levels, deeper than the resolver reads without overflowing the stack"
+        );
+        assert!(undeclared.message.contains("`r` is not declared"));
+        // The call is read where the nesting is too deep; the calls it
+        // holds are not.
+        let calls = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == "f")
+            .count();
+        assert_eq!(calls, 1);
+        for name in ["w", "f", "x", "q"] {
+            all_resolved(&builder, name);
+        }
+    }
+
+    #[test]
+    fn a_chain_of_operators_is_not_bounded_by_the_depth_limit() {
+        // A chain of operators is read without recursing, however long, so
+        // it counts no level. A declaration, a statement and a continuous
+        // assignment are each read by one walk within the walk of the
+        // module; with the limit at that depth, a chain two thousand
+        // operators long resolves whole in each, and every name in it.
+        let chain = format!("w{}", " + w".repeat(2_000));
+        let source = format!(
+            "module m; int w; int q = {chain}; initial w = {chain}; assign r = {chain}; endmodule\n"
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", &source)]);
+        builder.walk_depth_limit = 2;
+        builder.resolve();
+
+        let [undeclared] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        assert!(undeclared.message.contains("`r` is not declared"));
+        all_resolved(&builder, "w");
+        let uses = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == "w")
+            .count();
+        assert_eq!(
+            uses,
+            3 * 2_001 + 1,
+            "one use per operand, and the target of the statement"
         );
     }
 }
