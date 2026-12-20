@@ -19180,6 +19180,12 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
             "`s` is a value of type `string`, and the target has type `int`",
         ),
         (
+            "int a[int]; string s = \"bad\";",
+            "a[1] = s;",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+        ),
+        (
             "int a[*];",
             "int x = a[2.5];",
             "2.5",
@@ -19187,7 +19193,11 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
              value, not a `real`",
         ),
     ] {
-        for item in ["localparam int R = 1 ? 0 : f();", "localparam int R = f();"] {
+        for item in [
+            "localparam int R = 1 ? 0 : f();",
+            "localparam int R = f();",
+            "int R = f();",
+        ] {
             let source = format!(
                 "module m; function automatic int f(); {locals} {statement} return 1; endfunction \
                  {item} endmodule"
@@ -19212,6 +19222,45 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
                 &parse.source()[start..end],
                 construct,
                 "{source}: the range is not `{construct}`"
+            );
+        }
+    }
+}
+
+/// A `return` of a value that is not an `int` is an error where the function
+/// runs, in an untaken call and in the initializer of a variable alike: a
+/// `delete` gives no value, and a `string` is no `int`.
+#[test]
+fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
+    for (body, construct) in [
+        ("int a[int]; return a.delete(0);", "a.delete(0)"),
+        ("int a[int]; string s = \"bad\"; return s;", "s"),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 17 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {body} endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all())
+            };
+            let (start, end) = error.range.as_usize();
+            let found = &parse.source()[start..end];
+            // The running call reports a `delete` at its method name.
+            assert!(
+                found == construct || (construct == "a.delete(0)" && found == "delete"),
+                "{source}: `{found}`: {}",
+                error.message
             );
         }
     }

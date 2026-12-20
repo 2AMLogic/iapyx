@@ -366,6 +366,17 @@ impl Evaluator<'_> {
             return Self::poison();
         };
         if !want {
+            // A call whose value is not read still has its body checked, as
+            // an untaken call has, unless that check is already running.
+            let range = function.syntax().text_range();
+            if !self.in_elaboration_constant && !self.spendings.checking.borrow().contains(&range) {
+                self.spendings.checking.borrow_mut().push(range);
+                let checked = self.check_body_types(function);
+                self.spendings.checking.borrow_mut().pop();
+                if !checked {
+                    return Self::poison();
+                }
+            }
             return Evaluated::new(return_type, None);
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
@@ -950,13 +961,24 @@ impl Frame {
                     continue;
                 }
                 BLOCKING_ASSIGN => {
-                    if let Some((lvalue, value)) = assigned_constructor(&node) {
+                    if let Some((lvalue, value)) = plain_assignment(&node) {
                         self.read_declarations(evaluator, |inner| {
                             let target = inner.type_of(&lvalue);
                             if target != DataType::Error {
                                 inner.check_assignment(&value, &target);
                             }
                         });
+                        continue;
+                    }
+                }
+                RETURN_STMT => {
+                    if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
+                        let target = self.declared(&self.name).unwrap_or(DataType::Error);
+                        if target != DataType::Error {
+                            self.read_declarations(evaluator, |inner| {
+                                inner.check_assignment(&value, &target);
+                            });
+                        }
                         continue;
                     }
                 }
@@ -3164,8 +3186,9 @@ fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
 }
 
-/// A plain assignment supplies the target type of a dynamic-array constructor.
-fn assigned_constructor(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
+/// The target and the value of a plain `=` assignment: the target type is what
+/// the value is checked against, and supplies a constructor's own type.
+fn plain_assignment(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
     if !node
         .children_with_tokens()
         .any(|child| child.kind() == SyntaxKind::EQ)
@@ -3174,7 +3197,6 @@ fn assigned_constructor(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
     }
     let assign = ast::BlockingAssign::from_syntax(node.clone());
     let value = assign.value()?;
-    whole_expression::<ast::NewExpr>(&value)?;
     Some((assign.lvalue()?.expr()?, value))
 }
 

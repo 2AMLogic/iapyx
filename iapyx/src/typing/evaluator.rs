@@ -84,6 +84,9 @@ pub(crate) struct Spendings {
     pub(crate) depth_reported: Cell<bool>,
     pub(crate) steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
+    /// The constant functions whose bodies are being type-checked without
+    /// running, so a call of one inside its own body is not checked again.
+    pub(crate) checking: RefCell<Vec<TextRange>>,
 }
 
 /// The width and the signedness an expression takes from its context.
