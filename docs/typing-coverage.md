@@ -53,8 +53,8 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
 | 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs; the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references`, `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`, `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`, `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`, `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted` |
-| 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first | done | | `math_function`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
-| 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
+| 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first; a mathematical function takes positional arguments, a bare identifier and a number, and a string, a type, a named or an empty argument is an error where it stands | done | | `number_function`, `number_function_call`, `math_value`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`, `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
+| 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`: `$itor` takes an integer and `$bitstoreal` an integral value, and an argument of another kind, a type, a name or an empty one is an error where it stands | done | | `number_function`, `number_function_call`, `conversion_function` | `tests/typing.rs::conversion_functions`, `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`, `tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`, `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call` |
 | 1364-2005, 1800-2017 | §4; §6.20.2, §11.2.1 | What a constant expression may hold; a variable is not a constant, and a hierarchical name is none: where the scope reads a receiver through the hierarchy, a member of it is an error at the name, in a taken arm and in an untaken one, and a select of a value whose type is none adds no report of its own | done | | `path_before`, `hierarchical_name_error`, `member_selection` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error`, `tests/typing_sv.rs::a_hierarchical_receiver_is_reported_as_a_hierarchical_name`, `tests/typing_sv.rs::a_select_of_a_receiver_of_no_type_names_no_placeholder` |
 | 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
@@ -1875,10 +1875,32 @@ infinity is `x`, as Icarus Verilog 13.0 prints it. An integral argument
 is extended by its signedness or truncated to its low 32 bits directly,
 with `x` and `z` bits reading zero, as in elaboration.
 `tests/typing.rs::conversion_functions` checks it. `$itor` of a real
-argument keeps the real here, where Icarus Verilog 13.0 rounds it to an
-integer first and Verilator 5.054 stops with an internal error; that
-reading was not measured until the elaboration record of
-`elaboration-coverage.md` pinned it. Measured on 2026-12-18.
+argument is an error at the argument, `` `$itor` needs an integral
+argument, and this is a real ``: §17.4 gives `$itor` an integer, where
+Icarus Verilog 13.0 rounds the argument to an integer first and Verilator
+5.054 stops with an internal error (#524; measured on 2026-12-19, and
+`tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`
+checks it). The elaboration record of `elaboration-coverage.md` has both
+readings. Measured on 2026-12-18 for `$rtoi`.
+
+### An integral value with an unknown bit read as a real
+
+Where a constant expression makes an integral value a real (IEEE
+1364-2005 §4.8.2), a mathematical function, `$itor`, `$realtobits`, a real
+operator, a real conditional and a cast to `real` read an `x` or a `z`
+bit of it as 0 and keep the others, with the sign of the value. The
+standard rounds the integral value and names no value for an unknown bit.
+Icarus Verilog 13.0 and Verilator 5.054 print the same for an unsigned
+one, `0` for `$ln(8'hx1)`, `0.693147` for `$ln(X)` and `1` for `$itor(8'hx1)`
+with `localparam X = 4'bx010`, `0` for `localparam real R = 'x` and `1`
+for `1.0 + 'x`; of a signed one with an unknown bit, Icarus Verilog 13.0
+prints `-0.000000` and Verilator 5.054 the known bits with the sign,
+which this crate reads and the elaboration record of
+`elaboration-coverage.md` has. Icarus Verilog 13.0 refuses `$realtobits`
+of such an argument, where Verilator 5.054 gives the bits of the real.
+This crate read NaN before #524. Measured with `tools/oracle` on
+2026-12-19; `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`
+and `tests/typing.rs::real_operands_make_a_real_result` check it.
 
 ### What Icarus Verilog 13.0 does not read
 

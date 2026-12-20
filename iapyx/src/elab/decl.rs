@@ -178,7 +178,7 @@ impl Elaborator<'_> {
     ) {
         for item in decl.names() {
             let Some(value) = item.value() else { continue };
-            match self.declaration_constant(ctx, &value, Code::Port) {
+            match self.declaration_constant(ctx, &value, ConstantSite::InputDefault) {
                 Value::Error => continue,
                 Value::Type(_) => {
                     self.error(
@@ -314,7 +314,7 @@ impl Elaborator<'_> {
                     elaborator: self,
                     ctx,
                     at: loc,
-                    code: Code::Parameter,
+                    site: ConstantSite::BlockParameter,
                     defining: Some(name.clone()),
                 };
                 let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
@@ -628,7 +628,12 @@ impl Elaborator<'_> {
 
     /// Apply the port-kind defaults of IEEE 1800 §23.2.2.3. An explicit
     /// data type implies a variable only for an output port.
-    fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
+    pub(crate) fn port_view(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        direction: Option<Direction>,
+    ) -> View {
         let scan = self.scan(node);
         let variable = scan.variable
             || direction == Some(Direction::Ref)
@@ -941,7 +946,7 @@ impl Elaborator<'_> {
         if value.is_some() {
             return value;
         }
-        match self.declaration_constant(ctx, expr, Code::Range) {
+        match self.declaration_constant(ctx, expr, ConstantSite::Range) {
             Value::Error => None,
             value => value
                 .to_i128()
@@ -957,13 +962,18 @@ impl Elaborator<'_> {
         }
     }
 
-    fn declaration_constant(&mut self, ctx: Ctx, expr: &SyntaxNode, code: Code) -> Value {
+    pub(super) fn declaration_constant(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        site: ConstantSite,
+    ) -> Value {
         let at = self.loc(expr);
         let mut constants = RangeConstants {
             elaborator: self,
             ctx,
             at,
-            code,
+            site,
             defining: None,
         };
         eval::eval(&mut constants, expr)
@@ -1029,15 +1039,36 @@ impl Elaborator<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ConstantSite {
+    Range,
+    BlockParameter,
+    InputDefault,
+    OutputInitializer,
+}
+
+impl ConstantSite {
+    fn code(self) -> Code {
+        match self {
+            Self::Range => Code::Range,
+            Self::BlockParameter => Code::Parameter,
+            Self::InputDefault | Self::OutputInitializer => Code::Port,
+        }
+    }
+
+    fn allows_specparam_values(self) -> bool {
+        matches!(self, Self::OutputInitializer)
+    }
+}
+
 /// A constant expression read where the design is being lowered, in the
-/// scope of a block or of the instance: a range bound, an input port default,
+/// scope of a block or of the instance: a range bound, a port initializer,
 /// or the value of a parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
     at: Loc,
-    /// The diagnostic code of the declaration being evaluated.
-    code: Code,
+    site: ConstantSite,
     /// The parameter a block declares whose type or value is being read:
     /// its name hides an enclosing one in the whole block, so a reference
     /// to it from its own declaration is a cycle (IEEE 1800 §6.20.1).
@@ -1157,6 +1188,7 @@ impl RangeConstants<'_, '_> {
             want_value,
             self.reference_position(),
             &|name| self.site_declaration(name),
+            self.site.allows_specparam_values(),
         );
         self.read_by_typing(result)
     }
@@ -1169,8 +1201,7 @@ impl RangeConstants<'_, '_> {
             want_value,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
-            false,
+            self.site.allows_specparam_values(),
         );
         self.read_by_typing(result)
     }
@@ -1234,7 +1265,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             before,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            false,
+            self.site.allows_specparam_values(),
         );
         let constant = named.constant();
         self.elaborator.constant_functions.extend(named.ran);
@@ -1245,7 +1276,8 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 self.elaborator.hierarchy_diagnostic(&diagnostic);
             } else {
                 let loc = diagnostic.loc.unwrap_or(self.at);
-                self.elaborator.error(self.code, loc, diagnostic.message);
+                self.elaborator
+                    .error(self.site.code(), loc, diagnostic.message);
             }
         }
         constant
@@ -1261,7 +1293,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             name,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            false,
+            self.site.allows_specparam_values(),
             |function| ran.push(function),
         );
         self.elaborator.constant_functions.extend(ran);
@@ -1283,6 +1315,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             // The evaluator uses the already lowered types of visible
             // objects. It reports literals after the lookup is finished.
             &|name| self.site_declaration(name),
+            self.site.allows_specparam_values(),
             |diagnostic| diagnostics.push(diagnostic),
         );
         for diagnostic in diagnostics {
@@ -1316,8 +1349,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             node,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
-            false,
+            self.site.allows_specparam_values(),
             want_value,
         );
         self.read_by_typing(result)
@@ -1341,8 +1373,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             want_value,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
-            false,
+            self.site.allows_specparam_values(),
         );
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
@@ -1356,14 +1387,14 @@ impl eval::Constants for RangeConstants<'_, '_> {
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(self.code, self.elaborator.range(range), message);
+            .error(self.site.code(), self.elaborator.range(range), message);
     }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         // A parameter of a type this stage does not read is reported under
         // the parameters, as the plan reports one, and not as a constant
         // expression it cannot read.
-        if self.code == Code::Parameter {
+        if matches!(self.site, ConstantSite::BlockParameter) {
             self.elaborator
                 .unsupported(Section::Parameters, self.elaborator.loc(node), what);
             return;

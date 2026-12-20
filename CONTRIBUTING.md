@@ -131,3 +131,61 @@ repository root. Their tests are in `scripts/tests/`, and
   is step 2 of the spec route above. Such a pull request is split, not
   argued with. Locally it takes `--base <ref>` and `--head <ref>`, and
   defaults to `origin/main` and `HEAD`.
+
+## Releases
+
+[`CHANGELOG.md`](CHANGELOG.md) follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/): newest entry
+first, an `## [Unreleased]` section always at the top, and one
+`## [X.Y.Z] - YYYY-MM-DD` section per release. A section groups its changes
+under `### Added`, `### Changed`, `### Deprecated`, `### Removed`,
+`### Fixed` or `### Security`, one bullet per change, written for a reader
+who has not seen the code. A change is added under `## [Unreleased]` by the
+pull request that lands it. Until the first release the crates carry the
+placeholder version `0.0.0` and the changelog has no released entry.
+
+A release is one version in three places, and they agree or there is no
+release:
+
+- the tag a maintainer pushes, `v` followed by the version, as in `v0.1.0`;
+- `version` under `[workspace.package]` in `Cargo.toml`, which every crate
+  takes through `version.workspace = true`;
+- the newest `## [X.Y.Z]` heading of `CHANGELOG.md`.
+
+`scripts/check-release-version.sh` fails when they do not. It reads the
+crate versions through `cargo metadata`, so a crate that pins a version of
+its own is caught as well, and it takes the first `## [` heading after
+`## [Unreleased]` as the newest, so an entry filed below an older one fails
+too. From the repository root, `scripts/check-release-version.sh --tag
+vX.Y.Z` holds the tag to both; without `--tag` it compares the crates with
+the changelog, which is the state between releases. Its tests are in
+`scripts/tests/`.
+
+[Release](.github/workflows/release.yml) runs when a `v*` tag is pushed, and
+never on a pull request. It runs the pull-request gates first: the three
+cargo commands above on both runners, then every check of the licence gate,
+where the spec-route check compares the tagged commit against `origin/main`,
+so a tag is expected on a `main` commit. It then checks that the tag, the
+crates and the changelog agree, uses Cargo metadata to package every
+workspace crate with unrestricted publishing, and attaches them to a GitHub
+release for the tag, with the release's own section of the changelog as its
+notes. Nothing is published until all of that has passed.
+
+A dry run is the same workflow started by hand: its Run workflow button on
+the Actions tab, or `gh workflow run release.yml --ref <branch>`. It runs
+the gates, the check and the packaging, and leaves the packages as a
+workflow artifact instead of publishing a release. Its one input, `tag`,
+rehearses `--tag` against a release-preparation branch before the tag
+exists.
+
+To cut a release:
+
+1. In one pull request, retitle `## [Unreleased]` to `## [X.Y.Z] - <date>`,
+   add an empty `## [Unreleased]` above it, and set the workspace `version`
+   to `X.Y.Z`. A dry run with `tag` set to `vX.Y.Z` on that branch rehearses
+   the check.
+2. After it merges, tag the `main` commit: `git tag vX.Y.Z` and
+   `git push origin vX.Y.Z`.
+3. Watch the Release run. If it fails after the release exists, re-run its
+   failed jobs (`gh run rerun --failed <run-id>`), which keeps the tag push
+   as the event: the packages are replaced, not duplicated.

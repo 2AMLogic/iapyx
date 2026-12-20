@@ -315,8 +315,7 @@ struct Scopes<'a, 'b> {
     site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Source order is enforced at procedural call and range sites only.
     reference: Option<Loc>,
-    /// Whether specparam values are visible at the site, in an expression
-    /// of a specparam or a procedural display probe.
+    /// Whether the expression at the use site may read a specparam's value.
     allow_specparam_values: bool,
     /// The name a read of this scope stands at, where a parameter seen
     /// while it is being resolved is reported as a cycle.
@@ -989,6 +988,7 @@ pub(in crate::elab) fn operand_bits_resolved(
     node: &SyntaxNode,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
     report: impl FnMut(Diagnostic),
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     bits(
@@ -997,7 +997,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             building: None,
             site_declaration,
             reference,
-            allow_specparam_values: false,
+            allow_specparam_values,
             read_at: None,
         },
         scope,
@@ -1345,6 +1345,7 @@ pub(super) fn call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::elab) fn call_resolved(
     plan: &Plan,
     scope: ScopeId,
@@ -1353,6 +1354,7 @@ pub(in crate::elab) fn call_resolved(
     want_value: bool,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
 ) -> CallResult {
     run(
         Scopes {
@@ -1360,7 +1362,7 @@ pub(in crate::elab) fn call_resolved(
             building: None,
             site_declaration,
             reference,
-            allow_specparam_values: false,
+            allow_specparam_values,
             read_at: None,
         },
         scope,
@@ -1475,8 +1477,7 @@ pub(in crate::elab) fn expression_resolved(
     )
 }
 
-/// A concatenation, replication, select or bit-vector query (IEEE 1800-2017
-/// §11.4.12, §20.9) evaluated by the typing layer over the scope `id`.
+/// A delegated constant expression evaluated by the typing layer over the scope `id`.
 /// With a `target`, the type of the parameter the expression initializes,
 /// the value is converted to it as an assignment
 /// converts it (§6.20.2), and a string it cannot take is an error there.
@@ -1501,7 +1502,10 @@ fn read(
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
-            let value = evaluator.evaluate(node, target);
+            let value = match target {
+                Some(_) => evaluator.evaluate(node, target),
+                None => evaluator.evaluate_with_type(node, true).value,
+            };
             if value.is_some() && !evaluator.check_constant_expression(node, false) {
                 return None;
             }
@@ -1514,7 +1518,7 @@ fn read(
         Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
         None if !want_value => {
             let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-                evaluator.type_of_untaken(node)
+                evaluator.evaluate_with_type(node, false).ty
             });
             let value = Typed::initial(&ty);
             (ty, value)

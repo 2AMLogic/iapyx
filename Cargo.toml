@@ -18,3 +18,12 @@ license = "MIT"
 repository = "https://github.com/2AMLogic/iapyx"
 homepage = "https://github.com/2AMLogic/iapyx"
 authors = ["Two AM Logic, Inc"]
+
+# The intra-workspace crates are declared once, with the version `cargo
+# package` requires of every dependency it publishes. Members inherit them
+# with `workspace = true`, so a version bump touches `workspace.package`
+# and this table, and a new dependency edge cannot omit the version.
+[workspace.dependencies]
+iapyx-syntax = { path = "iapyx-syntax", version = "0.0.0" }
+iapyx-preproc = { path = "iapyx-preproc", version = "0.0.0" }
+iapyx-value = { path = "iapyx-value", version = "0.0.0" }

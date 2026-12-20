@@ -112,17 +112,17 @@ impl Value {
         }
     }
 
-    /// The real, or the integral value read as a real; `None` for a string,
-    /// an aggregate and when an integral value has an unknown bit.
+    /// The real, or the integral value read as a real: by its sign, an `x`
+    /// or a `z` bit of it reading 0, as Icarus Verilog 13.0 and Verilator
+    /// 5.054 read it (IEEE 1364-2005 §4.8.2 rounds the integral value to a
+    /// real and names no value for an unknown bit). `None` for a string and
+    /// an aggregate.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
             Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(_, _)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Assoc(_) => None,
+            Value::Int(bits, sign) => Some(real_of_bits(&collapse_unknown(bits), *sign)),
+            Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
         }
     }
 
@@ -326,13 +326,13 @@ impl Value {
         }
     }
 
-    /// Whether the value is true: `None` when an unknown bit decides it
+    /// Whether the value is true (a real NaN is nonzero, so true): `None` when an unknown bit decides it
     /// (IEEE 1364-2005 §5.1.4), and for an aggregate, which no condition
     /// reads.
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
-            Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
+            Value::Real(real) => Some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
             Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
         }
@@ -932,11 +932,20 @@ mod tests {
                 .as_real(),
             Some(255.0)
         );
-        assert!(Value::unknown(8, Sign::Signed)
-            .convert_to(&DataType::real())
-            .as_real()
-            .unwrap()
-            .is_nan());
+        // An unknown bit reads 0 in a real (IEEE 1364-2005 §4.8.2), the
+        // sign bit kept: `1001x000` signed is -112.
+        assert_eq!(
+            Value::unknown(8, Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(0.0)
+        );
+        assert_eq!(
+            Value::Int(iapyx_value::Vec4::parse("1001x000").unwrap(), Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(-112.0)
+        );
         assert_eq!(
             Value::int(-1, 32, Sign::Signed)
                 .convert_to(&DataType::Vector(
@@ -1105,7 +1114,7 @@ mod tests {
         );
         assert_eq!(Value::from_bit(Bit::X).to_string(), "1'bx");
         assert_eq!(Value::real(0.0).truth(), Some(false));
-        assert_eq!(Value::real(f64::NAN).truth(), None);
+        assert_eq!(Value::real(f64::NAN).truth(), Some(true));
         assert_eq!(Value::string("A").truth(), Some(true));
         assert_eq!(Value::string_bits("A").to_string(), "01000001");
         assert_eq!(Value::string("A").to_string(), "\"A\"");
