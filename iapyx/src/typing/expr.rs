@@ -1156,6 +1156,39 @@ impl Evaluator<'_> {
         self.resolve_path(path, SELF, false, None, None, true).ty
     }
 
+    /// Only uninterrupted names can identify a binding. An index and
+    /// everything after it select from that binding's value.
+    pub(super) fn path_binding_names<'p>(&self, node: &'p SyntaxNode) -> Vec<&'p str> {
+        node.children_with_tokens()
+            .take_while(|child| {
+                child.kind() != SyntaxKind::SELECT
+                    && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
+            })
+            .filter_map(SyntaxElement::into_node)
+            .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
+            .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
+            .collect()
+    }
+
+    /// Find the binding with the longest matching prefix of the names.
+    pub(super) fn lookup_path_binding(
+        &self,
+        names: &[&str],
+        want: bool,
+    ) -> Option<(usize, Binding)> {
+        for len in (1..=names.len()).rev() {
+            let binding = if want {
+                self.scope.lookup(&names[..len])
+            } else {
+                self.scope.lookup_type(&names[..len])
+            };
+            if let Some(binding) = binding {
+                return Some((len, binding));
+            }
+        }
+        None
+    }
+
     /// Save the resolved path when a method argument can mutate its receiver.
     pub(super) fn resolve_path<'p>(
         &mut self,
@@ -1167,18 +1200,7 @@ impl Evaluator<'_> {
         write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
-        // Only uninterrupted names can identify a binding. An index and
-        // everything after it select from that binding's value.
-        let names: Vec<_> = node
-            .children_with_tokens()
-            .take_while(|child| {
-                child.kind() != SyntaxKind::SELECT
-                    && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
-            })
-            .filter_map(SyntaxElement::into_node)
-            .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
-            .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
-            .collect();
+        let names = self.path_binding_names(node);
         if let Some(message) = names
             .first()
             .and_then(|name| self.scope.reference_error(name, node.text_range()))
@@ -1195,18 +1217,7 @@ impl Evaluator<'_> {
                 diagnosed: false,
             }))
         });
-        let mut found = None;
-        for len in (1..=names.len()).rev() {
-            let binding = if want {
-                self.scope.lookup(&names[..len])
-            } else {
-                self.scope.lookup_type(&names[..len])
-            };
-            if let Some(binding) = binding {
-                found = Some((len, binding));
-                break;
-            }
-        }
+        let found = self.lookup_path_binding(&names, want);
         if let Some(site) = self.lookup_site {
             let current = site.replace(previous);
             if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
