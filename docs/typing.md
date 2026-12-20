@@ -293,7 +293,13 @@ read in order as constant integers, and the slice is a value of its own,
 which an assignment gives to a queue, to a bounded queue or to a dynamic
 array; a slice on the left-hand side of an assignment is reported as
 unsupported at the slice. `size` gives the number of elements a dynamic
-array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them.
+array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them,
+in the first dimension the loop variables name and in a later one alike:
+`Frame::foreach_elements` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
+dynamic array or a queue in a later dimension each time the loop over it
+starts, at the element the loop variables before it select, and keeps that
+bound while the loop runs (§12.7.5).
 The array query functions read the outermost dimension of either as
 `[0:size-1]` (§20.7). `Evaluator::array_query` in
 [`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
@@ -393,7 +399,8 @@ dynamic array or a queue, a pattern for an associative array), `first`,
 type, `new` as an operand of an expression or as an argument of a call, a
 slice of a queue on the left-hand side of an assignment, a `foreach` over
 an associative array with the wildcard index type or nested in another
-dimension, or over a dynamic array or a queue nested in another dimension,
+dimension, or over a dynamic array or a queue in a dimension that follows
+an empty loop variable,
 a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.

@@ -1553,10 +1553,15 @@ impl Frame {
         let named = names.iter().filter(|name| name.is_some()).count();
         let mut slots = Vec::new();
         let mut holds_none = false;
+        // Whether a slot before this one is empty in the header: no loop
+        // variable then gives an index of its dimension, and the elements of
+        // a dynamic array or a queue in a later one cannot be selected.
+        let mut unindexed = false;
         for (index, name) in names.into_iter().enumerate() {
             // An empty slot iterates nothing, so it reads no value either.
             let Some(variable) = name else {
                 slots.push(Slot::Skipped);
+                unindexed = true;
                 continue;
             };
             match dimensions.get(index) {
@@ -1602,22 +1607,32 @@ impl Frame {
                 }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
-                // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
-                // loop variable of their own only when the dimension is the
-                // first the loop variables name.
+                // §12.7.5, §7.5.1, §7.10.1). In the first dimension the loop
+                // variables name, they are read once, here; in a later one,
+                // the loop over it starts at each pass of the loop before,
+                // and reads the elements the loop variables of those select
+                // then (`foreach_elements`).
                 Some(Iterated::Values(kind)) => {
-                    let value = if index == 0 {
-                        self.value_of(evaluator, path.syntax(), None).ok()
-                    } else {
-                        None
-                    };
+                    if index != 0 {
+                        if unindexed {
+                            evaluator.diags.unsupported(
+                                variable.text_range(),
+                                format!(
+                                    "`foreach` over a {kind}, nested after an empty loop variable, in \
+                                     a constant function"
+                                ),
+                            );
+                            return Err(());
+                        }
+                        slots.push(Slot::Elements(variable));
+                        continue;
+                    }
+                    let value = self.value_of(evaluator, path.syntax(), None).ok();
                     let Some(Value::Array(elements)) = value else {
                         evaluator.diags.unsupported(
                             variable.text_range(),
-                            format!(
-                                "`foreach` over a {kind}, nested in another dimension of its array, \
-                                 in a constant function"
-                            ),
+                            "`foreach` over a dynamic array or a queue that holds no constant value \
+                             in a constant function",
                         );
                         return Err(());
                     };
@@ -1654,14 +1669,18 @@ impl Frame {
             }
         }
         if holds_none
-            || !slots
-                .iter()
-                .any(|slot| matches!(slot, Slot::Variable(..) | Slot::Key(..)))
+            || !slots.iter().any(|slot| {
+                matches!(
+                    slot,
+                    Slot::Variable(..) | Slot::Elements(..) | Slot::Key(..)
+                )
+            })
         {
             return Ok(Flow::Next);
         }
         let loops = Loops {
             statement,
+            array: path.syntax().clone(),
             slots,
             range,
         };
@@ -1690,6 +1709,14 @@ impl Frame {
         };
         let (variable, bound) = match slot {
             Slot::Key(..) => return self.foreach_keys(evaluator, loops, level),
+            // The elements of a dynamic array or a queue in a later
+            // dimension are counted each time the loop over it starts.
+            Slot::Elements(variable) => {
+                let Some(bound) = self.foreach_elements(evaluator, loops, level)? else {
+                    return Ok(Flow::Next);
+                };
+                (variable, bound)
+            }
             Slot::Variable(variable, bound) => (variable, *bound),
             Slot::Skipped => return Err(()),
         };
@@ -1715,6 +1742,56 @@ impl Frame {
                 break Ok(Flow::Next);
             }
             index = next;
+        }
+    }
+
+    /// The range of the loop variable of a slot whose dimension is a
+    /// dynamic array or a queue nested in another dimension of the array of
+    /// the `foreach` (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): the elements
+    /// the array holds when the loop over it starts, read from 0, at the
+    /// element the loop variables of the slots before it select at that
+    /// time. The bound is kept for the loop, as the one of the first
+    /// dimension is. `Ok(None)` when it holds none, or when a loop variable
+    /// before it selects no element, so that the body runs not at all.
+    fn foreach_elements(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Result<Option<Range>, ()> {
+        let Some(mut value) = self.value_of(evaluator, &loops.array, None).ok() else {
+            return Err(());
+        };
+        for slot in &loops.slots[..level] {
+            let selected = match slot {
+                Slot::Variable(variable, _) | Slot::Elements(variable) => self
+                    .value(variable.text())
+                    .and_then(|index| index.to_i128())
+                    .and_then(|index| match &value {
+                        Value::Array(elements) => usize::try_from(index)
+                            .ok()
+                            .and_then(|index| elements.get(index).cloned()),
+                        _ => None,
+                    }),
+                Slot::Key(variable, ..) => {
+                    self.value(variable.text()).and_then(|key| match &value {
+                        Value::Assoc(entries) => Value::entry(entries, &key).cloned(),
+                        _ => None,
+                    })
+                }
+                // A dimension whose array holds none is not gone into.
+                Slot::Skipped => None,
+            };
+            let Some(selected) = selected else {
+                return Ok(None);
+            };
+            value = selected;
+        }
+        match value {
+            Value::Array(elements) if !elements.is_empty() => {
+                Ok(Some(Range::new(0, elements.len() as i128 - 1)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -3342,6 +3419,9 @@ impl AggregateSize {
 /// What the nested loops of one `foreach` share.
 struct Loops<'a> {
     statement: &'a ast::ForeachStmt,
+    /// The array the header names, whose value the elements of a dynamic
+    /// array or a queue in a later dimension are counted from.
+    array: SyntaxNode,
     /// One slot of the header, in order.
     slots: Vec<Slot>,
     range: TextRange,
@@ -3354,6 +3434,12 @@ enum Slot {
     /// The name of a loop variable, and the range of the dimension it
     /// iterates.
     Variable(SyntaxNode, Range),
+    /// The name of a loop variable over the elements of a dynamic array or
+    /// a queue in a dimension after the first the loop variables name: they
+    /// are counted each time the loop over that dimension starts, at the
+    /// element the loop variables before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.5.1, §7.10.1).
+    Elements(SyntaxNode),
     /// The name of a loop variable over the keys of an associative array,
     /// the index type it has, and the keys in the order of that type, as
     /// the array holds them when the loop starts (IEEE 1800-2017 §12.7.5,

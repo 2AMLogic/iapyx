@@ -4918,9 +4918,11 @@ fn a_constant_function_iterates_with_foreach() {
 
     // The values of an associative array with the wildcard index type are
     // not iterated, and an associative array nested in another dimension
-    // is not gone into for each pass of the loop over it, as the elements
-    // of a dynamic array or a queue are not: a loop variable for such a
-    // dimension is reported where it is written.
+    // is not gone into for each pass of the loop over it: a loop variable
+    // for such a dimension is reported where it is written. A dynamic array
+    // or a queue nested after an empty loop variable is reported too: the
+    // empty slot names no index of the dimension before it to select the
+    // elements of the nested one.
     for (locals, statement, context, construct, nested) in [
         (
             "int a[*]; int n = 0;",
@@ -4938,17 +4940,17 @@ fn a_constant_function_iterates_with_foreach() {
         ),
         (
             "int a[2][]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
+            "foreach (a[, j]) n++;",
+            "foreach (a[, ",
             "a dynamic array",
-            ", nested in another dimension of its array,",
+            ", nested after an empty loop variable,",
         ),
         (
-            "int a[2][$]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
+            "int a[2][3][$]; int n = 0;",
+            "foreach (a[i, , j]) n++;",
+            "foreach (a[i, , ",
             "a queue",
-            ", nested in another dimension of its array,",
+            ", nested after an empty loop variable,",
         ),
     ] {
         let source = format!(
@@ -16586,6 +16588,83 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
+}
+
+/// A `foreach` over a dynamic array nested in another dimension whose body
+/// names a name the function does not declare, on a branch a call may leave
+/// untaken.
+const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
+           int d[][]; int n = 0;
+           d = new[2];
+           foreach (d[i]) d[i] = new[2];
+           if (c) foreach (d[i, j]) n = d[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the elements of a dynamic array or
+/// a queue nested in another dimension of its array (IEEE 1800-2017
+/// §12.7.5, §7.5.1, §7.10.1): the inner loop runs its body once for each
+/// element the array holds when that loop starts, at the element the loop
+/// variables before it select, whatever the dimension before it is, and for
+/// as many levels as the array has. The body writes the elements, reads
+/// them, and `break`, `continue`, `return` and an assigned loop variable
+/// act as in any `foreach`. A row that holds none runs no pass, and so does
+/// an array that holds none. The bound of a nested loop is taken when that
+/// loop starts, at each pass of the loop before it: a row resized before its
+/// loop starts is read at its new size, and one resized by the loop over it
+/// keeps the size it had when that loop started, as the standard leaves the
+/// results of a size that changes during a loop undefined (§12.7.5) and as
+/// the first dimension is read.
+#[test]
+fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_ROWS);
+    for (text, expected) in [
+        ("passes()", 6),
+        ("written()", 3084),
+        ("fixed_outer()", 6084),
+        ("queue_rows()", 5034),
+        ("fixed_queue()", 406),
+        ("dyn_queue()", 534),
+        ("fixed_inner()", 636),
+        ("three_levels()", 6342),
+        ("of_member()", 534),
+        ("packed_after()", 12),
+        ("over_argument(A)", 311),
+        ("of_constant()", 423),
+        ("keyed_outer()", 205351),
+        ("none()", 7),
+        ("empty_rows()", 7),
+        ("resized_before()", 8),
+        ("bound_at_start()", 6),
+        ("outer_replaced()", 2),
+        ("assigned_variable()", 9),
+        ("leaves()", 2),
+        ("leaves_with_return()", 108),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_ROW} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+    // More loop variables than the array has dimensions, the bits of its
+    // element included, is an error at the first with none, as over any
+    // other array.
+    let (found, at) = one_diagnostic(
+        "function automatic int extra(); int d[2][]; foreach (d[i, j, k, l]) return 1; \
+         return 0; endfunction localparam int R = extra();",
+    );
+    assert!(
+        found.contains("`d` has 3, and this one names 4 loop variables"),
+        "{found}"
+    );
+    assert_eq!(at, "l");
 }
 
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
