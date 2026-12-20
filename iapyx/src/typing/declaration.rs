@@ -707,13 +707,14 @@ impl Evaluator<'_> {
             return Some(ArrayDimension::Queue { bound });
         }
         if dimension.is_associative() {
-            return Some(ArrayDimension::Associative(Box::new(
-                self.index_type(dimension.syntax()),
-            )));
+            let index = self.index_type(dimension.syntax());
+            let index = self.assoc_index(index, dimension.syntax().text_range());
+            return Some(ArrayDimension::Associative(Box::new(index)));
         }
         if let Some(size) = dimension.size() {
             if let Some(ty) = self.type_named_by(&size) {
-                return Some(ArrayDimension::Associative(Box::new(ty)));
+                let index = self.assoc_index(ty, dimension.syntax().text_range());
+                return Some(ArrayDimension::Associative(Box::new(index)));
             }
             return match self.index(&size) {
                 Index::Known { number, .. } if number > 0 => {
@@ -742,6 +743,12 @@ impl Evaluator<'_> {
         match ElementType::from_keyword(token.text()) {
             Some(element) => DataType::Vector(VectorType::scalar(element)),
             None if token.kind() == SyntaxKind::KW_string => DataType::String,
+            None if token.kind().is_non_integer_type() => DataType::Real(match token.kind() {
+                SyntaxKind::KW_shortreal => RealType::Shortreal,
+                SyntaxKind::KW_realtime => RealType::Realtime,
+                _ => RealType::Real,
+            }),
+            None if token.kind() == SyntaxKind::KW_chandle => DataType::Chandle,
             None if matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) => {
                 self.named_type(&[token.text().to_owned()], dimension.text_range())
             }
@@ -749,9 +756,32 @@ impl Evaluator<'_> {
         }
     }
 
+    /// The index type an associative array declares (IEEE 1800-2017 §7.8):
+    /// an integral type or `string`. Another is an error at the dimension.
+    fn assoc_index(&mut self, index: DataType, range: TextRange) -> DataType {
+        if index.is_integral()
+            || index == DataType::String
+            || matches!(index, DataType::Named(_) | DataType::Error)
+        {
+            index
+        } else {
+            self.error(
+                range,
+                format!(
+                    "the index type of an associative array shall be an integral type or \
+                     `string`, not `{index}`"
+                ),
+            )
+            .ty
+        }
+    }
+
     /// The type a single expression in brackets names, when it names a type.
     fn type_named_by(&mut self, expr: &SyntaxNode) -> Option<DataType> {
-        let path = iapyx_syntax::ast::PathExpr::cast(expr.clone())?;
+        let Unwrapped::Node(inner) = Self::unwrap(expr) else {
+            return None;
+        };
+        let path = iapyx_syntax::ast::PathExpr::cast(inner)?;
         let segments: Vec<String> = path.segments().collect();
         if path.selects().next().is_some() {
             return None;

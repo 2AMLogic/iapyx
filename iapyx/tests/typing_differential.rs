@@ -989,7 +989,9 @@ fn expected(
     let _ = &mut diagnostics;
     let bits = |value: &Value| match value {
         Value::Int(bits, _) => Some(bits.to_string()),
-        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => {
+            None
+        }
     };
     // `< 0` on an unknown value is x, whatever the signedness.
     let sign = match &own {
@@ -5787,6 +5789,235 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that query a dynamic array or a queue, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// An associative array of a constant function (IEEE 1800-2017 §7.8): an
+/// element is written and read by its key, of a string, an `int`, a `byte`
+/// and an enum index type and of the wildcard `*`, over a local, a member of
+/// a struct and an element of an array, for integral, real, string and
+/// struct elements, with a select inside the element, by a compound
+/// assignment and `++`, in a loop and in a branch; a whole array is copied
+/// by an assignment and by an `input` argument; `num` counts the entries,
+/// `exists` whether a key names one and `delete` removes one or all. A key
+/// no write gave an element is read only where no later call asks how many
+/// entries the array holds, since Verilator 5.050 gives a read one, and a
+/// key that is not known is not written, since Verilator 5.050 reads it as
+/// 0. Verilator 5.050 reads the same function bodies at run time; Icarus
+/// Verilog 13.0 does not parse `int a[*]` and reports `Type names are not
+/// valid expressions here` for `int a[string]`, and neither reference reads
+/// a constant of the type. All self-determined results in this fixture have
+/// the return type `int`.
+#[test]
+fn associative_arrays_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare associative arrays") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int a[string]; int z; } holder_t; \
+                       typedef enum int { E0, E1 } e_t;",
+        functions: r#"function automatic int strings();
+                        int a[string];
+                        a["x"] = 1; a["y"] = 2; a["x"] = 5;
+                        return a.num() * 1000 + a["x"] * 10 + a["y"];
+                      endfunction
+                      function automatic int by_int();
+                        int a[int];
+                        a[5] = 50; a[-3] = 7; a[5] += 5;
+                        return a.num() * 1000 + a[5] * 10 + a[-3];
+                      endfunction
+                      function automatic int any_key();
+                        int a[*];
+                        a[8'd200] = 5; a[-1] = 7; a[3] = 3;
+                        return a.num() * 1000 + a[200] * 100 + a[32'd4294967295] * 10 + a[8'd3];
+                      endfunction
+                      function automatic int byte_key();
+                        int a[byte];
+                        a[200] = 5;
+                        return a[-56] * 10 + a.num();
+                      endfunction
+                      function automatic int enum_key();
+                        int a[e_t];
+                        a[E1] = 5;
+                        return a[E1] * 10 + a.num();
+                      endfunction
+                      function automatic int exists_key();
+                        int a[string];
+                        a["x"] = 1;
+                        return a.exists("x") * 100 + a.exists("z") * 10 + a.num();
+                      endfunction
+                      function automatic int exists_int();
+                        int a[int];
+                        a[200] = 1;
+                        return a.exists(8'd200) * 100 + a.exists(8'd201) * 10 + a.exists(64'sd200);
+                      endfunction
+                      function automatic int exists_any();
+                        int a[*];
+                        a[8'd3] = 1;
+                        return a.exists(3) * 100 + a.exists(8'd4) * 10 + a.exists(8'sd3);
+                      endfunction
+                      function automatic int deleted();
+                        int a[string];
+                        a["x"] = 1; a["y"] = 2; a.delete("x");
+                        return a.num() * 100 + a.exists("x") * 10 + a["y"];
+                      endfunction
+                      function automatic int deleted_all();
+                        int a[string];
+                        a["x"] = 1; a["y"] = 2; a.delete();
+                        return a.num() * 10 + a.exists("y");
+                      endfunction
+                      function automatic int deleted_then_written();
+                        int a[string];
+                        a["x"] = 1; a.delete(); a["y"] = 4;
+                        return a.num() * 10 + a["y"];
+                      endfunction
+                      function automatic int delete_missing();
+                        int a[string];
+                        a["x"] = 1; a.delete("y"); a.delete("x"); a.delete("x");
+                        return a.num();
+                      endfunction
+                      function automatic int bare_num();
+                        int a[string];
+                        a["x"] = 1;
+                        return a.num;
+                      endfunction
+                      function automatic int compound();
+                        int a[string];
+                        a["x"] = 1; a["x"] += 5; a["y"]++;
+                        return a["x"] * 100 + a["y"] * 10 + a.num();
+                      endfunction
+                      function automatic int copied();
+                        int a[string]; int b[string];
+                        a["x"] = 1; b = a; b["x"] = 2; b["y"] = 3;
+                        return a.num() * 100 + a["x"] * 10 + b["x"] + b.num();
+                      endfunction
+                      function automatic int real_elt();
+                        real a[string];
+                        a["x"] = 1.5; a["x"] += 0.25;
+                        return int'(a["x"] * 10) * 10 + a.num();
+                      endfunction
+                      function automatic int string_elt();
+                        string a[string];
+                        a["k"] = "val"; a["k"] = {a["k"], "ue"};
+                        return a["k"].len() * 10 + a.num();
+                      endfunction
+                      function automatic int struct_elt();
+                        rec_t a[string];
+                        a["x"].y = 7;
+                        return a["x"].x * 100 + a["x"].y * 10 + a.num();
+                      endfunction
+                      function automatic int nested();
+                        int a[2][string];
+                        a[0]["x"] = 1; a[1]["y"] = 2;
+                        return a[0].num() * 100 + a[1].num() * 10 + a[0]["x"] + a[1]["y"];
+                      endfunction
+                      function automatic int of_queue();
+                        int q[string][$];
+                        q["x"].push_back(3);
+                        return q["x"].size() * 10 + q["x"][0];
+                      endfunction
+                      function automatic int in_struct();
+                        holder_t h;
+                        h.a["x"] = 3;
+                        return h.a["x"] * 10 + h.a.num();
+                      endfunction
+                      function automatic int part_write();
+                        logic [7:0] a[string];
+                        a["x"][7:4] = 4'hA; a["x"][3:0] = 4'h5;
+                        return a.num() * 1000 + a["x"];
+                      endfunction
+                      function automatic int built_key(input string p);
+                        int a[string];
+                        a[{p, "b"}] = 1; a[{p, "c"}] = 2;
+                        return a.num() * 100 + a[{p, "b"}] * 10 + a[{p, "c"}];
+                      endfunction
+                      function automatic int in_loop();
+                        int a[int]; int n = 0; int i;
+                        for (i = 0; i < 5; i++) a[i] = i * i;
+                        for (i = 0; i < 5; i++) n = n * 10 + a[i];
+                        return a.num() * 100000 + n;
+                      endfunction
+                      function automatic int in_branch(input int k);
+                        int a[string];
+                        if (k) a["x"] = 1; else a["y"] = 2;
+                        return a.num() * 10 + a.exists("x") + a.exists("y") * 5;
+                      endfunction
+                      function automatic int by_value(input int a[string], input string k);
+                        return a.num() * 100 + a[k] * 10 + a.exists("z");
+                      endfunction
+                      function automatic int by_value_call();
+                        int a[string];
+                        a["x"] = 4;
+                        return by_value(a, "x");
+                      endfunction
+                      function automatic int writes_copy(input int a[string]);
+                        a["w"] = 9;
+                        return a.num();
+                      endfunction
+                      function automatic int copy_in();
+                        int a[string]; int r;
+                        a["x"] = 1;
+                        r = writes_copy(a);
+                        return r * 10 + a.num();
+                      endfunction
+                      function automatic int deleted_entry();
+                        rec_t a[string];
+                        a["k"].y = 7; a.delete("k"); a["k"].x = 2;
+                        return a.num() * 100 + a["k"].x * 10 + a["k"].y;
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "strings()",
+        "by_int()",
+        "any_key()",
+        "byte_key()",
+        "enum_key()",
+        "exists_key()",
+        "exists_int()",
+        "exists_any()",
+        "deleted()",
+        "deleted_all()",
+        "deleted_then_written()",
+        "delete_missing()",
+        "bare_num()",
+        "compound()",
+        "copied()",
+        "real_elt()",
+        "string_elt()",
+        "struct_elt()",
+        "nested()",
+        "of_queue()",
+        "in_struct()",
+        "part_write()",
+        "built_key(\"a\")",
+        "in_loop()",
+        "in_branch(0)",
+        "in_branch(1)",
+        "by_value_call()",
+        "copy_in()",
+        "deleted_entry()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "associative-arrays");
+    let output = run_verilator(&dir, "associative_arrays", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that read or write an associative array, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

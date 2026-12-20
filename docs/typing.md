@@ -27,11 +27,11 @@ things from here:
 | Layer | Module | What it does |
 |---|---|---|
 | Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; packed arrays with their element types and dimensions; enums; unpacked arrays with their dimensions. |
-| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct); and the conversion an assignment makes to a target's type. |
+| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct, the entries of an associative array); and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, and the methods that write one. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and `num`, `exists` and `delete` of an associative array. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -117,7 +117,9 @@ struct type is a `Value::Struct` of its members, in the order of the
 declaration. A packed struct or union is an integral value as before. A
 constant of a dynamic array or a queue type is a `Value::Array` of the
 elements it holds, none until a pattern or an assignment gives it some
-(IEEE 1800-2017 §7.5.1, §7.10.1).
+(IEEE 1800-2017 §7.5.1, §7.10.1). A constant of an associative array type is
+a `Value::Assoc` of the entries a write gives it by key, each the key in the
+index type and its element, and none until then (§7.8).
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
@@ -198,6 +200,30 @@ from 0, an index past the elements it holds gives the same default value
 of the element type (§7.5.1, §7.10.1), and a write through it in a constant
 function stores nothing, except at the next queue index of a queue with room,
 which appends an element, also through a select of its bits (§7.10.2).
+
+An index of an associative array is a key (§7.8). `Evaluator::assoc_key` in
+[`expr.rs`](../iapyx/src/typing/expr.rs) reads it where the select is: in
+the index type of a declared one, as an assignment converts it, and on its
+own for the wildcard `*`, where it shall be integral. A key that is not
+known after the conversion names no entry: a read takes the default value of
+the element type and a write gives none a value. `Value::key_names` in
+[`value.rs`](../iapyx/src/typing/value.rs) decides which entry a key names:
+equality in a declared index type, and for the wildcard `*` the comparison
+`==` makes (§11.4.4), each extended to the width of the wider one and by its
+sign when both are signed. A read adds no entry, so `num` counts the keys
+written. On the left-hand side of an assignment a key is a `Part::Key` of
+the target: `Frame::store` gives the key an entry if it has none, with the
+default value of the element type, charging the key and the element as an
+appended element is charged, and then writes the element, a member of it or
+a select of its bits as it writes any part of a variable; a compound
+assignment and `++` read the element first through `Frame::selected_value`.
+An array an entry holds has its entry made first (`Frame::ensure_entry`)
+before a method that writes the array is applied to it. `num` and `exists`
+give an `int`; `delete` writes, so a constant function calls it as a
+statement or as `void'( ... )`, and `Frame::delete_entries` removes the
+entry its key names or every entry and gives their bits back. `first`,
+`last`, `next` and `prev`, which write their argument, a `foreach` and an
+assignment pattern are reported as unsupported where they are written.
 
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
@@ -340,7 +366,8 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue), the values of associative arrays, `new` as an
+dynamic array or a queue, a pattern for an associative array), `first`,
+`last`, `next` and `prev` of an associative array, `new` as an
 operand of an expression or as an argument of a call, a slice of a queue on the
 left-hand side of an assignment, a `foreach`
 over an associative array or over a dynamic array or a queue nested in

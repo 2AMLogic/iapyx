@@ -24,8 +24,8 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_written, deferred_array_method, dotted_method_name, gives_no_value, method_of, putc,
-    string_byte, string_written, writing_method, ArrayMethod, Method,
+    array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
+    method_of, putc, string_byte, string_written, writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -2047,7 +2047,7 @@ impl Frame {
                     if writing.pops() {
                         "a queue"
                     } else {
-                        "a dynamic array or a queue"
+                        array_receiver(&ty)
                     }
                 ),
             );
@@ -2289,6 +2289,12 @@ impl Frame {
         let Some(array) = ty.array() else {
             return Err(());
         };
+        if matches!(
+            array.dims.first(),
+            Some(ArrayDimension::Any | ArrayDimension::Associative(_))
+        ) {
+            return self.delete_entries(evaluator, writing, range);
+        }
         // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
         let capacity = match array.dims.first() {
             Some(ArrayDimension::Queue { bound: Some(bound) }) => {
@@ -2319,6 +2325,8 @@ impl Frame {
         // What the variable holds now is charged before the write, so that
         // a variable nothing has charged yet starts from what it holds.
         self.charge_array(evaluator, name, 0, range)?;
+        // An array an associative array holds has an entry to write first.
+        self.ensure_entry(evaluator, name, path, range)?;
         let written = match self.with_elements_at(name, path, |elements| {
             array_written(*method, elements, args, capacity, default, bits)
         }) {
@@ -2335,6 +2343,123 @@ impl Frame {
         let (popped, added) = written?;
         self.charge_array(evaluator, name, added, range)?;
         Ok(popped)
+    }
+
+    /// Gives the associative array a call of `delete` names the entries it
+    /// makes it hold (IEEE 1800-2017 §7.8): none, or every entry but the one
+    /// its argument's key names. A key that is not known names no entry.
+    /// What the entries held is given back from the width of the constant,
+    /// as a `delete` of a queue does.
+    fn delete_entries(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        writing: &ArrayCall,
+        range: TextRange,
+    ) -> Result<Option<Value>, ()> {
+        let ArrayCall {
+            name, path, args, ..
+        } = writing;
+        if !self.variable_has_value(name) {
+            return report(
+                evaluator,
+                range,
+                format!("the array `{name}` has no constant value to update"),
+            );
+        }
+        self.charge_array(evaluator, name, 0, range)?;
+        let stored = |entries: &[(Value, Value)]| -> u128 {
+            entries
+                .iter()
+                .map(|(key, value)| key.unaccounted_bits(false) + value.unaccounted_bits(false))
+                .sum()
+        };
+        let removed = self.with_assoc_at(name, path, |entries| {
+            let before = stored(entries);
+            match args.first().and_then(Option::as_ref) {
+                Some(key) if !key.is_unknown() => {
+                    entries.retain(|(stored, _)| !Value::key_names(key, stored));
+                }
+                Some(_) => {}
+                None => entries.clear(),
+            }
+            before.saturating_sub(stored(entries))
+        });
+        if let Some(removed) = removed {
+            self.charge_array(
+                evaluator,
+                name,
+                -i128::try_from(removed).unwrap_or(i128::MAX),
+                range,
+            )?;
+        }
+        Ok(None)
+    }
+
+    /// Gives the entry the last select of `path` names in an associative
+    /// array of the variable `name` its element, the default value of the
+    /// element type, when no write gave the key one, charging the key and
+    /// the element as a write to the entry does (IEEE 1800-2017 §7.8). A
+    /// path that reaches no entry of an associative array gives none.
+    fn ensure_entry(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &Target,
+        range: TextRange,
+    ) -> Result<(), ()> {
+        let Some(Part::Key(Some(key_value), ty)) = path.parts.last() else {
+            return Ok(());
+        };
+        let charged = {
+            let mut bindings = self.bindings.borrow_mut();
+            let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
+                bindings.get_mut(identifier_key(name))
+            else {
+                return Ok(());
+            };
+            let Binding::Value { value: slot, .. } = binding else {
+                return Ok(());
+            };
+            let Some(mut current) = slot.as_mut() else {
+                return Ok(());
+            };
+            for part in &path.parts[..path.parts.len() - 1] {
+                let next = match (part, current) {
+                    (Part::Element(position), Value::Array(elements)) => {
+                        elements.get_mut(*position)
+                    }
+                    (Part::Key(key, _), Value::Assoc(entries)) => {
+                        key.as_ref().and_then(|key| Value::entry_mut(entries, key))
+                    }
+                    (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                    _ => None,
+                };
+                let Some(next) = next else {
+                    return Ok(());
+                };
+                current = next;
+            }
+            let Value::Assoc(entries) = current else {
+                return Ok(());
+            };
+            if Value::entry_position(entries, key_value).is_some() {
+                return Ok(());
+            }
+            let Some(initial) = Value::initial(ty) else {
+                return Err(());
+            };
+            let added = i128::try_from(
+                key_value.unaccounted_bits(false) + initial.unaccounted_bits_of(ty, false),
+            )
+            .unwrap_or(i128::MAX);
+            entries.push((key_value.clone(), initial));
+            size.as_mut().map(|size| size.grow_by(added))
+        };
+        if let Some(Err(message)) = charged {
+            evaluator.diags.error(range, message);
+            return Err(());
+        }
+        Ok(())
     }
 
     /// Whether the variable `name` holds a value a write can update.
@@ -2355,12 +2480,51 @@ impl Frame {
             current = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get(*position)?,
                 (Part::Last { .. }, Value::Array(elements)) => elements.last()?,
+                (Part::Key(key, _), Value::Assoc(entries)) => {
+                    key.as_ref().and_then(|key| Value::entry(entries, key))?
+                }
                 (Part::Member(index), Value::Struct(members)) => members.get(*index)?,
                 _ => return None,
             };
         }
         match current {
             Value::Array(elements) => Some(elements.len()),
+            _ => None,
+        }
+    }
+
+    /// Gives `write` the entries of the associative array the selects of
+    /// `path` reach in the variable `name`, and what it gives back, when
+    /// each of them reaches a part its value holds and the last one an
+    /// associative array; `None` otherwise.
+    fn with_assoc_at<R>(
+        &self,
+        name: &str,
+        path: &Target,
+        write: impl FnOnce(&mut Vec<(Value, Value)>) -> R,
+    ) -> Option<R> {
+        let mut bindings = self.bindings.borrow_mut();
+        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
+            bindings.get_mut(identifier_key(name))
+        else {
+            return None;
+        };
+        let Binding::Value { value: slot, .. } = binding else {
+            return None;
+        };
+        let mut current = slot.as_mut()?;
+        for part in &path.parts {
+            current = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
+                (Part::Key(key, _), Value::Assoc(entries)) => key
+                    .as_ref()
+                    .and_then(|key| Value::entry_mut(entries, key))?,
+                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
+                _ => return None,
+            };
+        }
+        match current {
+            Value::Assoc(entries) => Some(write(entries)),
             _ => None,
         }
     }
@@ -2389,6 +2553,9 @@ impl Frame {
             current = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
                 (Part::Last { .. }, Value::Array(elements)) => elements.last_mut()?,
+                (Part::Key(key, _), Value::Assoc(entries)) => key
+                    .as_ref()
+                    .and_then(|key| Value::entry_mut(entries, key))?,
                 (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
                 _ => return None,
             };
@@ -2452,23 +2619,6 @@ impl Frame {
         let mut in_new_element = false;
         for step in steps {
             let member = step.kind() == SyntaxKind::PATH_NAME;
-            if !member
-                && ty.array().is_some_and(|array| {
-                    matches!(
-                        array.dims.first(),
-                        Some(ArrayDimension::Any | ArrayDimension::Associative(_))
-                    )
-                })
-            {
-                evaluator.diags.unsupported(
-                    step.text_range(),
-                    format!(
-                        "an element write to the associative array `{name}` of type `{ty}` \
-                         in a constant function"
-                    ),
-                );
-                return Err(());
-            }
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
@@ -2518,6 +2668,11 @@ impl Frame {
                         ty: element.clone(),
                         empty,
                     });
+                    ty = element;
+                }
+                Selected::Key(key) => {
+                    let element = ty.array().expect("an array").element_type();
+                    path.parts.push(Part::Key(key, element.clone()));
                     ty = element;
                 }
                 Selected::Member(index, member_type) => {
@@ -2600,6 +2755,19 @@ impl Frame {
                     reached = elements.last();
                     ty = element;
                 }
+                // A key names the same entry whatever the right-hand side
+                // wrote; a write gives it an entry if it has none.
+                Part::Key(key, _) => {
+                    let Some(array) = ty.array() else {
+                        return;
+                    };
+                    let element = array.element_type();
+                    let Some(Value::Assoc(entries)) = reached else {
+                        return;
+                    };
+                    reached = key.as_ref().and_then(|key| Value::entry(entries, key));
+                    ty = element;
+                }
                 Part::Member(index) => {
                     let DataType::Struct(record) = &ty else {
                         return;
@@ -2666,6 +2834,21 @@ impl Frame {
                     }
                 },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                // A key no write has given an element reads the default
+                // value of the element type (IEEE 1800-2017 §7.8).
+                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                    match key.as_ref().and_then(|key| Value::entry(entries, key)) {
+                        Some(value) => value,
+                        None => {
+                            initial = Value::initial(ty).ok_or_else(|| {
+                                evaluator
+                                    .diags
+                                    .error(range, "the array element has no default constant value")
+                            })?;
+                            &initial
+                        }
+                    }
+                }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
                     return path.read_bits(Value::Int(bits, sign));
@@ -2787,7 +2970,10 @@ impl Frame {
         // changed element.
         if size.is_none()
             && (ty.value_bits().is_none()
-                || matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)))
+                || matches!(
+                    value,
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_)
+                ))
         {
             *size = Some(AggregateSize::of(ty, current));
         }
@@ -2797,7 +2983,7 @@ impl Frame {
         while let Some(part) = parts.next() {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
-                Part::Append(_, ty) => Some(ty.clone()),
+                Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
                 Part::Element(_) | Part::Last { .. } => {
                     reached_ty.array().map(|array| array.element_type())
                 }
@@ -2847,6 +3033,38 @@ impl Frame {
                 },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
+                }
+                // A write gives the key an entry if it has none, its
+                // element the default value of the element type, charged
+                // for the key and for it (IEEE 1800-2017 §7.8).
+                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                    let Some(key) = key else {
+                        return Ok(Flow::Next);
+                    };
+                    match Value::entry_position(entries, key) {
+                        Some(position) => &mut entries[position].1,
+                        None => {
+                            let Some(initial) = Value::initial(ty) else {
+                                return fail(
+                                    evaluator,
+                                    range,
+                                    "the array element has no default constant value",
+                                );
+                            };
+                            if let Some(size) = size {
+                                let grown = size
+                                    .bits
+                                    .saturating_add(key.unaccounted_bits(false))
+                                    .saturating_add(initial.unaccounted_bits_of(ty, size.declared));
+                                checked_total(grown, "the constant")
+                                    .map_err(|message| evaluator.diags.error(range, message))?;
+                                size.bits = grown;
+                            }
+                            entries.push((key.clone(), initial));
+                            let added = entries.last_mut().expect("just added");
+                            &mut added.1
+                        }
+                    }
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (mut byte, _) = string_byte(bytes, *index);
@@ -3056,6 +3274,11 @@ enum Part {
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
+    /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
+    /// in the type of its element. A read takes the element the key names,
+    /// or the default value where no write gave it one; a write gives the
+    /// key an entry. A key that is not known names none.
+    Key(Option<Value>, DataType),
     /// A character of a string. Only packed selects can follow it.
     StringByte(Option<i128>),
 }
@@ -3081,7 +3304,9 @@ impl Target {
         for part in &self.parts {
             match part {
                 Part::Append(..) => return true,
-                Part::Missing(_) | Part::Last { empty: true, .. } => return false,
+                Part::Missing(_) | Part::Key(None, _) | Part::Last { empty: true, .. } => {
+                    return false
+                }
                 _ => {}
             }
         }

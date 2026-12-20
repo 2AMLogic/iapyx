@@ -8,7 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{
-    ArrayDimension, DataType, ElementType, PackedArrayType, Range, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
@@ -83,7 +83,7 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
         Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
-        Value::Real(_) | Value::Array(_) | Value::Struct(_) => None,
+        Value::Real(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
     }
 }
 
@@ -152,6 +152,10 @@ pub(crate) enum Selected {
     /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
     /// its high bound (IEEE 1800-2017 §7.10.1).
     Slice(Bound, Bound),
+    /// The entry of an associative array its key names (IEEE 1800-2017
+    /// §7.8), the key read in the index type; `None` for a key that is not
+    /// known, which names no entry.
+    Key(Option<Value>),
 }
 
 fn contains_call(node: &SyntaxNode) -> bool {
@@ -264,6 +268,21 @@ impl Selected {
                     _ => None,
                 };
                 Evaluated::new(ty.clone(), selected.map(Value::Array))
+            }
+            // The entry an associative array's key names (IEEE 1800-2017
+            // §7.8); a key no write has given an element, or one that is
+            // not known, reads the default value of the element type.
+            Self::Key(key) => {
+                let element = ty.array().expect("an array").element_type();
+                let selected = match value {
+                    Some(Value::Assoc(entries)) => key
+                        .as_ref()
+                        .and_then(|key| Value::entry(&entries, key))
+                        .cloned()
+                        .or_else(|| Value::initial(&element)),
+                    _ => None,
+                };
+                Evaluated::new(element, selected)
             }
         }
     }
@@ -1299,7 +1318,7 @@ impl Evaluator<'_> {
                 ctx,
             ),
             Value::Real(_) | Value::Str(_) => value,
-            Value::Array(_) | Value::Struct(_) => value,
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => value,
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)
@@ -1453,6 +1472,15 @@ impl Evaluator<'_> {
                     "an element of an array is selected by one index",
                 ));
             }
+            // The key of an associative array is read in the index type of
+            // a declared one and on its own for the wildcard `*` (IEEE
+            // 1800-2017 §7.8).
+            if matches!(
+                array.dims.first(),
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_))
+            ) {
+                return self.assoc_key(&exprs[0], array, want).map(Selected::Key);
+            }
             // The position is in the declared range, from its left bound; a
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
@@ -1595,6 +1623,54 @@ impl Evaluator<'_> {
             two_state: ty.is_two_state(),
         };
         Ok(Selected::Bits(selection, selected_type))
+    }
+
+    /// The key an index of the associative array `array` names, read where
+    /// the select is (IEEE 1800-2017 §7.8): in the index type of a declared
+    /// one, as an assignment converts it, and on its own for the wildcard
+    /// `*`, where it shall be an integral value. `None` for a key that is
+    /// not known, which names no entry. `Err` carries the diagnostic a
+    /// select reports.
+    fn assoc_key(
+        &mut self,
+        expr: &SyntaxNode,
+        array: &ArrayType,
+        want: bool,
+    ) -> Result<Option<Value>, Evaluated> {
+        let range = expr.text_range();
+        let value = match array.dims.first() {
+            Some(ArrayDimension::Associative(index)) => {
+                let index = (**index).clone();
+                let evaluated = self.value_of_node(expr, Context::of_target(&index), want);
+                if evaluated.ty == DataType::Error {
+                    return Err(Self::poison());
+                }
+                if evaluated.incompatible_assignment(&index, want) {
+                    self.cannot_take(range, expr.text(), &evaluated.ty, &index);
+                    return Err(Self::poison());
+                }
+                evaluated.value.map(|value| value.convert_to(&index))
+            }
+            Some(ArrayDimension::Any) => {
+                let evaluated = self.value_of_node(expr, SELF, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(Self::poison());
+                }
+                if !evaluated.ty.is_integral() {
+                    return Err(self.error(
+                        range,
+                        format!(
+                            "the index of an associative array with the index type `*` shall be \
+                             an integral value, not a `{}`",
+                            evaluated.ty
+                        ),
+                    ));
+                }
+                evaluated.value
+            }
+            _ => return Err(Self::poison()),
+        };
+        Ok(value.filter(|value| !value.is_unknown()))
     }
 
     /// An indexed slice allows a variable base. Try its declaration-time value

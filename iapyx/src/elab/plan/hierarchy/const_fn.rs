@@ -925,6 +925,7 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
             })
         }
         Typed::Struct(_) => Err("a struct a constant function gave"),
+        Typed::Assoc(_) => Err("an associative array a constant function gave"),
     }
 }
 
