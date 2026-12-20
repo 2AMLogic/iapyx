@@ -31,7 +31,7 @@ use iapyx::typing::{
 };
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
-use typing_common::POP_OPERANDS;
+use typing_common::{ASSOCIATIVE_KEYS, POP_OPERANDS};
 
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
@@ -76,10 +76,10 @@ pub struct Case {
 }
 
 /// The declarations a set of cases stands on.
-pub struct Fixture {
+pub struct Fixture<'a> {
     pub language: Language,
     pub declarations: &'static str,
-    pub functions: &'static str,
+    pub functions: &'a str,
 }
 
 const VERILOG: Fixture = Fixture {
@@ -932,7 +932,7 @@ const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } q
     typedef int qa_int_t; typedef qa_int_t [1:0] qa_int_pair_t; localparam qa_int_pair_t QATI = 64'h123456789;";
 
 /// The module a set of cases is written into.
-pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
+pub fn module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
     source.push_str(fixture.declarations);
     source.push('\n');
@@ -1106,7 +1106,7 @@ const OWN_FIELDS: usize = 3;
 /// an untyped parameter is compared in its assignment contexts alone.
 fn compare(
     name: &str,
-    fixture: &Fixture,
+    fixture: &Fixture<'_>,
     cases: &[Case],
     source: &str,
     output: &str,
@@ -5835,8 +5835,8 @@ fn associative_arrays_match_verilator_at_runtime() {
         declarations: "typedef struct { int x; int y; } rec_t; \
                        typedef struct { int a[string]; int z; } holder_t; \
                        typedef enum int { E0, E1 } e_t;",
-        functions: concat!(
-            include_str!("typing_common/associative_keys.sv"),
+        functions: &[
+            ASSOCIATIVE_KEYS,
             r#"function automatic int strings();
                         int a[string];
                         a["x"] = 1; a["y"] = 2; a["x"] = 5;
@@ -5986,7 +5986,8 @@ fn associative_arrays_match_verilator_at_runtime() {
                         a["k"].y = 7; a.delete("k"); a["k"].x = 2;
                         return a.num() * 100 + a["k"].x * 10 + a["k"].y;
                       endfunction"#,
-        ),
+        ]
+        .concat(),
     };
     let cases = cases_of(&[
         "strings()",
