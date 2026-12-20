@@ -18,7 +18,7 @@ use specialization::MemberPrefix;
 pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
-use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
@@ -93,6 +93,9 @@ pub(super) enum OrderedUse {
 /// Each distinct base in an `extends` list and the first name that binds it.
 type BaseList = BTreeMap<ElementId, TextRange>;
 
+/// Enum methods can be called with no arguments and no parentheses (§6.19.5).
+const ENUM_METHODS: &[&str] = &["first", "last", "next", "prev", "num", "name"];
+
 /// The methods every value of a built-in type has, the array methods of
 /// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
 /// one of them names nothing a scope declares.
@@ -127,12 +130,6 @@ const BUILTIN_METHODS: &[&str] = &[
     "min",
     "max",
     "exists",
-    "num",
-    "name",
-    "first",
-    "last",
-    "next",
-    "prev",
     "atoi",
     "atohex",
     "atooct",
@@ -1523,6 +1520,40 @@ fn shortest_cycle(set: &[ElementId], bases: &[BaseList]) -> Vec<ElementId> {
         }
     }
     unreachable!("each class of a set that extends one another is on a cycle")
+}
+
+/// The deepest the walk recurses into a construct that a function of its own
+/// reads, as a call's arguments and a select's index are. The parser bounds
+/// the nesting of those at 200 levels, and this leaves room for the walks
+/// that enclose them; a chain of operators or of members is read without
+/// recursing, however long, and never counts. A nesting past the limit is
+/// reported, not read, in place of overflowing the stack.
+pub(super) const MAX_WALK_DEPTH: usize = 256;
+
+/// A node whose children the walk is still reading, in `scope`.
+struct Level {
+    scope: ScopeId,
+    node: SyntaxNode,
+    children: SyntaxNodeChildren,
+}
+
+/// Queues the children of `node`, to be read in order before what was
+/// queued earlier.
+fn queue(pending: &mut Vec<Level>, scope: ScopeId, node: SyntaxNode) {
+    pending.push(Level {
+        scope,
+        children: node.children(),
+        node,
+    });
+}
+
+/// Whether a name of `names`, which are in source order, is written under
+/// `node`.
+fn written_under(names: &[SyntaxNode], node: &SyntaxNode) -> bool {
+    let range = node.text_range();
+    names
+        .get(names.partition_point(|name| name.text_range().start < range.start))
+        .is_some_and(|name| name.text_range().start < range.end)
 }
 
 impl Builder {
@@ -4774,7 +4805,9 @@ impl Builder {
     }
 
     /// `walk`, with the names `in_parent` resolved starting in the scopes of
-    /// `selected`.
+    /// `selected`. The names are in source order. The nodes still to read
+    /// sit in a work list, as in [`Self::walk`]: a chain of operations on
+    /// one of those names is a tree as deep as it is long.
     fn walk_in_parent(
         &mut self,
         scope: ScopeId,
@@ -4783,51 +4816,89 @@ impl Builder {
         node: &SyntaxNode,
         in_parent: &[SyntaxNode],
     ) {
-        for child in node.children() {
-            if child.kind() == PATH_EXPR {
-                // Each index is an expression of its own. Resolve it once,
-                // with the same per-name choice of configuration or parent scope.
-                for select in child.child_nodes(SELECT) {
-                    self.walk_in_parent(scope, selected, file, &select, in_parent);
+        /// The children of a node still to read, or a path, once the selects
+        /// written after it are read.
+        enum Reading {
+            Children(SyntaxNode, SyntaxNodeChildren),
+            Path(SyntaxNode, bool),
+        }
+        let mut readings = vec![Reading::Children(node.clone(), node.children())];
+        while let Some(reading) = readings.pop() {
+            match reading {
+                Reading::Path(written, callee) => {
+                    self.path_in_parent(scope, selected, file, &written, callee, in_parent)
                 }
-                let callee =
-                    node.kind() == CALL && node.child_node(PATH_EXPR).as_ref() == Some(&child);
-                if !in_parent.contains(&child) {
-                    self.reference_path(scope, file, child, callee);
-                    continue;
+                Reading::Children(node, mut children) => {
+                    let Some(child) = children.next() else {
+                        continue;
+                    };
+                    readings.push(Reading::Children(node.clone(), children));
+                    if child.kind() == PATH_EXPR {
+                        // Each index is an expression of its own. Resolve it
+                        // once, with the same per-name choice of
+                        // configuration or parent scope.
+                        let callee = node.kind() == CALL
+                            && node.child_node(PATH_EXPR).as_ref() == Some(&child);
+                        readings.push(Reading::Path(child.clone(), callee));
+                        let selects: Vec<SyntaxNode> = child.child_nodes(SELECT).collect();
+                        readings.extend(
+                            selects
+                                .into_iter()
+                                .rev()
+                                .map(|select| Reading::Children(select.clone(), select.children())),
+                        );
+                    } else if written_under(in_parent, &child) {
+                        readings.push(Reading::Children(child.clone(), child.children()));
+                    } else {
+                        self.walk_child(scope, file, &node, child);
+                    }
                 }
-                let parsed = path::parse(&child);
-                self.config_name(
-                    &selected.parents,
-                    selected,
-                    file,
-                    &child,
-                    |this, read_in| {
-                        let target = this.reference_path(read_in, file, child.clone(), callee);
-                        let Some(found) = target.filter(|_| !callee) else {
-                            return;
-                        };
-                        let [name] = parsed.segments.as_slice() else {
-                            return;
-                        };
-                        if let Some(what) = this.config_non_parameter(found, Some(read_in)) {
-                            this.error(
-                                file,
-                                name.node.text_range(),
-                                format!(
-                                    "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
-                                    name.text
-                                ),
-                            );
-                        }
-                    },
-                );
-            } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
-                self.walk_in_parent(scope, selected, file, &child, in_parent);
-            } else {
-                self.walk_child(scope, file, node, child);
             }
         }
+    }
+
+    /// A path of the value of an override (IEEE 1800 §33.4.3): as any path
+    /// where the configuration declares it, and starting in the scopes of
+    /// the selected instance where it does not.
+    fn path_in_parent(
+        &mut self,
+        scope: ScopeId,
+        selected: &Selection<'_>,
+        file: FileId,
+        written: &SyntaxNode,
+        callee: bool,
+        in_parent: &[SyntaxNode],
+    ) {
+        if !in_parent.contains(written) {
+            self.reference_path(scope, file, written.clone(), callee);
+            return;
+        }
+        let parsed = path::parse(written);
+        self.config_name(
+            &selected.parents,
+            selected,
+            file,
+            written,
+            |this, read_in| {
+                let target = this.reference_path(read_in, file, written.clone(), callee);
+                let Some(found) = target.filter(|_| !callee) else {
+                    return;
+                };
+                let [name] = parsed.segments.as_slice() else {
+                    return;
+                };
+                if let Some(what) = this.config_non_parameter(found, Some(read_in)) {
+                    this.error(
+                        file,
+                        name.node.text_range(),
+                        format!(
+                            "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
+                            name.text
+                        ),
+                    );
+                }
+            },
+        );
     }
 
     /// Generate activity at a specific configured occurrence. Without a
@@ -5863,13 +5934,79 @@ impl Builder {
     /// Resolves every name under `node` as written in `scope`, and does not
     /// enter a construct that opens a scope: that scope is walked on its
     /// own.
+    ///
+    /// The nodes still to read sit in a work list, not in one stack frame
+    /// per level of nesting: a chain of left-associative operators, or of
+    /// members, is a tree as deep as it is long, which the parser reads
+    /// without a limit. The walk recurses only where a construct is read by
+    /// a function of its own, as a call's arguments and a select's index
+    /// are, which the parser bounds; past [`MAX_WALK_DEPTH`] such a nesting
+    /// is reported and not read.
     fn walk(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        for child in node.children() {
-            self.walk_child(scope, file, node, child);
+        if self.walk_depth >= self.walk_depth_limit {
+            if !self.depth_reported {
+                self.depth_reported = true;
+                let limit = self.walk_depth_limit;
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the names under this construct are not resolved: it is nested more than {limit} levels, deeper than the resolver reads without overflowing the stack"
+                    ),
+                );
+            }
+            return;
+        }
+        self.walk_depth += 1;
+        let mut pending = Vec::new();
+        queue(&mut pending, scope, node.clone());
+        self.read_queued(file, &mut pending);
+        self.walk_depth -= 1;
+        if self.walk_depth == 0 {
+            self.depth_reported = false;
         }
     }
 
+    /// [`Self::walk`] for `child`, a child of `node`.
     fn walk_child(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode, child: SyntaxNode) {
+        let mut pending = Vec::new();
+        let conditional = Self::is_generate_conditional(node);
+        self.read_child(scope, file, conditional, child, &mut pending);
+        self.read_queued(file, &mut pending);
+    }
+
+    /// Whether `node` is a generate conditional, which holds the conditionals
+    /// nested in it without a block of their own.
+    fn is_generate_conditional(node: &SyntaxNode) -> bool {
+        matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT)
+    }
+
+    /// Reads the children of each node queued, then what reading them
+    /// queues.
+    fn read_queued(&mut self, file: FileId, pending: &mut Vec<Level>) {
+        while let Some(level) = pending.last_mut() {
+            let Some(child) = level.children.next() else {
+                pending.pop();
+                continue;
+            };
+            let conditional = Self::is_generate_conditional(&level.node);
+            let scope = level.scope;
+            self.read_child(scope, file, conditional, child, pending);
+        }
+    }
+
+    /// Reads `child` of a node that is a generate conditional when
+    /// `conditional` is set. A construct that a function of its own reads is
+    /// read here; any other queues its children, which [`Self::read_queued`]
+    /// reads once the nodes before them are read.
+    fn read_child(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        conditional: bool,
+        child: SyntaxNode,
+        pending: &mut Vec<Level>,
+    ) {
         match child.kind() {
             PATH_EXPR => self.reference(scope, file, child, false),
             CALL => {
@@ -5933,17 +6070,20 @@ impl Builder {
                     }
                 }
             }
-            GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
-                for conditional in child
+            GENERATE_ITEM if conditional => {
+                // A conditional nested in a conditional is read as deep as
+                // the generate items nest.
+                let nested: Vec<SyntaxNode> = child
                     .children()
                     .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
-                {
-                    self.walk(scope, file, &conditional);
+                    .collect();
+                for conditional in nested.into_iter().rev() {
+                    queue(pending, scope, conditional);
                 }
             }
             GENERATE_FOR => {
                 if let Some(inner) = self.loop_scope(&child) {
-                    self.walk(inner, file, &child);
+                    queue(pending, inner, child);
                 }
             }
             MODULE_HEADER => self.walk_header(scope, file, &child),
@@ -5992,7 +6132,7 @@ impl Builder {
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
-            _ => self.walk(scope, file, &child),
+            _ => queue(pending, scope, child),
         }
     }
 
@@ -7576,10 +7716,8 @@ impl Builder {
             None => {
                 let scopes = self.scopes.len();
                 let types = self.types[scope].len();
-                let declared = DataType::cast(node.clone())
+                let members = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
-                let members =
-                    declared.filter(|&members| self.scopes[members].kind == ScopeKind::Struct);
                 self.inline_aggregates.insert(at, members);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
@@ -8407,6 +8545,19 @@ impl Builder {
                 Link::Member => {
                     scope_arguments.clear();
                     explicit_scope_assignment = false;
+                    if self.wildcard_uses.is_none()
+                        && self.member_after_type(
+                            &current,
+                            previous,
+                            segment,
+                            file,
+                            text,
+                            read_in.scope,
+                            &bindings,
+                        )
+                    {
+                        return Resolved::single(None, last_instance);
+                    }
                     self.step_member(
                         current.clone(),
                         segment,
@@ -10633,6 +10784,71 @@ impl Builder {
         None
     }
 
+    /// A member is read through `.` after an instance or a value (IEEE 1800
+    /// §23.6, §7.2, §8.10), never after a name that denotes a type or a
+    /// class. A typedef and a covergroup type name no object: the member of
+    /// a struct or of a union is read through a value of the type (§7.2,
+    /// §7.3), and the name of an enum where the enum is declared, or
+    /// through the type after `::` (§6.19). The name of a class names no
+    /// object either: a member is read through an object of the class or,
+    /// for one that is static, after `::` (§8.7). `this` and `super` name
+    /// an object. Returns whether the member was reported.
+    #[allow(clippy::too_many_arguments)]
+    fn member_after_type(
+        &mut self,
+        cursor: &Cursor,
+        previous: &Segment,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        written_in: ScopeId,
+        bindings: &[(SymbolId, ClassArgument)],
+    ) -> bool {
+        let (names, members) = match *cursor {
+            Cursor::Symbol(id) | Cursor::Member(id) => match self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
+                    let ty = TypeRef {
+                        name: TypeName::Symbol(id),
+                        arguments: Vec::new(),
+                    };
+                    let members = self
+                        .denoted(&ty, bindings)
+                        .map(|(scope, _)| scope)
+                        .or(self.symbols[id].members);
+                    (self.symbols[id].kind.as_str(), members)
+                }
+                SymbolKind::Covergroup => ("a covergroup type", self.symbols[id].members),
+                SymbolKind::Element(id) if self.elements[id].kind == ElementKind::Class => {
+                    ("a class", Some(self.elements[id].scope))
+                }
+                _ => return false,
+            },
+            Cursor::Scope(id, _) if previous.keyword.is_none() => match self.scopes[id].kind {
+                ScopeKind::Class => ("a class", Some(id)),
+                ScopeKind::Struct | ScopeKind::Enum => ("a type", Some(id)),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let guidance = match members.map(|id| (id, self.scopes[id].kind)) {
+            Some((id, ScopeKind::Enum)) => self.enum_literal_guidance(id, &segment.text, &segment.node, file, written_in),
+            Some((_, ScopeKind::Class)) => "a member is read through an object of the class, or after `::` for a member that is static".into(),
+            Some((_, ScopeKind::Covergroup)) => "a member is read through an instance of the covergroup".into(),
+            Some((_, ScopeKind::Struct)) => "a member is read through a value of the type".into(),
+            _ => "a dotted member requires a value or an instance".into(),
+        };
+        let prefix = &previous.text;
+        self.error(
+            file,
+            segment.node.text_range(),
+            format!(
+                "`{}` is not read after `{prefix}`, which names {names} and no object: {guidance} ({text})",
+                segment.text
+            ),
+        );
+        true
+    }
+
     /// After the name of a class, `::` reaches a member that is not static
     /// only through an implicit object of the class that declares it or of
     /// a class derived from it (§8.10, §8.23), and a static method has no
@@ -11571,7 +11787,7 @@ impl Builder {
     /// parameters the reference is written against denote (IEEE 1800
     /// §8.25): a typedef names what its own type names, a type parameter
     /// what the specialization gives it, and an aggregate written in place
-    /// its own members. `None` for a built-in type, an enum and a type
+    /// its own members. `None` for a built-in type and a type
     /// parameter nothing gives a type.
     fn denoted(
         &self,
@@ -11804,6 +12020,33 @@ impl Builder {
         }
     }
 
+    /// Look up a possible correction without recording a wildcard import for
+    /// a name the source did not actually use (§6.19, §26.3).
+    fn enum_literal_guidance(
+        &self,
+        members: ScopeId,
+        name: &str,
+        node: &SyntaxNode,
+        file: FileId,
+        written_in: ScopeId,
+    ) -> String {
+        let Some(&literal) = self.scopes[members].symbols.get(name) else {
+            return format!("the enum declares no literal `{name}`");
+        };
+        let used = self.used(file, node);
+        if node
+            .first_token()
+            .is_some_and(|token| token.kind() == IDENT)
+            && lookup(&self.tables(), written_in, name, used).is_ok_and(|(id, _)| id == literal)
+        {
+            return format!("use `{name}` from its declaring scope");
+        }
+        format!(
+            "read the enum literal in its declaring {}",
+            self.describe_scope(self.symbols[literal].scope)
+        )
+    }
+
     /// A member of a value, through the type its declaration names, read
     /// in the specialization of its class that `bindings` denotes (IEEE
     /// 1800 §8.25). What members the value has can depend on what a type
@@ -11829,7 +12072,6 @@ impl Builder {
         let members = denoted
             .map(|(members, _)| members)
             .or(self.symbols[symbol].members);
-        let coverage = self.coverage_level(symbol);
         // What members the value has depends on what a type parameter of
         // the generic class is given (§8.25): the read is held until the
         // specializations the design uses are known.
@@ -11861,41 +12103,77 @@ impl Builder {
                 );
             }
         }
-        let member = members.and_then(|members| self.member_in(members, &segment.text));
-        match member {
-            Some(member) => Some(Cursor::Member(member)),
-            None if self.built_in_member(coverage, is_call, &segment.text) => {
-                match (segment.text.as_str(), coverage) {
-                    ("option" | "type_option", Some(level)) => {
-                        Some(Cursor::CoverageOption(segment.text == "type_option", level))
-                    }
-                    _ => Some(Cursor::Builtin),
-                }
-            }
-            None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
-                Some(Cursor::Builtin)
-            }
-            None if held => None,
-            None => {
-                self.error(
-                    file,
-                    segment.node.text_range(),
-                    format!(
-                        "`{owner}` is {what} and has no member `{}` ({text})",
-                        segment.text
-                    ),
-                );
-                None
-            }
+        let selected = self.value_member(symbol, members, &segment.text, is_call);
+        if held || selected.is_some() {
+            return selected;
         }
+        let name = &segment.text;
+        let message = if let Some(enumeration) =
+            members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
+        {
+            let declared = self.scopes[enumeration]
+                .owner
+                .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
+                .map_or_else(
+                    || "an enum type".to_owned(),
+                    |id| format!("the enum type `{}`", self.symbols[id].name),
+                );
+            let guidance =
+                self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
+            format!("`{owner}` is a value of {declared} and has no member `{name}`: {guidance} ({text})")
+        } else {
+            format!("`{owner}` is {what} and has no member `{name}` ({text})")
+        };
+        self.error(file, segment.node.text_range(), message);
+        None
+    }
+
+    /// Resolve a value member in the selected type. Enum methods are built-ins
+    /// even without parentheses and take precedence over a same-named literal.
+    fn value_member(
+        &self,
+        handle: SymbolId,
+        members: Option<ScopeId>,
+        name: &str,
+        call: bool,
+    ) -> Option<Cursor> {
+        let enum_method = ENUM_METHODS.contains(&name);
+        if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
+            return Some(Cursor::Builtin);
+        }
+        if let Some(member) = members.and_then(|scope| self.member_in(handle, scope, name)) {
+            return Some(Cursor::Member(member));
+        }
+        let coverage = self.coverage_level(handle);
+        if self.built_in_member(coverage, call, name) {
+            return Some(match (name, coverage) {
+                ("option" | "type_option", Some(level)) => {
+                    Cursor::CoverageOption(name == "type_option", level)
+                }
+                _ => Cursor::Builtin,
+            });
+        }
+        (call && (enum_method || BUILTIN_METHODS.contains(&name))).then_some(Cursor::Builtin)
     }
 
     /// The member named `name` of what the scope `members` holds: a class
     /// looks through its base classes (§8.25), a covergroup in its coverage
     /// items, which its formal arguments are not reached through (§19.3),
     /// and any other scope in its names.
-    fn member_in(&self, members: ScopeId, name: &str) -> Option<SymbolId> {
+    fn member_in(&self, handle: SymbolId, members: ScopeId, name: &str) -> Option<SymbolId> {
         match self.scopes[members].kind {
+            ScopeKind::Enum => {
+                // Preserve lookup through a declaration of a class-local enum type.
+                let class_enum = self.symbols[handle].members == Some(members)
+                    && self.scopes[members]
+                        .parent
+                        .is_some_and(|p| self.scopes[p].kind == ScopeKind::Class);
+                self.scopes[members]
+                    .symbols
+                    .get(name)
+                    .copied()
+                    .filter(|_| class_enum)
+            }
             ScopeKind::Class => self.scopes[members]
                 .element
                 .and_then(|element| self.tables().class_member(element, name)),

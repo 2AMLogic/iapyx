@@ -2799,7 +2799,7 @@ fn a_defparam_names_a_parameter_through_the_hierarchy() {
 #[test]
 fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
     let design = resolve(
-        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c.RED, color_t::GREEN); endmodule",
+        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c == RED, color_t::GREEN); endmodule",
     );
     clean(&design);
     assert!(matches!(target(&design, "st.a"), Target::Member(_)));
@@ -2807,6 +2807,459 @@ fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
         target(&design, "color_t::GREEN"),
         Target::Member(_)
     ));
+}
+
+/// A typedef names a type and no object (IEEE 1800 §6.18): the member of a
+/// struct or of a union is read through a value of the type (§7.2, §7.3),
+/// and the name of an enum where the enum is declared, or through the
+/// type after `::` (§6.19). `.` after the name of the type, at `$unit`,
+/// through an import, in a method of a class, after a typedef chain and
+/// after a scope qualifier, reaches no member. A covergroup type names no
+/// instance either (§19.3).
+#[test]
+fn a_member_is_not_read_after_the_name_of_a_type() {
+    let not_read = |prefix: &str, member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{prefix}`, which names a type and no object: a member is read through a value of the type ({path})"
+        )
+    };
+    for (program, line, at, path) in [
+        // A struct.
+        (
+            "module top; typedef struct packed {int a;} T; int r = T.a; endmodule\n",
+            1,
+            "a; endmodule",
+            "T.a",
+        ),
+        // A union.
+        (
+            "module top; typedef union packed {int a; bit [7:0] b;} U; int r = U.b; endmodule\n",
+            1,
+            "b; endmodule",
+            "U.b",
+        ),
+        // Through `$unit::`.
+        (
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "module top; int r = $unit::T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "$unit::T.a",
+        ),
+        // Through an import, named and wildcard.
+        (
+            concat!(
+                "package p; typedef struct packed {int a;} T; endpackage\n",
+                "module top; import p::T; int r = T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "T.a",
+        ),
+        (
+            concat!(
+                "package p; typedef struct packed {int a;} T; endpackage\n",
+                "module top; import p::*; T t; int r = T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "T.a",
+        ),
+        // Through a chain of typedefs.
+        (
+            concat!(
+                "module top;\n",
+                "  typedef struct packed {int a;} T;\n",
+                "  typedef T T2;\n",
+                "  int q = T2.a;\n",
+                "endmodule\n",
+            ),
+            4,
+            "a;",
+            "T2.a",
+        ),
+        // In a method of a class.
+        (
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "class D; static function int f(); return T.a; endfunction endclass\n",
+                "module top; initial $display(D::f()); endmodule\n",
+            ),
+            2,
+            "a; endfunction",
+            "T.a",
+        ),
+        // After a scope qualifier that names the type.
+        (
+            concat!(
+                "class C; typedef struct packed {int a;} S; typedef enum {RED} E; endclass\n",
+                "module top; int r = C::S.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "C::S.a",
+        ),
+        (
+            "class C; typedef struct packed {int a;} T; endclass\nmodule top; C h; int r = h.T.a; endmodule\n",
+            2,
+            "a; endmodule",
+            "h.T.a",
+        ),
+    ] {
+        let (prefix, member) = path.rsplit_once('.').unwrap();
+        let prefix = prefix.rsplit('.').next().unwrap();
+        let prefix = prefix.rsplit("::").next().unwrap();
+        error_at(program, line, at, &[&not_read(prefix, member, path)]);
+    }
+    error_at(
+        concat!(
+            "typedef struct packed {int x;} S;\n",
+            "class C #(type T=S); function int f(); return T.x; endfunction endclass\n",
+        ),
+        2,
+        "x; endfunction",
+        &["`x` is not read after `T`, which names a type parameter and no object"],
+    );
+    error_at(
+        concat!(
+            "covergroup cg; cp: coverpoint 1; endgroup\n",
+            "module top; int r = cg.cp; endmodule\n",
+        ),
+        2,
+        "cp; endmodule",
+        &[
+            "`cp` is not read after `cg`, which names a covergroup type and no object: a member is read through an instance of the covergroup (cg.cp)",
+        ],
+    );
+    // A value of the type reads its members, as an instance of a
+    // covergroup reads its coverage items.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef struct packed {int a;} T;\n",
+        "  typedef T T2;\n",
+        "  T t;\n",
+        "  T2 t2;\n",
+        "  typedef union packed {int a; bit [7:0] b;} U;\n",
+        "  U u;\n",
+        "  typedef enum {RED, GREEN} E;\n",
+        "  initial $display(t.a, t2.a, u.b, u.a, E::RED, RED);\n",
+        "endmodule\n",
+    )));
+    assert!(matches!(
+        target(
+            &resolve("module top; typedef struct packed {int a;} T; T t; initial $display(t.a); endmodule"),
+            "t.a"
+        ),
+        Target::Member(_)
+    ));
+    clean(&resolve(concat!(
+        "covergroup cg; cp: coverpoint 1; endgroup\n",
+        "module top; initial begin cg c = new; $display(c.cp); end endmodule\n",
+    )));
+}
+
+/// The name of a class names no object either: a member is read through an
+/// object of the class or, for one that is static, after `::` (IEEE 1800
+/// §8.7). `.` after the name of the class reaches no member, a property
+/// that is static included and a method called included, after a package
+/// and after the class that declares it as a nested class; `this`, `super`
+/// and an object read the members as before.
+#[test]
+fn a_member_is_not_read_after_the_name_of_a_class() {
+    let property = |member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{}`, which names a class and no object: a member is read through an object of the class, or after `::` for a member that is static ({path})",
+            path
+                .split('.')
+                .next()
+                .unwrap()
+                .rsplit("::")
+                .next()
+                .unwrap()
+        )
+    };
+    error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; int r = C.x; endmodule\n",
+        ),
+        2,
+        "x; endmodule",
+        &[&property("x", "C.x")],
+    );
+    error_at(
+        concat!(
+            "class C; static int s; endclass\n",
+            "module top; int r = C.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "C.s")],
+    );
+    error_at(
+        concat!(
+            "class C; static function int f(); return 1; endfunction endclass\n",
+            "module top; int r = C.f(); endmodule\n",
+        ),
+        2,
+        "f(); endmodule",
+        &[&property("f", "C.f")],
+    );
+    error_at(
+        concat!(
+            "class C; function int t(); return 1; endfunction endclass\n",
+            "module top; int r = C.t(); endmodule\n",
+        ),
+        2,
+        "t(); endmodule",
+        &[&property("t", "C.t")],
+    );
+    // In a method of another class.
+    error_at(
+        concat!(
+            "class C; static int s; endclass\n",
+            "class D; static function int f(); return C.s; endfunction endclass\n",
+            "module top; initial $display(D::f()); endmodule\n",
+        ),
+        2,
+        "s; endfunction",
+        &[&property("s", "C.s")],
+    );
+    // After a package and after the class that declares it as a nested
+    // class.
+    error_at(
+        concat!(
+            "package p; class C; static int s; endclass endpackage\n",
+            "module top; int r = p::C.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "p::C.s")],
+    );
+    error_at(
+        concat!(
+            "class C; class D; static int s; endclass endclass\n",
+            "module top; int r = C::D.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "C::D.s")],
+    );
+    error_at(
+        "class C; class D; static int x; endclass endclass\nmodule top; C h; int r = h.D.x; endmodule\n",
+        2, "x; endmodule",
+        &["`x` is not read after `D`, which names a class and no object", "(h.D.x)"],
+    );
+    // Through an object, after `::`, after `this` and `super`, the members
+    // are read; an object of a class qualifies the names of an enum the
+    // class declares (§8.5).
+    clean(&resolve(concat!(
+        "class B; int y; endclass\n",
+        "class C extends B;\n",
+        "  int x;\n",
+        "  static int s;\n",
+        "  typedef enum {RED, GREEN} color_t;\n",
+        "  function int t(); return 1; endfunction\n",
+        "  static function int f(); return 1; endfunction\n",
+        "  function int own(); return this.x + this.s + this.t() + super.y; endfunction\n",
+        "endclass\n",
+        "module top; initial begin C c = new; $display(c.x, c.s, c.t(), c.f(), C::s, C::f(), c.RED); end endmodule\n",
+    )));
+}
+
+/// The names of an enum are declared in the scope of the enum, not in a
+/// value of its type (IEEE 1800 §6.19): a member read through a value of
+/// an enum type declared outside a class is reported at the member, by
+/// name, through a member of a struct, an element of an array, a port, a
+/// package import and an interface instance. The names are read by name
+/// in that scope, through the type after `::`, and the built-in methods
+/// of an enum are called on the value. A class lets an instance of it
+/// qualify the names of an enum the class declares (§8.5), which is read.
+#[test]
+fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
+    let no_member = |value: &str, member: &str, path: &str| {
+        format!(
+            "`{value}` is a value of the enum type `E` and has no member `{member}`: use `{member}` from its declaring scope ({path})"
+        )
+    };
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  E e;\n",
+            "  int r = e.RED;\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  struct {E e;} s;\n",
+            "  int r = s.e.GREEN;\n",
+            "endmodule\n",
+        ),
+        4,
+        "GREEN;",
+        &[&no_member("e", "GREEN", "s.e.GREEN")],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  E arr[2];\n",
+            "  int r = arr[0].RED;\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[&no_member("arr", "RED", "arr[0].RED")],
+    );
+    error_at(
+        concat!(
+            "typedef enum {RED, GREEN} E;\n",
+            "module m(E e); int r = e.RED; endmodule\n",
+            "module top; m u(.e(E'(0))); endmodule\n",
+        ),
+        2,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "package p; typedef enum {RED, GREEN} E; endpackage\n",
+            "module top; import p::*; E e; int r = e.RED; endmodule\n",
+        ),
+        2,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "interface bus; typedef enum {RED, GREEN} E; E e; endinterface\n",
+            "module top; bus b(); int r = b.e.RED; endmodule\n",
+        ),
+        2,
+        "RED;",
+        &["read the enum literal in its declaring interface `bus` (b.e.RED)"],
+    );
+    // An enum written without a name.
+    error_at(
+        concat!(
+            "module top;\n",
+            "  function automatic int f();\n",
+            "    enum {RED, GREEN} e;\n",
+            "    return e.RED;\n",
+            "  endfunction\n",
+            "  initial $display(f());\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[
+            "`e` is a value of an enum type and has no member `RED`: use `RED` from its declaring scope (e.RED)",
+        ],
+    );
+    // The names by name and through the type, the built-in methods on the
+    // value, and an enum a class declares.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef enum {RED, GREEN} E;\n",
+        "  E e;\n",
+        "  initial $display(e == RED, e == E::GREEN, e.name(), e.next(), e.first(), e.last(), e.num());\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; typedef enum {RED, GREEN} color_t; color_t c; int r = c.RED; endclass\n",
+        "module top; initial begin C k = new; $display(k.c.RED, k.RED, C::RED); end endmodule\n",
+    )));
+}
+
+#[test]
+fn enum_diagnostics_only_suggest_visible_literals() {
+    for (declarations, path, guidance) in [
+        (
+            "typedef enum {RED} E;",
+            "E.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "typedef enum {RED} E; typedef E Alias;",
+            "Alias.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "class C; typedef enum {RED} E; endclass",
+            "C::E.RED",
+            "read the enum literal in its declaring class `C`",
+        ),
+        (
+            "typedef enum {RED} E; class C #(type T=int); endclass C #(E) c;",
+            "c.T.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage",
+            "p::E.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+        (
+            "typedef enum {RED} E; E e; int BLUE;",
+            "e.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "typedef enum {RED} E;",
+            "E.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage p::E e; int RED;",
+            "e.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+    ] {
+        let program = format!("{declarations}\nmodule top; int r = {path}; endmodule");
+        let member = path.rsplit_once('.').unwrap().1;
+        error_at(
+            &program,
+            2,
+            &format!("{member};"),
+            &[&format!(": {guidance} ({path})")],
+        );
+    }
+}
+
+#[test]
+fn enum_methods_with_and_without_parentheses_resolve_to_builtins() {
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "typedef enum {{idle, {method}}} E;
+                 class C #(type T=E); T val; typedef enum {{other, {method}}} F; F f; endclass
+                 module top; E e; C h; initial $display(e.{method}{suffix}, h.val.{method}{suffix},
+                     h.f.{method}{suffix}, h.{method}, {method}); endmodule"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, &format!("e.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.val.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.f.{method}")), Target::Builtin);
+            assert!(matches!(
+                target(&design, &format!("h.{method}")),
+                Target::Member(_)
+            ));
+            let Target::Symbol(literal) = target(&design, method) else {
+                panic!("expected enum literal {method}");
+            };
+            assert_eq!(design.symbol(literal).kind, SymbolKind::EnumLiteral);
+        }
+    }
 }
 
 #[test]
@@ -13826,6 +14279,17 @@ fn inherited_type_parameters_follow_the_used_derived_specialization() {
         "new;",
         &["`new` is `local` in the class `Hidden`"],
     );
+    // An enum method selected through the inherited type needs no parentheses.
+    let enum_method = concat!(
+        "class Plain; int name; endclass\n",
+        "typedef enum {IDLE} E;\n",
+        "class Base #(type T=Plain); T item; endclass\n",
+        "class D #(type U=Plain) extends Base#(U); function string g(); return item.name; endfunction endclass\n",
+        "module top; D#(E) d; endmodule"
+    );
+    let design = resolve(enum_method);
+    clean(&design);
+    assert_eq!(target(&design, "item.name"), Target::Builtin);
 }
 
 #[test]
@@ -14710,11 +15174,15 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
         "class C #(type T = int); T x; endclass\n",
         "typedef enum {RED, GREEN} E;\n",
     );
-    for (argument, member) in [
-        ("int", "m"),
-        ("bit [7:0]", "m"),
-        ("enum {RED, GREEN}", "RED"),
-        ("E", "GREEN"),
+    for (argument, member, expected) in [
+        ("int", "m", "`x` is a variable and has no member `m`"),
+        ("bit [7:0]", "m", "`x` is a variable and has no member `m`"),
+        (
+            "enum {RED, GREEN}",
+            "RED",
+            "use `RED` from its declaring scope",
+        ),
+        ("E", "GREEN", "use `GREEN` from its declaring scope"),
     ] {
         let program = format!(
             "{classes}module top; C #({argument}) a; initial $display(a.x.{member}); endmodule\n"
@@ -14723,9 +15191,7 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
             &program,
             3,
             &format!("{member})"),
-            &[&format!(
-                "`x` is a variable and has no member `{member}` (a.x.{member})"
-            )],
+            &[&format!("{expected} (a.x.{member})")],
         );
     }
     error_at(
@@ -14737,7 +15203,7 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
         ),
         4,
         "RED);",
-        &["`x` is a variable and has no member `RED` (e.x.RED)"],
+        &["use `RED` from its declaring scope (e.x.RED)"],
     );
     clean(&resolve(concat!(
         "class C #(type T = int); T x; endclass\n",
@@ -16398,4 +16864,161 @@ fn every_walk_of_the_base_classes_terminates_on_a_cycle() {
             .collect();
         assert_eq!(reported.len(), 1, "{program}: {errors:?}");
     }
+}
+
+// ---- a long expression
+
+/// Resolves `source` on a thread with a `stack`-byte stack, returns what
+/// `check` makes of the design, and drops the design on that thread: a walk
+/// that recursed once per level of nesting overflowed the stack there.
+fn resolve_on_stack<T: Send + 'static>(
+    source: String,
+    stack: usize,
+    check: impl FnOnce(&Design) -> T + Send + 'static,
+) -> T {
+    thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let design = resolve(&source);
+            let checked = check(&design);
+            drop(design);
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// `a op a op … op a` with `n` operators, so `n` + 1 operands. Operators of
+/// one precedence are left-associative (§5.1), so the chain is one
+/// `BINARY_EXPR` per operator, each nested in the next: valid input whose
+/// tree is as deep as the chain is long, which the parser reads iteratively
+/// and its depth limit never sees.
+fn binary_chain(operator: &str, n: usize) -> String {
+    format!("a{}", format!("{operator}a").repeat(n))
+}
+
+/// Fails unless every use of the name `text` resolved.
+fn all_resolved(design: &Design, text: &str) {
+    let uses: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    assert!(!uses.is_empty(), "no name {text:?} in the design");
+    for reference in uses {
+        assert!(
+            reference.target.is_some(),
+            "{text:?} at {:?} did not resolve:\n{}",
+            reference.node.text_range(),
+            design.render()
+        );
+    }
+}
+
+#[test]
+fn a_long_binary_chain_resolves_on_a_small_stack() {
+    // The resolver read the chain by recursion, one frame of the stack per
+    // operator, and the 1 MiB thread overflowed its stack on a chain a
+    // fraction of this length.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w, a; assign w = {}; endmodule\nmodule n; int q; assign r = 1; endmodule\n",
+        binary_chain(" + ", n)
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        // The name after the chain is read as the names of the chain are:
+        // `r` is reported, and nothing else is.
+        one_error(design, &["t.sv:2:", "`r` is not declared"]);
+        all_resolved(design, "w");
+        let operands = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "a")
+            .count();
+        assert_eq!(operands, n + 1, "one use per operand");
+        all_resolved(design, "a");
+    });
+}
+
+#[test]
+fn a_long_binary_chain_resolves_wherever_it_is_written() {
+    // One walk reads a name wherever it is written, so a chain is as long
+    // in each of these places as it is in a continuous assignment.
+    let n = 10_000;
+    let chain = binary_chain(" + ", n);
+    for source in [
+        format!("module m; int w, a; initial w = {chain}; endmodule\n"),
+        format!("module m; int w, b, a = {chain}; endmodule\n"),
+        format!("module m; int w, a; parameter P = {chain}; endmodule\n"),
+        format!("module m; int w, a; int q[{chain}]; endmodule\n"),
+        format!(
+            "module m; int w, a; function int f(int x); f = x; endfunction\ninitial w = f({chain}); endmodule\n"
+        ),
+        format!("module m; int w, a, q[$];\ninitial w = q[{chain}]; endmodule\n"),
+        format!(
+            "module top; int a; m u(); defparam u.p = {chain}; endmodule\nmodule m; parameter p = 1; endmodule\n"
+        ),
+    ] {
+        resolve_on_stack(source, 1 << 20, move |design| {
+            clean(design);
+            let operands = design
+                .references()
+                .iter()
+                .filter(|reference| reference.node.text() == "a")
+                .count();
+            assert!(operands > n, "{operands} uses of `a`");
+            all_resolved(design, "a");
+        });
+    }
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_resolves_on_a_small_stack() {
+    // A member of the result of a call nests to the left as a binary chain
+    // does, `f(1).a.a` being `f(1).a` selected by `.a`, so `f(1).a.a…` is a
+    // tree as deep as it is long.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w; function int f(int x); f = x; endfunction assign w = f(1){}; endmodule\n",
+        ".a".repeat(n)
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        all_resolved(design, "f");
+        let nested: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("nested"))
+            .collect();
+        assert!(nested.is_empty(), "{}", design.render());
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_the_value_of_an_override_resolves_on_a_small_stack() {
+    // The value of an override names a parameter of the parent of the
+    // instance (§33.4.3), so its names are read there, one walk of the
+    // value for each.
+    let n = 20_000;
+    let chain = format!("{}1", " + 1".repeat(n));
+    let source = format!(
+        concat!(
+            "parameter WIDTH = 13;\n",
+            "config cfg;\n",
+            "  design top;\n",
+            "  instance top.a use .W(WIDTH + {chain});\n",
+            "endconfig\n",
+            "module top #(parameter type PT = int); parameter WIDTH = 8; leaf a(); sib s(); endmodule\n",
+            "module leaf #(parameter W = 1, parameter type T = int) (); endmodule\n",
+            "module sib #(parameter SIZE = 2) (); endmodule\n",
+        ),
+        chain = chain,
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        clean(design);
+        assert_eq!(
+            target(design, "WIDTH"),
+            Target::Symbol(symbol_of(design, "top", "WIDTH"))
+        );
+    });
 }

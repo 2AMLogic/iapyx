@@ -292,32 +292,33 @@ impl Builder {
             .named_types
             .get(&member.handle)
             .and_then(|reference| self.denoted(reference, enclosing));
-        let coverage = self.coverage_level(member.handle);
-        if let Some((members, given)) = denoted {
-            if let Some(symbol) = self.member_in(members, &member.name) {
-                let given = match self.scopes[members].element {
+        let members = denoted.as_ref().map(|(scope, _)| *scope);
+        match self.value_member(member.handle, members, &member.name, member.call) {
+            Some(super::Cursor::Member(symbol)) => {
+                let (scope, given) = denoted.expect("a declared member has a member scope");
+                let given = match self.scopes[scope].element {
                     Some(class) => self.specialization_bindings(class, &given, enclosing),
                     None => given,
                 };
-                return (
+                (
                     Some(Target::Member(symbol)),
                     self.hidden_member_problem(symbol, member, &given, enclosing),
-                );
+                )
             }
-        }
-        if self.built_in_member(coverage, member.call, &member.name)
-            || (member.call && super::BUILTIN_METHODS.contains(&member.name.as_str()))
-        {
-            (Some(Target::Builtin), None)
-        } else {
-            (None, Some(self.missing_member(member, enclosing)))
+            Some(_) => (Some(Target::Builtin), None),
+            None => (None, Some(self.missing_member(member, enclosing, members))),
         }
     }
 
     /// The diagnostic of a member the type a specialization gives a type
     /// parameter lacks, naming what each parameter the read depends on is
     /// given there.
-    fn missing_member(&self, member: &DependentMember, enclosing: &ClassBindings) -> String {
+    fn missing_member(
+        &self,
+        member: &DependentMember,
+        enclosing: &ClassBindings,
+        members: Option<ScopeId>,
+    ) -> String {
         let given: Vec<_> = member
             .parameters
             .iter()
@@ -338,8 +339,23 @@ impl Builder {
         } else {
             format!(" where {}", given.join(" and "))
         };
+        let guidance = members
+            .filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
+            .map(|id| {
+                format!(
+                    ": {}",
+                    self.enum_literal_guidance(
+                        id,
+                        &member.name,
+                        &member.node,
+                        member.file,
+                        member.scope
+                    )
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "`{}` is {} and has no member `{}`{given} ({})",
+            "`{}` is {} and has no member `{}`{given}{guidance} ({})",
             member.owner, member.what, member.name, member.text
         )
     }
