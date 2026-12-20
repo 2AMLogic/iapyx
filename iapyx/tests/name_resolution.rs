@@ -17458,7 +17458,7 @@ fn a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns() {
         "  typedef struct packed {T x[2];} U;\n",
         "  function H make(); make = new; endfunction\n",
         "  function S pack(); pack = 0; endfunction\n",
-        "  function S packs[2](); endfunction\n",
+        "  typedef S SA[2]; function SA packs(); endfunction\n",
         "  function U bundle(); endfunction\n",
         "  function struct packed {int c; int e;} inline(); endfunction\n",
         "  C c;\n",
@@ -18117,6 +18117,25 @@ fn call_result_packed_array_fields_require_an_element_index() {
 }
 
 #[test]
+fn call_result_packed_struct_bit_select_has_no_fields() {
+    let head = concat!(
+        "typedef struct packed { logic [7:0] x; } S;\n",
+        "function S make(); endfunction\n",
+        "class Holder; S s; endclass function Holder makeh(); endfunction\n",
+        "function struct packed { logic [7:0] x; } inline_make(); endfunction\n",
+    );
+    for receiver in ["make()", "makeh().s", "inline_make()"] {
+        let program = format!("{head}module top; initial $display({receiver}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert!(matches!(target(&design, "x"), Target::Member(_)));
+
+        let bit = program.replace(".x)", "[0].x)");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
 fn call_result_array_of_enums_exposes_enum_methods_only_on_an_element() {
     let head = concat!(
         "typedef enum {RED, BLUE} Color; typedef Color Colors[$];\n",
@@ -18332,6 +18351,38 @@ fn call_result_local_access_compares_array_type_arguments() {
 }
 
 #[test]
+fn call_result_local_access_compares_packed_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Nibble", "Nibble", true),
+        ("Nibble", "Alias", true),
+        ("Nibble", "Direct", true),
+        ("Direct", "Nibble", true),
+        ("Nibble", "ByteT", false),
+        ("Nibble", "Grid", false),
+        ("Nibble", "Ascending", false),
+        ("Nibble", "Widths#(4)::Word", true),
+        ("Nibble", "Widths#(8)::Word", false),
+    ] {
+        let program = format!(
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [7:0] ByteT;\n",
+                "typedef E [1:0][1:0] Grid; typedef Nibble Alias; typedef logic [3:0] Direct;\n",
+                "typedef E [0:3] Ascending; class Widths #(int W=4); typedef E [W-1:0] Word; endclass\n",
+                "class G #(type T = E); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
 fn call_result_locator_predicate_binds_its_iterator() {
     let head = "typedef int Q[$]; function Q makeq(Q q); return q; endfunction\nmodule top; Q q; int limit;\n";
     for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
@@ -18354,6 +18405,54 @@ fn call_result_locator_predicate_binds_its_iterator() {
     }
     let out_of_scope = format!("{head}  initial begin q = makeq(q).find(n) with (n > 0);\n    $display(n); end endmodule\n");
     one_error_at(&out_of_scope, 4, "n)", &["`n` is not declared".into()]);
+}
+
+#[test]
+fn call_result_locator_predicate_resolves_element_members() {
+    let head = concat!(
+        "typedef struct { int x; } S; typedef S Q[$];\n",
+        "function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(Holder h); return h; endfunction\n",
+        "module top; Q q; Holder h;\n",
+    );
+    for receiver in ["makeq(q)", "makeh(h).q"] {
+        for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+            let program = format!(
+                "{head}  initial q = {receiver}.{method} with ({iterator}.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let structure = design.symbols_of(design.unit())["S"];
+            let members = design.symbol(structure).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.x")),
+                Target::Member(design.symbols_of(members)["x"])
+            );
+
+            let missing = program.replace(".x >", ".missing >");
+            one_error_at(&missing, 5, "missing", &["has no member `missing`".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_uses_each_element_specialization() {
+    let head = concat!(
+        "typedef struct { int x; } Inner; typedef struct { Inner child; } S; typedef S Q[$];\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); T q; q = get().find(n) with (n.child.x > 0); endfunction endclass\n",
+        "module top; G#(Q) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    let structure = design.symbols_of(design.unit())["Inner"];
+    let members = design.symbol(structure).members.unwrap();
+    assert_eq!(
+        target(&design, "n.child.x"),
+        Target::Member(design.symbols_of(members)["x"])
+    );
+    let missing = head.replace(".x >", ".missing >");
+    one_error_at(&missing, 3, "missing", &["has no member `missing`".into()]);
 }
 
 #[test]

@@ -27,7 +27,7 @@ use super::{
     SourceFile, SymbolId, TextRange,
 };
 use crate::elab::plan;
-use crate::typing::ArrayDimension;
+use crate::typing::{ArrayDimension, Range};
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -60,9 +60,16 @@ pub(super) struct PendingType {
 /// Dimensions surrounding the element type, retained across typedef substitution.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ArrayShape {
-    pub packed_rank: usize,
+    /// Innermost first, including dimensions contributed by typedefs.
+    pub packed: Vec<PackedDimension>,
     /// Innermost first. A dimension of unknown extent still requires an index.
     pub unpacked: Vec<Option<ArrayDimension>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PackedDimension {
+    Written { scope: ScopeId, node: SyntaxNode },
+    Known(Range),
 }
 
 impl ArrayShape {
@@ -75,9 +82,20 @@ impl ArrayShape {
                 .any(|(a, b)| matches!((a, b), (Some(a), Some(b)) if !a.matches_dimension(b)))
     }
 
-    pub(super) fn of_type(ty: &DataType) -> Self {
+    pub(super) fn of_type(scope: ScopeId, ty: &DataType) -> Self {
+        Self::of_node(scope, ty.syntax())
+    }
+
+    /// A simple built-in typedef writes the type directly in its declaration.
+    pub(super) fn of_node(scope: ScopeId, node: &SyntaxNode) -> Self {
         Self {
-            packed_rank: ty.packed_dimensions().count(),
+            packed: node
+                .child_nodes(DIMENSION)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|node| PackedDimension::Written { scope, node })
+                .collect(),
             unpacked: Vec::new(),
         }
     }
@@ -381,7 +399,7 @@ pub(crate) struct Builder {
     /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
     pub(super) item_in: Option<TextRange>,
     /// Lexically nested iterator names of array method predicates (§7.12).
-    pub(super) array_iterators: Vec<(FileId, TextRange, String)>,
+    pub(super) array_iterators: Vec<resolve::ArrayIterator>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -1764,7 +1782,7 @@ impl Builder {
                     self.named_types.insert(
                         symbol,
                         TypeRef {
-                            shape: ArrayShape::of_type(&ty),
+                            shape: ArrayShape::of_type(scope, &ty),
                             name: TypeName::Inline {
                                 scope,
                                 node: ty.syntax().clone(),
@@ -1806,10 +1824,10 @@ impl Builder {
             self.named_types.insert(
                 symbol,
                 TypeRef {
-                    shape: data_type
-                        .as_ref()
-                        .map(ArrayShape::of_type)
-                        .unwrap_or_default(),
+                    shape: data_type.as_ref().map_or_else(
+                        || ArrayShape::of_node(scope, typedef.syntax()),
+                        |ty| ArrayShape::of_type(scope, ty),
+                    ),
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
@@ -2018,7 +2036,7 @@ impl Builder {
                     self.named_types.insert(
                         symbol,
                         TypeRef {
-                            shape: ArrayShape::of_type(&ty),
+                            shape: ArrayShape::of_type(scope, &ty),
                             name: TypeName::Inline {
                                 scope,
                                 node,

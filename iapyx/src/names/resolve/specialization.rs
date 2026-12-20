@@ -7,8 +7,10 @@ use super::{
     ResultReceiver, ResultTail, ScopeId, ScopeKind, SymbolId, SymbolKind, SyntaxNode, TextRange,
     TypeName, TypeRef, Use,
 };
+use crate::names::build::PackedDimension;
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
+use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -17,6 +19,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
+
+/// The packed dimensions of a type already evaluated by elaboration.
+fn resolved_packed_dimensions(mut ty: &DataType) -> Vec<PackedDimension> {
+    let mut ranges = Vec::new();
+    while let DataType::PackedArray(array) = ty {
+        ranges.extend_from_slice(&array.dims);
+        ty = &array.element;
+    }
+    ranges.extend_from_slice(ty.packed_dims());
+    ranges
+        .into_iter()
+        .rev()
+        .map(PackedDimension::Known)
+        .collect()
+}
 
 /// Declarations whose types select a member, starting at the first handle's qualifier.
 #[derive(Clone, Default)]
@@ -712,10 +729,7 @@ impl Builder {
                     unpacked.reverse();
                     ClassArgument::Type(TypeRef {
                         shape: ArrayShape {
-                            packed_rank: match element {
-                                DataType::PackedArray(array) => array.dims.len(),
-                                _ => element.packed_dims().len(),
-                            },
+                            packed: resolved_packed_dimensions(element),
                             unpacked,
                         },
                         name: TypeName::Resolved(Box::new(ty)),
@@ -934,7 +948,11 @@ impl Builder {
                     };
                     // The evaluator creates a fresh enum or struct for every
                     // read. An alias of the same declaration keeps its identity.
-                    if matches!(left, DataType::Enum(_) | DataType::Struct(_)) && a.name == b.name {
+                    if matches!(
+                        left,
+                        DataType::Enum(_) | DataType::Struct(_) | DataType::PackedArray(_)
+                    ) && a.name == b.name
+                    {
                         return left != right;
                     }
                     !left.matches_type(&right)
@@ -976,25 +994,84 @@ impl Builder {
             .collect()
     }
 
+    /// Read each packed bound in the lexical scope and specialization
+    /// where that dimension was written. Keep unresolved bounds for later
+    /// substitution rather than guessing an extent.
+    pub(super) fn packed_dimensions(
+        &self,
+        dimensions: &[PackedDimension],
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> Vec<PackedDimension> {
+        dimensions
+            .iter()
+            .map(|dimension| {
+                let PackedDimension::Written { scope, node } = dimension else {
+                    return dimension.clone();
+                };
+                let reader = ArgumentScope {
+                    builder: self,
+                    scope: *scope,
+                    enclosing,
+                    depth: 0,
+                    constants: &RefCell::new(BTreeMap::new()),
+                };
+                let mut diagnostics = Diagnostics::new();
+                Evaluator::new(&reader, &mut diagnostics)
+                    .range_of(node)
+                    .filter(|_| diagnostics.is_empty())
+                    .map_or_else(|| dimension.clone(), PackedDimension::Known)
+            })
+            .collect()
+    }
+
     fn concrete_type(&self, reference: &TypeRef) -> Option<DataType> {
-        let (scope, node) = match &reference.name {
-            TypeName::Inline { scope, node, .. } => (scope, node),
-            TypeName::Resolved(ty) => {
-                return Some(ty.array().map_or(ty.as_ref(), |a| a.base_element()).clone())
-            }
+        let scope = match &reference.name {
+            TypeName::Inline { scope, .. } => *scope,
+            TypeName::Resolved(_) => self.unit,
             _ => return None,
         };
         let reader = ArgumentScope {
             builder: self,
-            scope: *scope,
+            scope,
             enclosing: &reference.arguments,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
         };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-        // The substituted shape already holds dimensions after a typedef name.
-        let ty = evaluator.type_in(node)?;
+        // The underlying type already includes its own dimensions.
+        // Apply only the outer dimensions accumulated while following aliases.
+        let (ty, rank, range) = match &reference.name {
+            TypeName::Inline { node, .. } => {
+                let rank = node
+                    .child_node(DATA_TYPE)
+                    .as_ref()
+                    .unwrap_or(node)
+                    .child_nodes(DIMENSION)
+                    .count();
+                (evaluator.type_in(node)?, rank, node.text_range())
+            }
+            TypeName::Resolved(ty) => {
+                let element = ty.array().map_or(ty.as_ref(), |a| a.base_element());
+                let rank = resolved_packed_dimensions(element).len();
+                (
+                    element.clone(),
+                    rank,
+                    TextRange::new(TextSize::from(0), TextSize::from(0)),
+                )
+            }
+            _ => return None,
+        };
+        let outer = reference.shape.packed.get(rank..)?;
+        let ranges = outer
+            .iter()
+            .rev()
+            .map(|dimension| match dimension {
+                PackedDimension::Known(range) => Some(*range),
+                PackedDimension::Written { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ty = evaluator.resign(ty, None, &ranges, range);
         (diagnostics.is_empty() && !matches!(ty, DataType::Error | DataType::Named(_)))
             .then_some(ty)
     }

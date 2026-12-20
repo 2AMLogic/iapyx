@@ -7954,6 +7954,82 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "a_packed_struct_bit_has_no_fields",
+            concat!(
+                "typedef struct packed { logic [7:0] x; } S;\n",
+                "function S make(); return '0; endfunction\n",
+                "module top; initial $display(make()[0].x); endmodule\n",
+            ),
+            &["BASICDTYPE 'logic'"],
+            &["has no member `x`"],
+        ),
+        (
+            "local_member_across_packed_widths",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [7:0] ByteT;\n",
+                "class G #(type T = E); local int hidden; function G#(ByteT) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "local_member_across_equal_width_packed_shapes",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [1:0][1:0] Grid;\n",
+                "class G #(type T = E); local int hidden; function G#(Grid) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "local_member_of_equal_packed_specializations",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble;\n",
+                "class G #(type T = E); local int hidden; function G#(Nibble) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial begin\n",
+                "  filtered = makeq(q).find with (item.x > 0);\n",
+                "  filtered = makeq(q).find(n) with (n.x > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "unknown_locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial filtered = makeq(q).find with (item.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "unknown_explicit_locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial filtered = makeq(q).find(n) with (n.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
             "local_member_across_array_specializations",
             concat!(
                 "class Item; endclass typedef Item Q[$]; typedef Item A[2];\n",

@@ -237,6 +237,8 @@ impl ResultReceiver {
 struct ResultTail {
     text: String,
     steps: Vec<ResultStep>,
+    /// A dotted iterator path is one reference, even when its lookup is deferred.
+    path_node: Option<SyntaxNode>,
 }
 
 struct ResultStep {
@@ -246,6 +248,17 @@ struct ResultStep {
     call: bool,
     written: String,
     arguments: Option<SyntaxNode>,
+    filter: Option<(SyntaxNode, String)>,
+}
+
+/// A locator iterator denotes an element of the array supplying the method.
+#[derive(Clone)]
+pub(super) struct ArrayIterator {
+    file: FileId,
+    range: TextRange,
+    name: String,
+    receivers: Vec<ResultReceiver>,
+    receiver_indices: usize,
 }
 
 fn result_target(cursor: &Cursor) -> Option<Target> {
@@ -2920,7 +2933,7 @@ impl Builder {
                                     shape: pending
                                         .data_type
                                         .as_ref()
-                                        .map(ArrayShape::of_type)
+                                        .map(|ty| ArrayShape::of_type(scope, ty))
                                         .unwrap_or_default(),
                                     name: TypeName::Symbol(symbol),
                                     arguments: qualified.clone(),
@@ -6518,6 +6531,7 @@ impl Builder {
                 .count();
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
+            let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
             if let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME) {
                 steps.push(ResultStep {
                     segment: Segment {
@@ -6531,22 +6545,17 @@ impl Builder {
                     written: std::mem::take(&mut suffix),
                     receiver_indices: std::mem::take(&mut receiver_indices),
                     call: arguments.is_some() || filter.is_some(),
-                    arguments: arguments.cloned(),
+                    arguments: arguments.cloned().filter(|_| iterator.is_none()),
+                    filter: filter.cloned().zip(iterator.clone()),
                 });
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
-            let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
             for part in rest {
-                match (part.kind(), &iterator) {
-                    (ARG_LIST, Some(_)) => {} // The explicit iterator is a declaration.
-                    (WITH_CLAUSE, Some(name)) => {
-                        self.array_iterators
-                            .push((file, part.text_range(), name.clone()));
-                        self.walk(scope, file, &part);
-                        self.array_iterators.pop();
-                    }
-                    _ => self.walk(scope, file, &part),
+                // The iterator argument declares a name, and its predicate
+                // is walked once the receiver of the array method is known.
+                if iterator.is_none() || !matches!(part.kind(), ARG_LIST | WITH_CLAUSE) {
+                    self.walk(scope, file, &part);
                 }
             }
         }
@@ -6555,7 +6564,11 @@ impl Builder {
                 receiver.qualifier.get_or_insert_with(HandlePath::default);
             }
         }
-        let tail = ResultTail { text, steps };
+        let tail = ResultTail {
+            text,
+            steps,
+            path_node: None,
+        };
         if let Some(member) = deferred.and_then(|at| self.dependent_members.get_mut(&at)) {
             member.tail = Some(tail);
         } else {
@@ -6571,18 +6584,34 @@ impl Builder {
         file: FileId,
         mut receivers: Vec<ResultReceiver>,
         tail: ResultTail,
-    ) {
-        let ResultTail { mut text, steps } = tail;
+    ) -> (Option<Target>, Vec<ResultReceiver>) {
+        let ResultTail {
+            mut text,
+            steps,
+            path_node,
+        } = tail;
         let mut steps = steps.into_iter();
+        let mut target = None;
         while let Some(step) = steps.next() {
             text.push_str(&step.written);
             let name = &step.segment.node;
+            if let Some((filter, iterator)) = &step.filter {
+                self.array_iterators.push(ArrayIterator {
+                    file,
+                    range: filter.text_range(),
+                    name: iterator.clone(),
+                    receivers: receivers.clone(),
+                    receiver_indices: step.receiver_indices + 1,
+                });
+                self.walk(scope, file, filter);
+                self.array_iterators.pop();
+            }
             self.step_result_receivers(&mut receivers, &step, scope, file, &text);
             let sites: Vec<_> = receivers
                 .iter()
                 .filter_map(|receiver| receiver.site)
                 .collect();
-            let target = if let Some(first) = sites.first() {
+            target = if let Some(first) = sites.first() {
                 first.target
             } else {
                 receivers
@@ -6590,23 +6619,26 @@ impl Builder {
                     .filter_map(|receiver| receiver.value.as_ref())
                     .find_map(result_target)
             };
-            self.references.push(Reference {
-                node: name.clone(),
-                scope,
-                file,
-                target,
-                instance: sites.first().and_then(|first| first.descended),
-                sites,
-            });
+            if path_node.is_none() || steps.len() == 0 {
+                self.references.push(Reference {
+                    node: path_node.clone().unwrap_or_else(|| name.clone()),
+                    scope,
+                    file,
+                    target,
+                    instance: sites.first().and_then(|first| first.descended),
+                    sites,
+                });
+            }
             if let Some(member) = self.dependent_members.get_mut(&Use::at(file, name)) {
                 member.arguments = step.arguments;
                 if steps.len() > 0 {
                     member.tail = Some(ResultTail {
                         text,
                         steps: steps.collect(),
+                        path_node,
                     });
                 }
-                return;
+                return (target, receivers);
             }
             if let Some(arguments) = step.arguments {
                 self.named_arguments(
@@ -6617,6 +6649,7 @@ impl Builder {
                 );
             }
         }
+        (target, receivers)
     }
 
     /// A failed lookup shared by a subset of the upward call sites names
@@ -8529,7 +8562,7 @@ impl Builder {
             scope_arguments,
         )?;
         if let Some(node) = data_type {
-            ty.shape.packed_rank = node.child_nodes(DIMENSION).count();
+            ty.shape = ArrayShape::of_node(scope, &node);
         }
         Some(ty)
     }
@@ -8603,10 +8636,7 @@ impl Builder {
             }
         };
         TypeRef {
-            shape: ArrayShape {
-                packed_rank: node.child_nodes(DIMENSION).count(),
-                ..Default::default()
-            },
+            shape: ArrayShape::of_node(scope, &node),
             name: TypeName::Inline {
                 scope,
                 node,
@@ -8865,14 +8895,44 @@ impl Builder {
                     .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
         });
         let at = node.text_range().start;
+        let iterator = head.and_then(|head| {
+            self.array_iterators.iter().rev().find(|iterator| {
+                iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
+            })
+        });
+        if let Some(iterator) = iterator {
+            if self.wildcard_uses.is_some() {
+                return (None, Vec::new());
+            }
+            if parsed.segments.len() > 1 {
+                let iterator = iterator.clone();
+                let mut indices = iterator.receiver_indices;
+                let mut steps = Vec::new();
+                for (index, segment) in parsed.segments.iter().enumerate().skip(1) {
+                    indices += parsed.segments[index - 1]
+                        .selects
+                        .iter()
+                        .filter(|select| !is_range(select))
+                        .count();
+                    steps.push(ResultStep {
+                        segment: segment.clone(),
+                        receiver_indices: std::mem::take(&mut indices),
+                        call: is_call && index + 1 == parsed.segments.len(),
+                        written: format!(".{}", segment.text),
+                        arguments: None,
+                        filter: None,
+                    });
+                }
+                let tail = ResultTail {
+                    text: parsed.segments[0].text.clone(),
+                    steps,
+                    path_node: Some(node),
+                };
+                return self.read_result_steps(scope, file, iterator.receivers, tail);
+            }
+        }
         let bound = head.and_then(|head| {
-            if self
-                .array_iterators
-                .iter()
-                .rev()
-                .any(|(source, range, name)| {
-                    *source == file && range.contains(at) && *name == head.text
-                })
+            if iterator.is_some()
                 || (self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item")
             {
                 return Some(Target::Builtin);
@@ -10315,7 +10375,11 @@ impl Builder {
         self.symbols[symbol]
             .node
             .children()
-            .filter(|child| matches!(child.kind(), DIMENSION | UNPACKED_DIMENSION))
+            .filter(|child| {
+                child.kind() == UNPACKED_DIMENSION
+                    || (child.kind() == DIMENSION
+                        && !matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. }))
+            })
             .collect()
     }
 
@@ -12920,10 +12984,13 @@ impl Builder {
         let named = match reference.name {
             TypeName::Symbol(named) => named,
             TypeName::Inline { members, .. } => {
+                let arguments = self.inline_bindings(members, &reference.arguments, enclosing);
+                let mut shape = reference.shape.clone();
+                shape.packed = self.packed_dimensions(&shape.packed, enclosing);
                 return TypeRef {
-                    shape: reference.shape.clone(),
+                    shape,
                     name: reference.name.clone(),
-                    arguments: self.inline_bindings(members, &reference.arguments, enclosing),
+                    arguments,
                 };
             }
             TypeName::Unknown | TypeName::Resolved(_) => return reference.clone(),
@@ -12971,7 +13038,10 @@ impl Builder {
                 arguments: self.substituted_bindings(&reference.arguments, enclosing, depth + 1),
             },
         };
-        substituted.shape.packed_rank += reference.shape.packed_rank;
+        substituted
+            .shape
+            .packed
+            .extend(self.packed_dimensions(&reference.shape.packed, enclosing));
         substituted
             .shape
             .unpacked
@@ -13120,7 +13190,14 @@ impl Builder {
                 .then_some(Cursor::Builtin)
                 .ok_or(None);
         }
-        if shape.packed_rank > 0 && receiver_indices - unpacked != shape.packed_rank {
+        // An index beyond the outer dimensions of an aggregate selects a
+        // bit of its packed representation, which has no aggregate fields.
+        let aggregate = members.is_some_and(|scope| {
+            matches!(self.scopes[scope].kind, ScopeKind::Struct | ScopeKind::Enum)
+        });
+        if (aggregate || !shape.packed.is_empty())
+            && receiver_indices - unpacked != shape.packed.len()
+        {
             return Err(None);
         }
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Covergroup) {
