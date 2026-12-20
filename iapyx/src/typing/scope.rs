@@ -21,12 +21,12 @@ use crate::typing::value::Value;
 /// (§23.7). Keep the complete path, including selects, in the diagnostic.
 pub(crate) fn hierarchical_name_error(
     path: &SyntaxNode,
-    has_value_name: impl FnOnce(&str) -> bool,
+    is_hierarchical_receiver: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
     if !path
         .children_with_tokens()
         .any(|child| child.kind() == SyntaxKind::DOT)
-        || has_value_name(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
+        || !is_hierarchical_receiver(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
     {
         return None;
     }
@@ -182,6 +182,14 @@ pub trait Resolver {
         }
     }
 
+    /// Whether a dot after this identifier crosses a scope boundary (§23.7).
+    /// The caller normalizes equivalent escaped and plain names. Elaboration
+    /// distinguishes instance and block names from local value bindings.
+    /// Flat scopes leave dotted names to ordinary lookup.
+    fn is_hierarchical_receiver(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
     /// answers with the function rather than the value.
@@ -233,6 +241,10 @@ impl Resolver for &dyn Resolver {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         (**self).constant_name(name)
+    }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        (**self).is_hierarchical_receiver(name)
     }
 
     fn is_constant_function(&self) -> bool {

@@ -518,12 +518,6 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
-        let has_value_name = |name: &str| {
-            self.scopes
-                .declaration(self.id, name)
-                .is_some_and(|(_, declaration)| declaration.is_value_name())
-        };
-        evaluator.has_value_name = Some(&has_value_name);
         evaluator.on_undefined_escape = Some(&report);
         evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
@@ -622,6 +616,16 @@ impl Resolver for ScopeView<'_, '_> {
             }
             _ => ConstantName::Other,
         }
+    }
+
+    /// The first name of a path tells a hierarchical name from a member
+    /// select (IEEE 1800-2017 §23.7), as `eval::joined_name` reads it in an
+    /// operand: a name that is no value of the scope, an instance or a
+    /// block, or one the scope does not know, is read through the hierarchy.
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.scopes
+            .declaration(self.id, &simple_name(name))
+            .is_none_or(|(_, declared)| !declared.is_value_name())
     }
 
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
