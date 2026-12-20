@@ -18091,6 +18091,45 @@ fn call_result_queue_methods_take_precedence_over_element_members() {
 }
 
 #[test]
+fn call_result_associative_traversal_methods_take_precedence_over_element_members() {
+    // `first`, `last`, `next` and `prev` are methods of the array (§7.9),
+    // answered before a same-named element field.
+    let head = concat!(
+        "class Item; local int first, last, next, prev; endclass\n",
+        "typedef Item A[int]; function A makea(A a); return a; endfunction\n",
+    );
+    let program = format!(
+        "{head}module top; A a; int i; initial begin\n  {}\nend endmodule\n",
+        ["first", "last", "next", "prev"]
+            .map(|method| format!("void'(makea(a).{method}(i));"))
+            .join(" ")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for method in ["first", "last", "next", "prev"] {
+        assert_eq!(nth_reference(&design, method, 0), Some(Target::Builtin));
+    }
+    let program =
+        format!("{head}module top; A a; initial $display(makea(a)[0].first); endmodule\n");
+    one_error_at(&program, 3, "first", &["local".into()]);
+}
+
+#[test]
+fn call_result_of_a_typedef_of_a_covergroup_has_its_coverage_members() {
+    // A typedef of a covergroup type carries the covergroup's scope to the
+    // result of a call (§19.3, §19.7), as the direct type does.
+    for (alias, name) in [("", "cg"), ("typedef cg Alias;\n", "Alias")] {
+        let program = format!(
+            "covergroup cg; cp: coverpoint 1; endgroup\n{alias}function {name} make({name} value); return value; endfunction\nmodule top; {name} c; initial begin make(c).sample(); $display(make(c).option.weight); end endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "sample"), Target::Builtin);
+        assert_eq!(target(&design, "weight"), Target::Builtin);
+    }
+}
+
+#[test]
 fn generic_call_result_array_shape_survives_specialization() {
     let head = concat!(
         "class Item; int x; endclass\n",

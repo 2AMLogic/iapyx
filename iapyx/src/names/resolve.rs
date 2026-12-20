@@ -148,6 +148,12 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "find_last",
     "find_last_index",
     "exists",
+    // Traversal methods of an associative array (§7.9), which the array
+    // answers before an element field of the same name.
+    "first",
+    "last",
+    "next",
+    "prev",
 ];
 
 /// Other methods recognized by name when called.
@@ -2866,9 +2872,13 @@ impl Builder {
                     SymbolKind::Covergroup => {
                         for &declared in &pending.symbols {
                             self.type_bindings.insert(declared, symbol);
-                            // A function returning the covergroup type gives
-                            // the result of a call its coverage items (§19.3).
-                            if self.symbols[declared].kind == SymbolKind::Function {
+                            // A function returning the covergroup type, or a
+                            // typedef of it, gives the result of a call its
+                            // coverage items (§19.3).
+                            if matches!(
+                                self.symbols[declared].kind,
+                                SymbolKind::Function | SymbolKind::Typedef { .. }
+                            ) {
                                 self.named_types.insert(
                                     declared,
                                     TypeRef {
