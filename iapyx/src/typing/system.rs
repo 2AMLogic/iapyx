@@ -601,7 +601,12 @@ pub(crate) fn array_query(
             count: dimensions.len(),
         };
     };
-    let range = match *dimension {
+    query_bound(name, *dimension)
+}
+
+/// The result for a single selected dimension.
+fn query_bound(name: &str, dimension: Dimension) -> ArrayQuery {
+    let range = match dimension {
         // A dynamic array and a queue index their elements from 0 (IEEE
         // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
         // names no element where the array holds none.
@@ -996,6 +1001,13 @@ impl Evaluator<'_> {
             && Self::written_type(arg).is_none()
             && !type_reference
         {
+            if let Some(reads) = &self.skipped_reads {
+                reads
+                    .borrow_mut()
+                    .site()
+                    .value_query_args
+                    .push(arg.syntax().clone());
+            }
             let characters = want
                 .then(|| self.argument(arg, SELF, true).value)
                 .flatten()
@@ -1136,22 +1148,86 @@ impl Evaluator<'_> {
         }
         let number = match rest {
             [] => None,
-            [arg] => {
-                let runs = want || !Self::calls_a_function(arg);
-                let evaluated = self.argument(arg, SELF, runs);
+            [dimension] => {
+                let selector_required = self
+                    .skipped_reads
+                    .as_ref()
+                    .is_some_and(|reads| reads.borrow().requires_query_selector(arg.syntax()));
+                let deferred = !want
+                    && !selector_required
+                    && self.skipped_reads.as_ref().is_some_and(|reads| {
+                        reads.borrow().dimension_is_deferred(dimension.syntax())
+                    });
+                let mut runs =
+                    !deferred && (want || !Self::calls_a_function(dimension) || selector_required);
+                let mut trial_read = None;
+                if runs && !want && self.skipped_reads.is_some() {
+                    // While a skipped call's declaration is typed, its formals
+                    // hold no values yet. A dimension that fails only for want
+                    // of a runtime value is read when the call's arguments are
+                    // bound, so defer it like a call's value.
+                    let saved = std::mem::take(self.diags);
+                    let read = self.argument(dimension, SELF, true);
+                    let trial = std::mem::replace(self.diags, saved);
+                    if trial.has_errors() && !trial.failed_constant_probe() {
+                        runs = false;
+                    } else {
+                        self.diags.extend(trial);
+                        trial_read = Some(read);
+                    }
+                }
+                let mut evaluated = match trial_read {
+                    Some(read) => read,
+                    None => self.argument(dimension, SELF, runs),
+                };
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
                 }
                 if !evaluated.ty.is_integral() || evaluated.is_type {
                     return self.error(
-                        arg.syntax().text_range(),
+                        dimension.syntax().text_range(),
                         "the dimension shall be a positive constant",
                     );
                 }
-                if !runs && evaluated.value.is_none() {
-                    // The result is int independently of which dimension
-                    // is selected. In a skipped arm, do not execute a
-                    // function to obtain the dimension number.
+                if !runs
+                    && self
+                        .skipped_reads
+                        .as_ref()
+                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()))
+                {
+                    // Only the dimension is needed here. A skipped recursive
+                    // call may have a type without a foldable value.
+                    evaluated.value =
+                        self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
+                }
+                if deferred || (!runs && evaluated.value.is_none()) {
+                    if let Some(reads) = &self.skipped_reads {
+                        // One is the only positive one-bit dimension number.
+                        let count = if evaluated.ty.bit_width() == Some(1) {
+                            1
+                        } else {
+                            dimensions.len()
+                        };
+                        let mut bounds = dimensions.iter().take(count).map(|&dim| {
+                            matches!(dim, Dimension::Dynamic(_) | Dimension::PackedString)
+                                && query_bound(name, dim) == ArrayQuery::NotConstant
+                        });
+                        let first = bounds.next().unwrap_or(false);
+                        let mut reads = reads.borrow_mut();
+                        let site = reads.site();
+                        if self.scope.is_constant_function() {
+                            site.deferred_dimensions.push(dimension.syntax().clone());
+                        } else {
+                            site.call_site_query_args.push(arg.syntax().clone());
+                        }
+                        let mixed = bounds.any(|needs_length| needs_length != first);
+                        if mixed {
+                            site.deferred_query_args.push(arg.syntax().clone());
+                        }
+                        if first || mixed {
+                            site.value_query_args.push(arg.syntax().clone());
+                        }
+                    }
                     return Evaluated::new(DataType::int(), None);
                 }
                 match evaluated
@@ -1161,9 +1237,10 @@ impl Evaluator<'_> {
                 {
                     Some(number) if number > 0 => Some(number),
                     _ => {
-                        return self.error(
-                            arg.syntax().text_range(),
+                        return self.array_dimension_error(
+                            dimension.syntax().text_range(),
                             "the dimension shall be a positive constant",
+                            want,
                         )
                     }
                 }
@@ -1186,7 +1263,7 @@ impl Evaluator<'_> {
                     evaluated.ty
                 )
             };
-            return self.error(arg.syntax().text_range(), message);
+            return self.array_dimension_error(arg.syntax().text_range(), message, want);
         }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
@@ -1205,6 +1282,15 @@ impl Evaluator<'_> {
             ArrayQuery::Value(value) => int(value),
             // A legal runtime size query has type int even without a value.
             ArrayQuery::NotConstant if !want && runtime_length => {
+                // The selected bound needs the argument's runtime length, so
+                // a skipped read of it is a value read (§11.4.11).
+                if let Some(reads) = &self.skipped_reads {
+                    reads
+                        .borrow_mut()
+                        .site()
+                        .value_query_args
+                        .push(arg.syntax().clone());
+                }
                 Evaluated::new(DataType::int(), None)
             }
             // Legal at run time: an optional constant fold may fall back.
@@ -1225,7 +1311,7 @@ impl Evaluator<'_> {
                     evaluated.ty
                 ),
             ),
-            ArrayQuery::Fewer { count } => self.error(
+            ArrayQuery::Fewer { count } => self.array_dimension_error(
                 arg.syntax().text_range(),
                 format!(
                     "`{}` has {count} dimension{}, not {}",
@@ -1233,8 +1319,23 @@ impl Evaluator<'_> {
                     if count == 1 { "" } else { "s" },
                     number.unwrap_or(1)
                 ),
+                want,
             ),
         }
+    }
+
+    fn array_dimension_error(
+        &mut self,
+        range: TextRange,
+        message: impl Into<String>,
+        want: bool,
+    ) -> Evaluated {
+        if want {
+            if let Some(probe) = self.skipped_call_probe {
+                probe.invalid_dimension.set(true);
+            }
+        }
+        self.error(range, message)
     }
 
     /// Read the value only for a bound that depends on it. A runtime

@@ -4767,6 +4767,579 @@ fn a_conditional_of_two_array_arms_is_the_array() {
     }
 }
 
+/// An operator reads the typical `min:typ:max` value in its own context, not
+/// widened by the other two values, and a skipped conditional whose predicate
+/// is a constant call still leaves its untaken arm unread (IEEE 1800-2017
+/// §11.11, §11.4.11).
+#[test]
+fn operators_keep_the_typical_value_width_and_skipped_predicate_calls_fold() {
+    let found = systemverilog(
+        "module top; string s;
+           function automatic bit one(); return 1'b1; endfunction
+           function automatic bit choose(); return one(); endfunction
+           localparam bit YES = choose();
+           localparam V = (16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam A = +(16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam B = 1'b0 | (16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam C = |(16'd0 : (4'd8 + 4'd8) : 16'd0);
+           localparam D = 0 && (choose() ? 1 : $bits(s));
+           localparam E = 1 || (choose() ? 1 : $bits(s));
+           localparam F = 0 -> (choose() ? 1 : $bits(s));
+           localparam OK = 0 && (YES ? 1 : $bits(s));
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["V", "A", "B", "C", "D", "OK"] {
+        let value = top_parameter(&found, name).and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u64(),
+            _ => None,
+        });
+        assert_eq!(value, Some(0), "{name}");
+    }
+    for name in ["E", "F"] {
+        let value = top_parameter(&found, name).and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u64(),
+            _ => None,
+        });
+        assert_eq!(value, Some(1), "{name}");
+    }
+}
+
+/// An unbased unsized literal is one bit in a self-determined operand
+/// (IEEE 1800-2017 §5.7.1), including as the typical expression (§11.11).
+#[test]
+fn min_typ_max_with_an_unbased_literal_in_a_self_determined_operand() {
+    const TRIPLE: &str = "(16'd0 : '1 : 16'd0)";
+    for operand in ["V", TRIPLE] {
+        let found = systemverilog(&format!(
+            "module top;
+               localparam V = {TRIPLE}, X = ^{operand}, N = ~^{operand},
+                          P = 4'd1 << {operand}, Q = 4'd2 ** {operand};
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (name, value, width) in [("X", 1, 1), ("N", 0, 1), ("P", 2, 4), ("Q", 2, 4)] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, width, false)),
+                "{operand} in {name}"
+            );
+        }
+    }
+}
+
+/// A skipped call checks whether its conditional reads the runtime string
+/// without running the function itself (IEEE 1800-2017 §11.4.7, §11.4.11).
+#[test]
+fn skipped_function_bodies_check_the_selected_conditional_query() {
+    for query in ["$bits(s)", "$size(s)", "$high(s)"] {
+        for (formal, local, predicate, procedural, actual) in [
+            ("", "", "yes()", false, ""),
+            ("input bit flag", "", "flag", false, "1"),
+            ("input bit flag = 1", "", "flag", false, ""),
+            ("", "bit flag = 1;", "flag", false, ""),
+            ("", "bit flag = 1;", "flag", true, ""),
+            ("input bit flag", "", "flag", true, "0"),
+        ] {
+            for (yes, no, needs_value) in [("1", query, false), (query, "1", true)] {
+                let helper = if predicate == "yes()" {
+                    "function automatic bit yes(); return 1'b1; endfunction"
+                } else {
+                    ""
+                };
+                let predicate = if actual == "0" {
+                    format!("!{predicate}")
+                } else {
+                    predicate.to_owned()
+                };
+                let body = if procedural {
+                    format!("if ({predicate}) return {yes}; else return {no};")
+                } else {
+                    format!("return {predicate} ? {yes} : {no};")
+                };
+                let found = systemverilog(&format!(
+                    "module leaf; endmodule
+                 module top;
+                   string s;
+                   {helper}
+                   function automatic int f({formal}); {local} {body} endfunction
+                   localparam DIRECT = f({actual}), A = 0 && f({actual}),
+                              B = 1 || f({actual}), C = 0 -> f({actual});
+                   if (DIRECT == 1) begin : direct_result leaf u(); end
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+                ));
+                if needs_value {
+                    assert!(
+                        problems(&found, Severity::Error)
+                            .iter()
+                            .any(|error| error.contains("`s` is a variable")),
+                        "{body}: {}",
+                        found.render()
+                    );
+                    for name in ["DIRECT", "A", "B", "C"] {
+                        assert_eq!(top_parameter(&found, name), None, "{body} in {name}");
+                    }
+                } else {
+                    assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+                }
+                for block in [
+                    "direct_result",
+                    "and_result",
+                    "or_result",
+                    "implication_result",
+                ] {
+                    assert_eq!(
+                        found.design.find(&format!("top.{block}.u")).is_some(),
+                        !needs_value,
+                        "{body} in {block}: {}",
+                        found.render()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A skipped call needs runtime query operands only on its reachable paths.
+#[test]
+fn skipped_function_bodies_follow_procedural_control_flow() {
+    for body in [
+        "if (flag) return 1; return $bits(s);",
+        "begin if (flag) return 1; end return $bits(s);",
+        "case (flag) 1'b1: return 1; default: return $bits(s); endcase",
+        "while (!flag) return $bits(s); return 1;",
+        "for (int i = 0; i < int'(flag); i++) begin
+           if (i == 0) return 1;
+         end
+         return $bits(s);",
+        "bit local_flag; local_flag = flag;
+         if (local_flag) return 1; return $bits(s);",
+        "flag ^= 1'b1; if (!flag) return 1; return $bits(s);",
+        "flag++; return !flag ? 1 : $bits(s);",
+        "flag++; return g(!flag);",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               string s;
+               function automatic int g(input bit flag);
+                 if (flag) return 1;
+                 return $bits(s);
+               endfunction
+               function automatic int f(input bit flag); {body} endfunction
+               localparam HELPER = g(1);
+               localparam DIRECT = f(1), A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+               localparam BAD = 0 && f(0);
+               if (DIRECT == 1) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+               if (BAD == 0) begin : bad_result leaf u(); end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{body}: {}", found.render());
+        assert!(
+            errors[0].contains("`s` is a variable"),
+            "{body}: {errors:?}"
+        );
+        for block in [
+            "direct_result",
+            "and_result",
+            "or_result",
+            "implication_result",
+        ] {
+            assert!(
+                found.design.find(&format!("top.{block}.u")).is_some(),
+                "{body} in {block}: {}",
+                found.render()
+            );
+        }
+        assert_eq!(top_parameter(&found, "BAD"), None, "{body}");
+        assert!(found.design.find("top.bad_result.u").is_none(), "{body}");
+    }
+}
+
+/// Short-circuiting does not require a skipped call to finish a recursive
+/// return, including when another arm contains a value-dependent query.
+#[test]
+fn a_skipped_recursive_return_does_not_run_or_read_the_other_arm() {
+    let found = systemverilog(
+        "module top; string s;
+           function automatic int recurse(input int n);
+             return recurse(n);
+           endfunction
+           function automatic int f(input bit flag);
+             if (flag) return recurse(0);
+             return $bits(s);
+           endfunction
+           localparam A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [("A", 0), ("B", 1), ("C", 1)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 1, false))
+        );
+    }
+}
+
+/// A formal that selects the dimension of an array query has no value while
+/// the skipped call's declaration is typed. The call's own argument supplies
+/// it, so every operand of a short-circuit keeps its generate instance.
+#[test]
+fn a_skipped_array_query_reads_a_formal_dimension_from_the_call() {
+    for (query, value) in [
+        ("size", 8),
+        ("left", 7),
+        ("right", 0),
+        ("low", 0),
+        ("high", 7),
+        ("increment", 1),
+    ] {
+        for (body, actual) in [
+            (format!("return ${query}(data, axis);"), 1),
+            (format!("axis++; return ${query}(data, axis);"), 0),
+            (
+                format!("if (axis > 1) return f(axis - 1); return ${query}(data, axis);"),
+                3,
+            ),
+            (
+                format!("if (axis == 0) return {value}; return ${query}(data, axis);"),
+                0,
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+             module top;
+               function automatic int f(input int axis);
+                 logic [7:0] data;
+                 {body}
+               endfunction
+               localparam D = f({actual}), A = 0 && f({actual}),
+                          B = 1 || f({actual}), C = 0 -> f({actual});
+               if (D == {value}) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+             endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{body} with {actual}: {}",
+                found.render()
+            );
+            for block in [
+                "direct_result",
+                "and_result",
+                "or_result",
+                "implication_result",
+            ] {
+                assert!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    "{body} with {actual} in {block}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
+/// The deferred dimension must be checked with the actual argument even
+/// when the surrounding logical operator skips the call (§20.7).
+#[test]
+fn skipped_array_queries_reject_invalid_bound_dimensions() {
+    for query in ["size", "left", "right", "low", "high", "increment"] {
+        for (body, actual) in [
+            (format!("return ${query}(data, axis);"), 0),
+            (format!("return ${query}(data, axis);"), 2),
+            (format!("axis++; return ${query}(data, axis);"), 1),
+            (
+                format!("if (axis > 2) return f(axis - 1); return ${query}(data, axis);"),
+                3,
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   function automatic int f(input int axis);
+                     logic [7:0] data;
+                     {body}
+                   endfunction
+                   localparam A = 0 && f({actual}), B = 1 || f({actual}), C = 0 -> f({actual});
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            let message = if actual == 0 {
+                "dimension shall be a positive constant"
+            } else {
+                "has 1 dimension, not 2"
+            };
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| error.contains(message))
+                    .count(),
+                1,
+                "{body} with {actual}: {}",
+                found.render()
+            );
+            for (name, block) in [
+                ("A", "and_result"),
+                ("B", "or_result"),
+                ("C", "implication_result"),
+            ] {
+                assert_eq!(top_parameter(&found, name), None, "{body} in {name}");
+                assert!(found.design.find(&format!("top.{block}.u")).is_none());
+            }
+        }
+    }
+}
+
+/// A module-level selector has its call arguments in scope even when the
+/// logical operator skips the query. Its value must name a dimension (§20.7).
+#[test]
+fn skipped_module_array_queries_check_function_valued_dimensions() {
+    for query in ["size", "left", "right", "low", "high", "increment"] {
+        for (axis, diagnostic) in [
+            (0, Some("dimension shall be a positive constant")),
+            (1, None),
+            (2, Some("has 1 dimension, not 2")),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   logic [7:0] data;
+                   function automatic int dim(); return {axis}; endfunction
+                   localparam A = 0 && ${query}(data, dim()),
+                              B = 1 || ${query}(data, dim()),
+                              C = 0 -> ${query}(data, dim());
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            if let Some(message) = diagnostic {
+                assert_eq!(errors.len(), 3, "{query}({axis}): {}", found.render());
+                assert!(
+                    errors.iter().all(|error| error.contains(message)),
+                    "{errors:?}"
+                );
+            } else {
+                assert!(errors.is_empty(), "{query}({axis}): {}", found.render());
+            }
+            for (parameter, block) in [
+                ("A", "and_result"),
+                ("B", "or_result"),
+                ("C", "implication_result"),
+            ] {
+                assert_eq!(
+                    top_parameter(&found, parameter).is_some(),
+                    diagnostic.is_none()
+                );
+                assert_eq!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    diagnostic.is_none(),
+                    "{query}({axis}) in {block}"
+                );
+            }
+        }
+    }
+
+    // Only the selected conditional arm needs the query's value. The
+    // fixed-width operand of $bits only needs its type.
+    let found = systemverilog(
+        "module top;
+           logic [7:0] data;
+           string s;
+           function automatic int dim(); return 2; endfunction
+           function automatic bit pick(); return 1; endfunction
+           localparam T = 0 && $bits($size(data, dim())),
+                      U = 0 && (pick() ? 1 : $size(data, dim())),
+                      V = 0 && (pick() ? $size(data, dim()) : 1),
+                      S = 0 && $size(s, dim());
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("has 1 dimension, not 2")),
+        "{errors:?}"
+    );
+    assert!(top_parameter(&found, "T").is_some());
+    assert!(top_parameter(&found, "U").is_some());
+    assert_eq!(top_parameter(&found, "V"), None);
+    assert_eq!(top_parameter(&found, "S"), None);
+}
+
+/// A recursive call can reach a query through a helper. The query's value
+/// read remains required even when the enclosing operator skips the call.
+#[test]
+fn skipped_recursive_calls_check_runtime_queries_in_helpers() {
+    for (query, legal) in [
+        ("$bits(s)", false),
+        ("$size(s)", false),
+        ("$high(s)", false),
+        ("$left(s)", false),
+        ("8", true),
+    ] {
+        for (wrapper, call) in [
+            ("", "f"),
+            (
+                "function automatic int w(input int n); return f(n); endfunction",
+                "w",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   string s;
+                   function automatic int width_of_s(); return {query}; endfunction
+                   function automatic int f(input int n);
+                     if (n == 0) return width_of_s();
+                     return f(n - 1);
+                   endfunction
+                   {wrapper}
+                   localparam A = 0 && {call}(1), B = 1 || {call}(1), C = 0 -> {call}(1);
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.len(),
+                if legal { 0 } else { 1 },
+                "{query} in {call}: {}",
+                found.render()
+            );
+            assert!(errors
+                .iter()
+                .all(|error| error.contains("`s` is a variable")));
+            for block in ["and_result", "or_result", "implication_result"] {
+                assert_eq!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    legal,
+                    "{query} in {call}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
+/// A terminating recursive call is not endless: the same declaration with
+/// other argument values may reach a return that reads nothing. The branch
+/// that reads a string is diagnosed only when a call selects it.
+#[test]
+fn a_skipped_terminating_recursion_does_not_read_the_other_arm() {
+    for (helper, call) in [
+        ("", "f"),
+        (
+            "function automatic int w(input int n); return f(n) + 0; endfunction",
+            "w",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               string s;
+               function automatic int f(input int n);
+                 if (n < 0) return $bits(s);
+                 if (n == 0) return 1;
+                 return f(n - 1);
+               endfunction
+               {helper}
+               localparam D = {call}(1), A = 0 && {call}(1), B = 1 || {call}(1),
+                          C = 0 -> {call}(1);
+               localparam BAD = 0 && {call}(-1);
+               if (D == 1) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+               if (BAD == 0) begin : bad_result leaf u(); end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{call}: {}", found.render());
+        assert!(
+            errors[0].contains("`s` is a variable"),
+            "{call}: {errors:?}"
+        );
+        for block in [
+            "direct_result",
+            "and_result",
+            "or_result",
+            "implication_result",
+        ] {
+            assert!(
+                found.design.find(&format!("top.{block}.u")).is_some(),
+                "{call} in {block}: {}",
+                found.render()
+            );
+        }
+        assert_eq!(top_parameter(&found, "BAD"), None, "{call}");
+        assert!(found.design.find("top.bad_result.u").is_none(), "{call}");
+    }
+}
+
+/// Two calls of the same function can require different reads, including
+/// when an enclosing call supplies the argument.
+#[test]
+fn skipped_nested_calls_check_each_invocations_arguments() {
+    let found = systemverilog(
+        "module leaf; endmodule
+         module top;
+           string s;
+           function automatic int f(input bit flag);
+             int result;
+             result = 1;
+             return flag ? result : $bits(s);
+           endfunction
+           function automatic int g(input bit flag);
+             return f(flag);
+           endfunction
+           function automatic int h(input bit flag);
+             return flag ? 1 : g(0);
+           endfunction
+           localparam GOOD = 0 && (g(1) + g(1) + h(1));
+           localparam BAD = 0 && (g(1) + g(0));
+           if (GOOD == 0) begin : good leaf u(); end
+           if (BAD == 0) begin : bad leaf u(); end
+         endmodule",
+    );
+    assert!(
+        found.design.find("top.good.u").is_some(),
+        "{}",
+        found.render()
+    );
+    assert!(
+        found.design.find("top.bad.u").is_none(),
+        "{}",
+        found.render()
+    );
+    assert_eq!(top_parameter(&found, "BAD"), None, "{}", found.render());
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("`s` is a variable"))
+            .count(),
+        1,
+        "{}",
+        found.render()
+    );
+}
+
 #[test]
 fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
     const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
@@ -5282,6 +5855,7 @@ fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
         ("$unsigned(A + 8'd0)", "[9]", "x"),
         ("A ? B : A", "[9]", "0"),
         ("Y ? A : (A / 8'd0)", "[9]", "0"),
+        ("Y ? A + 8'd0 : B", "[9]", "0"),
         ("A == B", "[2]", "0"),
         ("$bits(X)", "[40]", "0"),
         ("8'h5A", "[9]", "x"),
@@ -6362,6 +6936,8 @@ fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
             "top.sv:1:46: `$bits` requires a fixed-size bit-stream type at elaboration, and this \
              is a real",
         ),
+        // In a range bound the subtraction is the typing evaluator's read,
+        // so the query inside it is too, and takes that layer's words.
         (
             "module top; real r; wire [$bits(r)-1:0] w; endmodule\n",
             "top.sv:1:33: `$bits` requires a fixed-size bit-stream type at elaboration, and this \
@@ -10478,6 +11054,8 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
     let found = systemverilog(concat!(
         "module m; logic [4'd7:0] bus; int arr[4]; ",
         "logic [4'shf:-4'd2] neg; logic ['1:0] fill; ",
+        "logic [+4'd7:-129'sd2] operators; logic [+7:-2] ordinary; ",
+        "logic [+9223372036854775807:-9223372036854775808] decimal; ",
         "logic [64'sh7fff_ffff_ffff_ffff:64'sh8000_0000_0000_0000] full; endmodule",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -10491,6 +11069,9 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
     assert_eq!(ty("m.arr").unpacked, [Dim::new(0, 3)]);
     assert_eq!(ty("m.neg").packed, [Dim::new(-1, 14)]);
     assert_eq!(ty("m.fill").packed, [Dim::new(1, 0)]);
+    assert_eq!(ty("m.operators").packed, [Dim::new(7, -2)]);
+    assert_eq!(ty("m.ordinary").packed, [Dim::new(7, -2)]);
+    assert_eq!(ty("m.decimal").packed, [Dim::new(i64::MAX, i64::MIN)]);
     assert_eq!(ty("m.full").packed[0].size(), 1u128 << 64);
     assert_eq!(ty("m.full").width(), None);
 }
@@ -14775,32 +15356,86 @@ fn sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read() {
     }
 }
 
-/// An integral value becomes a real by its bits, an `x` or a `z` bit of it
-/// reading 0 and the others kept, wherever a constant expression makes it
-/// one: in a real operator, in a real conditional, and as the argument of
-/// a system function. Icarus Verilog 13.0 and Verilator 5.054 read it so.
-#[test]
-fn an_integral_value_becomes_a_real_by_its_known_bits() {
-    let found = systemverilog(concat!(
-        "module top;\n",
-        "  localparam [7:0] U = 8'hx1, V = 8'hx;\n",
-        "  localparam real A = 8'hx1 + 0.5, B = 1.5 * U, C = U / 2.0, D = V - 0.25;\n",
-        "  localparam real E = 1 ? U : 2.0, F = 0 ? 2.0 : U, G = 8'h1x < 2.0;\n",
-        "endmodule\n",
-    ));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, expected) in [
-        ("A", 1.5),
-        ("B", 1.5),
-        ("C", 0.5),
-        ("D", -0.25),
-        ("E", 1.0),
-        ("F", 1.0),
-        ("G", 0.0),
-    ] {
-        let value = real_parameter(&found, name);
-        assert_eq!(value, expected, "top.{name}");
-    }
+/// An unsigned vector of `width` bits, as the typing layer holds it.
+fn unsigned(width: u32, value: u128) -> iapyx::typing::Value {
+    iapyx::typing::Value::Int(Vec4::from_u128(width, value), iapyx::typing::Sign::Unsigned)
+}
+
+/// A real, as the typing layer holds it.
+fn real_value(value: f64) -> iapyx::typing::Value {
+    iapyx::typing::Value::Real(value)
+}
+
+/// An operator row of the two evaluators, with the value the typing
+/// evaluator reads and elaboration reads through it (#517): the rows the
+/// measurement of #511 found differing, and the rows #513, #524, #553 and
+/// #518 settled. `!` reads the truth of a real, a NaN included (IEEE
+/// 1364-2005 Table 5-22; IEEE 1800-2017 §11.4.9, Table 11-21); a string
+/// literal is the packed constant of its characters (§5.9), and `!` of a
+/// nonempty string parameter is 0 (§11.4.9, Table 11-21); an integral
+/// operand with an unknown bit reads as a real by its known bits, an `x` or
+/// a `z` reading 0 (IEEE 1364-2005 §4.8.2), in a real operator and in a real
+/// conditional, where only the arm a known condition selects is evaluated
+/// (IEEE 1800-2017 §11.4.11); a NaN compares as IEEE 754 reads it; and an
+/// unsized decimal is 32 signed bits (IEEE 1364-2005 Table 5-22), so the
+/// product of two beyond 32 bits is 0 in 32 signed bits. An unknown bit
+/// propagates through an operator, as `7 / 0` gives `x` and `8'hzz` keeps
+/// its `z` bits.
+fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
+    vec![
+        ("!R", unsigned(1, 0)),
+        ("!NAN", unsigned(1, 0)),
+        ("!INF", unsigned(1, 0)),
+        ("!(R - R)", unsigned(1, 1)),
+        ("-R", real_value(-2.5)),
+        ("!S", unsigned(1, 0)),
+        ("-\"abc\"", unsigned(24, 0x9e9d9d)),
+        ("!\"abc\"", unsigned(1, 0)),
+        // With an unsized decimal the sum is 32 bits wide (IEEE 1364-2005
+        // Table 5-22).
+        ("\"a\" + 1", unsigned(32, 98)),
+        ("-8'h61", unsigned(8, 0x9f)),
+        ("~\"a\"", unsigned(8, 0x9e)),
+        ("\"a\" * 2", unsigned(32, 0xc2)),
+        ("!\"\"", unsigned(1, 1)),
+        (
+            "\"a\" ? 1 : 2",
+            iapyx::typing::Value::Int(Vec4::from_u128(32, 1), iapyx::typing::Sign::Signed),
+        ),
+        ("8'hx1 + 0.5", real_value(1.5)),
+        ("1.5 * 8'hx1", real_value(1.5)),
+        ("8'hx1 / 2.0", real_value(0.5)),
+        ("8'hx - 0.25", real_value(-0.25)),
+        ("1 ? 8'hx1 : 2.0", real_value(1.0)),
+        ("0 ? 2.0 : 8'hx1", real_value(1.0)),
+        ("8'h1x < 2.0", unsigned(1, 0)),
+        ("X + 0.0", real_value(2.0)),
+        ("NAN == NAN", unsigned(1, 0)),
+        ("NAN != NAN", unsigned(1, 1)),
+        ("NAN < 1.0", unsigned(1, 0)),
+        ("NAN > 1.0", unsigned(1, 0)),
+        (
+            "4294967296 * 4294967296",
+            iapyx::typing::Value::Int(Vec4::from_u128(32, 0), iapyx::typing::Sign::Signed),
+        ),
+        (
+            "8'hx + 1",
+            iapyx::typing::Value::Int(Vec4::filled(32, Bit::X), iapyx::typing::Sign::Unsigned),
+        ),
+        (
+            "7 / 0",
+            iapyx::typing::Value::Int(Vec4::filled(32, Bit::X), iapyx::typing::Sign::Signed),
+        ),
+        (
+            "8'hzz",
+            iapyx::typing::Value::Int(Vec4::filled(8, Bit::Z), iapyx::typing::Sign::Unsigned),
+        ),
+        ("1'b1 ? 4'h5 : 4'hx", unsigned(4, 5)),
+        (
+            "1'bx ? 4'h5 : 4'hA",
+            iapyx::typing::Value::Int(Vec4::filled(4, Bit::X), iapyx::typing::Sign::Unsigned),
+        ),
+    ]
 }
 
 /// The real a parameter holds, for a test of the functions that give one.
@@ -15154,8 +15789,8 @@ fn standalone_bit_queries_read_membership_with_nested_operands() {
     }
 }
 
-/// The typical expression takes the widest of all three expression types,
-/// including casts in either of the other expressions.
+/// All three expressions are checked. Only the surrounding context sizes
+/// the selected literal (IEEE 1800-2017 §5.7.1, §11.11).
 #[test]
 fn standalone_queries_type_all_three_min_typ_max_expressions() {
     use iapyx::elab::eval::{eval, Constants};
@@ -15176,11 +15811,11 @@ fn standalone_queries_type_all_three_min_typ_max_expressions() {
     }
 
     for (expression, expected) in [
-        ("$countones((8'd0:'1:8'd0))", 8),
-        ("$countones((8'(0):'1:8'd0))", 8),
-        ("$countones((8'd0:'1:8'(0)))", 8),
-        ("$onehot((8'(0):'1:8'd0))", 0),
-        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 8),
+        ("$countones((8'd0:'1:8'd0))", 1),
+        ("$countones((8'(0):'1:8'd0))", 1),
+        ("$countones((8'd0:'1:8'(0)))", 1),
+        ("$onehot((8'(0):'1:8'd0))", 1),
+        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 1),
         ("$countones(int'((8'(0):'1:8'd0)))", 32),
     ] {
         let mut scope = Scope::default();
@@ -15209,6 +15844,124 @@ fn standalone_queries_type_all_three_min_typ_max_expressions() {
             "{expression}: {:?}",
             scope.0
         );
+    }
+}
+
+/// Only the typical arm can run a standalone callback for its value or
+/// return type (IEEE 1800-2017 §11.11).
+#[test]
+fn standalone_min_typ_max_only_runs_the_typical_call() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    struct Scope {
+        result: Value,
+        calls: Vec<String>,
+        reports: Vec<String>,
+    }
+
+    impl Constants for Scope {
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            self.calls.push(name.to_owned());
+            Called {
+                value: self.result.clone(),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.reports.push(message);
+        }
+    }
+
+    for result in [Value::int32(9), Value::Error] {
+        let mut scope = Scope {
+            result,
+            calls: Vec::new(),
+            reports: Vec::new(),
+        };
+        for (expr, expected) in [
+            ("(f():3:g())", 3),
+            ("+(f():3:g())", 3),
+            ("1 + (f():3:g())", 4),
+            ("^(f():3:g())", 0),
+            ("$countones((f():3:g()))", 2),
+            ("int'((f():3:g()))", 3),
+            ("+((1 ? f() : g()):3:g())", 3),
+        ] {
+            assert_eq!(
+                eval(&mut scope, &typing::expr_sv(expr)).to_i128(),
+                Some(expected),
+                "{expr}: {:?}",
+                scope.reports
+            );
+            assert!(scope.calls.is_empty(), "{expr}: {:?}", scope.calls);
+            assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+        }
+
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv("+(g():f():g())")),
+            scope.result
+        );
+        assert_eq!(scope.calls, ["f"]);
+        assert!(scope.reports.is_empty(), "{:?}", scope.reports);
+    }
+}
+
+#[test]
+fn standalone_operator_reports_each_name_at_its_own_use() {
+    use iapyx::elab::eval::{eval, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    struct Scope {
+        declared: bool,
+        reports: Vec<(TextRange, String)>,
+    }
+
+    impl Constants for Scope {
+        fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
+            self.report(at, format!("{name} unavailable"));
+            None
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            self.declared && name == "P"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.reports.push((range, message));
+        }
+    }
+
+    for declared in [false, true] {
+        for (source, uses) in [
+            ("P", 1),
+            ("-P", 1),
+            ("P + P", 2),
+            ("P - P", 2),
+            ("P == P", 2),
+        ] {
+            let expr = typing::expr_sv(source);
+            let expected: Vec<_> = std::iter::once(expr.clone())
+                .chain(expr.descendants())
+                .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR)
+                .map(|node| (node.text_range(), "P unavailable".to_owned()))
+                .collect();
+            assert_eq!(expected.len(), uses, "{source}");
+            let mut scope = Scope {
+                declared,
+                reports: Vec::new(),
+            };
+            assert_eq!(eval(&mut scope, &expr), Value::Error);
+            assert_eq!(scope.reports, expected, "{source} (declared={declared})");
+        }
     }
 }
 
@@ -15651,6 +16404,7 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
             (format!("$unsigned({operand})"), 4, true),
             (format!("({operand})'(8'hAB)"), 11, true),
             (format!("int'(1 + {operand})"), 5, true),
+            (format!("1 + {operand}"), 5, true),
             (format!("1 ? 7 : int'({operand})"), 7, false),
         ] {
             let mut scope = Scope::default();
@@ -15664,6 +16418,42 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
             assert_eq!(scope.0, callbacks, "{expression}");
         }
     }
+    // The callback owns the whole operand, including calls that this outer
+    // scope cannot resolve. A skipped operand is only asked for its type.
+    for operand in [
+        "P[0]",
+        "P[f()]",
+        "S[f()]",
+        "S.getc(f())",
+        "{f(),8'd1}",
+        "{2{f()}}",
+        "$rtoi(f())",
+    ] {
+        for (prefix, expected, reached) in [
+            ("1 &&", 1, true),
+            ("0 ||", 1, true),
+            ("1 ->", 1, true),
+            ("0 &&", 0, false),
+            ("1 ||", 1, false),
+            ("0 ->", 1, false),
+        ] {
+            let expression = format!("{prefix} {operand}");
+            let mut scope = Scope::default();
+            let result = eval(&mut scope, &typing::expr_sv(&expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            assert!(!scope.0.is_empty(), "{expression}");
+            assert!(
+                scope.0.iter().all(|(node, _)| node == operand),
+                "{expression}"
+            );
+            assert_eq!(
+                scope.0.iter().filter(|(_, want)| *want).count(),
+                usize::from(reached),
+                "{expression}"
+            );
+        }
+    }
+
     let mut scope = Scope::default();
     let expr = typing::expr_sv("$bits(signal)'(8'hAB)");
     assert_eq!(eval(&mut scope, &expr).to_i128(), Some(11));
@@ -15913,6 +16703,65 @@ fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
     );
 }
 
+#[test]
+fn operators_read_literals_from_the_callers_constant_scope() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+    use iapyx_value::Sign;
+
+    struct Picoseconds;
+
+    impl Constants for Picoseconds {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn evaluate_literal(
+            &mut self,
+            node: &SyntaxNode,
+            string: Option<&SyntaxToken>,
+            target: Option<&iapyx::typing::DataType>,
+        ) -> Option<Value> {
+            match (node.text().trim(), string.map(SyntaxToken::text)) {
+                ("1ns", None) => Some(Value::Real(1000.0)),
+                ("0.0", None) => Some(Value::Real(0.0)),
+                ("2", None) => Some(Value::int32(20)),
+                ("'1", None) => {
+                    let width = target
+                        .and_then(iapyx::typing::DataType::bit_width)
+                        .unwrap_or(1);
+                    Some(Value::Int(Vec4::filled(width, Bit::One), Sign::Unsigned))
+                }
+                (_, Some("\"A\"")) => Some(Value::Int(Vec4::from_u64(8, 66), Sign::Unsigned)),
+                _ => panic!("unexpected literal: {}", node.text()),
+            }
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    for (expr, expected) in [
+        ("1ns", Value::Real(1000.0)),
+        ("-1ns", Value::Real(-1000.0)),
+        ("1ns + 0.0", Value::Real(1000.0)),
+        ("-2", Value::int32(-20)),
+        ("'1 + 2", Value::Int(Vec4::from_u64(32, 19), Sign::Unsigned)),
+        (
+            r#""A" + 2"#,
+            Value::Int(Vec4::from_u64(32, 86), Sign::Unsigned),
+        ),
+    ] {
+        assert_eq!(
+            eval(&mut Picoseconds, &typing::expr_sv(expr)),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
 /// A caller can supply the return shape of a skipped call without running
 /// its body (§11.4.11), and the declared type whose width `$bits` reads.
 #[test]
@@ -16100,6 +16949,9 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         ("1 ? $bits(f() ? 1 : 2) : 0", 32, 1),
         ("(1 ? f() : 0) + (1 ? g() : 0)", 14, 2),
         ("1 ? f() + g() : 0", 14, 2),
+        ("int'(1 && f())", 1, 1),
+        ("int'(0 || f())", 1, 1),
+        ("int'(1 -> f())", 1, 1),
     ] {
         let mut scope = Scope::new(7);
         assert_eq!(
@@ -16128,6 +16980,18 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
             expected,
             "{expr}: {:?}",
             scope.reports
+        );
+        assert_eq!(scope.runs, 1, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    for operand in ["{f()}", "$rtoi(f())"] {
+        let expr = format!("1 + (1 && {operand})");
+        let mut scope = Scope::new(7);
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(&expr)).to_i128(),
+            Some(2),
+            "{expr}"
         );
         assert_eq!(scope.runs, 1, "{expr}");
         assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
@@ -16211,6 +17075,12 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         "0 ? f() : 5",
         "0 ? (1 ? f() : 0) : 5",
         "0 ? f() + 1 : 5",
+        "0 && f()",
+        "1 || f()",
+        "0 -> f()",
+        "1 + (0 && f())",
+        "0 && {f()}",
+        "0 && $rtoi(f())",
         "0 ? $bits(f()) : 5",
         "0 ? int'($clog2(f())) : 5",
         "int'(0 ? f() : (2 inside {2}))",
@@ -17921,54 +18791,45 @@ fn array_queries_of_empty_strings_use_the_packed_string_width() {
 
 /// A relational comparison of two strings is a form both references read,
 /// and read differently: Icarus Verilog 13.0 compares the characters as
-/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives. The
-/// elaborator's own evaluator has yet to read it: a parameter initializer
-/// that writes it is reported as not elaborated yet, and not as an error of
-/// the design. In a constant function, which the typing evaluator runs, it
-/// is read as §6.16 gives it.
+/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives, Table
+/// 6-9 permitting two strings or a string and a string literal. The
+/// standard decides, and the operator is the typing evaluator's reading
+/// wherever elaboration reads a constant (#517): a parameter initializer
+/// and a constant function give one value, and a prefix is less.
 #[test]
-fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_function() {
-    for (source, text, message) in [
-        (
-            "module top;\n  localparam string S = \"ab\";\n  localparam T = S < \"b\";\nendmodule",
-            "S < \"b\"",
-            "an incomplete binary expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
-        (
-            "module top;\n  localparam string S = \"ab\";\n  localparam string U = \"ho\";\n  localparam T = S < U;\nendmodule",
-            "S < U",
-            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
-    ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render())
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-        assert_eq!(
-            diagnostic.section,
-            Some(Section::Typing),
-            "{}",
-            found.render()
-        );
-        assert_eq!(diagnostic.message, message, "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(text),
-            "{}",
-            found.render()
-        );
-    }
-
-    // In a constant function the comparison is read in the order of the
-    // strings: a prefix is less.
+fn a_relation_of_two_strings_is_read_in_an_initializer_and_in_a_constant_function() {
     let found = systemverilog(
-        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
+        "module top;\n  localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert_eq!(top_parameter(&found, "N"), Some(Const::int(1, 32, true)));
+    // The comparison gives one bit; a function of `int` widens it.
+    for name in ["T", "V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 1, false)),
+            "{name}"
+        );
+    }
+    for name in ["N", "K"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
     assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
-    assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
+    // The typing layer reads each the same way.
+    let scope = typing::scope_of_sv(
+        "localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\n",
+    );
+    for name in ["T", "V", "N", "K"] {
+        assert_eq!(
+            typing::eval_sv(&scope, name).to_i128(),
+            Some(1),
+            "{name} in the typing layer"
+        );
+    }
+    assert_eq!(typing::eval_sv(&scope, "M").to_i128(), Some(0));
 }
 
 #[test]
@@ -19329,7 +20190,9 @@ fn a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select() {
 }
 
 /// A data type a range reads and this stage does not is reported as a
-/// constant expression it cannot read, and the report ends there.
+/// constant expression it cannot read, and the report ends there. The query
+/// stands in a subtraction, which the typing evaluator reads whole, so the
+/// query is its reading and takes its words (IEEE 1800-2017 §20.6.2).
 #[test]
 fn an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into() {
     let found = systemverilog(concat!(
@@ -21347,7 +22210,7 @@ const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V 
  localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
  parameter type T = logic [3:0]; wire [7:0] w; logic [4:0] v; localparam bit [3:0] B = 4'b1010; \
  localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3; \
- localparam real NAN = $sqrt(-1.0);";
+ localparam real NAN = $sqrt(-1.0); localparam real INF = 1e308 * 10.0;";
 
 /// The constant functions a probe may call, declared in the module only
 /// when the probe calls them: a function no constant expression calls is
@@ -21626,10 +22489,11 @@ fn read_on_its_own(
 
 /// The same `expression`, returned by a constant function, gives the value
 /// the parameter does (IEEE 1800-2017 §13.4.3): the typing layer's evaluator
-/// reads the select over the elaboration scope for the parameter and runs
-/// the function with it, and the typing layer's own scope reads both the
-/// same. The function returns its value in the 32 bits of its type, the
-/// parameter's value extended as the parameter's own type extends it.
+/// reads the expression over the elaboration scope for the parameter and
+/// runs the function with it, and the typing layer's own scope reads both
+/// the same. The function returns the value in as many bits as the
+/// parameter's value has, so that an operator's operands keep the width they
+/// have on their own (IEEE 1800-2017 §11.8.2), and a real as it is.
 fn a_constant_function_gives_the_parameter_s_value(
     family: &str,
     declarations: &str,
@@ -21638,9 +22502,21 @@ fn a_constant_function_gives_the_parameter_s_value(
 ) {
     use iapyx::typing::{Binding, Value};
 
+    let (returns, extended) = match parameter {
+        Value::Int(value, _) => (
+            format!("[{}:0]", value.width() - 1),
+            Const::Int {
+                value: value.clone(),
+                signed: false,
+            },
+        ),
+        Value::Real(real) => ("real".to_owned(), Const::Real(*real)),
+        _ => panic!("{family}: `{expression}` is neither an integral nor a real value"),
+    };
     let body = format!(
-        "{declarations}\nfunction automatic [31:0] pick(); pick = {expression}; endfunction\n\
-         localparam PROBE = {expression};\nlocalparam VIA = pick();"
+        "{declarations}{}\nfunction automatic {returns} pick(); pick = {expression}; endfunction\n\
+         localparam PROBE = {expression};\nlocalparam VIA = pick();",
+        called_functions(expression)
     );
     let found = systemverilog(&format!("module top;\n  {body}\nendmodule\n"));
     assert!(
@@ -21648,13 +22524,6 @@ fn a_constant_function_gives_the_parameter_s_value(
         "{family}: `{expression}` in a constant function: {}",
         found.render()
     );
-    let Value::Int(value, sign) = parameter else {
-        panic!("{family}: `{expression}` is not an integral value")
-    };
-    let extended = Const::Int {
-        value: value.resized(32, *sign),
-        signed: false,
-    };
     let via = top_parameter(&found, "VIA").unwrap_or_else(|| {
         panic!("{family}: `{expression}` gave no value through a constant function")
     });
@@ -21752,7 +22621,13 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             ],
         ),
         ("string index", &["S[1]", "S['1]", "S[-1]", "S[X]"]),
-        ("unary operators", &["-P", "^X", "~-N", "&B", "!X", "!B"]),
+        (
+            "unary operators",
+            &[
+                "-P", "^X", "~-N", "&B", "!X", "!B", "+V", "|V", "~&X", "~|X", "~^X", "^~B", "-N",
+                "!V", "~-V",
+            ],
+        ),
         (
             "binary operators",
             &[
@@ -21765,6 +22640,42 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "X <-> X",
                 "P % 0",
                 "2 ** 128",
+                "V >> 1",
+                "N >> 1",
+                "8'sd100 << 1",
+                "8'sd100 <<< 1",
+                "8'sd100 >>> 1",
+                "V * 2",
+                "V / 3",
+                "V & N",
+                "V | N",
+                "V ^ N",
+                "V ~^ N",
+                "V == N",
+                "V != N",
+                "V === 8'ha5",
+                "V !== 8'ha5",
+                "V <= N",
+                "V > N",
+                "V < N",
+                "V >= N",
+                "V && P",
+                "V || P",
+                "P -> V",
+                "P <-> V",
+                "S.len() + P",
+                "f(P) + N",
+                "rfun(1.0) + R",
+                "R * R",
+                "R / R",
+                "R - 2.5",
+                "R < 3.0",
+                "R == 2.5",
+                "R != 2.5",
+                "R >= 2.5",
+                "R <= 2.5",
+                "R > 2.5",
+                "R == 2.5 && 1",
             ],
         ),
         (
@@ -21929,11 +22840,12 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             }
             // A function's body does not call another one here.
             let nested_call = expression.contains("f(1)");
-            if !nested_call
-                && matches!(
-                    *family,
-                    "selects" | "$bits and $clog2" | "array query functions"
-                )
+            if matches!(*family, "unary operators" | "binary operators")
+                || (!nested_call
+                    && matches!(
+                        *family,
+                        "selects" | "$bits and $clog2" | "array query functions"
+                    ))
             {
                 a_constant_function_gives_the_parameter_s_value(
                     family,
@@ -21943,6 +22855,145 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 );
             }
         }
+    }
+
+    // A unary and a binary operator are the typing evaluator's reading
+    // wherever elaboration reads a constant (#517), with the operands and
+    // the width the context gives them. Each row the measurement of #511
+    // found the two evaluators reading differently gives the standard's
+    // value, in a parameter initializer and in a constant function alike:
+    // `!` of a real is 0 and of a zero real 1, a NaN and an infinity
+    // included (IEEE 1364-2005 Table 5-22; IEEE 1800-2017 §11.4.9, Table
+    // 11-21); a string literal is the packed constant of its characters
+    // (§5.9); and `!` of a nonempty string parameter is 0 (§11.4.9, Table
+    // 11-21). The rows #524, #553 and #513 settled stay: an integral operand
+    // with an unknown bit reads as a real by its known bits (IEEE 1364-2005
+    // §4.8.2), a NaN compares as IEEE 754 reads it, and an unsized decimal
+    // is 32 signed bits (IEEE 1364-2005 Table 5-22).
+    for (expression, expected) in operator_rows() {
+        let (value, _) = one_parameter(
+            "operators",
+            EVALUATOR_PROBE_DECLARATIONS,
+            "localparam",
+            expression,
+        );
+        assert_eq!(value, expected, "`{expression}` as a parameter");
+        a_constant_function_gives_the_parameter_s_value(
+            "operators",
+            EVALUATOR_PROBE_DECLARATIONS,
+            expression,
+            &expected,
+        );
+    }
+
+    // The width and the signedness of the parameter's declaration are the
+    // context of the operator's operands: the operands are taken to that
+    // width before the operator runs, and an unbased literal fills it (IEEE
+    // 1800-2017 §11.8.2, §11.6.2, Table 11-21; §5.7.1). Elaboration reads the
+    // initializer in that width through the typing evaluator, and the typing
+    // layer converts its own value to the declaration.
+    for (declared, expression, expected) in [
+        ("localparam [15:0]", "V + V", Const::int(0x14a, 16, false)),
+        (
+            "localparam [8:0]",
+            "8'd255 + 8'd1",
+            Const::int(256, 9, false),
+        ),
+        ("localparam [15:0]", "N + N", Const::int(0xfffa, 16, false)),
+        (
+            "localparam signed [15:0]",
+            "N + N",
+            Const::int(0xfffa, 16, true),
+        ),
+        ("localparam [15:0]", "~V", Const::int(0xff5a, 16, false)),
+        ("localparam [15:0]", "V - '1", Const::int(0xa6, 16, false)),
+        ("localparam [15:0]", "'1 + V", Const::int(0xa4, 16, false)),
+        ("localparam [15:0]", "V << 8", Const::int(0xa500, 16, false)),
+        // Signed operands extend by their sign: `8'sh9c` is -100.
+        (
+            "localparam [15:0]",
+            "8'sh9c + 8'sh9c",
+            Const::int(0xff38, 16, false),
+        ),
+        (
+            "localparam [15:0]",
+            "8'sd100 + 8'sd100",
+            Const::int(0xc8, 16, false),
+        ),
+        ("localparam [3:0]", "V + V", Const::int(0xa, 4, false)),
+        (
+            "localparam [15:0]",
+            "P ? V : 8'h0f",
+            Const::int(0xa5, 16, false),
+        ),
+    ] {
+        let (value, _) = one_parameter(
+            "context",
+            EVALUATOR_PROBE_DECLARATIONS,
+            declared,
+            expression,
+        );
+        assert_eq!(
+            typed_constant(&expected),
+            value,
+            "`{declared} PROBE = {expression}`"
+        );
+    }
+
+    // A parameter with no written type takes the state of its type from the
+    // operator (IEEE 1800-2017 §6.11.2, §6.20.2): two-state when the
+    // operands give a two-state type to the operator, as a known number
+    // literal does inside one and not as the operand of a signing cast,
+    // which reads the state a concatenation would (§5.7, §11.4.12, §11.3.4),
+    // and four-state for an operand of a four-state type. Both layers give
+    // the parameter the same element.
+    for (expression, bit) in [
+        ("B + B", true),
+        ("B & B", true),
+        ("~B", true),
+        ("&B", true),
+        ("B == 8'd0", true),
+        ("B + 8'd0", false),
+        ("$signed(B + 8'd0)", false),
+        ("{B + 8'd0, B}", true),
+        ("V + 8'd0", false),
+        ("B + V", false),
+        ("B / 0", false),
+        ("B + B[1]", true),
+    ] {
+        let (value, scope) = one_parameter(
+            "state",
+            EVALUATOR_PROBE_DECLARATIONS,
+            "localparam",
+            expression,
+        );
+        let Value::Int(bits, _) = &value else {
+            panic!("`{expression}` is not an integral value")
+        };
+        assert_eq!(
+            bits.is_two_state(),
+            !expression.contains("/ 0"),
+            "`{expression}`"
+        );
+        let Binding::Value { ty, .. } = scope.get("PROBE").unwrap() else {
+            panic!("`{expression}` names nothing in the typing layer")
+        };
+        assert_eq!(ty.is_two_state(), bit, "`{expression}` in the typing layer");
+        let found = systemverilog(&format!(
+            "module top;\n  {EVALUATOR_PROBE_DECLARATIONS}  localparam PROBE = {expression};\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{expression}`: {}",
+            found.render()
+        );
+        let probe = found.design.object(object(&found, "top.PROBE"));
+        let element = found.design.r#type(probe.ty).element;
+        assert_eq!(
+            !element.is_four_state(),
+            bit,
+            "`{expression}` elaborated: {element:?}"
+        );
     }
 
     for (index, byte) in STRING_INDEXES {
@@ -22100,6 +23151,667 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "`{expression}` {place}, typed"
             );
         }
+    }
+}
+
+/// Short-circuiting skips evaluation, but the operands of an operator in
+/// a constant expression must still be legal constant expressions. A type
+/// query may name a variable (IEEE 1800-2017 §11.2.1, §11.4.7, §20.6.2).
+#[test]
+fn short_circuited_logical_operators_check_constant_reads() {
+    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+        for (declaration, rhs) in [
+            ("logic signal;", "signal"),
+            ("logic signal;", "(1 ? signal : 0)"),
+            ("logic signal;", "(signal ? 1 : 0)"),
+            ("logic [7:0] signal;", "($bits(signal) ? signal : 0)"),
+            ("logic signal;", "($clog2(8) ? signal : 0)"),
+            ("logic signal;", "($clog2(1) ? 0 : signal)"),
+            ("logic signal;", "($clog2(signal) ? 1 : 0)"),
+            ("string signal;", "($bits(signal) ? 1 : 0)"),
+            ("logic signal;", r#"("A":signal:1)"#),
+            (
+                "string signal;
+                 function automatic bit one(); return 1; endfunction
+                 function automatic bit choose(); return one(); endfunction",
+                "(choose() ? $bits(signal) : 0)",
+            ),
+            ("string signal;", "$bits(signal)"),
+            ("string signal;", "$bits(signal.substr(0, 1))"),
+            (
+                "string signal; function int f(int x = $bits(signal)); return x; endfunction",
+                "f()",
+            ),
+            (
+                "string signal; function int f(); return $bits(signal.substr(0, 1)); endfunction",
+                "f()",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule module top; {declaration} \
+                 localparam P = {left} {operator} {rhs}; \
+                 if (P == {expected}) begin : invalid leaf u(); end endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("`signal` is a variable")),
+                "{operator} {rhs}: {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "P"), None, "{operator} {rhs}");
+            assert!(
+                found.design.find("top.invalid.u").is_none(),
+                "{operator} {rhs}"
+            );
+        }
+
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; logic [7:0] signal; string s; \
+             function automatic int endless(); return endless(); endfunction \
+             function automatic int width_of_signal(); return $bits(signal); endfunction \
+             function automatic int local_string_width(); \
+                 string s = \"local\"; return $bits(s); endfunction \
+             localparam string S = \"abc\"; \
+             localparam NESTED = {left} {operator} $bits($bits(s)); \
+             localparam STRING_CALL = {left} {operator} $bits(S.substr(0, endless())); \
+             localparam DIRECT = {left} {operator} $bits(signal); \
+             localparam QUERY = {left} {operator} (1 ? $bits(signal ? 1 : 0) : 0); \
+             localparam CALL = {left} {operator} (1 ? endless() : 0); \
+             localparam CONDITIONAL = {left} {operator} (1 + 1 ? 1 : signal); \
+             localparam BITS_PREDICATE = {left} {operator} ($bits(signal) ? 1 : signal); \
+             localparam SIZE_PREDICATE = {left} {operator} ($size(signal) ? 1 : signal); \
+             localparam CLOG2_PREDICATE = {left} {operator} ($clog2(8) ? 1 : signal); \
+             localparam ZERO_PREDICATE = {left} {operator} ($clog2(1) ? signal : 1); \
+             localparam NESTED_CALL_PREDICATE = {left} {operator} ($clog2(endless()) ? 0 : 1); \
+             localparam RETURN_TYPE_PREDICATE = {left} {operator} ($bits(endless()) ? 1 : signal); \
+             localparam PREDICATE = {left} {operator} (endless() ? 0 : 1); \
+             localparam MIN_TYP_MAX = {left} {operator} (signal:1:signal); \
+             localparam FIXED_BODY = {left} {operator} width_of_signal(); \
+             localparam LOCAL_STRING = {left} {operator} local_string_width(); \
+             if (QUERY == {expected} && CALL == {expected} && \
+                 BITS_PREDICATE == {expected} && SIZE_PREDICATE == {expected} && \
+                 CLOG2_PREDICATE == {expected} && ZERO_PREDICATE == {expected} && \
+                 NESTED_CALL_PREDICATE == {expected} && RETURN_TYPE_PREDICATE == {expected}) \
+                 begin : valid leaf u(); end endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        for name in [
+            "DIRECT",
+            "QUERY",
+            "CALL",
+            "NESTED",
+            "STRING_CALL",
+            "CONDITIONAL",
+            "BITS_PREDICATE",
+            "SIZE_PREDICATE",
+            "CLOG2_PREDICATE",
+            "ZERO_PREDICATE",
+            "NESTED_CALL_PREDICATE",
+            "RETURN_TYPE_PREDICATE",
+            "PREDICATE",
+            "MIN_TYP_MAX",
+            "FIXED_BODY",
+            "LOCAL_STRING",
+        ] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(expected, 1, false))
+            );
+        }
+        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
+    }
+}
+
+/// A skipped function call still reads its defaults in the function's own
+/// scope, so a variable default is illegal whether or not the call runs
+/// (IEEE 1800-2017 §11.4.7, §13.5.3), and nothing it guards is elaborated.
+/// A default that only queries the variable's type stays legal.
+#[test]
+fn skipped_calls_check_their_default_arguments() {
+    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; logic signal; \
+             function automatic int f(input int x = signal); return x; endfunction \
+             localparam P = {left} {operator} f(); \
+             if (P == {expected}) begin : invalid leaf u(); end endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`signal` is a variable")),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "P"), None, "{operator}");
+        assert!(found.design.find("top.invalid.u").is_none(), "{operator}");
+
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; logic signal; \
+             function automatic int f(input int x = $bits(signal)); return x; endfunction \
+             localparam P = {left} {operator} f(); \
+             if (P == {expected}) begin : valid leaf u(); end endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(expected, 1, false)),
+            "{operator}"
+        );
+        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
+    }
+}
+
+/// A skipped array query whose selected bound needs a runtime length is a
+/// value read of a variable, so it builds no generate instance; one whose
+/// answer is independent of the length does not read it (§11.4.11, §20.7).
+#[test]
+fn a_skipped_array_query_of_a_runtime_length_reads_the_variable() {
+    for (decl, query) in [
+        ("string s;", "$size(s)"),
+        ("string s;", "$left(s)"),
+        ("string s;", "$high(s)"),
+        ("int q[$];", "$size(q)"),
+        ("int a[];", "$high(a)"),
+        ("string s;", "$size(s, idx())"),
+        ("string s;", "$left(s, idx())"),
+        ("string s;", "$high(s, $bits(idx()))"),
+        ("int q[$];", "$high(q, idx())"),
+        ("int a[];", "$right(a, $bits(idx()))"),
+    ] {
+        for (left, operator) in [("0", "&&"), ("1", "||"), ("0", "->")] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule module top; {decl} \
+                 function automatic bit idx(); return 1; endfunction \
+                 localparam A = {left} {operator} {query}; \
+                 if (A == {}) begin : g leaf u(); end endmodule",
+                u8::from(operator != "&&" || left != "0")
+            ));
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains("is a variable")),
+                "{left} {operator} {query}: {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "A"), None, "{query}");
+            assert!(
+                found.design.find("top.g.u").is_none(),
+                "{left} {operator} {query}"
+            );
+        }
+    }
+    for (query, declaration) in [
+        ("$low(s)", ""),
+        (
+            "$low(s, idx())",
+            "function automatic bit idx(); return idx(); endfunction",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; string s; {declaration} \
+             localparam A = 0 && {query}; if (A == 0) begin : g leaf u(); end endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{query}: {}", found.render());
+        assert!(found.design.find("top.g.u").is_some(), "{query}");
+    }
+    // A dynamic outer dimension can have a fixed inner dimension. Only
+    // the former requires the variable's value, even for the same query.
+    for (query, selector, needs_length) in [
+        ("$size(a, dim())", "int dim(); return 1;", true),
+        ("$size(a, dim())", "int dim(); return 2;", false),
+        (
+            "$size(a, $bits(dim()))",
+            "bit [1:0] dim(); return dim();",
+            false,
+        ),
+        (
+            "($clog2(8) ? 1 : $size(a, dim()))",
+            "int dim(); return dim();",
+            false,
+        ),
+        ("$bits($size(a, dim()))", "int dim(); return dim();", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; int a[]; \
+             function automatic {selector} endfunction \
+             localparam A = 0 && {query}; if (A == 0) begin : g leaf u(); end endmodule"
+        ));
+        let errors: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.section != Some(Section::DynamicArrays))
+            .collect();
+        if needs_length {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.message.contains("`a` is a variable")),
+                "{query}: {}",
+                found.render()
+            );
+        } else {
+            assert!(errors.is_empty(), "{query}: {}", found.render());
+        }
+        assert_eq!(
+            found.design.find("top.g.u").is_some(),
+            !needs_length,
+            "{query}"
+        );
+    }
+}
+
+/// A cast or signing function under a logical operator reaches the standalone
+/// caller's typing hook, whether the operand is reached or skipped.
+#[test]
+fn standalone_logical_operators_keep_the_callers_casts_with_calls() {
+    use iapyx::elab::eval::{eval, Constants, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value as Typed};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    struct Scope(MapScope);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn typed_expression(
+            &mut self,
+            node: &SyntaxNode,
+            target: Option<&DataType>,
+            want_value: bool,
+        ) -> Option<TypedExpression> {
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::new(&self.0, &mut diagnostics);
+            let ty = evaluator.type_of(node);
+            let value = if want_value {
+                evaluator.evaluate(node, target)
+            } else {
+                Some(Typed::Int(Vec4::zero(ty.bit_width()?), ty.sign()?))
+            };
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let Typed::Int(bits, sign) = value? else {
+                panic!("unexpected operand");
+            };
+            Some(TypedExpression {
+                value: Value::Int(bits, sign),
+                two_state: ty.is_two_state(),
+            })
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    let logical = |bit| Value::Int(Vec4::from_u128(1, bit), iapyx_value::Sign::Unsigned);
+    let mut scope = Scope(typing::scope_of_sv(
+        "function automatic int f(); return 7; endfunction",
+    ));
+    for (expression, expected) in [
+        ("int'(f())", Value::int32(7)),
+        ("-int'(f())", Value::int32(-7)),
+        ("1 && int'(f())", logical(1)),
+        ("0 || int'(f())", logical(1)),
+        ("0 && int'(f())", logical(0)),
+        ("1 && $signed(f())", logical(1)),
+    ] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// An operand read by a standalone caller's typing hook sees that caller's
+/// declarations both on its own and under a unary or binary operator.
+#[test]
+fn standalone_evaluator_keeps_the_callers_typed_operands_inside_operators() {
+    use iapyx::elab::eval::{eval, Constants, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value as Typed};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Scope(MapScope);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn typed_expression(
+            &mut self,
+            node: &SyntaxNode,
+            target: Option<&DataType>,
+            want_value: bool,
+        ) -> Option<TypedExpression> {
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::new(&self.0, &mut diagnostics);
+            let ty = evaluator.type_of(node);
+            let value = if want_value {
+                evaluator.evaluate(node, target)
+            } else if ty.is_real() {
+                Some(Typed::Real(0.0))
+            } else {
+                Some(Typed::Int(Vec4::zero(ty.bit_width()?), ty.sign()?))
+            };
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let value = match value? {
+                Typed::Int(bits, sign) => Value::Int(bits, sign),
+                Typed::Real(real) => Value::Real(real),
+                other => panic!("unexpected operand: {other:?}"),
+            };
+            Some(TypedExpression {
+                value,
+                two_state: ty.is_two_state(),
+            })
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    let mut scope = Scope(typing::scope_of_sv(
+        "logic [7:0] signal; localparam real R = 4.0; localparam bit [7:0] B = 8;",
+    ));
+    let unsigned = |width, n| Value::Int(Vec4::from_u128(width, n), Sign::Unsigned);
+    for (expression, expected) in [
+        ("$bits(signal)", Value::int32(8)),
+        ("-$bits(signal)", Value::int32(-8)),
+        ("1 + $bits(signal)", Value::int32(9)),
+        ("$bits(signal) * 2", Value::int32(16)),
+        ("0 ? 1 : $bits(signal)", Value::int32(8)),
+        ("int'(B)", Value::int32(8)),
+        ("-int'(B)", Value::int32(-8)),
+        (
+            "$signed(B)",
+            Value::Int(Vec4::from_u128(8, 8), Sign::Signed),
+        ),
+        ("1 + $unsigned(B)", unsigned(32, 9)),
+        ("$rtoi(R)", Value::int32(4)),
+        ("-$rtoi(R)", Value::int32(-4)),
+        ("1 + $rtoi(R)", Value::int32(5)),
+        ("$sqrt(R)", Value::Real(2.0)),
+        ("-$sqrt(R)", Value::Real(-2.0)),
+        ("{B,8'h01}", unsigned(16, 2049)),
+        ("1 + {B,8'h01}", unsigned(32, 2050)),
+        ("1 + {2{B}}[7:0]", unsigned(32, 9)),
+    ] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// Standalone callers can resolve a conditional in a different scope. Its
+/// branches must still take the enclosing operator's width and signedness
+/// (IEEE 1800-2017 §11.8.2), even when the outer scope cannot resolve a name.
+#[test]
+fn standalone_evaluator_keeps_the_callers_conditional_inside_operators() {
+    use iapyx::elab::eval::{eval, Conditional, ConditionalRead, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Inner;
+
+    impl Constants for Inner {
+        fn has_value_name(&self, name: &str) -> bool {
+            matches!(name, "P" | "Q")
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            let bits = match name {
+                "P" => 7,
+                "Q" => 15,
+                _ => return None,
+            };
+            Some(Constant {
+                value: Value::Int(Vec4::from_u128(4, bits), Sign::Signed),
+                two_state: false,
+                ty: None,
+            })
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    // The delegated scope can have the same address as its wrapper.
+    #[repr(C)]
+    struct Outer {
+        inner: Inner,
+        reads: Vec<ConditionalRead>,
+    }
+
+    impl Constants for Outer {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
+            self.reads.push(read);
+            self.inner.conditional(node, read)
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    for (expression, width, sign, expected) in [
+        ("1 ? P : 4'sd0", 4, Sign::Signed, 7),
+        ("-(1 ? P : 4'sd0)", 4, Sign::Signed, 9),
+        ("16'sd1 + (1 ? P : 4'sd0)", 16, Sign::Signed, 8),
+        ("16'sd1 + (1 ? P + 4'sd1 : 4'sd0)", 16, Sign::Signed, 9),
+        ("16'd1 + (1 ? Q + 4'sd1 : 4'sd0)", 16, Sign::Unsigned, 17),
+        ("16'sd1 + (1 ? Q + 4'sd1 : 4'sd0)", 16, Sign::Signed, 1),
+        ("16'd1 + -(1 ? Q : 4'sd0)", 16, Sign::Unsigned, 65522),
+        ("1 && (1 ? P : 4'sd0)", 1, Sign::Unsigned, 1),
+        ("0 || (1 ? P : 4'sd0)", 1, Sign::Unsigned, 1),
+    ] {
+        let mut scope = Outer {
+            inner: Inner,
+            reads: Vec::new(),
+        };
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Int(Vec4::from_u128(width, expected), sign),
+            "{expression}"
+        );
+        assert!(
+            scope
+                .reads
+                .iter()
+                .any(|read| matches!(read, ConditionalRead::Value { .. })),
+            "{expression}: {:?}",
+            scope.reads
+        );
+        if width == 16 {
+            assert!(
+                scope
+                    .reads
+                    .iter()
+                    .any(|read| matches!(read, ConditionalRead::Value {
+                    width: Some(16), sign: Some(actual)
+                } if *actual == sign)),
+                "{expression}: {:?}",
+                scope.reads
+            );
+        }
+    }
+
+    for (expression, expected) in [
+        ("0 && (1 ? P : 4'sd0)", 0),
+        ("1 || (1 ? P : 4'sd0)", 1),
+        ("0 -> (1 ? P : 4'sd0)", 1),
+    ] {
+        let mut scope = Outer {
+            inner: Inner,
+            reads: Vec::new(),
+        };
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Int(Vec4::from_u128(1, expected), Sign::Unsigned),
+            "{expression}"
+        );
+        assert!(!scope.reads.is_empty(), "{expression}");
+        assert!(
+            scope
+                .reads
+                .iter()
+                .all(|read| matches!(read, ConditionalRead::Type { check_calls: true })),
+            "{expression}: {:?}",
+            scope.reads
+        );
+    }
+}
+
+/// The bytes of a string cast to real have the same unsigned packed value
+/// inside an expression and in a parameter (IEEE 1364-2005 §2.6.1, §4.8.2).
+#[test]
+fn a_string_to_real_cast_preserves_its_value_in_operators() {
+    let found = systemverilog(
+        r#"module leaf; endmodule
+        module top;
+            localparam string S = "A";
+            localparam real CAST = real'(S);
+            localparam real DIRECT = real'(S) + 1.0;
+            localparam real NAMED = CAST + 1.0;
+            localparam real NEGATIVE = -real'(S);
+            function automatic real calculate(); return real'(S) + 1.0; endfunction
+            localparam real CALLED = calculate();
+            if (DIRECT == 66.0 && NAMED == DIRECT && NEGATIVE == -65.0 && CALLED == DIRECT)
+                begin : correct leaf u(); end
+            else begin : wrong leaf u(); end
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("CAST", 65.0),
+        ("DIRECT", 66.0),
+        ("NAMED", 66.0),
+        ("NEGATIVE", -65.0),
+        ("CALLED", 66.0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::Real(expected)),
+            "{name}"
+        );
+    }
+    assert!(found.design.find("top.correct.u").is_some());
+    assert!(found.design.find("top.wrong.u").is_none());
+}
+
+/// A failed value read of a conditional leaves its parameter unread, even
+/// when the typing evaluator supplies the conditional's result type.
+#[test]
+fn a_failed_conditional_does_not_supply_a_real_zero_to_generate() {
+    let found = systemverilog(
+        "module leaf; endmodule module top; real r; \
+         localparam P = 1 ? (r ** 1.0) : 7.0; \
+         if (P == 0.0) leaf synthesized_zero(); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors.iter().any(|error| error.contains("`r`")),
+        "{errors:?}"
+    );
+    assert_eq!(top_parameter(&found, "P"), None);
+    assert!(found.design.find("top.synthesized_zero").is_none());
+}
+
+/// The step of a loop generate construct is a compound assignment, and its
+/// operation is the typing evaluator's reading of the operator over the loop
+/// index and the step value (IEEE 1800-2017 §27.4, §10.7), as the operator
+/// reads the operands: each in its own type, an arithmetic, a bitwise or a
+/// shift operator. A plain assignment reads its value as a constant
+/// expression, `i++` and `i--` step by one, and a step that gives no integer
+/// is reported at the step.
+#[test]
+fn generate_loop_steps_read_their_compound_assignment_through_the_typing_layer() {
+    for (header, iterations) in [
+        ("i = 0; i < 10; i += 2", vec![0, 2, 4, 6, 8]),
+        ("i = 0; i < 4; i++", vec![0, 1, 2, 3]),
+        ("i = 4; i > 0; i--", vec![4, 3, 2, 1]),
+        ("i = 0; i < 10; i = i + 3", vec![0, 3, 6, 9]),
+        (
+            "i = 100; i > 0; i -= 7",
+            vec![100, 93, 86, 79, 72, 65, 58, 51, 44, 37, 30, 23, 16, 9, 2],
+        ),
+        ("i = 1; i < 10; i *= 2", vec![1, 2, 4, 8]),
+        ("i = 64; i > 0; i /= 3", vec![64, 21, 7, 2]),
+        ("i = 100; i > 20; i %= 30", vec![100]),
+        ("i = 1; i < 10; i <<= 2", vec![1, 4]),
+        ("i = 64; i > 0; i >>= 2", vec![64, 16, 4, 1]),
+        ("i = -64; i < -1; i >>>= 2", vec![-64, -16, -4]),
+        ("i = 6; i <= 6; i |= 1", vec![6]),
+        ("i = 7; i > 3; i &= 3", vec![7]),
+        ("i = 5; i != 0; i &= i - 1", vec![5, 4]),
+        ("i = 1; i < 5; i ^= 6", vec![1]),
+        ("i = 0; i < 6; i += 8'd3 & 3", vec![0, 3]),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  for (genvar {header}) begin : g\n    wire w;\n  end\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{header}: {}", found.render());
+        let mut generated: Vec<_> = found
+            .design
+            .scopes()
+            .iter()
+            .filter_map(|scope| {
+                scope
+                    .name
+                    .strip_prefix("g[")
+                    .map(|index| index.strip_suffix(']').unwrap().parse::<i64>().unwrap())
+            })
+            .collect();
+        generated.sort_unstable();
+        let mut expected = iterations;
+        expected.sort_unstable();
+        assert_eq!(generated, expected, "{header}");
+    }
+    // A step that gives no integer is reported at the step, after the first
+    // iteration, and the loop generates no second one.
+    for (step, message) in [
+        (
+            "i += 1.5",
+            "the step of the loop generate construct is not a constant integer",
+        ),
+        (
+            "i += S",
+            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not \
+             elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam string S = \"a\";\n  \
+             for (genvar i = 0; i < 4; {step}) begin : g\n    wire w;\n  end\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{step}: {}", found.render());
+        assert!(errors[0].contains(message), "{step}: {errors:?}");
+        assert!(found.design.find("top.g[0]").is_some(), "{step}");
+        assert!(found.design.find("top.g[1]").is_none(), "{step}");
     }
 }
 
@@ -22733,6 +24445,7 @@ fn standalone_evaluator_keeps_the_callers_time_scale_inside_a_query() {
     use iapyx::elab::eval::{eval, Constants};
     use iapyx::elab::Value;
     use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, TimeScale};
+    use iapyx_syntax::ast::AstNode;
     use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 
     #[derive(Default)]
@@ -22753,7 +24466,10 @@ fn standalone_evaluator_keeps_the_callers_time_scale_inside_a_query() {
             target: Option<&DataType>,
         ) -> Option<Value> {
             assert!(string.is_none());
-            self.reads += 1;
+            // The count is of time literals; every literal comes here.
+            if iapyx_syntax::ast::Number::cast(node.clone()).is_some_and(|n| n.is_time_literal()) {
+                self.reads += 1;
+            }
             let mut scope = MapScope::new();
             scope.set_time_scale(TimeScale::parse("1ps/1ps").unwrap());
             let mut diagnostics = Diagnostics::new();

@@ -1289,21 +1289,13 @@ impl Elaborator<'_> {
             }
         }
         let loc = self.loc(expr);
-        let value = match expr.kind() {
-            NUMBER => self.literal_bound(expr, false),
-            UNARY_EXPR => {
-                let unary = ast::UnaryExpr::from_syntax(expr.clone());
-                match (unary.op(), unary.operand()) {
-                    (Some(op @ ("+" | "-")), Some(operand)) => {
-                        self.literal_bound(&operand, op == "-")
-                    }
-                    _ => None,
-                }
+        if let Some(value) = crate::typing::literal::decimal_index(expr) {
+            return Some(value);
+        }
+        if expr.kind() == NUMBER {
+            if let Some(value) = self.literal_bound(expr) {
+                return Some(value);
             }
-            _ => None,
-        };
-        if value.is_some() {
-            return value;
         }
         match self.declaration_constant(ctx, expr, site) {
             // Keep a specific error on the operand. When the evaluator
@@ -1319,17 +1311,18 @@ impl Elaborator<'_> {
                 None
             }
             Value::Error => None,
-            value => value
-                .to_i128()
-                .and_then(|integer| i64::try_from(integer).ok())
-                .or_else(|| {
-                    self.error(
-                        site.code(),
-                        loc,
-                        format!("{what} must be a known 64-bit integer"),
-                    );
-                    None
-                }),
+            value => match value {
+                Value::Int(bits, sign) => Self::integer_bound(&bits, sign),
+                _ => None,
+            }
+            .or_else(|| {
+                self.error(
+                    site.code(),
+                    loc,
+                    format!("{what} must be a known 64-bit integer"),
+                );
+                None
+            }),
         }
     }
 
@@ -1350,33 +1343,25 @@ impl Elaborator<'_> {
         eval::eval(&mut constants, expr)
     }
 
-    fn literal_bound(&mut self, number: &SyntaxNode, negate: bool) -> Option<i64> {
+    fn literal_bound(&mut self, number: &SyntaxNode) -> Option<i64> {
         use iapyx_value::Sign;
-        if number.kind() != NUMBER {
-            return None;
-        }
-        // A plain decimal bound may use the full range of the design's indices.
-        if number.first_token()?.kind() == INT_NUMBER && number.first_token() == number.last_token()
-        {
-            let value: i128 = number.first_token_text()?.replace('_', "").parse().ok()?;
-            return i64::try_from(if negate { -value } else { value }).ok();
-        }
-        let (mut value, signed) = match self.number(number) {
+        let (value, signed) = match self.number(number) {
             Const::Int { value, signed } => (value, signed),
             // A range bound supplies no context width to a fill literal.
             Const::Fill(bit) => (iapyx_value::Vec4::from_bits(&[bit]), false),
             _ => return None,
         };
         let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-        if negate {
-            value = value.neg(value.width(), sign);
-        }
+        Self::integer_bound(&value, sign)
+    }
+
+    fn integer_bound(value: &iapyx_value::Vec4, sign: iapyx_value::Sign) -> Option<i64> {
         let narrowed = value.resized(64, sign);
-        if value.width() > 64 && narrowed.resized(value.width(), sign) != value {
+        if value.width() > 64 && narrowed.resized(value.width(), sign) != *value {
             return None;
         }
         let bits = narrowed.to_u64()?;
-        if signed {
+        if sign.is_signed() {
             Some(bits as i64)
         } else {
             i64::try_from(bits).ok()
@@ -1714,6 +1699,26 @@ impl eval::Constants for RangeConstants<'_, '_> {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
         result.read
+    }
+
+    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> eval::TypedExpression {
+        let result = self.typed(|site| {
+            super::plan::operator_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                read,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::TypedExpression {
+            value: result.value,
+            two_state: result.two_state,
+        }
     }
 
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {

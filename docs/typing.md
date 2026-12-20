@@ -243,9 +243,13 @@ variable that is the argument of the call, as an assignment writes the
 left-hand side, and the call gives whether one was found; the argument is
 read in the index type first, as the argument of `exists` is.
 `Frame::foreach_keys` binds a loop variable of the index type to each key
-the array holds when the loop starts, in that order. For the wildcard
+the array holds when the loop starts, in that order. The same loop runs in
+a dimension after the first the loop variables name: `Frame::foreach_selected`
+gives the element the loop variables before it select when that loop
+starts, and the keys are read from it then, in that order. For the wildcard
 index type the keys have no one type to order them by, and the four
-methods and the loop are reported as unsupported where they are written.
+methods and the loop, in the first dimension or in a later one, are
+reported as unsupported where they are written.
 
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
@@ -310,7 +314,9 @@ name and in a later one alike:
 dynamic array or a queue in a later dimension each time the loop over it
 starts, at the element the loop variables before it select, and keeps that
 bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
-index to its position from the left bound before selecting that element.
+index to its position from the left bound before selecting that element,
+through a dynamic, a queue or an associative dimension alike
+(`Frame::foreach_selected`).
 The array query functions read the outermost dimension of either as
 `[0:size-1]` (§20.7). `Evaluator::array_query` in
 [`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
@@ -373,11 +379,16 @@ A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
 to its right bound (§12.7.3): the unpacked dimensions first, then the packed
 dimensions of the element, an integer atom type having the implicit range of
-its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
-value at the end of a pass gives the next index. An empty loop variable skips
+its width (§6.3.2). A loop variable is an `int` of its loop alone, or of
+the index type of an associative array, and its value at the end of a pass
+gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
-The header's named dimensions and unsupported nested forms are checked from
-the declared array type, including in untaken statements and calls.
+All loop variables are in scope, with their declared index types and initial
+values, when the receiver is first read. A subscript of the receiver can
+refer to one of them. A loop variable that hides the name of the receiver
+is an error at that variable. The header's named dimensions and unsupported
+nested forms are checked from the declared array type, including in untaken
+statements and calls.
 Repeated calls in one evaluation reuse the checked headers and local parameters
 of the same function declaration. Constant functions run while checking those
 headers share a second statement budget of the same size as the execution budget.
@@ -417,9 +428,10 @@ slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
-`foreach` over an associative array with the wildcard index type or nested
-in another dimension, or over a dynamic array or a queue in a dimension
-that follows an empty loop variable,
+`foreach` over an associative array with the wildcard index type, in the
+first dimension the loop variables name or in a later one, or over a
+dynamic array, a queue or an associative array in a dimension that follows
+an empty loop variable,
 a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.

@@ -517,6 +517,11 @@ impl Evaluator<'_> {
         {
             return value;
         }
+        if let Some(operand) = self.constant_operands.and_then(|operands| {
+            operands.typed_expression(node, ctx, want, self.call_value_for_type)
+        }) {
+            return operand;
+        }
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx, want),
             Some(ExprKind::Path(path)) if path.is_system() => {
@@ -870,15 +875,18 @@ impl Evaluator<'_> {
         let unbased = node
             .first_token()
             .is_some_and(|token| token.kind() == SyntaxKind::UNBASED);
-        if let Some(read) = self.literal_reader {
-            let target = if unbased {
-                ctx.width
-                    .map(|width| DataType::vector(width.max(1), Sign::Unsigned))
-            } else {
-                None
-            };
-            return match read(&SyntaxElement::Node(node.clone()), target.as_ref()) {
-                Some(value @ Value::Int(..)) if unbased => Evaluated {
+        if let Some(operands) = self.constant_operands {
+            // A time literal an untaken operand holds is typed, not read.
+            if number.is_time_literal()
+                && !want
+                && !(self.standalone_operands.is_some() && self.call_value_for_type)
+            {
+                return Evaluated::new(DataType::realtime(), None);
+            }
+            let width = ctx.width.filter(|_| unbased);
+            let value = operands.literal(SyntaxElement::Node(node.clone()), width);
+            return match value {
+                Some(value @ Value::Int(_, _)) if unbased => Evaluated {
                     state: OperandState::Literal,
                     ..Evaluated::new(DataType::logic(), Some(value))
                 },
@@ -904,7 +912,7 @@ impl Evaluator<'_> {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
-            return self.time_literal(number, want);
+            return self.time_literal(number);
         }
         if number.is_real() {
             let text = node.first_token_text().unwrap_or_default();
@@ -981,7 +989,7 @@ impl Evaluator<'_> {
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
     /// time and rounded to its precision (IEEE 1800-2017 §5.8).
-    fn time_literal(&mut self, number: &ast::Number, want: bool) -> Evaluated {
+    fn time_literal(&mut self, number: &ast::Number) -> Evaluated {
         let node = number.syntax();
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
@@ -999,17 +1007,7 @@ impl Evaluator<'_> {
         // A time literal is a realtime value in the unit of the scope, rounded
         // to its precision (IEEE 1800-2017 §5.8): `time` and integer targets
         // round it again when they take it.
-        let value = if let Some(operands) = self.constant_operands {
-            if !want {
-                return Evaluated::new(DataType::realtime(), None);
-            }
-            let Some(value) = operands.time_literal(node) else {
-                return Self::poison();
-            };
-            value
-        } else {
-            self.time_scale().in_unit(amount, unit)
-        };
+        let value = self.time_scale().in_unit(amount, unit);
         Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
     }
 
@@ -1017,8 +1015,8 @@ impl Evaluator<'_> {
     /// and the one NUL character, eight bits of zero, for a literal of zero
     /// characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        if let Some(read) = self.literal_reader {
-            return match read(&SyntaxElement::Token(token.clone()), None) {
+        if let Some(operands) = self.constant_operands {
+            return match operands.literal(SyntaxElement::Token(token.clone()), None) {
                 Some(Value::Int(bits, sign)) => {
                     let width = bits.width();
                     self.integral(bits, width, sign, ctx)
@@ -1211,9 +1209,8 @@ impl Evaluator<'_> {
             return error;
         }
         let previous = self.lookup_site.and_then(|site| {
-            let name = node.child_node(SyntaxKind::PATH_NAME);
-            site.replace(name.map(|name| LookupSite {
-                name,
+            site.replace(Some(LookupSite {
+                path: node.clone(),
                 diagnosed: false,
             }))
         });

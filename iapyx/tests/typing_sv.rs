@@ -1197,6 +1197,44 @@ fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
     }
 }
 
+/// Skipping the right operand of a logical operator leaves its reads
+/// subject to the rules of constant expressions (IEEE 1800-2017 §11.2.1,
+/// §11.4.7). A type query may name a runtime variable (§20.6.2).
+#[test]
+fn short_circuited_logical_operators_require_constant_operands() {
+    let scope = scope_of_sv("logic signal;");
+    for (left, operator, expected) in [(0, "&&", false), (1, "||", true), (0, "->", true)] {
+        let mut diagnostics = Diagnostics::new();
+        let expression = format!("{left} {operator} signal");
+        assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.errors().len(), 1, "{expression}");
+        assert!(diagnostics.messages()[0].contains("`signal`"));
+        let query = format!("{left} {operator} $bits(signal)");
+        assert_eq!(eval_sv(&scope, &query), bit_value(expected), "{query}");
+    }
+}
+
+/// Explicit real casts of strings read their packed unsigned bytes
+/// (IEEE 1364-2005 §2.6.1, §4.8.2).
+#[test]
+fn a_string_cast_to_a_real_type_reads_its_packed_bytes() {
+    let scope = scope_of_sv("localparam string S = \"abc\", EMPTY = \"\";");
+    for (expression, expected) in [
+        ("real'(S)", 6382179.0),
+        ("realtime'(S)", 6382179.0),
+        ("shortreal'(S)", 6382179.0),
+        ("-real'(S)", -6382179.0),
+        ("real'(S) + 1.0", 6382180.0),
+        ("real'(EMPTY)", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            real_value(expected),
+            "{expression}"
+        );
+    }
+}
+
 /// The size of a size cast is a constant expression (IEEE 1800-2017 §6.24.1,
 /// Annex A.8.5): a literal, `4'(x)` or `4'bx'(x)`, one in parentheses,
 /// `(W + 1)'(x)`, and the name of a parameter, `W'(x)`, where the name of a
@@ -4917,12 +4955,12 @@ fn a_constant_function_iterates_with_foreach() {
     }
 
     // The values of an associative array with the wildcard index type are
-    // not iterated, and an associative array nested in another dimension
-    // is not gone into for each pass of the loop over it: a loop variable
-    // for such a dimension is reported where it is written. A dynamic array
-    // or a queue nested after an empty loop variable is reported too: the
-    // empty slot names no index of the dimension before it to select the
-    // elements of the nested one.
+    // not iterated, in the first dimension the loop variables name or in
+    // one nested in another: a loop variable for such a dimension is
+    // reported where it is written. A dynamic array or a queue nested
+    // after an empty loop variable is reported too: the empty slot names
+    // no index of the dimension before it to select the elements of the
+    // nested one.
     for (locals, statement, context, construct, nested) in [
         (
             "int a[*]; int n = 0;",
@@ -4932,11 +4970,11 @@ fn a_constant_function_iterates_with_foreach() {
             "",
         ),
         (
-            "int a[2][string]; int n = 0;",
+            "int a[2][*]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
-            "an associative array",
-            ", nested in another dimension of its array,",
+            "an associative array with the index type `*`",
+            "",
         ),
         (
             "int a[2][]; int n = 0;",
@@ -15024,6 +15062,132 @@ fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     }
 }
 
+/// `!` reads the truth of any operand a condition may read (IEEE 1364-2005
+/// Table 5-22; IEEE 1800-2017 §11.4.9, Table 11-21): of a real it is 0
+/// unless the real is zero, a NaN and an infinity included (#553); of a
+/// string it is 0 unless the string is empty (§6.16, Table 6-9). A string
+/// literal is the packed constant of its characters (§5.9), an integral
+/// operand of `-` and `~`, and beside an unsized decimal a sum is 32 bits
+/// wide (IEEE 1364-2005 Table 5-22). A bitwise or a shift operator needs
+/// integral operands (IEEE 1800-2017 §11.4.5, §11.4.10, Table 11-21), and
+/// `-` and `~` read no string. Elaboration reads the unary and the binary
+/// operators through this evaluator wherever it reads a constant (#517), so
+/// a parameter initializer gives the same values.
+#[test]
+fn logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5, NAN = $sqrt(-1.0), INF = 1e308 * 10.0; \
+         localparam string S = \"abc\", E = \"\";",
+    );
+    for (expression, expected) in [
+        ("!R", "1'b0"),
+        ("!NAN", "1'b0"),
+        ("!INF", "1'b0"),
+        ("!(R - R)", "1'b1"),
+        ("!(R * 0.0)", "1'b1"),
+        ("!S", "1'b0"),
+        ("!E", "1'b1"),
+        ("!\"abc\"", "1'b0"),
+        ("!\"\"", "1'b1"),
+        ("!\"abc\" && 1", "1'b0"),
+        ("!\"\" || 0", "1'b1"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("-R", -2.5),
+        ("+R", 2.5),
+        ("-INF", f64::NEG_INFINITY),
+        ("!R + 0.0", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).as_real(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(eval_sv(&scope, "NAN - NAN")
+        .as_real()
+        .is_some_and(f64::is_nan));
+    let unsigned =
+        |width: u32, value: u128| Value::Int(Vec4::from_u128(width, value), Sign::Unsigned);
+    assert_eq!(eval_sv(&scope, "-\"abc\""), unsigned(24, 0x9e9d9d));
+    assert_eq!(eval_sv(&scope, "~\"a\""), unsigned(8, 0x9e));
+    assert_eq!(eval_sv(&scope, "\"a\" + 1"), unsigned(32, 98));
+    assert_eq!(eval_sv(&scope, "\"a\" + 8'd1"), unsigned(8, 98));
+    assert_eq!(
+        eval_sv(&scope, "\"a\" < \"b\""),
+        Value::from_bit(iapyx_value::Bit::One)
+    );
+    assert_eq!(
+        typed_sv(&scope, "\"a\" + 8'd1"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    for expression in ["~R", "&R", "R & 1.0", "R << 1", "~S", "-S", "S & \"a\""] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        assert!(!diagnostics.is_empty(), "{expression}");
+    }
+}
+
+/// A conditional gives one type whether or not a value is read (IEEE
+/// 1800-2017 §11.4.11): the wider branch, of a two-state element when the
+/// condition and each branch give a two-state type to the operator they
+/// stand in (§6.11.2, §11.3.4), as a known number literal does inside an
+/// operator (§5.7), and not when a branch is of a four-state type. The arm
+/// a known condition selects is evaluated and the other is typed and not
+/// run, so an unknown bit only the other would produce is not seen.
+/// `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+/// holds the type a parameter takes from the value the read gives.
+#[test]
+fn a_conditional_gives_one_type_with_and_without_a_value() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 8'd0; \
+         localparam bit Y = 1'b1; localparam logic [7:0] C = 8'h5a, X = 8'hx0;",
+    );
+    let eight = |element| vector(element, Sign::Unsigned, &[Range::new(7, 0)]);
+    for expression in [
+        "Y ? A : (A / ZERO)",
+        "Y ? A : (A / 8'd0)",
+        "Y ? A + 8'd0 : B",
+        "Y ? (A / ZERO) & ZERO : B",
+        "A ? B : A",
+        "Y ? ~A : -B",
+        "Y ? (A == B) : (A & B)",
+        "Y ? 8'h5a : A",
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Bit),
+            "{expression}"
+        );
+    }
+    for expression in ["Y ? A : C", "Y ? A + C : B", "Y ? X : A", "Y ? A : 8'hx5"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Logic),
+            "{expression}"
+        );
+    }
+    // Only the selected arm is evaluated: the other may be a division by
+    // zero that would give `x`.
+    assert_eq!(
+        eval_sv(&scope, "Y ? A : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+    assert_eq!(
+        eval_sv(&scope, "Y ? A + 8'd0 : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+}
+
 #[test]
 fn calls_bind_actuals_to_formals_in_both_typing_modes() {
     let scope = scope_of_sv(
@@ -16659,6 +16823,89 @@ fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
     assert_eq!(at, "missing");
 }
 
+/// A `foreach` over an associative array nested in another dimension whose
+/// body names a name the function does not declare, on a branch a call may
+/// leave untaken.
+const MISWRITTEN_KEYS: &str = "function automatic int miswritten(input int c);
+           int a[2][string]; int n = 0;
+           a[0][\"k\"] = 1;
+           if (c) foreach (a[i, j]) n = a[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the keys of an associative array
+/// in a dimension after the first the loop variables of its array name
+/// (IEEE 1800-2017 §12.7.5, §7.8): the inner loop runs its body once for
+/// each key the array holds when that loop starts, at the element the loop
+/// variables before it select, in the order of the index type, and the
+/// loop variable has that type and belongs to the loop alone, whatever the
+/// dimension before it is, above it and for as many levels as the array
+/// has. The body writes and reads the entries; `break`, `continue`,
+/// `return` and an assigned loop variable act as in any `foreach`, and an
+/// array that holds no entry runs no pass. The keys are taken when the loop
+/// starts: an entry the loop before gives a later element is visited, one
+/// the loop over it gives its own array is not, and an entry the body
+/// deletes is still visited, where Verilator ends the loop.
+#[test]
+fn a_foreach_iterates_an_associative_array_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_KEYS);
+    for (text, expected) in [
+        ("passes()", 3),
+        ("read()", 123),
+        ("written()", 10_213),
+        ("fixed_offset()", 4251),
+        ("queue_rows()", 123),
+        ("dynamic_rows()", 129),
+        ("keyed_outer()", 123),
+        ("three_levels()", 129),
+        ("middle()", 527),
+        ("packed_after()", 1010),
+        ("string_keys()", 123),
+        ("int_keys()", 1375),
+        ("byte_keys()", 275),
+        ("enum_keys()", 13),
+        ("negative_keys()", 109_170_510),
+        ("negative_bytes()", 527),
+        ("of_member()", 12),
+        ("through_call()", 131),
+        ("of_element()", 912),
+        ("through_typedef()", 123),
+        ("none()", 7),
+        ("some_empty()", 31),
+        ("leaves()", 13),
+        ("leaves_with_return()", 103),
+        ("assigned_variable()", 123),
+        ("shadowed()", 127),
+        ("shadowed_selector(0)", 10),
+        ("shadowed_selector(1)", 11),
+        ("shadowed_selector_rows()", 33),
+        ("selector_without_outer()", 1),
+        ("string_selector()", 25),
+        ("deleted()", 11_223_044),
+        ("added_before()", 19),
+        ("added_inside()", 12),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_KEYS} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+}
+
 #[test]
 fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
     // The header must be valid even when the loop or the whole call is
@@ -16683,10 +16930,19 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
             "nested after an empty loop variable",
             "k",
         ),
+        ("int a[2][int];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2][];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2];", "a[a]", "hides the array name", "a"),
         (
-            "int a[2][string];",
+            "typedef struct { int a[2][int]; } row_t; row_t s;",
+            "s.a[i, s]",
+            "hides the array name",
+            "s",
+        ),
+        (
+            "int a[2][*];",
             "a[i, j]",
-            "nested in another dimension",
+            "associative array with the index type `*`",
             "j",
         ),
         (
@@ -16697,12 +16953,22 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         ),
     ] {
         for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
-            let (found, at) = one_diagnostic(&format!(
+            let (source, diagnostics) = reported(&format!(
                 "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
                  return 0; endfunction localparam int R = {call};"
             ));
-            assert!(found.contains(message), "{found}");
-            assert_eq!(at, expected_at);
+            let every = diagnostics.all();
+            let [one] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(one.message.contains(message), "{}", one.message);
+            let header_start =
+                source.find(&format!("foreach ({header})")).unwrap() + "foreach (".len();
+            let expected_start = header_start + header.rfind(expected_at).unwrap();
+            assert_eq!(
+                one.range.as_usize(),
+                (expected_start, expected_start + expected_at.len())
+            );
         }
     }
 
@@ -21256,6 +21522,41 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
     );
     let (start, end) = reported.range.as_usize();
     assert_eq!(&parse.source()[start..end], "n + i");
+    // So is the loop variable over the keys of an associative array nested
+    // in another dimension, through a typedef as through a dimension.
+    for (locals, header) in [
+        (
+            "int a[2][string]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+        (
+            "typedef int row_t[string]; row_t a[2]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {header} return 1; endfunction \
+             int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{source}: {:?}", diagnostics.all())
+        };
+        assert!(
+            reported
+                .message
+                .contains("`+` needs integral or real operands"),
+            "{}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], "n + j", "{source}");
+    }
 }
 
 /// A call of a method of an associative array that breaks a rule is an

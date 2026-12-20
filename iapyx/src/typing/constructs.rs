@@ -118,7 +118,7 @@ impl Evaluator<'_> {
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
             Some(ast::Expr::Node(kind)) => match self.prepared_operand(kind.syntax(), want) {
-                Some(operand) => (operand.read)(ctx.width),
+                Some(operand) => operand,
                 None => self.eval(kind.syntax(), ctx, want),
             },
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
@@ -154,7 +154,7 @@ impl Evaluator<'_> {
             None => self.value_of_node(&inner, SELF, false).ty,
         };
         let read = |ev: &mut Self, ctx: Context| match prepared {
-            Some(operand) => (operand.read)(ctx.width),
+            Some(operand) => operand,
             None => ev.value_of_node(&inner, ctx, want),
         };
         if operand_type == DataType::Error {
