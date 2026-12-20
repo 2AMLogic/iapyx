@@ -130,6 +130,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to the current net type, even with an explicit data type. An output
   with an explicit data type defaults to a variable. An explicit net
   kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
+  For an ANSI-style port written `input .EXT(sig)` (IEEE 1800 §23.2.2.1/2),
+  the port list keeps `EXT` and its input direction for instance connections.
+  Inside the module, a reference to `EXT` needs its own declaration.
+  Elaboration reports the unread binding at the header and marks the design
+  incomplete. A bare port following this declaration inherits its input
+  direction and default type.
   A `ref` port aliases a connected variable of equivalent type (IEEE
   1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
   IDs. Given either ID, including the `ExprKind::Ref` in a child

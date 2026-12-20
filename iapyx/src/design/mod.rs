@@ -265,9 +265,9 @@ pub struct Port {
     /// `bus[1]`, which has no name and connects by position alone (IEEE
     /// 1364-2005 §12.3.2). `.SEL(bus[1])` names the port `SEL`.
     pub name: String,
-    /// The object the port binds when a non-ANSI header names it apart from
-    /// the port, `.EXT(sig)` (IEEE 1364-2005 §12.3.2): `sig`; the object a
-    /// select of a plain port names, `bus[1]`: `bus`.
+    /// The local object name, such as `sig` in `.EXT(sig)` or `bus` in
+    /// `bus[1]` (IEEE 1364-2005 §12.3.2). An explicit ANSI port whose
+    /// binding is unread has an empty object name.
     pub object: Option<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
@@ -276,9 +276,9 @@ pub struct Port {
 
 impl Port {
     /// The name of the object the port binds: its own, or the one its
-    /// header names apart from it. A port bound to a select of the object
-    /// binds part of it; [`Design::port_select`] gives the part, per
-    /// instance.
+    /// header names apart from it. Empty for a slot with no local binding.
+    /// For a selected port, [`Design::port_select`] gives the part of the
+    /// object bound in each instance.
     pub fn object_name(&self) -> &str {
         self.object.as_deref().unwrap_or(&self.name)
     }

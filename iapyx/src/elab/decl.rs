@@ -140,6 +140,8 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
+            // An explicit .name(expr) has no declarator here, but starts a
+            // fresh declaration for any bare port that follows it.
             let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
