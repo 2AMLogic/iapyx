@@ -4916,37 +4916,38 @@ fn a_constant_function_iterates_with_foreach() {
         }
     }
 
-    // The values of an associative array are not read, and the elements of
-    // a dynamic array or a queue nested in another dimension are not read
-    // for each pass of the loop over it: a loop variable for such a
+    // The values of an associative array with the wildcard index type are
+    // not iterated, and an associative array nested in another dimension
+    // is not gone into for each pass of the loop over it, as the elements
+    // of a dynamic array or a queue are not: a loop variable for such a
     // dimension is reported where it is written.
     for (locals, statement, context, construct, nested) in [
-        (
-            "int a[string]; int n = 0;",
-            "foreach (a[i]) n++;",
-            "foreach (a[",
-            "associative array",
-            "",
-        ),
         (
             "int a[*]; int n = 0;",
             "foreach (a[i]) n++;",
             "foreach (a[",
-            "associative array",
+            "an associative array with the index type `*`",
             "",
+        ),
+        (
+            "int a[2][string]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "foreach (a[i, ",
+            "an associative array",
+            ", nested in another dimension of its array,",
         ),
         (
             "int a[2][]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
-            "dynamic array",
+            "a dynamic array",
             ", nested in another dimension of its array,",
         ),
         (
             "int a[2][$]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "foreach (a[i, ",
-            "queue",
+            "a queue",
             ", nested in another dimension of its array,",
         ),
     ] {
@@ -4975,14 +4976,9 @@ fn a_constant_function_iterates_with_foreach() {
         };
         assert_eq!(
             unsupported.message,
-            if nested.is_empty() {
-                "`foreach` over an associative array in a constant function is not supported yet"
-                    .to_owned()
-            } else {
-                format!(
-                    "`foreach` over a {construct}{nested} in a constant function is not supported yet"
-                )
-            },
+            format!(
+                "`foreach` over {construct}{nested} in a constant function is not supported yet"
+            ),
             "{source}"
         );
         let (start, end) = unsupported.range.as_usize();
@@ -19868,15 +19864,597 @@ fn num_exists_and_delete_read_and_write_an_associative_array() {
     }
 }
 
+/// The functions that find a key of an associative array with `first`,
+/// `last`, `next` and `prev`, and iterate one with `foreach` (IEEE 1800-2017
+/// §7.8, §12.7.5).
+const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s; } holder_t;
+  typedef enum int { E0, E1, E2, E3 } e_t;
+  function automatic int first_last_strings();
+    int a[string]; string k = "zz"; int r;
+    r = a.first(k) * 10 + k.len();
+    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
+    r = r * 10 + a.first(k);
+    r = r * 100 + a[k] * 10 + k.len();
+    r = r * 10 + a.last(k);
+    r = r * 10 + a[k];
+    return r * 10 + k.len();
+  endfunction
+  function automatic int next_prev_strings();
+    int a[string]; string k; int r;
+    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
+    r = a.last(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + k.len();
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    r = r * 100 + a[k] * 10 + k.len();
+    r = r * 10 + a.prev(k);
+    return r * 100 + k.len() * 10 + a.num();
+  endfunction
+  function automatic int ints();
+    int a[int]; int k = 100; int r;
+    a[9] = 90; a[1] = 10; a[5] = 50;
+    r = a.first(k) * 10 + k;
+    r = r * 100 + a.next(k) * 10 + k;
+    r = r * 100 + a.next(k) * 10 + k;
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    return r * 10 + a.prev(k);
+  endfunction
+  function automatic int from_an_index_that_is_no_key();
+    int a[int]; int k = 100; int r;
+    a[9] = 90; a[1] = 10; a[5] = 50;
+    r = a.next(k);
+    r = r * 100 + k;
+    k = 3;
+    r = r * 100 + a.next(k) * 10 + k;
+    k = 6;
+    r = r * 100 + a.prev(k) * 10 + k;
+    k = 100;
+    r = r * 100 + a.last(k) * 10 + k;
+    k = 0;
+    return r * 10 + a.prev(k);
+  endfunction
+  function automatic int bytes();
+    int a[byte]; byte k; int r;
+    a[120] = 9; a[3] = 7;
+    r = a.first(k);
+    r = r * 100 + a[k] * 10 + k;
+    r = r * 10 + a.next(k);
+    r = r * 100 + a[k] * 10 + k;
+    r = r * 10 + a.last(k);
+    r = r * 10 + a.prev(k);
+    return r * 100 + a[k] * 10 + k;
+  endfunction
+  function automatic int negative_bytes();
+    int a[byte]; byte k; int r;
+    a[-56] = 5; a[3] = 7; a[100] = 1;
+    a.first(k); r = k;
+    void'(a.next(k)); r = r * 100 + k;
+    a.last(k); r = r * 100 + k;
+    return r * 100 + a.prev(k) * 10 + k;
+  endfunction
+  function automatic int enums();
+    int a[e_t]; e_t k; int r;
+    a[E3] = 3; a[E1] = 1;
+    r = a.first(k);
+    r = r * 10 + int'(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.last(k);
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    return r * 100 + int'(k) * 10 + a[k];
+  endfunction
+  function automatic int member();
+    holder_t h; int r;
+    h.a["y"] = 2; h.a["x"] = 1;
+    r = h.a.first(h.s);
+    r = r * 100 + h.a[h.s] * 10 + h.s.len();
+    r = r * 10 + h.a.next(h.s);
+    r = r * 100 + h.a[h.s] * 10 + h.s.len();
+    return r * 10 + h.s[0];
+  endfunction
+  function automatic int element();
+    int a[2][string]; string k; int r;
+    a[0]["y"] = 2; a[0]["x"] = 1; a[1]["a"] = 5;
+    r = a[0].first(k);
+    r = r * 100 + a[0][k] * 10 + k.len();
+    r = r * 10 + a[1].first(k);
+    r = r * 100 + a[1][k] * 10 + k.len();
+    return r * 10 + a[0].next(k);
+  endfunction
+  function automatic int element_argument();
+    int a[string]; string keys[2]; int r;
+    a["y"] = 2; a["x"] = 1;
+    r = a.first(keys[0]);
+    r = r * 100 + a[keys[0]] * 10 + keys[0].len();
+    r = r * 10 + a.next(keys[0]);
+    r = r * 100 + a[keys[0]] * 10 + keys[0].len();
+    return r * 10 + keys[1].len();
+  endfunction
+  function automatic int wider();
+    int a[int]; longint k; int r;
+    a[5] = 5;
+    r = a.first(k);
+    return r * 10 + int'(k);
+  endfunction
+  function automatic int wide_signed_keys();
+    int a[logic signed [255:0]]; logic signed [255:0] k; int r;
+    a[256'd1 << 200] = 3; a[-1] = 1; a[0] = 2;
+    if (!a.first(k)) return -1;
+    r = a[k];
+    if (!a.next(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.last(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.prev(k)) return -1;
+    return r * 10 + a[k];
+  endfunction
+  function automatic int unknown_from();
+    int a[integer]; integer k = 'x; int r;
+    a[1] = 1; a[5] = 5;
+    r = a.next(k);
+    r = r * 10 + a.prev(k);
+    return r * 10 + a.exists(k);
+  endfunction
+  function automatic int through(input int a[string], input string from);
+    string k = from; int r;
+    r = a.next(k);
+    return r * 10 + k.len();
+  endfunction
+  function automatic int through_call();
+    int a[string];
+    a["a"] = 1; a["b"] = 2;
+    return through(a, "a");
+  endfunction
+  function automatic int walked();
+    int a[string]; string k; int n = 0; string t = "";
+    a["c"] = 3; a["a"] = 1; a["b"] = 2;
+    if (a.first(k)) do begin n++; t = {t, k}; end while (a.next(k));
+    return n * 100 + t.len() * 10 + a.last(k);
+  endfunction
+  function automatic int typed_only(input int run);
+    int a[string]; string s; int r = 0;
+    a["k"] = 1;
+    if (run) r = a.first(s) * 10 + s.len();
+    return r;
+  endfunction
+  function automatic int fe_strings();
+    int a[string]; int n = 0; string t = "";
+    foreach (a[i]) n++;
+    a["b"] = 2; a["a"] = 1; a["c"] = 3;
+    foreach (a[i]) begin n = n * 10 + a[i]; t = {t, i}; end
+    foreach (a[i]) n = n * 10 + i.len();
+    return n * 10 + t.len();
+  endfunction
+  function automatic int fe_ints();
+    int a[int]; int n = 0;
+    a[30] = 3; a[3] = 1; a[100] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_unsigned_128();
+    int a[logic [127:0]]; int n = 0;
+    a[128'd1 << 127] = 3; a[1] = 2; a[0] = 1;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_assigned();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin n = n * 10 + i; if (i == 2) i = 3; end
+    return n;
+  endfunction
+  function automatic int fe_deleted();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin if (i == 2) a.delete(3); n = n * 100 + i * 10 + a[i]; end
+    return n;
+  endfunction
+  function automatic int fe_break();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin if (i == 3) break; n = n * 10 + i; end
+    foreach (a[i]) begin if (i == 2) continue; n = n * 10 + i; end
+    return n;
+  endfunction
+  function automatic int fe_nested();
+    int a[string][2]; int n = 0;
+    a["x"][0] = 1; a["x"][1] = 2; a["y"][0] = 3; a["y"][1] = 4;
+    foreach (a[i, j]) n = n * 10 + a[i][j];
+    return n;
+  endfunction
+  function automatic int fe_member();
+    holder_t h; int n = 0;
+    h.a["y"] = 2; h.a["x"] = 1;
+    foreach (h.a[i]) n = n * 10 + h.a[i];
+    return n;
+  endfunction
+  function automatic int fe_bytes();
+    int a[byte]; int n = 0;
+    a[100] = 5; a[7] = 7; a[2] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_negative_bytes();
+    int a[byte]; int n = 0;
+    a[-56] = 5; a[7] = 7; a[2] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_enums();
+    int a[e_t]; int n = 0;
+    a[E3] = 3; a[E1] = 1;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_argument(input int a[string]);
+    int n = 0;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_call();
+    int a[string];
+    a["k"] = 7; a["j"] = 6;
+    return fe_argument(a) * 10 + a.num();
+  endfunction
+  function automatic int fe_shadow();
+    int a[string]; string i = "outer"; int n = 0;
+    a["k"] = 4;
+    foreach (a[i]) n = i.len();
+    return n * 10 + i.len();
+  endfunction"#;
+
+/// `first`, `last`, `next` and `prev` of an associative array find a key
+/// in the order of the index type and write it into the variable that is
+/// their argument, giving 1, or give 0 and leave the variable as it is
+/// when there is none (IEEE 1800-2017 §7.8): `first` the smallest key and
+/// `last` the largest, and `next` and `prev` the smallest key greater than,
+/// or the largest key smaller than, the value their argument reads, which
+/// need not be a key. Strings come in the order of their characters and
+/// integral values in the order of their size, with the signedness of the
+/// index type, an enum by its base type. The array is a local, an argument,
+/// a member of a struct or an element of an array, and the variable a local,
+/// an argument, a member or an element, of a type the key converts to. The
+/// call is read as a statement, as `void'( ... )`, as the value of an
+/// assignment, a `return` or a condition, and a key that is not known names
+/// none.
+#[test]
+fn first_last_next_and_prev_find_the_keys_of_an_associative_array() {
+    let scope = scope_of_sv(&format!("{ASSOCIATIVE_ITERATORS} int v[string]; string s;"));
+    for (text, expected) in [
+        ("first_last_strings()", 2_132_121),
+        ("next_prev_strings()", 1_011_132_023),
+        ("ints()", 1_115_190_110),
+        ("from_an_index_that_is_no_key()", 1_001_515_190),
+        ("bytes()", 1_733_101_173),
+        ("negative_bytes()", -55_959_987),
+        ("enums()", 111_011_011),
+        ("member()", 1_111_331),
+        ("element()", 1_111_511),
+        ("element_argument()", 1_111_210),
+        ("wider()", 15),
+        ("wide_signed_keys()", 1232),
+        ("unknown_from()", 0),
+        ("through_call()", 11),
+        ("walked()", 331),
+        ("typed_only(1)", 11),
+        ("typed_only(0)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The calls are typed where no value is read.
+    assert_eq!(typed_sv(&scope, "v.first(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.last(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.next(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.prev(s)"), DataType::int());
+}
+
+/// A key iterator resolves its argument's selectors once, then searches
+/// the current entries of the receiver, including entries a selector creates.
+#[test]
+fn associative_array_iterators_resolve_argument_selectors_once() {
+    for (method, from, other) in [
+        ("first", 3, 9),
+        ("last", 3, 9),
+        ("next", 3, 9),
+        ("prev", 9, 3),
+    ] {
+        for (populate, expected) in [("a[7] = 1;", 1170 + other), ("", 100 + 10 * from + other)] {
+            let source = format!(
+                "function automatic int f(); int a[int]; int q[$] = '{{0, 1}}; \
+                 int keys[2] = '{{{from}, {other}}}; int r; {populate} \
+                 r = a.{method}(keys[q.pop_front()]); \
+                 return 1000*r + 100*q.size() + 10*keys[0] + keys[1]; endfunction"
+            );
+            let scope = scope_of_sv(&source);
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+                Some(expected),
+                "{method}: {diagnostics:?}"
+            );
+            assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+        }
+    }
+    // A pop from a missing associative entry creates it before the search.
+    // The receiver may itself be a selected array, with a selector to evaluate once.
+    for (method, from) in [("first", 1), ("last", 1), ("next", 1), ("prev", 9)] {
+        let source = format!(
+            "function automatic int f(); int a[2][int][$]; int keys[1] = '{{{from}}}; \
+             int q[$] = '{{0, 1}}; int r; \
+             r = a[q.pop_front()].{method}(keys[a[0][7].pop_back()]); \
+             return 1000*r + 100*q.size() + 10*a[0].num() + keys[0]; endfunction"
+        );
+        let scope = scope_of_sv(&source);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(1117),
+            "{method}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+    }
+}
+
+/// Direct runtime initializers also check the key iterator's write target.
+#[test]
+fn associative_array_iterators_check_runtime_initializer_targets() {
+    for method in ["first", "last", "next", "prev"] {
+        for (argument, valid) in [
+            ("7", false),
+            ("K", false),
+            ("P", false),
+            ("k + 1", false),
+            ("a.num", false),
+            ("q[0:1][0]", false),
+            ("k", true),
+            ("keys[0]", true),
+            ("locked[0]", false),
+            ("w", false),
+            ("ws[0]", false),
+        ] {
+            let source = format!(
+                "module m; int a[int]; const int K = 5; localparam int P = 5; \
+                 int k; int keys[1]; const int locked[1] = '{{5}}; int q[$]; \
+                 wire signed [31:0] w; wire signed [31:0] ws[2]; \
+                 int r = a.{method}({argument}); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            if valid {
+                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            } else {
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{source}: {diagnostics:?}");
+                };
+                let (start, end) = reported.range.as_usize();
+                assert_eq!(&parse.source()[start..end], argument, "{source}");
+                assert!(
+                    reported.message.contains("shall be a variable")
+                        || reported.message.contains("cannot assign to const variable"),
+                    "{source}: {reported:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A wildcard-indexed associative array has no one key type, so a key
+/// iterator in a runtime initializer is unsupported at the method name,
+/// as it is in a constant function (IEEE 1800-2017 §7.8.1).
+#[test]
+fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializer() {
+    for method in ["first", "last", "next", "prev"] {
+        let source = format!("module m; int a[*]; int k; int r = a.{method}(k); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{source}: {diagnostics:?}");
+        };
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+        assert!(
+            reported.message.contains("index type `*`"),
+            "{source}: {reported:?}"
+        );
+    }
+}
+
+/// A `foreach` over an associative array of a constant function runs its
+/// body once for each key the array holds when the loop starts, in the
+/// order of the index type (IEEE 1800-2017 §12.7.5, §7.8). The loop
+/// variable has the index type, belongs to the loop alone, and takes each
+/// key in turn whatever the body assigns it; `break` and `continue` leave
+/// the loop as they leave any other. A second loop variable iterates the
+/// dimensions of the element, and an array that holds no entry runs no
+/// pass. The keys are read when the loop starts, so an entry the body
+/// deletes is still visited, where Verilator ends the loop.
+#[test]
+fn foreach_over_an_associative_array_takes_its_keys_in_order() {
+    let scope = scope_of_sv(ASSOCIATIVE_ITERATORS);
+    for (text, expected) in [
+        ("fe_strings()", 1_231_113),
+        ("fe_ints()", 132),
+        ("fe_unsigned_128()", 123),
+        ("fe_assigned()", 1_234),
+        ("fe_deleted()", 11_223_044),
+        ("fe_break()", 12_134),
+        ("fe_nested()", 1_234),
+        ("fe_member()", 12),
+        ("fe_bytes()", 275),
+        ("fe_negative_bytes()", 527),
+        ("fe_enums()", 13),
+        ("fe_call()", 672),
+        ("fe_shadow()", 15),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+}
+
+/// A call that finds a key and a `foreach` over an associative array are
+/// checked where no value is read: in a call a conditional does not take
+/// and in the initializer of a runtime variable, an argument that is no
+/// variable of the function, one of another type and a `const` one are
+/// errors where they are written.
+#[test]
+fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; string s; int r = 0; \
+             a.first(s); r = a.next(s); if (a.last(s)) r++; foreach (a[i]) r += a[i]; \
+             return r; endfunction {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, body, construct, message) in [
+        (
+            "int a[string]; string s;",
+            "a.first(\"k\");",
+            "\"k\"",
+            "the argument of `first` shall be a variable of the function, which takes the key \
+             the method finds",
+        ),
+        (
+            "int a[string]; int k;",
+            "return a.last(k);",
+            "k",
+            "the argument of `last` is a variable of type `int`, and the method writes into it \
+             an index of type `string`",
+        ),
+        (
+            "int a[string]; int k;",
+            "return a.next(k);",
+            "k",
+            "the argument of `next` is a variable of type `int`, and the method writes into it an \
+             index of type `string`",
+        ),
+        (
+            "int a[string]; const string k = \"k\";",
+            "return a.prev(k);",
+            "k",
+            "cannot assign to const variable `k`",
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.first(k);",
+            "first",
+            "the `first` method of an associative array with the index type `*` in a constant \
+             function is not supported yet",
+        ),
+    ] {
+        for item in ["localparam int R = f();", "int R = f();"] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let reported = diagnostics.all();
+            assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+            assert!(
+                reported[0].message.contains(message),
+                "{body}: {}",
+                reported[0].message
+            );
+            let (start, end) = reported[0].range.as_usize();
+            assert_eq!(
+                &parse.source()[start..end],
+                construct,
+                "{body}: the range is not `{construct}`"
+            );
+        }
+    }
+    // The loop variable over the keys of an array indexed by strings is a
+    // string where the body is typed without being run.
+    let source = "module m; function automatic int f(); int a[string]; int n = 0; \
+                  foreach (a[i]) n = n + i; return 1; endfunction int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for element in common::module_items(&parse) {
+        scope.add_item(&element, &mut diagnostics);
+    }
+    let [reported] = diagnostics.all()[..] else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        reported
+            .message
+            .contains("`+` needs integral or real operands"),
+        "{}",
+        reported.message
+    );
+    let (start, end) = reported.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "n + i");
+}
+
 /// A call of a method of an associative array that breaks a rule is an
 /// error where it is written (IEEE 1800-2017 §7.8): a method that gives no
 /// value where a value is read, a wrong number of arguments, an empty or a
 /// named argument, a key of another type than the index type, a key that is
 /// not integral for the wildcard `*`, an index of another type, a method of
 /// another kind of array, and a write to a `const` array. What is not read
-/// is unsupported where it is written: `first`, `last`, `next` and `prev`,
-/// `size`, a `delete` without parentheses, a `foreach` and an assignment
-/// pattern.
+/// is unsupported where it is written: `first`, `last`, `next` and `prev`
+/// and a `foreach` for the index type `*`, `size`, a `delete` without
+/// parentheses and an assignment pattern.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -20021,49 +20599,96 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "string s; a.first(s);",
+            "string s; a.first;",
             "first",
-            "the `first` method of an associative array in a constant function is not \
-             supported yet",
-            true,
+            "`first` is a method of an associative array: call it with parentheses and its \
+             required arguments",
+            false,
         ),
         (
-            "a.size();",
-            "size",
-            "the `size` method of an associative array in a constant function is not \
-             supported yet",
-            true,
+            "string s; return a.first();",
+            "a.first()",
+            "the `first` method of an associative array takes 1 argument, not 0",
+            false,
         ),
         (
-            "a.delete;",
-            "delete",
-            "the `delete` method of an associative array called without parentheses in a \
-             constant function is not supported yet",
-            true,
+            "string s; return a.first(s, s);",
+            "a.first(s, s)",
+            "the `first` method of an associative array takes 1 argument, not 2",
+            false,
         ),
         (
-            "int n = 0; foreach (a[i]) n++;",
-            "i",
-            "`foreach` over an associative array in a constant function is not supported yet",
-            true,
+            "string s; return a.first(.key(s));",
+            ".key(s)",
+            "the `first` method takes no named argument",
+            false,
         ),
         (
-            "int n = 0; foreach (b[i]) n++;",
-            "i",
-            "`foreach` over an associative array in a constant function is not supported yet",
+            "string s; a.first(\"k\");",
+            "\"k\"",
+            "the argument of `first` shall be a variable of the function, which takes the key \
+             the method finds",
+            false,
+        ),
+        (
+            "string s; a.last({s, \"k\"});",
+            "{s, \"k\"}",
+            "the argument of `last` shall be a variable of the function, which takes the key \
+             the method finds",
+            false,
+        ),
+        (
+            "string s; int x; a.next(x);",
+            "x",
+            "the argument of `next` is a variable of type `int`, and the method writes into it \
+             an index of type `string`",
+            false,
+        ),
+        (
+            "int b[int]; string s; a.prev(s); b.next(s);",
+            "s",
+            "the argument of `next` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "const string k = \"k\"; a.first(k);",
+            "k",
+            "cannot assign to const variable `k`",
+            false,
+        ),
+        (
+            "int x; x = a.first(W);",
+            "W",
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `W` is none of them",
+            false,
+        ),
+        (
+            "int i; return w.first(i);",
+            "first",
+            "the `first` method of an associative array with the index type `*` in a constant \
+             function is not supported yet",
             true,
         ),
         (
             "int n = 0; foreach (w[i]) n++;",
             "i",
-            "`foreach` over an associative array in a constant function is not supported yet",
+            "`foreach` over an associative array with the index type `*` in a constant function \
+             is not supported yet",
             true,
+        ),
+        (
+            "int i; return q.first(i);",
+            "first",
+            "`first` is not a method of a value of type `int $ [$]`",
+            false,
         ),
     ] {
         let source = format!(
-            "module m; function automatic int f(); int a[string]; int b[int]; int w[*]; \
-             int q[$]; int d[]; const int c[string]; {body} return 1; endfunction \
-             localparam int R = f(); endmodule"
+            "module m; localparam int W = 3; function automatic int f(); int a[string]; \
+             int b[int]; int w[*]; int q[$]; int d[]; const int c[string]; {body} return 1; \
+             endfunction localparam int R = f(); endmodule"
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
