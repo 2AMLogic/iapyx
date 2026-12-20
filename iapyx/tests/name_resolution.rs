@@ -18170,6 +18170,50 @@ fn call_result_reports_only_the_module_instance_missing_the_field() {
 }
 
 #[test]
+fn call_result_in_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) (); T v;\n",
+        "  function automatic T get(); return v; endfunction\n",
+        "  class Reader; function int read(); return get().x; endfunction endclass\n",
+        "  Reader reader;\n",
+        "  initial begin reader = new; $display(reader.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    assert_eq!(
+        after_call(&program, &design, "get().x"),
+        Some(Target::Member(design.symbols_of(fields)["x"]))
+    );
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let program = format!("{source}module top; {instances} endmodule");
+        let design = resolve(&program);
+        one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+        let member = reference(&design, "x");
+        assert_eq!(design.diagnostics()[0].range, member.node.text_range());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        assert_eq!(member.sites.len(), 2);
+        for (path, target) in [("top.good", field), ("top.bad", None)] {
+            assert!(member.sites.iter().any(|site| {
+                site.instance == instance_at(&design, path) && site.target == target
+            }));
+        }
+    }
+}
+
+#[test]
 fn call_result_chain_continues_in_each_used_specialization() {
     let program = concat!(
         "class Leaf; int last; endclass\n",

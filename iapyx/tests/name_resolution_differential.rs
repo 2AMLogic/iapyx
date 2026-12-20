@@ -7855,6 +7855,34 @@ fn members_after_a_call_agree_with_verilator() {
             &["has no member `x` (get().x) in the instance `top.bad`"],
         ),
         (
+            "class_method_reading_a_module_function_result",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "module box #(parameter type T = int) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  class Reader; function int read(); return get().x; endfunction endclass\n",
+                "  Reader reader; initial begin reader = new; $display(reader.read()); end\n",
+                "endmodule\n",
+                "module top; box#(Item) b(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "class_method_reading_a_module_function_result_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  class Reader; function int read(); return get().x; endfunction endclass\n",
+                "  Reader reader; initial begin reader = new; $display(reader.read()); end\n",
+                "endmodule\n",
+                "module top; box good(); box#(Other) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (get().x) in the instance `top.bad`"],
+        ),
+        (
             "a_field_of_a_struct_returned",
             concat!(
                 "typedef struct packed {int a; int b;} S;\n",

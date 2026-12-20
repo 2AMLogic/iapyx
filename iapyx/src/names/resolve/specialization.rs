@@ -707,7 +707,10 @@ impl Builder {
             let declared = self.symbols[function].scope;
             let reading = receiver.site.map(|site| site.instance);
             let owner = receiver.callee_instance;
-            for &instance in self.reference_sites(scope, &reading) {
+            // A class body has no elaborated sites of its own. A lexical
+            // call from it uses the sites of the scope declaring the class.
+            let caller = self.scope_outside_classes(scope);
+            for &instance in self.reference_sites(caller, &reading) {
                 let mut contexts = self.site_parameter_bindings(
                     plan,
                     declared,
@@ -734,16 +737,17 @@ impl Builder {
         calls
     }
 
+    fn scope_outside_classes(&self, scope: ScopeId) -> ScopeId {
+        self.lexical_classes(scope)
+            .last()
+            .and_then(|class| self.scopes[self.elements[class].scope].parent)
+            .unwrap_or(scope)
+    }
+
     /// Module parameter overrides have already been evaluated by elaboration,
     /// including when an instance forwards a parameter of its own parent.
     fn instance_parameter_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
-        // A nonparameterized class declared in a module reads the enclosing
-        // instance's parameters too. Its class body has no instance site.
-        let scope = self
-            .lexical_classes(scope)
-            .last()
-            .and_then(|class| self.scopes[self.elements[class].scope].parent)
-            .unwrap_or(scope);
+        let scope = self.scope_outside_classes(scope);
         let Some(plan) = &self.plan else {
             return vec![Vec::new()];
         };
