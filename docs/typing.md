@@ -291,8 +291,15 @@ reaches past the first or the last element the elements the queue holds
 there, and a range that names none a queue that holds none. The bounds are
 read in order as constant integers, and the slice is a value of its own,
 which an assignment gives to a queue, to a bounded queue or to a dynamic
-array; a slice on the left-hand side of an assignment is reported as
-unsupported at the slice. `size` gives the number of elements a dynamic
+array. On the left-hand side of an assignment a slice gives the elements
+at the indices from its low to its high bound, `$` in a bound being the
+last element when the write happens, those of a right-hand side of as many
+elements, and the queue keeps its size (`Frame::write_slice` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs)); a slice that reaches
+past the elements the queue holds, whose bounds are reversed or that takes
+a right-hand side of another number of elements is reported as unsupported
+at the slice, as Verilator 5.054 copies there what fits and changes no
+size. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them,
 in the first dimension the loop variables name and in a later one alike:
 `Frame::foreach_elements` in

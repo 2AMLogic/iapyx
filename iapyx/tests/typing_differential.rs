@@ -5610,9 +5610,218 @@ fn queue_slices_match_verilator_at_runtime() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-/// The array query functions over a dynamic array and a queue (IEEE
+/// A slice of a queue on the left-hand side of an assignment in a constant
+/// function (IEEE 1800-2017 §7.10.1): the elements at the indices from the
+/// low to the high bound, a `$` in a bound the last element, take those of
+/// a right-hand side of the same count, from a pattern, a queue, a slice of
+/// another queue and of the same one, a fixed-size array and a dynamic
+/// array; on a local, an argument, a member of a struct, an element of an
+/// array and a queue inside a queue, a bounded queue, after the queue has
+/// grown and after a pop, in a loop, with computed bounds, and for
+/// integral, two-state, byte, string and struct elements. Verilator 5.054
+/// runs the same function bodies at run time. A slice that reaches past the
+/// elements the queue holds, one whose bounds are reversed or one that
+/// takes a right-hand side of another count is not compared: Verilator
+/// 5.054 copies there what fits and changes no size, so it is reported as
+/// unsupported here and recorded in `docs/typing-coverage.md`. Icarus
+/// Verilog 13.0 compiles a slice on the left-hand side and aborts on an
+/// assertion in `vthread.cc` where it runs one. All self-determined
+/// results in this fixture have the return type `int`.
+#[test]
+fn queue_slices_written_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare a slice of a queue on the left-hand side of an assignment",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } rec_t; \
+                       typedef struct { int q[$]; int z; } holder_t;",
+        functions: r#"function automatic int fold(input int q[$]);
+                        int n = 0;
+                        foreach (q[i]) n = n * 10 + q[i];
+                        return q.size() * 100000 + n;
+                      endfunction
+                      function automatic int write_low_high();
+                        int q[$] = '{3, 7, 9};
+                        q[0:1] = '{7, 8};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_one();
+                        int q[$] = '{3, 7, 9};
+                        q[1:1] = '{5};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_to_last();
+                        int q[$] = '{3, 7, 9};
+                        q[1:$] = '{7, 8};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_last();
+                        int q[$] = '{3, 7, 9};
+                        q[$:$] = '{1};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_whole();
+                        int q[$] = '{3, 7, 9};
+                        q[0:$] = '{1, 2, 3};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_from_slice();
+                        int q[$] = '{3, 7, 9};
+                        int p[$] = '{4, 5, 6};
+                        q[0:1] = p[1:2];
+                        return fold(q);
+                      endfunction
+                      function automatic int write_from_itself();
+                        int q[$] = '{3, 7, 9};
+                        q[1:2] = q[0:1];
+                        return fold(q);
+                      endfunction
+                      function automatic int write_from_itself_up();
+                        int q[$] = '{3, 7, 9};
+                        q[0:1] = q[1:2];
+                        return fold(q);
+                      endfunction
+                      function automatic int write_bounds(input int n);
+                        int q[$] = '{3, 7, 9};
+                        q[n:n + 1] = '{7, 8};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_shrunk();
+                        int q[$] = '{3, 7, 9, 11};
+                        int x = q.pop_back();
+                        q[1:$] = '{7, 8};
+                        return 1000000 * x + fold(q);
+                      endfunction
+                      function automatic int write_grown();
+                        int q[$] = '{3};
+                        q.push_back(7);
+                        q.push_back(9);
+                        q[1:2] = '{7, 8};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_of_argument(input int q[$]);
+                        q[0:1] = '{7, 8};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_argument();
+                        int q[$] = '{3, 7, 9};
+                        return write_of_argument(q);
+                      endfunction
+                      function automatic int write_struct();
+                        rec_t q[$];
+                        q = '{'{1, 2}, '{3, 4}, '{5, 6}};
+                        q[0:1] = '{'{7, 8}, '{9, 10}};
+                        return 100 * q.size() + 10 * q[1].x + (q[0].y == 8);
+                      endfunction
+                      function automatic int write_bytes();
+                        bit [7:0] q[$] = '{8'h12, 8'h34};
+                        bit [7:0] b[$] = '{8'h56, 8'h78};
+                        q[0:1] = b;
+                        return 1000 * q.size() + (int'(q[0]) == 86) * 100 + (int'(q[1]) == 120) * 10;
+                      endfunction
+                      function automatic int write_strings();
+                        string q[$] = '{"a", "bc"};
+                        q[0:0] = '{"xyz"};
+                        return 100 * q.size() + q[0].len() + q[1].len();
+                      endfunction
+                      function automatic int write_looped();
+                        int q[$] = '{0, 0, 0, 0};
+                        for (int i = 0; i < 3; i++) q[i:i + 1] = '{i, i};
+                        return fold(q);
+                      endfunction
+                      function automatic int write_bounded();
+                        int b[$:1] = '{3, 7};
+                        b[0:1] = '{7, 8};
+                        return 100 * b.size() + 10 * b[0] + b[1];
+                      endfunction
+                      function automatic int write_member();
+                        holder_t s;
+                        s.q = '{3, 7, 9};
+                        s.z = 5;
+                        s.q[0:1] = '{7, 8};
+                        return 10 * fold(s.q) + s.z;
+                      endfunction
+                      function automatic int write_element();
+                        int a[2][$];
+                        a[0] = '{3, 7, 9};
+                        a[1] = '{1, 2, 3};
+                        a[1][0:1] = '{7, 8};
+                        return fold(a[0]) + fold(a[1]);
+                      endfunction
+                      function automatic int write_nested();
+                        int qq[$][$];
+                        int row[$];
+                        row = '{3, 7, 9};
+                        qq = '{row};
+                        qq[0][1:2] = '{7, 8};
+                        return 1000 * qq[0].size() + 100 * qq[0][1] + qq[0][2];
+                      endfunction
+                      function automatic int write_converted();
+                        byte q[$] = '{3, 7, 9};
+                        q[0:1] = '{300, -1};
+                        return 10000 * q.size() + 100 * (q[0] + 100) + (q[1] + 100);
+                      endfunction
+                      function automatic int write_from_dynamic();
+                        int q[$] = '{3, 7, 9};
+                        int d[] = '{7, 8};
+                        q[1:2] = d;
+                        return fold(q);
+                      endfunction
+                      function automatic int write_from_queue();
+                        int q[$] = '{3, 7, 9};
+                        int p[$] = '{7, 8};
+                        q[1:2] = p;
+                        return fold(q);
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "write_low_high()",
+        "write_one()",
+        "write_to_last()",
+        "write_last()",
+        "write_whole()",
+        "write_from_slice()",
+        "write_from_itself()",
+        "write_from_itself_up()",
+        "write_bounds(0)",
+        "write_bounds(1)",
+        "write_shrunk()",
+        "write_grown()",
+        "write_argument()",
+        "write_struct()",
+        "write_bytes()",
+        "write_strings()",
+        "write_looped()",
+        "write_bounded()",
+        "write_member()",
+        "write_element()",
+        "write_nested()",
+        "write_converted()",
+        "write_from_dynamic()",
+        "write_from_queue()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "queue-slices-written");
+    let output = run_verilator(&dir, "queue_slices_written", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that write a slice of a queue, {} mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
 /// 1800-2017 §20.7, §7.5.1, §7.10.1): `$size`, `$left`, `$right`, `$high`,
 /// `$low` and `$increment` read the outermost dimension from the elements
+/// The array query functions over a dynamic array and a queue (IEEE
+/// 1800-2017 §20.7, §7.5.1, §7.10.1): `$size`, `$left`, `$right`, `$high`,
 /// the array holds, which is `[0:size-1]`: over a local, an argument, a
 /// member of a struct, an element of an array, a queue inside a queue and a
 /// slice; after `push_back`, a pop, a `delete` and a `new`; of a bounded
