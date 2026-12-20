@@ -2666,6 +2666,40 @@ fn instance_arrays_leave_driven_string_literals_unconnected() {
 }
 
 #[test]
+fn instance_arrays_leave_driven_localparam_connections_unconnected() {
+    let found = systemverilog(concat!(
+        "module leaf(output [7:0] P); endmodule\n",
+        "module top; localparam [7:0] P = 8'h12; wire x;\n",
+        "  leaf u[1:0]({\"A\", P});\n",
+        "  buf b[15:0]({\"A\", P}, x);\n",
+        "  leaf w[1:0](.*);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:21: `P` is a localparam and cannot be written",
+            "top.sv:4:21: `P` is a localparam and cannot be written",
+            "top.sv:5:15: `P` is a localparam and cannot be written",
+        ],
+    );
+    for index in 0..2 {
+        for module in ["u", "w"] {
+            assert_eq!(
+                connected(&found, &format!("top.{module}[{index}]")),
+                ["<unconnected>"]
+            );
+        }
+    }
+    for index in 0..16 {
+        assert_eq!(
+            connected(&found, &format!("top.b[{index}]")),
+            ["<unconnected>", "x"]
+        );
+    }
+}
+
+#[test]
 fn gate_arrays_reject_a_literal_in_any_driven_terminal() {
     for gate in [
         "buf b[1:0](y, 2'b01, a);",
