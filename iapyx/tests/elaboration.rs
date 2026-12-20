@@ -518,7 +518,19 @@ fn bits(width: u32, value: u128) -> String {
 fn integer_literals_take_the_size_the_base_and_the_digits_give() {
     // The values are the ones Icarus Verilog 13.0 prints for the same
     // literals on 2026-12-16, and the ones Verilator 5.054 prints for
-    // those whose bits are all known.
+    // those whose bits are all known, except for the two plain decimals
+    // past 31 bits. Those are 32 signed bits, their low 32 bits kept (IEEE
+    // 1364-2005 §5.4.1, Table 5-22; see
+    // `an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`).
+    // Measured on 2026-12-20 with `reg [63:0] r, s;` assigned `2147483648`
+    // and `8589934592` and printed with `$display("%0d %0d %0d %0d", r, s,
+    // $bits(2147483648), $bits(8589934592))` as `lits.v`: Icarus Verilog
+    // 13.0 prints `2147483648 8589934592 33 35` (`iverilog -g2005 -o
+    // lits.out lits.v && vvp -n lits.out`), and Verilator 5.054 prints
+    // `18446744071562067968 18446744065119617024 32 34`, which is
+    // `-2147483648` and `-8589934592` in 64 signed bits (`verilator
+    // --binary -Wno-fatal --top-module top lits.v --Mdir obj_lits &&
+    // obj_lits/Vtop`). Neither reference reads `8589934592` as 0.
     let found = plain(concat!(
         "module top;\n",
         "  reg [63:0] r;\n",
@@ -549,8 +561,8 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
             (32, bits(32, 255), false),
             (9, bits(9, 3), true),
             (4, bits(4, 15), true),
-            (33, bits(33, 1 << 31), true),
-            (35, bits(35, 1 << 33), true),
+            (32, bits(32, 1 << 31), true),
+            (32, bits(32, 0), true),
             (3, bits(3, 1), false),
             (4, "xxxx".to_owned(), false),
             (32, bits(32, 1), false),
@@ -570,6 +582,126 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
         "{warnings:#?}"
     );
     assert!(problems(&found, Severity::Error).is_empty());
+}
+
+/// An unsized decimal is 32 signed bits whatever its value, so one past 31
+/// bits keeps its low 32 bits: IEEE 1364-2005 §5.4.1, Table 5-22, gives an
+/// unsized constant number the bit length of an integer, and §2.5.1 reads a
+/// simple decimal number as signed (IEEE 1800 §5.7.1). The lowering pass
+/// reads the literal through the typing layer's reader, as the constant
+/// evaluators do (#539), so a parameter, a net declaration assignment and a
+/// process expression hold one width, sign and value.
+///
+/// The references disagree with each other and with this reading. Measured
+/// on 2026-12-20 for the issue's program, the two declarations of the first
+/// program below, with `$display("%0d %0d %0d %0d", P, Q, w, v);` in an
+/// `initial` process as `dec.v`: Icarus Verilog 13.0 prints `2147483648
+/// 4294967296 2147483648 4294967296` with `iverilog -g2005 -o dec.out dec.v
+/// && vvp -n dec.out`, and Verilator 5.054 prints `18446744071562067968
+/// 18446744069414584320 18446744071562067968 18446744069414584320`, which
+/// is `-2147483648` and `-4294967296` in 64 signed bits, with `verilator
+/// --binary -Wno-fatal --top-module top dec.v --Mdir obj_dec && obj_dec/Vtop`.
+/// Each reads the literal the same way in a parameter and in a net;
+/// `docs/elaboration-coverage.md` records the disagreement.
+#[test]
+fn an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression(
+) {
+    use iapyx::typing::{Diagnostics, Evaluator, Sign};
+    use iapyx_value::Vec4;
+
+    let literal = |magnitude: u128| Const::Int {
+        value: Vec4::parse(&bits(32, magnitude)).unwrap(),
+        signed: true,
+    };
+    let [two_31, two_32] = [literal(1 << 31), literal(0)];
+    let found = plain(concat!(
+        "module top;\n",
+        "  localparam [63:0] P = 2147483648, Q = 4294967296;\n",
+        "  localparam U = 2147483648, V = 4294967296;\n",
+        "  wire [63:0] w = 2147483648, v = 4294967296;\n",
+        "  reg [63:0] r;\n",
+        "  initial begin r = 2147483648; r = 4294967296; end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let constant = |id: ExprId| match &expr(&found, id).kind {
+        Const(constant) => constant.clone(),
+        kind => panic!("`{kind:?}` is not a constant"),
+    };
+    // The literal in a net declaration assignment.
+    let nets: Vec<(String, Const)> = assigns(&found, "top")
+        .into_iter()
+        .map(|(lhs, rhs)| (refers(&found, lhs), constant(rhs)))
+        .collect();
+    assert_eq!(
+        nets,
+        [
+            ("w".to_owned(), two_31.clone()),
+            ("v".to_owned(), two_32.clone()),
+        ]
+    );
+    // The same literal in a process expression.
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let process: Vec<Const> = stmts
+        .iter()
+        .map(|id| match &stmt(&found, *id).kind {
+            StmtKind::Assign { rhs, .. } => constant(*rhs),
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(process, [two_31.clone(), two_32.clone()]);
+    // `P == w` and `Q == v`: the parameter holds the net's literal extended
+    // to the net's 64 bits by the literal's own sign (IEEE 1364-2005 §5.4).
+    for (name, net) in [("P", &two_31), ("Q", &two_32)] {
+        let Const::Int { value, .. } = net else {
+            unreachable!()
+        };
+        let driven = Const::Int {
+            value: value.resized(64, Sign::Signed),
+            signed: false,
+        };
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(driven),
+            "{name} == {net:?}"
+        );
+    }
+    // A parameter of no written type holds the literal as the lowering pass
+    // reads it, and so does the typing layer on its own.
+    let declarations = "localparam U = 2147483648, V = 4294967296;";
+    let scope = typing::scope_of(declarations);
+    for (name, expression, held) in [("U", "2147483648", &two_31), ("V", "4294967296", &two_32)] {
+        assert_eq!(top_parameter(&found, name), Some(held.clone()), "{name}");
+        let node = typing::expr(expression);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(
+            evaluator.evaluate(&node, None),
+            Some(typed_constant(held)),
+            "`{expression}` as the typing layer reads it"
+        );
+        assert!(!diagnostics.has_errors(), "{diagnostics:?}");
+    }
+    // On both sides of the boundary, and at the top of the 32 bits.
+    let boundary =
+        plain("module m; wire [63:0] a = 2147483647, b = 2147483648, c = 4294967295; endmodule");
+    assert!(boundary.diagnostics.is_empty(), "{}", boundary.render());
+    let values: Vec<(u32, String, bool)> = assigns(&boundary, "m")
+        .iter()
+        .map(|(_, rhs)| integer(&boundary, *rhs))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (32, bits(32, (1 << 31) - 1), true),
+            (32, bits(32, 1 << 31), true),
+            (32, bits(32, (1u128 << 32) - 1), true),
+        ]
+    );
 }
 
 /// The `%0d` a `$display` writes for a value elaboration holds.
@@ -10239,21 +10371,6 @@ fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
 }
 
 #[test]
-fn a_wide_plain_decimal_keeps_its_magnitude() {
-    let found = plain("module m; wire [63:0] y = 4294967296; endmodule");
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let value = found
-        .design
-        .processes_of(instance(&found, "m"))
-        .find_map(|process| match &found.design.process(process).kind {
-            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
-            _ => None,
-        })
-        .expect("a continuous assignment");
-    assert_eq!(value, (34, bits(34, 1 << 32), true));
-}
-
-#[test]
 fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
     let found = systemverilog(concat!(
         "module child(input logic a = 1'b1, output wire q); assign q = a; endmodule\n",
@@ -10314,29 +10431,6 @@ fn input_port_defaults_require_a_constant_even_when_connected() {
 }
 
 #[test]
-fn unsized_decimals_keep_a_clear_sign_bit_on_both_sides_of_the_boundary() {
-    let found =
-        plain("module m; wire [63:0] a = 2147483647, b = 2147483648, c = 4294967295; endmodule");
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let values: Vec<_> = found
-        .design
-        .processes_of(instance(&found, "m"))
-        .filter_map(|process| match &found.design.process(process).kind {
-            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        values,
-        [
-            (32, bits(32, (1 << 31) - 1), true),
-            (33, bits(33, 1 << 31), true),
-            (33, bits(33, (1 << 32) - 1), true),
-        ]
-    );
-}
-
-#[test]
 fn a_select_in_a_non_ansi_port_header_is_reported() {
     for select in ["bus[1]", "bus[0]"] {
         let found = plain(&format!(
@@ -10344,6 +10438,173 @@ fn a_select_in_a_non_ansi_port_header_is_reported() {
         ));
         assert!(!found.design.is_complete(), "{select}");
         assert!(found.render().contains("select"), "{}", found.render());
+    }
+}
+
+/// A header of port declarations takes, where a port stands, a name that
+/// inherits the declaration before it, the `b` of `input a, b`, and nothing
+/// else (IEEE 1800-2017 §23.2.2, A.2.1.2). A concatenation, a select and
+/// `.EXT(sig)` are ports of a header of names (IEEE 1364-2005 §12.3.2);
+/// written in a header of declarations, each is reported where it stands
+/// and the design is incomplete, where it used to be dropped without a
+/// report. Icarus Verilog 13.0 refuses each with a syntax error and
+/// Verilator 5.054 reads a concatenation alone, which
+/// `elaboration-coverage.md` records:
+/// `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it`.
+#[test]
+fn a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported() {
+    let cited = "(IEEE 1364-2005 §12.3; IEEE 1800 clause 23) is not elaborated yet";
+    let ports = |found: &Elaborated, path: &str| -> Vec<(String, Option<Direction>)> {
+        let def = found.design.instance(instance(found, path)).def;
+        found
+            .design
+            .def(def)
+            .ports
+            .iter()
+            .map(|port| (port.name.clone(), port.direction))
+            .collect()
+    };
+    let both = |header: &str, body: &str| {
+        let source = format!("module m({header});\n{body}endmodule\n");
+        [
+            (plain(&source), "top.v"),
+            (systemverilog(&source), "top.sv"),
+        ]
+    };
+    // A concatenation, before or after a declaration.
+    for (header, at) in [
+        ("input a, {b, c}", 19),
+        ("{b, c}, input a", 10),
+        ("input a, {b}", 19),
+    ] {
+        for (found, file) in both(header, "") {
+            assert_eq!(
+                lines(&found),
+                [format!(
+                    "{file}:1:{at}: error: a concatenated port expression {cited}"
+                )],
+                "{header}"
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // A select before the first declaration is reported at the port, which
+    // keeps its name.
+    for (found, file) in both("bus[1], input a", "") {
+        assert_eq!(
+            lines(&found),
+            [format!(
+                "{file}:1:10: error: a bit or part select in a port of the header {cited}"
+            )]
+        );
+        assert!(!found.design.is_complete());
+        assert_eq!(
+            ports(&found, "m")
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["bus", "a"]
+        );
+    }
+    // After a declaration, `bus[1]` is no select in IEEE 1800: the
+    // dimension declares an array port (IEEE 1800 §23.2.2, §7.4.2), which
+    // both references read.
+    let found = systemverilog("module m(input a, bus[1]);\nendmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let bus = found.design.object(object(&found, "m.bus"));
+    assert_eq!(found.design.r#type(bus.ty).unpacked, [Dim::new(0, 0)]);
+    // `.EXT(sig)` before the first declaration is reported where it stands
+    // and keeps its name.
+    for (found, file) in both(".EXT(sig), input b", "input sig;\n") {
+        assert_eq!(
+            lines(&found),
+            [
+                format!(
+                    "{file}:1:10: error: the port `.EXT( ... )` with a name apart from its \
+                     object {cited}"
+                ),
+                format!(
+                    "{file}:1:10: error: the port `EXT` has no input, output or inout declaration"
+                ),
+                format!("{file}:2:7: error: `sig` is not in the port list of the module"),
+            ],
+            "{file}"
+        );
+        assert!(!found.design.is_complete(), "{file}");
+        assert_eq!(
+            ports(&found, "m"),
+            [
+                ("EXT".to_owned(), None),
+                ("b".to_owned(), Some(Direction::Input))
+            ]
+        );
+    }
+    // An explicit port of a direction after it (IEEE 1800 §23.2.2.2) is
+    // another construct; the leading port is reported all the same.
+    let found = systemverilog(concat!(
+        "module leaf(.EXT(sig), input .OUT(x));\n",
+        "input sig;\n",
+        "endmodule\n"
+    ));
+    let report = format!(
+        "top.sv:1:13: error: the port `.EXT( ... )` with a name apart from its object {cited}"
+    );
+    assert!(lines(&found).contains(&report), "{}", found.render());
+    assert!(!found.design.is_complete());
+    assert_eq!(ports(&found, "leaf")[0].0, "EXT");
+    // What the parentheses hold changes nothing.
+    for (header, at, name) in [
+        ("input a, .EXT(sig)", 19, "EXT"),
+        (".EXT(bus[1]), input a", 10, "EXT"),
+        ("input a, .E()", 19, "E"),
+        ("input a, .E({a, b})", 19, "E"),
+        ("input a, .E(x.y)", 19, "E"),
+    ] {
+        for (found, file) in both(header, "") {
+            let report = format!(
+                "{file}:1:{at}: error: the port `.{name}( ... )` with a name apart from its \
+                 object {cited}"
+            );
+            assert!(
+                lines(&found).contains(&report),
+                "{header}: {}",
+                found.render()
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // Another expression where a name stands is reported too.
+    for header in ["x.y, input b", "f(x), input b"] {
+        for (found, file) in both(header, "") {
+            let report = format!(
+                "{file}:1:10: error: a port expression in a header of port declarations {cited}"
+            );
+            assert!(
+                lines(&found).contains(&report),
+                "{header}: {}",
+                found.render()
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // An empty slot is the parser's report alone.
+    let found = systemverilog("module m(, input a);\nendmodule\n");
+    assert_eq!(
+        lines(&found),
+        ["top.sv:1:10: error: an empty port is only allowed in a non-ANSI header".to_owned()]
+    );
+    // A name that inherits the declaration before it is unchanged.
+    for (found, _) in both("input a, b", "") {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            ports(&found, "m"),
+            [
+                ("a".to_owned(), Some(Direction::Input)),
+                ("b".to_owned(), Some(Direction::Input))
+            ]
+        );
     }
 }
 
