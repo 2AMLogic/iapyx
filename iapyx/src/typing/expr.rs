@@ -12,7 +12,8 @@ use crate::typing::data_type::{
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
+    checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
+    Unwrapped, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -769,7 +770,7 @@ impl Evaluator<'_> {
     /// Reads a constant index expression from an operand: an index to
     /// select with, or the nearest i128 endpoint on overflow.
     fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Result<Index, i128> {
-        let evaluated = self.eval_element(node, SELF, want);
+        let evaluated = self.value_of_element(node, SELF, want);
         self.index_of(evaluated, node, want)
     }
 
@@ -1096,6 +1097,13 @@ impl Evaluator<'_> {
         if let Some(error) = self.hierarchical_constant_reference(node) {
             return error;
         }
+        let previous = self.lookup_site.and_then(|site| {
+            let name = node.child_node(SyntaxKind::PATH_NAME);
+            site.replace(name.map(|name| LookupSite {
+                name,
+                diagnosed: false,
+            }))
+        });
         let mut found = None;
         for len in (1..=names.len()).rev() {
             let binding = if want {
@@ -1106,6 +1114,12 @@ impl Evaluator<'_> {
             if let Some(binding) = binding {
                 found = Some((len, binding));
                 break;
+            }
+        }
+        if let Some(site) = self.lookup_site {
+            let current = site.replace(previous);
+            if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
+                return Self::poison();
             }
         }
         let Some((len, binding)) = found else {
@@ -1201,6 +1215,11 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
+        // A bit select leaves one bit, which no select reads again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1): a second
+        // select follows an element of an unpacked array, and a part select
+        // leaves a vector.
+        let mut bit = false;
         // Only a call in an index or bound can change the frame while this
         // path is being read. Keep its resolved selects for that read.
         let mut holder = (want
@@ -1219,10 +1238,21 @@ impl Evaluator<'_> {
             if before == Some(&child) {
                 break;
             }
+            if bit && child.kind() == SyntaxKind::SELECT {
+                return self.error(
+                    child.text_range(),
+                    "a bit select reads one bit, which no select reads again",
+                );
+            }
+            let packed = ty.is_integral();
             let selected = self.select_of(&ty, value, &mut holder, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
+            bit = packed
+                && child.kind() == SyntaxKind::SELECT
+                && selected.ty.bit_width() == Some(1)
+                && selected.ty.packed_dims().is_empty();
             ty = selected.ty;
             value = selected.value;
         }

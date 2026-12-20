@@ -1079,9 +1079,8 @@ struct RangeConstants<'a, 'plan> {
 }
 
 /// The parameter an object is, as a constant expression reads it: its
-/// value, its declared packed bounds, whether its type is two-state, and
-/// the dimensions the array queries read of its type. `None` for an
-/// object that is not a parameter.
+/// value, whether its type is two-state, and the dimensions the array
+/// queries read of its type. `None` for an object that is not a parameter.
 pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
@@ -1090,10 +1089,6 @@ pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Optio
     let ty = design.r#type(object.ty);
     let value = constant_value(design, ty, value.as_ref());
     Some(eval::Constant {
-        range: ty
-            .packed
-            .first()
-            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
         two_state: !ty.element.is_four_state(),
         dimensions: declared_dimensions(ty, &value),
         value,
@@ -1226,6 +1221,18 @@ impl RangeConstants<'_, '_> {
 
     fn reference_position(&self) -> Option<Loc> {
         self.ctx.in_process.then_some(self.at)
+    }
+
+    /// Reads a constant expression through the typing layer at its declaration site.
+    fn typed(
+        &self,
+        read: impl FnOnce(super::plan::Site<'_>) -> super::plan::ExpressionResult,
+    ) -> super::plan::ExpressionResult {
+        read(super::plan::Site {
+            reference: self.reference_position(),
+            in_specparam: self.site.allows_specparam_values(),
+            declaration: &|name| self.site_declaration(name),
+        })
     }
 
     fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
@@ -1368,16 +1375,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<eval::TypedExpression> {
-        let result = super::plan::expression_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            target,
-            want_value,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-        );
+        let result = self.typed(|site| {
+            super::plan::expression_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                target,
+                want_value,
+                site,
+            )
+        });
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
@@ -1386,6 +1393,29 @@ impl eval::Constants for RangeConstants<'_, '_> {
             value: result.value,
             two_state: result.two_state,
         })
+    }
+
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        path: &SyntaxNode,
+        want_value: bool,
+    ) -> (Value, bool) {
+        let result = self.typed(|site| {
+            super::plan::selection_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                path,
+                want_value,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        (result.value, result.two_state)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

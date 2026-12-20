@@ -2544,7 +2544,7 @@ endmodule"#;
 /// (IEEE 1800-2017 §11.5.1). Verilator 5.054 rejects a negative width and
 /// Icarus Verilog 13.0 accepts the select and gives it a value, which is the
 /// disagreement `elaboration-coverage.md` records. Elaboration rejects it at
-/// the width.
+/// the select, as the typing layer reads it.
 #[test]
 fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
     let references = references();
@@ -2562,9 +2562,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         panic!("iapyx accepted an indexed part select whose width is negative");
     };
     assert!(
-        error.contains(
-            "top.sv:3:23: error: the width of an indexed part select shall be a positive constant integer"
-        ),
+        error.contains("top.sv:3:19: error: the width of an indexed part-select shall be positive"),
         "{error}"
     );
     for (simulator, _path, version) in &references {
