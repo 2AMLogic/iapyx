@@ -19,7 +19,7 @@ use iapyx_syntax::SyntaxKind::{
     BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
     PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
 };
-use iapyx_syntax::{SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -27,7 +27,8 @@ use super::eval::{self, Constant, Constants, TypedExpression};
 use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
 use super::{
-    expression_resolved, render_path, selection_resolved, ExpressionResult, Plan, ScopeId, Site,
+    evaluate_literal_resolved, expression_resolved, render_path, selection_resolved,
+    ExpressionResult, Plan, ScopeId, Site,
 };
 use crate::typing::data_type::DataType;
 
@@ -109,7 +110,7 @@ impl Plan {
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
-                        argument.string().map(|token| cx.string(token.text()))
+                        argument.string().map(|token| cx.format(token.text()))
                     }) else {
                         continue;
                     };
@@ -119,7 +120,7 @@ impl Plan {
                     if !format.contains("%m") {
                         continue;
                     }
-                    let line = expand(&mut cx, &format, arguments);
+                    let line = expand(&mut cx, call.syntax(), &format, arguments);
                     if let Some(error) = cx.errors.into_iter().next() {
                         return Err(error);
                     }
@@ -136,6 +137,7 @@ impl Plan {
 /// Reads a format of `%m`, `%0d`, `%%` and text.
 fn expand(
     cx: &mut Probe<'_>,
+    call: &SyntaxNode,
     format: &str,
     mut arguments: impl Iterator<Item = iapyx_syntax::ast::Expr>,
 ) -> Option<String> {
@@ -149,7 +151,7 @@ fn expand(
         match characters.next() {
             Some('m') => out.push_str(&cx.display_path()),
             Some('0') if characters.next() == Some('d') => match arguments.next() {
-                Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
+                Some(argument) => out.push_str(&cx.value(call, argument)?.format_decimal()),
                 None => {
                     cx.errors
                         .push("a probe format with more `%0d` than arguments".to_owned());
@@ -448,16 +450,20 @@ impl Probe<'_> {
         path
     }
 
-    fn string(&mut self, literal: &str) -> Vec<u8> {
+    /// The bytes of a `$display` format, which is text and not a constant
+    /// expression; an escape it does not define is an error of the probe.
+    fn format(&mut self, literal: &str) -> Vec<u8> {
         let read = iapyx_syntax::string::unescape(literal);
         self.errors
             .extend(read.undefined.iter().map(|escape| escape.message()));
         read.bytes
     }
 
-    fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
+    /// A `%0d` argument has its own type, so a string literal supplies the
+    /// packed value of its bytes (IEEE 1800-2017 §5.9).
+    fn value(&mut self, call: &SyntaxNode, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return Some(Value::Str(self.string(token.text())));
+            return self.evaluate_literal(call, Some(token), None);
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);
@@ -539,6 +545,16 @@ impl Constants for ScopeConstants<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
@@ -685,6 +701,19 @@ impl Constants for Probe<'_> {
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         self.local_bits(node)
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = evaluate_literal_resolved(self.design, self.scope, node, string, target);
+        for diagnostic in read.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {

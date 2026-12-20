@@ -70,7 +70,6 @@ pub use data_type::{
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{Evaluated, LookupSite, SELF};
 pub use evaluator::{Evaluator, Options};
-pub(crate) use expr::integral_bits;
 pub use iapyx_value::Sign;
 pub use scope::{Binding, MapScope, Resolver};
 pub(crate) use system::bits_of;

@@ -27,8 +27,6 @@ pub enum LiteralError {
     TooWide(u32),
     /// A digit that is not one of the base.
     BadDigit,
-    /// A decimal number that does not fit in 128 bits.
-    TooLarge,
 }
 
 impl LiteralError {
@@ -39,7 +37,6 @@ impl LiteralError {
                 format!("a number may not be {width} bits wide: the widest is {MAX_WIDTH}")
             }
             LiteralError::BadDigit => "a digit is not one of the number's base".to_owned(),
-            LiteralError::TooLarge => "the number is too large".to_owned(),
         }
     }
 }
@@ -66,17 +63,12 @@ pub fn based(
         return Err(LiteralError::BadDigit);
     }
     let mut invalid = false;
-    let bits = digits::based(digits, base, u128::BITS, |_| invalid = true);
+    let bits = digits::based(digits, base, size.unwrap_or(MAX_WIDTH), |_| invalid = true);
     if invalid {
         return Err(LiteralError::BadDigit);
     }
-    let needed = u32::try_from(bits.len()).unwrap_or(u32::MAX);
-    let width = if base == 10 {
-        // Typing accepts decimal magnitudes through 128 bits. A decimal x or
-        // z is valid only when every digit denotes that same unknown value.
-        if needed > u128::BITS {
-            return Err(LiteralError::TooLarge);
-        }
+    if base == 10 {
+        // A decimal x or z is valid only when every digit denotes it.
         let first = bits[0];
         if !first.is_known()
             && !digits
@@ -85,10 +77,9 @@ pub fn based(
         {
             return Err(LiteralError::BadDigit);
         }
-        size.unwrap_or(32)
-    } else {
-        size.unwrap_or(needed.max(32))
-    };
+    }
+    let needed = u32::try_from(bits.len()).unwrap_or(u32::MAX);
+    let width = size.unwrap_or(needed.max(32));
     if width > MAX_WIDTH {
         return Err(LiteralError::TooWide(width));
     }
@@ -103,10 +94,10 @@ pub fn based(
 /// its value, so a larger one keeps its low 32 bits (IEEE 1364-2005
 /// §2.5.1; IEEE 1800-2017 §5.7.1).
 pub fn decimal(text: &str) -> Result<Literal, LiteralError> {
-    let bits = digits::decimal(text, u128::BITS).map_err(|_| LiteralError::TooLarge)?;
-    if bits.len() > u128::BITS as usize || text.trim_matches('_').is_empty() {
-        return Err(LiteralError::TooLarge);
+    if text.trim_matches('_').is_empty() {
+        return Err(LiteralError::BadDigit);
     }
+    let bits = digits::decimal(text, 32).map_err(|_| LiteralError::BadDigit)?;
     Ok(Literal {
         value: digits::fit(&bits, 32),
         width: 32,
@@ -122,7 +113,7 @@ pub fn real(text: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use iapyx_value::Sign;
+    use iapyx_value::{Sign, Vec4};
 
     use super::{based, decimal, real, LiteralError, MAX_WIDTH};
 
@@ -214,6 +205,13 @@ mod tests {
         assert_eq!(based(None, 2, false, "1").unwrap().width, 32);
         assert_eq!(based(None, 8, false, "7").unwrap().width, 32);
         assert_eq!(based(None, 10, false, "5").unwrap().width, 32);
+        // 2^129 + 1 needs two bits above the low 128.
+        assert_eq!(
+            based(None, 10, false, "680564733841876926926749214863536422913")
+                .unwrap()
+                .value,
+            Vec4::from_value(130, &[1, 0, 2])
+        );
         let five = decimal("5").unwrap();
         assert_eq!((five.width, five.sign), (32, Sign::Signed));
         assert_eq!(five.value.to_u128(), Some(5));
@@ -227,8 +225,10 @@ mod tests {
         );
         assert_eq!(decimal("1_000").unwrap().value.to_u128(), Some(1000));
         assert_eq!(
-            decimal("340282366920938463463374607431768211456"),
-            Err(LiteralError::TooLarge)
+            decimal("340282366920938463463374607431768211456")
+                .unwrap()
+                .value,
+            Vec4::zero(32)
         );
     }
 
