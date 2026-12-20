@@ -7,7 +7,7 @@
 //! [`MapScope`] answers from a table of names, which the tests use and which
 //! a flat scope, a constant function's locals or a package's items, is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
@@ -289,13 +289,16 @@ impl Resolver for &dyn Resolver {
 #[derive(Clone, Debug, Default)]
 pub struct MapScope {
     names: BTreeMap<String, Binding>,
+    const_variables: BTreeSet<String>,
     function_returns: FunctionReturnTypes,
     time_scale: Option<TimeScale>,
 }
 
 impl PartialEq for MapScope {
     fn eq(&self, other: &Self) -> bool {
-        self.names == other.names && self.time_scale == other.time_scale
+        self.names == other.names
+            && self.const_variables == other.const_variables
+            && self.time_scale == other.time_scale
     }
 }
 
@@ -306,7 +309,16 @@ impl MapScope {
 
     /// Binds a name, and returns what it named before.
     pub fn insert(&mut self, name: &str, binding: Binding) -> Option<Binding> {
-        self.names.insert(identifier_key(name).to_owned(), binding)
+        let key = identifier_key(name);
+        self.const_variables.remove(key);
+        self.names.insert(key.to_owned(), binding)
+    }
+
+    /// A runtime variable declared const has no elaboration-time value,
+    /// but its type-only uses must still respect its read-only declaration.
+    pub(super) fn insert_const_variable(&mut self, name: &str, ty: DataType) {
+        self.insert(name, Binding::variable(ty));
+        self.const_variables.insert(identifier_key(name).to_owned());
     }
 
     /// What a single name names.
@@ -331,6 +343,10 @@ impl MapScope {
 }
 
 impl Resolver for MapScope {
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.const_variables.contains(identifier_key(name))
+    }
+
     /// A flat scope resolves one name; a path of several names names
     /// something in another scope.
     fn lookup(&self, path: &[&str]) -> Option<Binding> {

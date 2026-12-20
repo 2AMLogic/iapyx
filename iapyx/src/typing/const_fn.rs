@@ -21,7 +21,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
-use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
+use crate::typing::expr::{
+    integral_bits, signs_together, value_selections, variable_read, ReadPath, Selected, Selection,
+};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
@@ -47,14 +49,14 @@ struct ArrayCall {
 
 /// A call that finds a key of an associative array, as the evaluator reads
 /// it (IEEE 1800-2017 §7.8): the method, the call, where its name is
-/// written, the value it is called on, and its arguments read in the type
-/// of its formal argument.
+/// written, the value it is called on, and its resolved receiver path
+/// when the argument may change that value.
 struct KeyCall<'a> {
     method: ArrayMethod,
     call: &'a ast::Call,
     name: &'a SyntaxNode,
     receiver: &'a Evaluated,
-    args: &'a [Option<Value>],
+    receiver_path: Option<&'a ReadPath<'a>>,
 }
 
 /// What a statement leaves the function in.
@@ -854,7 +856,7 @@ impl Frame {
                         call: &ast::Call,
                         name: &SyntaxNode,
                         receiver: &Evaluated,
-                        args: &[Option<Value>],
+                        receiver_path: Option<&ReadPath<'_>>,
                         want: bool| {
             self.iterator_operand(
                 evaluator,
@@ -863,7 +865,7 @@ impl Frame {
                     call,
                     name,
                     receiver,
-                    args,
+                    receiver_path,
                 },
                 want,
             )
@@ -2393,9 +2395,9 @@ impl Frame {
     /// constant function (IEEE 1800-2017 §7.8): the key the method finds is
     /// written into the variable that is its argument, a variable of the
     /// function, or a member or an element of one, and the call gives
-    /// whether one was found. The argument was read in the index type
-    /// before, as the argument of `exists` is; where no value is read, the
-    /// variable is checked alone.
+    /// whether one was found. Resolve the argument's selections once,
+    /// then use the target to read the key for `next` or `prev` and to
+    /// write the key the method finds.
     fn iterator_operand(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -2417,7 +2419,7 @@ impl Frame {
             call,
             name,
             receiver,
-            args,
+            receiver_path,
         } = *found;
         let dimension = receiver.ty.array().and_then(|array| array.dims.first());
         let index = match dimension {
@@ -2437,57 +2439,51 @@ impl Frame {
             }
             _ => return Err(()),
         };
-        let Some(argument) = Evaluator::arguments(call).into_iter().next() else {
-            return Err(());
-        };
-        let Some(expression) = argument.expr() else {
-            return Err(());
-        };
-        let at = expression.text_range();
-        let path = match expression
-            .node()
-            .and_then(|node| ast::PathExpr::cast(node.clone()))
-        {
-            Some(path) => path,
-            None => {
-                return report(
-                    evaluator,
-                    at,
-                    format!(
-                        "the argument of `{}` shall be a variable of the function, which takes the \
-                         key the method finds",
-                        Method::Array(method).name()
-                    ),
-                );
-            }
-        };
-        // The argument is written as the left-hand side of an assignment is,
-        // and takes a key in the index type.
-        if !evaluator.check_writable(&path) {
-            return Err(());
-        }
+        let path = evaluator.iterator_target(method, call)?;
+        let at = path.syntax().text_range();
         let (variable, steps) = self.variable_of(evaluator, &path)?;
-        let declared = self.read(evaluator, |inner| inner.type_of(path.syntax()));
-        if Evaluated::new(index.clone(), None).incompatible_assignment(&declared, false) {
-            return report(
-                evaluator,
-                at,
-                format!(
-                    "the argument of `{}` is a variable of type `{declared}`, and the method \
-                     writes into it an index of type `{index}`",
-                    Method::Array(method).name()
-                ),
-            );
-        }
         if !want {
+            let declared =
+                self.read_declarations(evaluator, |inner| inner.type_of_write_target(&path));
+            if !evaluator.check_iterator_assignment(method, &path, &declared, &index) {
+                return Err(());
+            }
             return Ok(Evaluated::new(DataType::int(), None));
         }
-        let (ty, target) = self.selection_path(evaluator, &variable, &steps)?;
+        // Declaration-time scopes expose only the types of runtime locals.
+        // An iterator may write a local only while the function is running.
+        if !evaluator
+            .scope
+            .lookup(&[&variable])
+            .is_some_and(|binding| binding.value().is_some())
+        {
+            evaluator
+                .diags
+                .runtime_value_error(at, variable_read(&variable));
+            return Err(());
+        }
+        let (ty, mut target) = self.selection_path(evaluator, &variable, &steps)?;
+        self.refit(&variable, &mut target);
+        if !evaluator.check_iterator_assignment(method, &path, &ty, &index) {
+            return Err(());
+        }
+        let from = if matches!(method, ArrayMethod::Next | ArrayMethod::Prev) {
+            Some(
+                self.selected_value(evaluator, &variable, &target, at)?
+                    .convert_to(&index),
+            )
+        } else {
+            None
+        };
+        // The argument's selectors may have created an entry in the
+        // receiver. Read its current value through the saved selections.
+        let current = receiver_path.map(|path| path.read(evaluator));
+        let receiver = current.as_ref().unwrap_or(receiver);
         let Some(Value::Assoc(entries)) = receiver.value.as_ref() else {
             return Err(());
         };
         let keys = sorted_keys(entries);
-        let found = iterated_key(method, &keys, args.first().and_then(Option::as_ref));
+        let found = iterated_key(method, &keys, from.as_ref());
         // An argument whose selects reach no element takes no key, as an
         // assignment to it gives none a value.
         if let Some(key) = found.clone().filter(|_| target.reaches()) {

@@ -41,6 +41,7 @@ use iapyx_value::Sign;
 
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
+use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::ArrayMethod;
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
@@ -272,15 +273,15 @@ pub(super) type QueuePop<'a> =
 /// A method that finds a key of an associative array a constant function's
 /// frame holds and writes it into the variable that is its argument (IEEE
 /// 1800-2017 §7.8): the arguments are the method, the call, the name of the
-/// method, the value the method is called on, its arguments as read in the
-/// type of its formal argument, and whether a value is read.
+/// method, the value the method is called on, its resolved receiver path
+/// when an argument may change that value, and whether a value is read.
 pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     &mut Evaluator<'_>,
     ArrayMethod,
     &ast::Call,
     &SyntaxNode,
     &Evaluated,
-    &[Option<Value>],
+    Option<&ReadPath<'_>>,
     bool,
 ) -> Evaluated;
 

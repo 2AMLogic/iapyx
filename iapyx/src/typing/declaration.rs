@@ -1320,8 +1320,10 @@ impl MapScope {
                     }
                 }
             }
-            ast::Item::Var(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
-            ast::Item::Net(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            ast::Item::Var(decl) => {
+                self.add_variables(decl.names(), decl.syntax(), decl.is_const(), diags)
+            }
+            ast::Item::Net(decl) => self.add_variables(decl.names(), decl.syntax(), false, diags),
             _ => {}
         }
     }
@@ -1330,6 +1332,7 @@ impl MapScope {
         &mut self,
         names: impl IntoIterator<Item = ast::DeclItem>,
         node: &SyntaxNode,
+        is_const: bool,
         diags: &mut Diagnostics,
     ) {
         let ty = Evaluator::new(self, diags)
@@ -1345,7 +1348,11 @@ impl MapScope {
                 evaluator.check_variable_initializer(&value, &item_type);
             }
             if let Some(text) = name_of(item.syntax()) {
-                self.insert(&text, Binding::variable(item_type));
+                if is_const {
+                    self.insert_const_variable(&text, item_type);
+                } else {
+                    self.insert(&text, Binding::variable(item_type));
+                }
             }
         }
     }

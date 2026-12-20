@@ -557,6 +557,18 @@ impl Evaluator<'_> {
                 ),
             );
         }
+        // An iterator writes its argument. Check the argument list and types
+        // without reading the actual value: the frame resolves the writable
+        // selection once and uses it both to read and to write the key.
+        if let Some(iterating) = method.array_iterates() {
+            let Some(call) = call else {
+                return Self::poison();
+            };
+            if let Err(reported) = self.method_arguments(method, &receiver.ty, call, false) {
+                return reported;
+            }
+            return self.iterate_from_frame(iterating, call, name, &receiver, receiver_path, want);
+        }
         let values = match call {
             Some(call) => match self.method_arguments(method, &receiver.ty, call, want) {
                 Ok(values) => values,
@@ -564,19 +576,6 @@ impl Evaluator<'_> {
             },
             None => Vec::new(),
         };
-        // `first`, `last`, `next` and `prev` of an associative array write
-        // the key they find into the variable that is their argument (IEEE
-        // 1800-2017 §7.8): the frame of a constant function reads them, and
-        // checks the variable where no value is read.
-        if let Some(iterating) = method.array_iterates() {
-            if let Some(path) = receiver_path {
-                receiver = path.read(self);
-                if receiver.ty == DataType::Error {
-                    return receiver;
-                }
-            }
-            return self.iterate_from_frame(iterating, call, name, &receiver, &values, want);
-        }
         if !want {
             return Evaluated::new(ty, None);
         }
@@ -721,28 +720,36 @@ impl Evaluator<'_> {
         Ok(values)
     }
 
-    /// `first`, `last`, `next` or `prev` of an associative array (IEEE
-    /// 1800-2017 §7.8): the frame of a constant function writes the key the
-    /// method finds into the variable that is its argument and gives whether
-    /// it found one. Outside a constant function no variable takes the key,
-    /// so the method is reported as unsupported where it is written.
+    /// A key iterator writes through the frame of a constant function.
+    /// Outside one, a type-only read still checks its writable argument.
     fn iterate_from_frame(
         &mut self,
         method: ArrayMethod,
-        call: Option<&ast::Call>,
+        call: &ast::Call,
         name: &SyntaxNode,
         receiver: &Evaluated,
-        args: &[Option<Value>],
+        receiver_path: Option<&ReadPath<'_>>,
         want: bool,
     ) -> Evaluated {
-        let Some(call) = call else {
-            return Self::poison();
-        };
         match self.iterator {
-            Some(iterate) => iterate(self, method, call, name, receiver, args, want),
-            // Where no value is read, outside a constant function, the
-            // call is typed and its argument is not asked for.
-            None if !want => Evaluated::new(DataType::int(), None),
+            Some(iterate) => iterate(self, method, call, name, receiver, receiver_path, want),
+            None if !want => {
+                let Ok(path) = self.iterator_target(method, call) else {
+                    return Self::poison();
+                };
+                let declared = self.type_of_write_target(&path);
+                if declared == DataType::Error {
+                    return Self::poison();
+                }
+                if let Some(ArrayDimension::Associative(index)) =
+                    receiver.ty.array().and_then(|array| array.dims.first())
+                {
+                    if !self.check_iterator_assignment(method, &path, &declared, index) {
+                        return Self::poison();
+                    }
+                }
+                Evaluated::new(DataType::int(), None)
+            }
             None => self.unsupported(
                 name.text_range(),
                 format!(
@@ -751,6 +758,68 @@ impl Evaluator<'_> {
                 ),
             ),
         }
+    }
+
+    /// The argument of a key iterator names a writable variable or part of one.
+    pub(super) fn iterator_target(
+        &mut self,
+        method: ArrayMethod,
+        call: &ast::Call,
+    ) -> Result<ast::PathExpr, ()> {
+        let Some(argument) = Self::arguments(call).into_iter().next() else {
+            return Err(());
+        };
+        let Some(expression) = argument.expr() else {
+            return Err(());
+        };
+        let Some(path) = expression
+            .node()
+            .and_then(|node| ast::PathExpr::cast(node.clone()))
+        else {
+            let variable = if self.iterator.is_some() {
+                "a variable of the function"
+            } else {
+                "a variable"
+            };
+            self.diags.error(
+                expression.text_range(),
+                format!(
+                    "the argument of `{}` shall be {variable}, which takes the key the method finds",
+                    Method::Array(method).name()
+                ),
+            );
+            return Err(());
+        };
+        if !self.check_writable(&path) {
+            return Err(());
+        }
+        Ok(path)
+    }
+
+    /// The variable must accept the key the iterator writes into it, as
+    /// well as supplying an argument compatible with the index type.
+    pub(super) fn check_iterator_assignment(
+        &mut self,
+        method: ArrayMethod,
+        path: &ast::PathExpr,
+        declared: &DataType,
+        index: &DataType,
+    ) -> bool {
+        if *declared == DataType::Error {
+            return false;
+        }
+        if Evaluated::new(index.clone(), None).incompatible_assignment(declared, false) {
+            self.diags.error(
+                path.syntax().text_range(),
+                format!(
+                    "the argument of `{}` is a variable of type `{declared}`, and the method \
+                     writes into it an index of type `{index}`",
+                    Method::Array(method).name()
+                ),
+            );
+            return false;
+        }
+        true
     }
 
     /// One argument of a method, read in the type of its formal argument
@@ -1195,14 +1264,15 @@ impl Evaluator<'_> {
         // A queue pop in the key can create an entry in this same array.
         // Capture the receiver selectors before evaluating the key.
         let mut receiver_path = None;
-        let save_path =
-            text == "exists" && call.args().is_some_and(|args| contains_call(args.syntax()));
+        let save_path = (text == "exists" || ArrayMethod::iterates_name(text))
+            && call.args().is_some_and(|args| contains_call(args.syntax()));
         let receiver = self.resolve_path(
             callee,
             SELF,
             want,
             Some(&method),
             save_path.then_some(&mut receiver_path),
+            false,
         );
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
@@ -1229,7 +1299,9 @@ impl Evaluator<'_> {
                 &method,
                 Some(call),
                 want,
-                receiver_path.as_ref(),
+                receiver_path
+                    .as_ref()
+                    .filter(|_| matches!(found, Method::Array(_))),
             ),
             None => match deferred_array_method(&receiver.ty, text) {
                 Some(construct) => self.unsupported(method.text_range(), construct),

@@ -19866,6 +19866,98 @@ fn first_last_next_and_prev_find_the_keys_of_an_associative_array() {
     assert_eq!(typed_sv(&scope, "v.prev(s)"), DataType::int());
 }
 
+/// A key iterator resolves its argument's selectors once, then searches
+/// the current entries of the receiver, including entries a selector creates.
+#[test]
+fn associative_array_iterators_resolve_argument_selectors_once() {
+    for (method, from, other) in [
+        ("first", 3, 9),
+        ("last", 3, 9),
+        ("next", 3, 9),
+        ("prev", 9, 3),
+    ] {
+        for (populate, expected) in [("a[7] = 1;", 1170 + other), ("", 100 + 10 * from + other)] {
+            let source = format!(
+                "function automatic int f(); int a[int]; int q[$] = '{{0, 1}}; \
+                 int keys[2] = '{{{from}, {other}}}; int r; {populate} \
+                 r = a.{method}(keys[q.pop_front()]); \
+                 return 1000*r + 100*q.size() + 10*keys[0] + keys[1]; endfunction"
+            );
+            let scope = scope_of_sv(&source);
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+                Some(expected),
+                "{method}: {diagnostics:?}"
+            );
+            assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+        }
+    }
+    // A pop from a missing associative entry creates it before the search.
+    // The receiver may itself be a selected array, with a selector to evaluate once.
+    for (method, from) in [("first", 1), ("last", 1), ("next", 1), ("prev", 9)] {
+        let source = format!(
+            "function automatic int f(); int a[2][int][$]; int keys[1] = '{{{from}}}; \
+             int q[$] = '{{0, 1}}; int r; \
+             r = a[q.pop_front()].{method}(keys[a[0][7].pop_back()]); \
+             return 1000*r + 100*q.size() + 10*a[0].num() + keys[0]; endfunction"
+        );
+        let scope = scope_of_sv(&source);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(1117),
+            "{method}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+    }
+}
+
+/// Direct runtime initializers also check the key iterator's write target.
+#[test]
+fn associative_array_iterators_check_runtime_initializer_targets() {
+    for method in ["first", "last", "next", "prev"] {
+        for (argument, valid) in [
+            ("7", false),
+            ("K", false),
+            ("P", false),
+            ("k + 1", false),
+            ("a.num", false),
+            ("q[0:1][0]", false),
+            ("k", true),
+            ("keys[0]", true),
+            ("locked[0]", false),
+        ] {
+            let source = format!(
+                "module m; int a[int]; const int K = 5; localparam int P = 5; \
+                 int k; int keys[1]; const int locked[1] = '{{5}}; int q[$]; \
+                 int r = a.{method}({argument}); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            if valid {
+                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            } else {
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{source}: {diagnostics:?}");
+                };
+                let (start, end) = reported.range.as_usize();
+                assert_eq!(&parse.source()[start..end], argument, "{source}");
+                assert!(
+                    reported.message.contains("shall be a variable")
+                        || reported.message.contains("cannot assign to const variable"),
+                    "{source}: {reported:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A `foreach` over an associative array of a constant function runs its
 /// body once for each key the array holds when the loop starts, in the
 /// order of the index type (IEEE 1800-2017 §12.7.5, §7.8). The loop
